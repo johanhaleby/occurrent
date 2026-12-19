@@ -93,6 +93,7 @@ class NativeMongoSubscriptionModelStartAtNowWhileStoppedTest {
 
     @AfterEach
     void shut_down() {
+        FailPoint.off(mongoClient);
         executor.release();
         model.shutdown();
         executor.shutdownNow();
@@ -132,32 +133,39 @@ class NativeMongoSubscriptionModelStartAtNowWhileStoppedTest {
     }
 
     @Test
-    void start_throws_an_UnsupportedStartAtException_when_the_retry_strategy_gave_up_asking_for_the_present_even_after_mongodb_can_be_reached_again() {
+    void subscribe_at_now_on_a_stopped_model_throws_the_failure_of_the_attempt_at_the_present_and_frees_the_id_when_an_event_is_written_before_mongodb_answers_again() {
         // Given: MongoDB fails the subscribe's ping and answers every later one
-        NativeMongoSubscriptionModel givesUpAtOnce = new NativeMongoSubscriptionModel(database(), eventCollection, TimeRepresentation.RFC_3339_STRING, executor,
-                NativeMongoSubscriptionModelConfig.withConfig().retryStrategy(RetryStrategy.none()));
-        try {
-            givesUpAtOnce.stop();
-            executor.release();
-            FailPoint.failing(mongoClient, "ping", FailPoint.times(1), BAD_VALUE);
-            String subscriptionId = UUID.randomUUID().toString();
-            Subscription subscription = givesUpAtOnce.subscribe(subscriptionId, StartAt.now(), delivered::add);
+        model.stop();
+        executor.release();
+        FailPoint.failing(mongoClient, "ping", FailPoint.times(1), BAD_VALUE);
+        String subscriptionId = UUID.randomUUID().toString();
 
-            // When
-            Throwable thrown = catchThrowable(() -> givesUpAtOnce.start(true));
+        // When
+        Throwable thrown = catchThrowable(() -> model.subscribe(subscriptionId, StartAt.now(), delivered::add));
+        eventStore().write(UUID.randomUUID().toString(), 0, List.of(anEvent()));
 
-            // Then
-            assertThat(thrown).as("thrown by start").isInstanceOf(UnsupportedStartAtException.class).rootCause().isInstanceOf(MongoCommandException.class);
-            assertThat(catchThrowable(() -> subscription.waitUntilStarted(Duration.ofSeconds(10)))).as("thrown by waiting for the subscription to start").isInstanceOf(UnsupportedStartAtException.class);
-            assertThat(givesUpAtOnce.subscriptionIds()).as("known subscriptions").doesNotContain(subscriptionId);
-        } finally {
-            FailPoint.off(mongoClient);
-            givesUpAtOnce.shutdown();
-        }
+        // Then
+        assertThat(thrown).as("thrown by subscribe").isInstanceOf(MongoCommandException.class);
+        assertThat(model.subscriptionIds()).as("known subscriptions").doesNotContain(subscriptionId);
+        assertThat(catchThrowable(() -> model.subscribe(subscriptionId, StartAt.now(), delivered::add))).as("thrown by a second subscribe with the same id once MongoDB answers").isNull();
     }
 
-    private MongoDatabase database() {
-        return mongoClient.getDatabase(requireNonNull(new ConnectionString(mongoDBContainer.getReplicaSetUrl()).getDatabase()));
+    @Test
+    void start_throws_an_UnsupportedStartAtException_when_the_attempt_at_the_present_failed_and_the_dynamic_position_resolves_to_the_present_even_after_mongodb_can_be_reached_again() {
+        // Given: MongoDB fails the subscribe's ping and answers every later one
+        model.stop();
+        executor.release();
+        FailPoint.failing(mongoClient, "ping", FailPoint.times(1), BAD_VALUE);
+        String subscriptionId = UUID.randomUUID().toString();
+        Subscription subscription = model.subscribe(subscriptionId, StartAt.dynamic(StartAt::now), delivered::add);
+
+        // When
+        Throwable thrown = catchThrowable(() -> model.start(true));
+
+        // Then
+        assertThat(thrown).as("thrown by start").isInstanceOf(UnsupportedStartAtException.class).rootCause().isInstanceOf(MongoCommandException.class);
+        assertThat(catchThrowable(() -> subscription.waitUntilStarted(Duration.ofSeconds(10)))).as("thrown by waiting for the subscription to start").isInstanceOf(UnsupportedStartAtException.class);
+        assertThat(model.subscriptionIds()).as("known subscriptions").doesNotContain(subscriptionId);
     }
 
     private MongoEventStore eventStore() {

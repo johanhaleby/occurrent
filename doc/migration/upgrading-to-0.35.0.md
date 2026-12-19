@@ -5247,38 +5247,39 @@ the change stream.
 * While MongoDB can't be reached, `subscribe(..)` blocks until that one attempt fails. While no server can be
   selected, the driver ends the attempt after its server selection timeout, 30 seconds unless you set another. Once a
   server is selected, the attempt waits as long as the client's socket timeout or `timeoutMS` lets it.
-* A failed attempt is the first attempt of the model's `RetryStrategy`. `subscribe(..)` then returns, and the model
-  asks again on its executor with the attempts and backoff the strategy has left. With `RetryStrategy.none()` it
-  doesn't ask again, and the strategy's error listeners are called for the first failure too. An event written after
-  `subscribe(..)` returns and before a later attempt answers isn't delivered.
-* When the strategy gives up without an answer, the model doesn't ask MongoDB again, since a later answer would skip
-  what was written since `subscribe(..)`. The start is refused when `start(true)` or a resume goes to open its change
-  stream.
-  `start(true)`, and `waitUntilStarted(..)` on the handle `subscribe(..)` or the resume returned, throw an
-  `UnsupportedStartAtException` with the strategy's last error as its cause. The subscription is removed from the
-  model, so its id is free, and the listeners added through `addStartRefusalListener(..)` are told, as when MongoDB
-  gives no position. A give-up on a running model, where `subscribe(..)` opens the change stream itself, refuses the
-  start the same way. In 0.34.0 the subscription stayed running with no change stream, and pausing and resuming it
-  asked MongoDB again.
-* If the executor refuses that retry, or the attempt throws an `Error`, `subscribe(..)` throws it and the subscription
-  id is free again.
+* When that attempt fails, `subscribe(..)` throws the failure, a `MongoException` in practice, and the subscription
+  id is free again. The model doesn't ask again, and the `RetryStrategy` doesn't retry the attempt, since an answer
+  after `subscribe(..)` returned would skip what was written in between. An `Error` from the attempt is thrown the
+  same way. In 0.34.0 `subscribe(..)` returned and the model retried on its executor.
+* A `StartAt.dynamic(..)` position is the exception, since it can resolve to a checkpoint, such as the one
+  `DurableSubscriptionModel` stored, and opening at a checkpoint doesn't ask MongoDB for the present. `subscribe(..)` logs the failure and returns. A position that
+  resolves to a checkpoint opens there, and one that resolves to the present is refused when `start(true)` or a resume
+  goes to open its change stream. `start(true)`, and `waitUntilStarted(..)` on the handle `subscribe(..)` or the
+  resume returned, then throw an `UnsupportedStartAtException` with the failure as its cause. The subscription is
+  removed from the model, so its id is free, and the listeners added through `addStartRefusalListener(..)` are told,
+  as when MongoDB gives no position.
+* On a running model `subscribe(..)` returns at once, as in 0.34.0, and its change stream asks MongoDB with the
+  `RetryStrategy`. When the strategy gives up, the model doesn't ask again, and the start is refused the same way
+  unless a dynamic position resolves to a checkpoint. In 0.34.0 the subscription stayed running with no change
+  stream, and pausing and resuming it asked MongoDB again.
 * The model's monitor isn't held during the attempt, so `stop()`, a pause and a cancel don't wait for it.
   `start(true)` can, because it waits for the change streams it opens, and one of those waits for the attempt. A
-  change stream that a `start(..)` or a resume opens during the attempt waits for its answer, and a cancel during it
-  keeps the model from asking again.
+  change stream that a `start(..)` or a resume opens during the attempt waits for its answer, and stops when the
+  attempt fails.
 * `DurableSubscriptionModel` and the blocking catch-up models hold a lock for the subscription id while they subscribe,
   and so during the attempt too. A cancel or a resume of that id through `DurableSubscriptionModel` waits for the
   attempt. A cancel through a catch-up model waits up to its lifecycle wait and then throws an `IllegalStateException`.
-* Apart from that give-up, a subscription on a running model, and one at a checkpoint or another fixed position,
-  behaves as in 0.34.0.
+* Apart from the give-up on a running model, a subscription on a running model, and one at a checkpoint or another
+  fixed position, behaves as in 0.34.0.
 
 ### What to do
 
-Nothing, unless a subscribe on a stopped model runs on a thread that can't wait for that attempt while MongoDB is
-down, such as a request thread with a short deadline. Subscribe on another thread, or lower
-`serverSelectionTimeoutMS` on the `MongoClient`. If you pause and resume a subscription after its retry strategy gave
-up asking for the present, subscribe it again once the start is refused instead. The code compiles unchanged, there
-is no OpenRewrite recipe, and nothing stored changes.
+If you subscribe on a stopped model while MongoDB can be down, catch the failure `subscribe(..)` now throws and
+subscribe again once MongoDB can be reached. If the subscribe runs on a thread that can't wait for the attempt, such
+as a request thread with a short deadline, subscribe on another thread, or lower `serverSelectionTimeoutMS` on the
+`MongoClient`. If you pause and resume a subscription after its retry strategy gave up asking for the present,
+subscribe it again once the start is refused instead. The code compiles unchanged, there is no OpenRewrite recipe,
+and nothing stored changes.
 
 ## A MongoDB subscription at the present is refused when the server gives it no position
 

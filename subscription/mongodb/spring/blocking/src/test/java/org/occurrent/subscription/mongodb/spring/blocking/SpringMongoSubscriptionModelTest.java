@@ -2495,25 +2495,27 @@ public class SpringMongoSubscriptionModelTest {
 
         @Timeout(value = 30, unit = SECONDS)
         @Test
-        void start_returns_and_every_subscription_delivers_once_mongodb_can_be_reached() {
+        void subscribe_at_now_on_a_stopped_model_throws_while_mongodb_cannot_be_reached_and_every_id_subscribed_again_once_it_can_delivers_after_start() {
             // Given
             SpringMongoSubscriptionModel notAutoStarted = new SpringMongoSubscriptionModel(mongoTemplateSpy, withConfig(eventCollectionName, timeRepresentation).autoStartup(false));
             try {
                 unreachable.set(true);
                 CopyOnWriteArrayList<CloudEvent> first = new CopyOnWriteArrayList<>();
                 CopyOnWriteArrayList<CloudEvent> second = new CopyOnWriteArrayList<>();
-                Throwable thrownBySubscribe = catchThrowable(() -> {
-                    notAutoStarted.subscribe("first", StartAt.now(), first::add);
-                    notAutoStarted.subscribe("second", StartAt.now(), second::add);
-                });
+                Throwable thrownByTheFirstSubscribe = catchThrowable(() -> notAutoStarted.subscribe("first", StartAt.now(), first::add));
+                Throwable thrownByTheSecondSubscribe = catchThrowable(() -> notAutoStarted.subscribe("second", StartAt.now(), second::add));
 
                 // When
-                CompletableFuture<Void> start = CompletableFuture.runAsync(() -> notAutoStarted.start(true));
-                await().atMost(FIVE_SECONDS).until(() -> refusedOperationTimeRequests.get() > 0 || start.isDone());
                 unreachable.set(false);
+                Throwable thrownBySubscribingTheFirstAgain = catchThrowable(() -> notAutoStarted.subscribe("first", StartAt.now(), first::add));
+                Throwable thrownBySubscribingTheSecondAgain = catchThrowable(() -> notAutoStarted.subscribe("second", StartAt.now(), second::add));
+                CompletableFuture<Void> start = CompletableFuture.runAsync(() -> notAutoStarted.start(true));
 
                 // Then
-                assertThat(thrownBySubscribe).isNull();
+                assertThat(thrownByTheFirstSubscribe).as("thrown by the first subscribe while MongoDB cannot be reached").isInstanceOf(DataAccessResourceFailureException.class);
+                assertThat(thrownByTheSecondSubscribe).as("thrown by the second subscribe while MongoDB cannot be reached").isInstanceOf(DataAccessResourceFailureException.class);
+                assertThat(thrownBySubscribingTheFirstAgain).as("thrown by subscribing the first id again once MongoDB can be reached").isNull();
+                assertThat(thrownBySubscribingTheSecondAgain).as("thrown by subscribing the second id again once MongoDB can be reached").isNull();
                 assertThat(start).succeedsWithin(Duration.ofSeconds(20));
                 NameDefined writtenOnceReachable = new NameDefined(UUID.randomUUID().toString(), LocalDateTime.now(), "name", "name1");
                 mongoEventStore.write("1", 0, serialize(writtenOnceReachable));
@@ -2558,28 +2560,28 @@ public class SpringMongoSubscriptionModelTest {
 
         @Timeout(value = 30, unit = SECONDS)
         @Test
-        void start_throws_once_the_retry_strategy_gives_up_asking_for_the_present_and_the_id_can_be_subscribed_again() {
+        void start_throws_once_the_attempt_at_the_present_of_a_dynamic_position_that_resolves_to_the_present_failed_and_the_id_can_be_subscribed_again() {
             // Given
-            SpringMongoSubscriptionModel givesUpAfterTwoAttempts = new SpringMongoSubscriptionModel(mongoTemplateSpy, withConfig(eventCollectionName, timeRepresentation)
+            SpringMongoSubscriptionModel stoppedModel = new SpringMongoSubscriptionModel(mongoTemplateSpy, withConfig(eventCollectionName, timeRepresentation)
                     .autoStartup(false).retryStrategy(RetryStrategy.fixed(Duration.ofMillis(100)).maxAttempts(2)));
             try {
                 unreachable.set(true);
                 CopyOnWriteArrayList<CloudEvent> state = new CopyOnWriteArrayList<>();
-                givesUpAfterTwoAttempts.subscribe("gives-up", StartAt.now(), state::add);
+                stoppedModel.subscribe("gives-up", StartAt.dynamic(StartAt::now), state::add);
 
                 // When
-                CompletableFuture<Void> start = CompletableFuture.runAsync(() -> givesUpAfterTwoAttempts.start(true));
+                CompletableFuture<Void> start = CompletableFuture.runAsync(() -> stoppedModel.start(true));
 
                 // Then
                 assertThat(start).failsWithin(Duration.ofSeconds(10)).withThrowableOfType(ExecutionException.class).havingCause().isInstanceOf(UnsupportedStartAtException.class);
-                assertThat(givesUpAfterTwoAttempts.subscriptionIds()).doesNotContain("gives-up");
+                assertThat(stoppedModel.subscriptionIds()).doesNotContain("gives-up");
                 unreachable.set(false);
-                assertThat(givesUpAfterTwoAttempts.subscribe("gives-up", StartAt.now(), state::add).waitUntilStarted(Duration.ofSeconds(10))).isTrue();
+                assertThat(stoppedModel.subscribe("gives-up", StartAt.now(), state::add).waitUntilStarted(Duration.ofSeconds(10))).isTrue();
                 NameDefined writtenOnceResumed = new NameDefined(UUID.randomUUID().toString(), LocalDateTime.now(), "name", "name1");
                 mongoEventStore.write("1", 0, serialize(writtenOnceResumed));
                 await().atMost(10, SECONDS).untilAsserted(() -> assertThat(state).extracting(CloudEvent::getId).contains(writtenOnceResumed.eventId()));
             } finally {
-                givesUpAfterTwoAttempts.shutdown();
+                stoppedModel.shutdown();
             }
         }
 

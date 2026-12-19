@@ -55,7 +55,6 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.LinkedBlockingQueue;
-import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.TimeUnit;
@@ -65,7 +64,6 @@ import java.util.function.IntConsumer;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.awaitility.Awaitility.await;
-import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 /**
  * A subscription made at {@link StartAt#now()} on a stopped model is held paused, and the position of the present is
@@ -84,7 +82,6 @@ class SpringMongoSubscriptionModelStartAtNowWhileStoppedTest {
     private static final MongoDBContainer mongoDBContainer = FailPoint.container();
 
     private final HeldExecutor executor = new HeldExecutor();
-    private final RefusingAfterTheFirstTask refusingExecutor = new RefusingAfterTheFirstTask();
     private final ThreadPoolExecutor singleThread = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, new LinkedBlockingQueue<>());
     private final List<CloudEvent> delivered = new CopyOnWriteArrayList<>();
     private final AtomicInteger pings = new AtomicInteger();
@@ -104,13 +101,11 @@ class SpringMongoSubscriptionModelStartAtNowWhileStoppedTest {
 
     @AfterEach
     void shut_down() {
-        FailPoint.off(mongoClient);
         executor.release();
         if (model != null) {
             model.shutdown();
         }
         executor.shutdownNow();
-        refusingExecutor.shutdownNow();
         singleThread.shutdownNow();
         mongoClient.close();
     }
@@ -149,51 +144,58 @@ class SpringMongoSubscriptionModelStartAtNowWhileStoppedTest {
     }
 
     @Test
-    void cancelling_a_paused_subscription_whose_attempt_at_the_present_failed_returns_without_waiting_for_the_retries_and_stops_them() {
-        // Given: every ping loses its connection, and the first retry on the executor is held while it pings
-        model = modelWith(RetryStrategy.fixed(Duration.ofMillis(100)));
+    void subscribe_at_now_on_a_stopped_model_throws_the_failure_of_the_attempt_at_the_present_and_frees_the_id_when_an_event_is_written_before_mongodb_answers_again() {
+        // Given
+        model = modelWith(RetryStrategy.fixed(Duration.ofMillis(10)));
         executor.release();
-        FailPoint.closingTheConnectionOf(mongoClient, pingCommandName(), FailPoint.ALWAYS_ON);
-        CountDownLatch retrying = new CountDownLatch(1);
-        CountDownLatch retryGoesOn = new CountDownLatch(1);
+        MongoTimeoutException pingFailure = new MongoTimeoutException("MongoDB cannot be reached");
         onPing = ping -> {
-            if (ping == 2) {
-                retrying.countDown();
-                awaitUninterruptibly(retryGoesOn);
+            if (ping == 1) {
+                throw pingFailure;
             }
         };
         String subscriptionId = UUID.randomUUID().toString();
-        Subscription subscription = assertTimeoutPreemptively(Duration.ofSeconds(30), () -> model.subscribe(subscriptionId, StartAt.now(), delivered::add));
-        assertThat(awaitUninterruptibly(retrying)).as("the executor retried the failed attempt of the subscribe").isTrue();
 
         // When
-        Duration cancelTook;
-        try {
-            long startedAt = System.nanoTime();
-            model.cancelSubscription(subscriptionId);
-            cancelTook = Duration.ofNanos(System.nanoTime() - startedAt);
-        } finally {
-            retryGoesOn.countDown();
-        }
-        longEnoughForAnotherRetryToPing();
+        Throwable thrown = catchThrowable(() -> model.subscribe(subscriptionId, StartAt.now(), delivered::add));
+        eventStore().write(UUID.randomUUID().toString(), 0, List.of(anEvent()));
 
         // Then
-        assertThat(subscription).as("subscription returned while the attempt at the present failed").isNotNull();
-        assertThat(cancelTook).as("time the cancel took").isLessThan(Duration.ofSeconds(5));
-        assertThat(pings).as("pings, the subscribe's and the retry's the cancel came during").hasValue(2);
-        assertThat(model.subscriptionIds()).as("subscriptions left after the cancel").doesNotContain(subscriptionId);
+        assertThat(thrown).as("thrown by subscribe").isSameAs(pingFailure);
+        assertThat(model.subscriptionIds()).as("known subscriptions").doesNotContain(subscriptionId);
+        assertThat(catchThrowable(() -> model.subscribe(subscriptionId, StartAt.now(), delivered::add))).as("thrown by a second subscribe with the same id once MongoDB answers").isNull();
     }
 
     @Test
-    void an_executor_that_refuses_the_retry_of_a_failed_attempt_at_the_present_makes_subscribe_throw_and_frees_the_id_even_after_a_resume_and_a_pause_meanwhile() {
-        // Given: the executor runs the resume's run and refuses what comes after it, and the subscribe's ping is held until the resume and the pause are done
-        model = modelWith(RetryStrategy.fixed(Duration.ofMillis(10)), refusingExecutor);
+    void a_failed_attempt_at_the_present_on_a_stopped_model_is_not_retried_on_the_executor_whatever_the_retry_strategy() {
+        // Given
+        model = modelWith(RetryStrategy.fixed(Duration.ofMillis(10)));
+        executor.release();
+        onPing = ping -> {
+            throw new MongoTimeoutException("ping " + ping);
+        };
+
+        // When
+        catchThrowable(() -> model.subscribe(UUID.randomUUID().toString(), StartAt.now(), delivered::add));
+        longEnoughForAnotherRetryToPing();
+
+        // Then
+        assertThat(executor.getTaskCount()).as("tasks handed to the executor").isZero();
+        assertThat(pings).as("pings").hasValue(1);
+    }
+
+    @Test
+    void a_failed_attempt_at_the_present_makes_subscribe_throw_and_frees_the_id_even_after_a_resume_and_a_pause_meanwhile() {
+        // Given: the subscribe's ping is held until the resume and the pause are done
+        model = modelWith(RetryStrategy.fixed(Duration.ofMillis(10)));
+        executor.release();
         CountDownLatch pinging = new CountDownLatch(1);
         CountDownLatch pingFails = new CountDownLatch(1);
+        MongoTimeoutException pingFailure = new MongoTimeoutException("MongoDB cannot be reached");
         onPing = ping -> {
             pinging.countDown();
             awaitUninterruptibly(pingFails);
-            throw new MongoTimeoutException("MongoDB cannot be reached");
+            throw pingFailure;
         };
         String subscriptionId = UUID.randomUUID().toString();
         FutureTask<Subscription> subscribing = new FutureTask<>(() -> model.subscribe(subscriptionId, StartAt.now(), delivered::add));
@@ -210,7 +212,7 @@ class SpringMongoSubscriptionModelStartAtNowWhileStoppedTest {
         Throwable thrown = catchThrowable(() -> subscribing.get(30, TimeUnit.SECONDS));
 
         // Then
-        assertThat(thrown).as("thrown by subscribe").hasCauseReference(refusingExecutor.refusal);
+        assertThat(thrown).as("thrown by subscribe").hasCauseReference(pingFailure);
         assertThat(model.subscriptionIds()).as("known subscriptions").doesNotContain(subscriptionId);
     }
 
@@ -237,53 +239,16 @@ class SpringMongoSubscriptionModelStartAtNowWhileStoppedTest {
     }
 
     @Test
-    void a_retry_strategy_that_does_not_retry_makes_the_failed_attempt_of_the_subscribe_the_only_ping() {
+    void start_throws_an_UnsupportedStartAtException_when_the_attempt_at_the_present_failed_and_the_dynamic_position_resolves_to_the_present_even_after_mongodb_can_be_reached_again() {
         // Given
-        model = modelWith(RetryStrategy.none());
-        executor.release();
-        onPing = ping -> {
-            throw new MongoTimeoutException("ping " + ping);
-        };
-
-        // When
-        model.subscribe(UUID.randomUUID().toString(), StartAt.now(), delivered::add);
-        await().atMost(Duration.ofSeconds(10)).until(() -> executor.getCompletedTaskCount() == 1);
-
-        // Then
-        assertThat(pings).as("pings").hasValue(1);
-    }
-
-    @Test
-    void a_retry_strategy_of_two_attempts_counts_the_failed_attempt_of_the_subscribe_as_its_first_and_tells_its_error_listener_of_it() {
-        // Given
-        List<String> errorsTold = new CopyOnWriteArrayList<>();
-        model = modelWith(RetryStrategy.fixed(Duration.ofMillis(10)).maxAttempts(2).onError(e -> errorsTold.add(e.getMessage())));
-        executor.release();
-        onPing = ping -> {
-            throw new MongoTimeoutException("ping " + ping);
-        };
-
-        // When
-        model.subscribe(UUID.randomUUID().toString(), StartAt.now(), delivered::add);
-        await().atMost(Duration.ofSeconds(10)).until(() -> executor.getCompletedTaskCount() == 1);
-
-        // Then
-        assertThat(pings).as("pings").hasValue(2);
-        assertThat(errorsTold).as("errors told to the error listener").contains("ping 1");
-    }
-
-    @Test
-    void start_throws_an_UnsupportedStartAtException_when_the_retry_strategy_gave_up_asking_for_the_present_even_after_mongodb_can_be_reached_again() {
-        // Given
-        model = modelWith(RetryStrategy.none());
+        model = modelWith(RetryStrategy.fixed(Duration.ofMillis(10)));
         executor.release();
         MongoTimeoutException pingFailure = new MongoTimeoutException("MongoDB cannot be reached");
         onPing = ping -> {
             throw pingFailure;
         };
         String subscriptionId = UUID.randomUUID().toString();
-        Subscription subscription = model.subscribe(subscriptionId, StartAt.now(), delivered::add);
-        await().atMost(Duration.ofSeconds(10)).until(() -> executor.getCompletedTaskCount() == 1);
+        Subscription subscription = model.subscribe(subscriptionId, StartAt.dynamic(StartAt::now), delivered::add);
         onPing = ping -> {
         };
 
@@ -298,9 +263,9 @@ class SpringMongoSubscriptionModelStartAtNowWhileStoppedTest {
     }
 
     @Test
-    void a_resume_queued_ahead_of_the_retry_of_the_failed_attempt_at_the_present_is_refused_and_a_retry_strategy_that_does_not_retry_pings_once() throws Exception {
-        // Given: the one thread of the executor is held until the subscribe's ping has failed, so the resume's run is queued ahead of the retry the subscribe hands off
-        model = modelWith(RetryStrategy.none(), singleThread);
+    void a_resume_queued_while_the_attempt_at_the_present_of_a_dynamic_position_fails_is_refused_once_the_position_resolves_to_the_present_without_asking_again() throws Exception {
+        // Given: the one thread of the executor is held until the subscribe's ping has failed, so the resume's run is queued while the subscribe asks
+        model = modelWith(RetryStrategy.fixed(Duration.ofMillis(10)), singleThread);
         CountDownLatch threadGoesOn = new CountDownLatch(1);
         singleThread.execute(() -> awaitUninterruptibly(threadGoesOn));
         CountDownLatch pinging = new CountDownLatch(1);
@@ -311,7 +276,7 @@ class SpringMongoSubscriptionModelStartAtNowWhileStoppedTest {
             throw new MongoTimeoutException("ping " + ping);
         };
         String subscriptionId = UUID.randomUUID().toString();
-        FutureTask<Subscription> subscribing = new FutureTask<>(() -> model.subscribe(subscriptionId, StartAt.now(), delivered::add));
+        FutureTask<Subscription> subscribing = new FutureTask<>(() -> model.subscribe(subscriptionId, StartAt.dynamic(StartAt::now), delivered::add));
         Thread.ofPlatform().start(subscribing);
         Subscription resumed;
         try {
@@ -328,16 +293,17 @@ class SpringMongoSubscriptionModelStartAtNowWhileStoppedTest {
         await().atMost(Duration.ofSeconds(10)).until(() -> singleThread.getCompletedTaskCount() == singleThread.getTaskCount());
 
         // Then
-        assertThat(pings).as("pings, across the subscribe, the resume and the retry").hasValue(1);
+        assertThat(pings).as("pings, across the subscribe and the resume").hasValue(1);
         assertThat(thrown).as("thrown by waiting for the resumed subscription to start").isInstanceOf(UnsupportedStartAtException.class);
         assertThat(model.subscriptionIds()).as("known subscriptions").doesNotContain(subscriptionId);
     }
 
     @Test
     void a_resume_after_a_paused_run_missed_the_give_up_of_the_retry_strategy_is_refused_without_asking_for_the_present_again() {
-        // Given: the retry on the executor is held while it pings, a resume's run waits for it and is paused, and then the retry fails too
+        // Given: on a running model, the first run's retry is held while it pings, the run is paused, a resume's run waits for the retry and is paused, and then the retry fails too
         model = modelWith(RetryStrategy.fixed(Duration.ofMillis(10)).maxAttempts(2));
         executor.release();
+        model.start(false);
         CountDownLatch retrying = new CountDownLatch(1);
         CountDownLatch retryFails = new CountDownLatch(1);
         onPing = ping -> {
@@ -349,8 +315,9 @@ class SpringMongoSubscriptionModelStartAtNowWhileStoppedTest {
         };
         String subscriptionId = UUID.randomUUID().toString();
         model.subscribe(subscriptionId, StartAt.now(), delivered::add);
-        assertThat(awaitUninterruptibly(retrying)).as("the executor retried the failed attempt of the subscribe").isTrue();
+        assertThat(awaitUninterruptibly(retrying)).as("the first run retried its failed attempt at the present").isTrue();
         try {
+            model.pauseSubscription(subscriptionId);
             model.resumeSubscription(subscriptionId);
             await().atMost(Duration.ofSeconds(10)).until(() -> executor.getActiveCount() == 2);
             model.pauseSubscription(subscriptionId);
@@ -364,7 +331,7 @@ class SpringMongoSubscriptionModelStartAtNowWhileStoppedTest {
         Throwable thrown = catchThrowable(() -> resumed.waitUntilStarted(Duration.ofSeconds(5)));
 
         // Then
-        assertThat(pings).as("pings, the subscribe's and the retry's").hasValue(2);
+        assertThat(pings).as("pings, the first run's attempt and its retry").hasValue(2);
         assertThat(thrown).as("thrown by waiting for the resumed subscription to start").isInstanceOf(UnsupportedStartAtException.class).rootCause().hasMessage("ping 2");
         assertThat(model.subscriptionIds()).as("known subscriptions").doesNotContain(subscriptionId);
     }
@@ -391,16 +358,15 @@ class SpringMongoSubscriptionModelStartAtNowWhileStoppedTest {
     }
 
     @Test
-    void a_resume_at_now_after_the_retry_strategy_gave_up_asking_for_the_present_starts_at_its_own_present_and_delivers_an_event_written_after_it_started() {
+    void a_resume_at_now_after_the_attempt_at_the_present_of_a_dynamic_position_failed_starts_at_its_own_present_and_delivers_an_event_written_after_it_started() {
         // Given
-        model = modelWith(RetryStrategy.none());
+        model = modelWith(RetryStrategy.fixed(Duration.ofMillis(10)));
         executor.release();
         onPing = ping -> {
             throw new MongoTimeoutException("ping " + ping);
         };
         String subscriptionId = UUID.randomUUID().toString();
-        model.subscribe(subscriptionId, StartAt.now(), delivered::add);
-        await().atMost(Duration.ofSeconds(10)).until(() -> executor.getCompletedTaskCount() == 1);
+        model.subscribe(subscriptionId, StartAt.dynamic(StartAt::now), delivered::add);
         onPing = ping -> {
         };
 
@@ -439,10 +405,6 @@ class SpringMongoSubscriptionModelStartAtNowWhileStoppedTest {
         };
     }
 
-    private static String pingCommandName() {
-        return MongoCommons.CURRENT_OPERATION_TIME_COMMAND.keySet().iterator().next();
-    }
-
     private static boolean awaitUninterruptibly(CountDownLatch latch) {
         try {
             return latch.await(20, TimeUnit.SECONDS);
@@ -459,29 +421,6 @@ class SpringMongoSubscriptionModelStartAtNowWhileStoppedTest {
     private static final class AttemptError extends Error {
         AttemptError() {
             super("The attempt at the present failed with an error");
-        }
-    }
-
-    /**
-     * Runs the first task it is given on a thread of its own and refuses every later one.
-     */
-    private static final class RefusingAfterTheFirstTask extends ThreadPoolExecutor {
-        final RejectedExecutionException refusal = new RejectedExecutionException("Refused every task after the first");
-        private boolean ranOne;
-
-        RefusingAfterTheFirstTask() {
-            super(0, Integer.MAX_VALUE, 60, TimeUnit.SECONDS, new SynchronousQueue<>());
-        }
-
-        @Override
-        public void execute(Runnable task) {
-            synchronized (this) {
-                if (ranOne) {
-                    throw refusal;
-                }
-                ranOne = true;
-            }
-            super.execute(task);
         }
     }
 
