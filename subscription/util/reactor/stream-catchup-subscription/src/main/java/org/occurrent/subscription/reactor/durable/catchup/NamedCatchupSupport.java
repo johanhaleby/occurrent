@@ -56,6 +56,7 @@ import reactor.core.publisher.Mono;
 import reactor.core.publisher.SignalType;
 import reactor.core.publisher.Sinks;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -156,6 +157,7 @@ import static java.util.Objects.requireNonNull;
 final class NamedCatchupSupport {
 
     private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(NamedCatchupSupport.class);
+    private static final Duration DECISION_RETRY_DELAY = Duration.ofMillis(100);
 
     private final CheckpointAwareSubscriptionModel wrapped;
     private final @Nullable SubscriptionModel named;
@@ -370,7 +372,7 @@ final class NamedCatchupSupport {
         requireNotShutdown(SubscriptionModelShutdownException::new);
         Acknowledgements acknowledgements = new Acknowledgements(acknowledgedFrom(subscriptionId, decoded), start.liveFrom(), handoverCacheSize);
         PositionCatchupPipeline pipeline = new PositionCatchupPipeline(scopes, windowSize, handoverCacheSize);
-        CatchupState state = new CatchupState(null);
+        CatchupState state = new CatchupState(subscriptionId, null);
 
         LiveGate live = new LiveGate();
         // A wrapped model that acknowledges gets the evidence with the live start and suppresses the live copies itself,
@@ -1198,23 +1200,31 @@ final class NamedCatchupSupport {
 
     // Called under the lock of the id by a resume. A proposal whose run is still open is applied, as a report applied
     // it before proposals existed, so the resume finds the takeover and the commit launches it. A proposal whose run is
-    // closed is dropped, since the wrapped model paused that run already and the resume reopens it at the same position,
-    // where the new run reports the loss again. A proposal an earlier resume applied is kept, since its commit is what
-    // launches the takeover replay it registered. A proposal whose run is open while a reopen of the id is under way is
-    // left to the end of that reopen, since the reopen can replace the run before the wrapped model pauses it, and this
-    // resume then goes to the wrapped model as one more reopen.
+    // closed is kept, since the wrapped model can have paused that run for the takeover with the commit still to come.
+    // A resume that goes to the wrapped model has it wait for the end of that resume, see waitForResume, which drops
+    // it only once the resume replaced its run, where the new run reports the loss again. A proposal an earlier resume
+    // applied is kept, since its commit is what launches the takeover replay it registered. A proposal whose run is open
+    // while a reopen of the id is under way is left to the end of that reopen, since the reopen can replace the run
+    // before the wrapped model pauses it, and this resume then goes to the wrapped model as one more reopen.
     private void resolveProposedTakeOverForResume(String subscriptionId) {
         Owned record = owned.get(subscriptionId);
         ProposedTakeOver proposal = record == null ? null : record.proposedTakeOver;
         if (proposal == null || proposal.applied) {
             return;
         }
-        if (!proposal.run.isOpen()) {
-            record.proposedTakeOver = null;
-        } else if (reopensUnderWay(subscriptionId)) {
-            proposal.waitsForReopen = true;
-        } else {
+        if (proposal.run.isOpen() && !reopensUnderWay(subscriptionId)) {
             applyTakeOver(subscriptionId, record, proposal);
+        }
+    }
+
+    // Called under the lock of the id by a resume that goes to the wrapped model, once it is counted under way. Whether
+    // that resume replaced the run is known only once it returned, so a proposal it didn't apply waits for its end, and
+    // a resume that throws before it reopened anything keeps the proposal held against the run it never replaced.
+    private void waitForResume(String subscriptionId) {
+        Owned record = owned.get(subscriptionId);
+        ProposedTakeOver proposal = record == null ? null : record.proposedTakeOver;
+        if (proposal != null && !proposal.applied) {
+            proposal.waitsForReopen = true;
         }
     }
 
@@ -1289,8 +1299,15 @@ final class NamedCatchupSupport {
     // was replaced by a reopen and is dropped, since the new run reports the loss again. Any other is committed if its
     // commit came meanwhile, and otherwise waits for it as before.
     private void decideAfterReopens(String subscriptionId) {
+        decideAfterReopens(subscriptionId, null);
+    }
+
+    // A retry passes the proposal whose decision threw, and decides only that one, and only while it still waits and
+    // no reopen is under way, since a reopen under way decides it once it ends. A lookup that throws has the decision
+    // retried, so a takeover whose commit came already doesn't wait for a reopen that may never come.
+    private void decideAfterReopens(String subscriptionId, @Nullable ProposedTakeOver retried) {
         CatchupState launches = underIdLock(subscriptionId, () -> {
-            if (reopensUnderWay(subscriptionId)) {
+            if (reopensUnderWay(subscriptionId) || (retried != null && shutdown)) {
                 return null;
             }
             Owned owner = owned.get(subscriptionId);
@@ -1298,10 +1315,17 @@ final class NamedCatchupSupport {
                 return null;
             }
             ProposedTakeOver proposal = owner.proposedTakeOver;
-            if (proposal == null || proposal.applied || !proposal.waitsForReopen) {
+            if (proposal == null || proposal.applied || !proposal.waitsForReopen || (retried != null && proposal != retried)) {
                 return null;
             }
-            if (!heldAt(subscriptionId, proposal.run)) {
+            boolean held;
+            try {
+                held = heldAt(subscriptionId, proposal.run);
+            } catch (RuntimeException | Error e) {
+                retryDecisionAfterReopens(subscriptionId, proposal);
+                throw e;
+            }
+            if (!held) {
                 owner.proposedTakeOver = null;
                 return null;
             }
@@ -1315,6 +1339,19 @@ final class NamedCatchupSupport {
         if (launches != null) {
             launchIfPending(launches);
         }
+    }
+
+    // Off the calling thread, after a delay, so a lookup that keeps throwing retries without spinning. A retry that
+    // throws again has scheduled the next one before it threw.
+    private void retryDecisionAfterReopens(String subscriptionId, ProposedTakeOver proposal) {
+        Mono.delay(DECISION_RETRY_DELAY).subscribe(unused -> {
+            try {
+                decideAfterReopens(subscriptionId, proposal);
+            } catch (RuntimeException | Error e) {
+                log.warn("Could not tell whether the wrapped model {} replaced the run subscription {} lost its live start in, so the takeover of that loss is decided again in {} ms.",
+                        requireNonNull(named).getClass().getName(), subscriptionId, DECISION_RETRY_DELAY.toMillis(), e);
+            }
+        });
     }
 
     // Whether the wrapped model still holds the subscription at run, open or paused at it. A paused subscription can be
@@ -1348,7 +1385,7 @@ final class NamedCatchupSupport {
         if (shutdown || handedOver.get(subscriptionId) != made || owned.get(subscriptionId) != replay.owned()) {
             return null;
         }
-        CatchupState state = new CatchupState(made);
+        CatchupState state = new CatchupState(subscriptionId, made);
         state.launcher = launcher(replay, state, null, replay.pipeline().replayAgainAfterLiveStartLost(wrapped, made.replayStart(), subscriptionId, made.replaysAgain(), replay.longestReplay()),
                 made.replaysAgain() + 1, made);
         CatchupState inFlight = catchingUp.compute(subscriptionId, (id, current) -> {
@@ -1419,6 +1456,23 @@ final class NamedCatchupSupport {
         }
     }
 
+    // Called holding the monitor of a replay that handed over while a start(true) that cleared its pause failed. A
+    // subscription the wrapped model no longer runs was paused or ended since, and a failure of the pause is suppressed
+    // on the failure of the start, which stays the one the start throws.
+    private static void pauseHandedOverAfterFailedStart(String subscriptionId, SubscriptionModel delegate, Throwable startFailure) {
+        try {
+            if (delegate.isRunning(subscriptionId)) {
+                delegate.pauseSubscription(subscriptionId);
+            }
+        } catch (SubscriptionNotRunningException pausedOrEndedMeanwhile) {
+            // Nothing left to pause
+        } catch (RuntimeException | Error e) {
+            if (e != startFailure) {
+                startFailure.addSuppressed(e);
+            }
+        }
+    }
+
     // False when this model was shut down, which starts nothing
     private boolean startUnlessShutdown(boolean resumeSubscriptionsAutomatically) {
         SubscriptionModel delegate = requireNamed();
@@ -1455,11 +1509,17 @@ final class NamedCatchupSupport {
                 }
             } catch (RuntimeException | Error e) {
                 // Sets the pauses this start cleared again, so the next start finds them and launches what they held,
-                // unless a pause or a resume changed one since
+                // unless a pause or a resume changed one since. A replay that handed over meanwhile found no pause, so
+                // its subscription is paused in the wrapped model here, as the handover pauses it.
                 unpaused.forEach((state, cleared) -> {
                     synchronized (state) {
-                        if (!state.handedOver.get() && !state.cancelled.get()) {
+                        if (state.cancelled.get()) {
+                            return;
+                        }
+                        if (!state.handedOver.get()) {
                             state.pendingPause.restore(cleared);
+                        } else if (state.pendingPause.unchangedSince(cleared)) {
+                            pauseHandedOverAfterFailedStart(state.subscriptionId, delegate, e);
                         }
                     }
                 });
@@ -1572,7 +1632,7 @@ final class NamedCatchupSupport {
         }
         // Marks a takeover registered since the read above paused, as the branch above marks a replay in flight.
         // ReactorMongoSubscriptionModel never runs a takeover when this pause reached it before its own pause for that
-        // takeover, so that takeover runs once the subscription is resumed. A proposed one stays until a resume drops it,
+        // takeover, so that takeover runs once the subscription is resumed. A proposed one stays until a resume that replaced its run drops it,
         // since the pause may have closed the run that reported the loss, or reached a model that paused that run already.
         // It is marked paused all the same, since the end of a reopen can commit it, see decideAfterReopens.
         pauseTakeOverRegisteredSince(subscriptionId);
@@ -1691,6 +1751,7 @@ final class NamedCatchupSupport {
         // Until resumeEnded, so a loss reported meanwhile waits to see whether this resume replaced the run, also one of a
         // record put in after this resume read none
         resumesUnderWay.merge(subscriptionId, 1, Integer::sum);
+        waitForResume(subscriptionId);
         return Resumed.IN_WRAPPED_MODEL;
     }
 
@@ -1906,6 +1967,7 @@ final class NamedCatchupSupport {
     }
 
     private static final class CatchupState {
+        final String subscriptionId;
         // The handover whose live start the wrapped model lost, for a replay that takes it over, which resumes the
         // subscription the wrapped model holds paused instead of subscribing it
         final @Nullable HandedOver takesOver;
@@ -1933,7 +1995,8 @@ final class NamedCatchupSupport {
         // Read and written under the state monitor. Set until nextLaunch names the first launch.
         boolean launchPending = true;
 
-        CatchupState(@Nullable HandedOver takesOver) {
+        CatchupState(String subscriptionId, @Nullable HandedOver takesOver) {
+            this.subscriptionId = subscriptionId;
             this.takesOver = takesOver;
         }
     }
@@ -2099,9 +2162,13 @@ final class NamedCatchupSupport {
         }
 
         synchronized void restore(long cleared) {
-            if (changes == cleared) {
+            if (unchangedSince(cleared)) {
                 set(true);
             }
+        }
+
+        synchronized boolean unchangedSince(long cleared) {
+            return changes == cleared;
         }
     }
 
