@@ -334,10 +334,11 @@ public class EventStoreConfig {
          * position 0 skip an event with no position. A STREAM-only store only warns by default, so opt in there once
          * the position backfill has run.
          * <p>
-         * Passing {@code false} to a DCB store lets it start over unpositioned events, and it then skips those events
-         * on every position-ordered read and every replay, for as long as they stay unpositioned. A consumer that runs
-         * in that state can checkpoint past events the backfill positions later, so keep position-based consumers
-         * stopped until the backfill is done and rebuild any that ran from position 0.
+         * Passing {@code false} to a DCB store lets it start over unpositioned events. Do that only if nothing that
+         * reads by position runs until the backfill is verified, which means no catch-up subscription, no DCB
+         * projection and no DCB command handler. Otherwise each of them skips those events, a command decides on
+         * history without them, and a consumer can checkpoint above events the backfill positions later, so it has to
+         * be rebuilt from position 0.
          *
          * @param requireBackfilledPosition {@code true} to fail construction, {@code false} to only log a warning
          * @return A same {@code Builder instance}

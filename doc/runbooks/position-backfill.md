@@ -38,11 +38,41 @@ the store's own position document mapper and counter contract, so the schema it 
 writes. The other steps (create the index, deploy, verify) are things you do around the tool, not things the tool
 does.
 
+## The rule: nothing reads by position until step 5 returns 0
+
+While an event has no `position`, every read by position skips it. A consumer that runs in that state can also
+checkpoint above the events the backfill has not written yet. The backfill reserves a block of positions, a live write
+then takes the next position, and the consumer saves its checkpoint at that live position before the backfill has
+written the block. It resumes above the block and never reads those events, even after step 5 returns `0`.
+
+So until step 5 returns `0`, nothing that reads by position may run. That is:
+
+- Every catch-up subscription model on a store that writes position: `CatchupSubscriptionModel`,
+  `ReactorCatchupSubscriptionModel`, `StreamCatchupSubscriptionModel`, `ReactorStreamCatchupSubscriptionModel`, and the
+  DCB catch-up models they use when the store has the DCB capability. The stream models replay by position as soon as
+  the store writes position, not when the backfill is done.
+- Every DCB projection, such as `DcbProjectionRunner`, which replays through a catch-up capable subscription model.
+- Every DCB command handler, such as `GenericDcbApplicationService`. It reads history by position before it decides, so
+  it decides on history without the unpositioned events.
+
+If the application runs any of these, run the backfill with the application stopped. Stop it, create the index (step 1),
+backfill (step 4), verify (step 5), then start it. The seed (step 2) is not needed offline, because `run()` seeds the
+counter itself and nothing writes in between. Nothing is lost, the application is just unavailable during the backfill.
+
+A store with the DCB capability enforces this at startup. It refuses to start while an event has no `position`, so for
+a DCB store the offline procedure is the only one. A STREAM-only store only warns, so nothing enforces the rule there
+and the operator has to.
+
+`requireBackfilledPosition(false)` starts a DCB store over unpositioned events anyway. Use it only if you have checked
+that nothing in the list above runs until step 5 returns `0`. If something does run, it skips those events, a DCB
+command decides on history that lacks them, and a consumer that ran has to be rebuilt. Delete its checkpoint and its
+read model, then start it so it replays the whole history from position 0.
+
 ## The safe upgrade sequence
 
-Do these steps in order. Skipping ahead (particularly deploying before the index exists, or relying on position
-before the backfill has completed) can produce a temporary blind spot where some events are invisible to
-position-ordered reads, though it does not lose or corrupt any event data.
+Do these steps in order. Deploying before the index exists, or running anything the rule above lists before step 5
+returns `0`, can leave events invisible to position-ordered reads and a consumer checkpointed past them. It does not
+lose or corrupt any event data.
 
 ### 1. Create the position index
 
@@ -73,10 +103,13 @@ before deploying the new version.
 The seed does not put live writes above the backfilled events. The backfill reserves each batch of positions from the
 same counter the live store uses (`PositionBackfill.reservePositions`), so a batch gets positions above every live write
 made before the batch was reserved. A live write made after the reservation and before the batch is written gets a
-higher position than events that are positioned later. For that reason, a consumer that reads by position must not run
-while the backfill is in progress, see [DCB stores](#dcb-stores-keep-position-based-consumers-stopped).
+higher position than events that are positioned later. That is why the
+[rule](#the-rule-nothing-reads-by-position-until-step-5-returns-0) applies.
 
 ### 3. Deploy the new version with stream position enabled explicitly
+
+Deploy before the backfill only if nothing in [the rule](#the-rule-nothing-reads-by-position-until-step-5-returns-0)
+runs in the application. Otherwise skip to the offline variant below this step.
 
 Deploy the version that writes position, and enable stream position explicitly on the store
 (`EventStoreConfig.Builder.withStreamPosition()` or `occurrent.event-store.stream.position=true`). Explicit is
@@ -85,18 +118,15 @@ collection that still has events without a `position`, so it does not build the 
 collection on an unplanned upgrade. Enabling it explicitly is how you say the upgrade is planned. From this point:
 
 - New stream events get a `position` on write.
-- Catch-up subscriptions stay on the legacy time/`$natural` path until the backfill (step 4) completes and full
-  coverage is verified (step 5), because position-based catch-up would otherwise miss any un-positioned historical
-  event.
 - The startup guard points at this runbook for as long as un-positioned events remain in the collection. A
   STREAM-only store logs a WARN, or fails if `requireBackfilledPosition(true)` is set. A store with the DCB capability
   fails by default, because a position-ordered read and a replay from position 0 skip those events. Do not set
-  `requireBackfilledPosition(false)` to get past that failure unless you follow
-  [the DCB sequence below](#dcb-stores-keep-position-based-consumers-stopped).
+  `requireBackfilledPosition(false)` to get past that failure unless the
+  [rule](#the-rule-nothing-reads-by-position-until-step-5-returns-0) holds.
 
-If you can take a short write freeze instead, backfill first (step 4) with writes stopped, then deploy with stream
-position left on its default. Once every event has a `position` the default store keeps position on by itself, so
-the explicit setting is not needed in that case.
+**Offline variant.** Stop the application, run steps 1, 4 and 5, then deploy with stream position left on its default.
+Once every event has a `position` the default store keeps position on by itself, so the explicit setting is not needed
+in that case. This is the procedure for a DCB store, and for any application that runs something the rule lists.
 
 
 ### 4. Run the backfill
@@ -138,35 +168,12 @@ db.events.countDocuments({ position: { $exists: false } })
 This should return `0`. The store's own startup guard performs the same check on every restart, so restarting an
 instance after the backfill completes is also a verification step: no WARN means no un-positioned events remain.
 
-### 6. Position-based catch-up is now safe
+### 6. Position-based reads are now safe
 
-Once step 5 confirms zero un-positioned events, position-based catch-up can be relied on for this collection. No
-further action is needed here: the store already switches reconciliation strategy based on whether it writes
-position, and once the historical gap is closed, position-ordered reads see the full history. A DCB store has one more rule, below.
-
-## DCB stores: keep position-based consumers stopped
-
-A store with the DCB capability fails at startup while any event has no `position`. Setting
-`requireBackfilledPosition(false)` starts it anyway, but every position-ordered read and every replay from position 0
-skips the unpositioned events. The backfill reserves a block of positions, a live write then takes the next position,
-and a consumer saves its checkpoint at that live position before the backfill has written the block. The consumer
-resumes above the block and never reads those events, even after step 5 returns `0`.
-
-These are the position-based consumers in this codebase:
-
-- `CatchupSubscriptionModel` and `ReactorCatchupSubscriptionModel`, which use `DcbCatchupSubscriptionModel` and
-  `ReactorDcbCatchupSubscriptionModel` when the store has the DCB capability.
-- `StreamCatchupSubscriptionModel` and `ReactorStreamCatchupSubscriptionModel`, once stream position is on.
-- `DcbProjectionRunner`, which replays through a catch-up capable subscription model.
-
-For a DCB store, use this sequence:
-
-1. Keep those consumers stopped from the deploy until step 5 returns `0`. A write freeze is the simplest way. Without
-   one, the application can keep writing with `requireBackfilledPosition(false)` while the consumers stay stopped.
-2. Start the consumers after step 5, and restart the store without `requireBackfilledPosition(false)`, so its own
-   startup guard checks the collection again.
-3. If a consumer ran with `requireBackfilledPosition(false)` while events were unpositioned, rebuild it from position 0.
-   Delete its checkpoint and its read model, then start it so it replays the whole history with a fresh checkpoint.
+Once step 5 confirms zero un-positioned events, everything the
+[rule](#the-rule-nothing-reads-by-position-until-step-5-returns-0) lists can run. Start the application, or restart it
+without `requireBackfilledPosition(false)` if you set it, so the store checks the collection again at startup.
+A consumer that ran before step 5 has to be rebuilt as the rule describes.
 
 ## Resume-token transition for live subscriptions
 

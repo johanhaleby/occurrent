@@ -54,7 +54,9 @@ public final class PositionBackfillValidator {
                 + UPDATE_EVENT_CAVEAT
                 + " Run the position backfill migration described in " + RUNBOOK + ", or turn off"
                 + " requireBackfilledPosition with requireBackfilledPosition(false), which starts the store and skips"
-                + " the events without a position on every position-ordered read and replay.");
+                + " the events without a position on every position-ordered read and replay. That is only safe when"
+                + " nothing reads by position until the backfill is done, so no catch-up subscription, no DCB"
+                + " projection and no DCB command handler may run.");
     }
 
     /**
