@@ -57,10 +57,14 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.junit.jupiter.api.Assertions.assertAll;
 
 @DisplayName("ReactorCatchupCrossRouteStart")
@@ -166,6 +170,85 @@ class ReactorCatchupCrossRouteStartTest {
         // Then
         assertNothingTakenOver(STREAM, readsBeforeTheStart);
         reads.tryEmitEmpty();
+    }
+
+    @Test
+    void an_agnostic_takeover_committed_after_every_wrapped_start_returned_applies_at_once_while_the_stream_routes_takeover_launch_holds_the_start() throws InterruptedException {
+        // Given
+        subscribeHandedOver(STREAM, StreamSubscriptionFilter.filter(Filter.all()));
+        subscribeHandedOver(AGNOSTIC, AgnosticSubscriptionFilter.filter(Filter.all()));
+        Sinks.Empty<Void> reads = reader.blockReads();
+        HeldThread launch = reader.blockTheNextCallingThread();
+        wrapped.beforeTheNextStart = () -> wrapped.afterTheNextStart = () -> report(STREAM, new Run()).afterPause().run();
+        AtomicReference<@Nullable Throwable> startFailure = new AtomicReference<>();
+        Thread starting = new Thread(() -> {
+            try {
+                catchup.start(true);
+            } catch (Throwable e) {
+                startFailure.set(e);
+            }
+        });
+        starting.start();
+        boolean startHeldInTheStreamLaunch = launch.entered().await(10, TimeUnit.SECONDS);
+        boolean streamCatchingUp = catchup.isCatchingUp(STREAM);
+
+        // When
+        report(AGNOSTIC, new Run()).afterPause().run();
+        boolean agnosticCatchingUp = catchup.isCatchingUp(AGNOSTIC);
+
+        launch.released().countDown();
+        starting.join(TimeUnit.SECONDS.toMillis(10));
+        reads.tryEmitEmpty();
+
+        // Then
+        assertAll(
+                () -> assertThat(startHeldInTheStreamLaunch).as("whether a read held the start").isTrue(),
+                () -> assertThat(streamCatchingUp).as("whether the stream takeover replay is in flight while the start is held").isTrue(),
+                () -> assertThat(agnosticCatchingUp).as("whether the agnostic takeover replay is in flight while the start is held").isTrue(),
+                () -> assertThat(starting.isAlive()).as("whether the start is still running once released").isFalse(),
+                () -> assertThat(startFailure.get()).as("what the start threw").isNull());
+    }
+
+    @Test
+    void a_start_that_fails_in_the_stream_routes_wrapped_start_keeps_the_pause_asked_for_an_agnostic_takeover_waiting_for_its_commit() {
+        // Given
+        subscribeHandedOver(AGNOSTIC, AgnosticSubscriptionFilter.filter(Filter.all()));
+        Run run = new Run();
+        HistoryLossHandling.TakeOver takeOver = report(AGNOSTIC, run);
+        wrapped.pauseSubscription(AGNOSTIC);
+        catchup.pauseSubscription(AGNOSTIC);
+        wrapped.beforeTheNextStart = () -> {
+            throw new IllegalStateException("start failed");
+        };
+        Throwable startFailure = catchThrowable(() -> catchup.start(true));
+
+        // When
+        takeOver.afterPause().run();
+
+        // Then
+        assertAll(
+                () -> assertThat(startFailure).as("what the start threw").hasMessage("start failed"),
+                () -> assertThat(catchup.isCatchingUp(AGNOSTIC)).as("whether the takeover replay is still in flight").isFalse(),
+                () -> assertThat(wrapped.resumedAt).as("where the takeover replay handed over").isNotEmpty(),
+                () -> assertThat(wrapped.isPaused(AGNOSTIC)).as("whether the wrapped model holds the subscription paused").isTrue());
+    }
+
+    @Test
+    void a_pause_asked_for_an_agnostic_takeover_waiting_for_its_commit_holds_the_takeover_replay() {
+        // Given
+        subscribeHandedOver(AGNOSTIC, AgnosticSubscriptionFilter.filter(Filter.all()));
+        HistoryLossHandling.TakeOver takeOver = report(AGNOSTIC, new Run());
+        wrapped.pauseSubscription(AGNOSTIC);
+        catchup.pauseSubscription(AGNOSTIC);
+
+        // When
+        takeOver.afterPause().run();
+
+        // Then
+        assertAll(
+                () -> assertThat(catchup.isCatchingUp(AGNOSTIC)).as("whether the takeover replay is still in flight").isFalse(),
+                () -> assertThat(wrapped.resumedAt).as("where the takeover replay handed over").isNotEmpty(),
+                () -> assertThat(wrapped.isPaused(AGNOSTIC)).as("whether the wrapped model holds the subscription paused").isTrue());
     }
 
     private void subscribeHandedOver(String id, SubscriptionFilter filter) {
@@ -363,14 +446,39 @@ class ReactorCatchupCrossRouteStartTest {
     }
 
     // Answers one event at position 1. Once blockReads() was called, each read counts and waits for the returned sink.
+    // Once blockTheNextCallingThread() was called, the next read call holds the thread that makes it until the test
+    // releases it.
     private static final class OneEventReader implements PositionOrderedReader, CatchupReads {
         final AtomicInteger reads = new AtomicInteger();
         private volatile Mono<Void> readsWaitFor = Mono.empty();
+        private final AtomicReference<@Nullable HeldThread> nextCallHeld = new AtomicReference<>();
 
         Sinks.Empty<Void> blockReads() {
             Sinks.Empty<Void> held = Sinks.empty();
             readsWaitFor = held.asMono();
             return held;
+        }
+
+        HeldThread blockTheNextCallingThread() {
+            HeldThread held = new HeldThread(new CountDownLatch(1), new CountDownLatch(1));
+            nextCallHeld.set(held);
+            return held;
+        }
+
+        private void holdTheCallingThreadIfAsked() {
+            HeldThread held = nextCallHeld.getAndSet(null);
+            if (held == null) {
+                return;
+            }
+            held.entered().countDown();
+            try {
+                if (!held.released().await(10, TimeUnit.SECONDS)) {
+                    throw new AssertionError("The held read was never released");
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(e);
+            }
         }
 
         @Override
@@ -381,6 +489,7 @@ class ReactorCatchupCrossRouteStartTest {
         @Override
         public Flux<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
             reads.incrementAndGet();
+            holdTheCallingThreadIfAsked();
             long from = range.afterPosition().orElse(0L) + 1;
             long to = Math.min(range.upToPosition().orElse(1L), 1L);
             Flux<CloudEvent> events = from > to ? Flux.empty() : Flux.just(CloudEventBuilder.v1().withId("e1").withSource(URI.create("urn:test")).withType("type").build());
@@ -390,6 +499,7 @@ class ReactorCatchupCrossRouteStartTest {
         @Override
         public Mono<Long> currentPosition() {
             reads.incrementAndGet();
+            holdTheCallingThreadIfAsked();
             return readsWaitFor.then(Mono.just(1L));
         }
 
@@ -397,5 +507,8 @@ class ReactorCatchupCrossRouteStartTest {
         public boolean writesPosition() {
             return true;
         }
+    }
+
+    private record HeldThread(CountDownLatch entered, CountDownLatch released) {
     }
 }

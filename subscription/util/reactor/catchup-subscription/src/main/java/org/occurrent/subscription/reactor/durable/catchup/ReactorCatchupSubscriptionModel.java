@@ -37,6 +37,7 @@ import org.occurrent.subscription.internal.GoverningCheckpoint;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -379,9 +380,16 @@ public class ReactorCatchupSubscriptionModel implements CheckpointAwareSubscript
             startFailure = e;
             throw e;
         } finally {
-            Throwable failure = startFailure;
+            // Every count is lowered before any route decides, since a decision can launch a replay on this thread
+            List<NamedCatchupSupport> ended = new ArrayList<>();
             for (NamedCatchupSupport support : supports) {
-                failure = support.startEnds(failure);
+                if (support.startEnds()) {
+                    ended.add(support);
+                }
+            }
+            Throwable failure = startFailure;
+            for (NamedCatchupSupport support : ended) {
+                failure = support.decideAfterStart(failure);
             }
             if (startFailure == null) {
                 NamedCatchupSupport.rethrow(failure);

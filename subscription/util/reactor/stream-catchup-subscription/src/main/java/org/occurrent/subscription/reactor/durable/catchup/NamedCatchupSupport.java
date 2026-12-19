@@ -1233,11 +1233,17 @@ final class NamedCatchupSupport {
     // the subscription before the commit comes. Whether the start replaced the run is known only once it returned, so a
     // proposal whose run is closed waits too, and the end of the start drops it only if the start replaced its run.
     private void waitForStart(String subscriptionId) {
+        waitForStart(subscriptionId, true);
+    }
+
+    private void waitForStart(String subscriptionId, boolean dropsPauseAsked) {
         underIdLock(subscriptionId, () -> {
             Owned record = owned.get(subscriptionId);
             ProposedTakeOver proposal = record == null ? null : record.proposedTakeOver;
             if (proposal != null && !proposal.applied) {
-                proposal.pauseAsked = false;
+                if (dropsPauseAsked) {
+                    proposal.pauseAsked = false;
+                }
                 proposal.waitsForReopen = true;
             }
             return null;
@@ -1254,7 +1260,10 @@ final class NamedCatchupSupport {
     // distinct failure of a decision suppressed on it, and one exception thrown for several ids is attached once, since
     // an exception cannot suppress itself.
     private void startEnded(@Nullable Throwable startFailure) {
-        Throwable failure = startEnds(startFailure);
+        if (!startEnds()) {
+            return;
+        }
+        Throwable failure = decideAfterStart(startFailure);
         if (startFailure == null) {
             rethrow(failure);
         }
@@ -1268,18 +1277,22 @@ final class NamedCatchupSupport {
         startsUnderWay.incrementAndGet();
     }
 
-    // After startBegins, so a proposal of an id put in after the ids were read waits for that start too
+    // After startBegins, so a proposal of an id put in after the ids were read waits for that start too. A pause asked
+    // for is kept, since this start may fail before the start of this route clears it
     void waitForStart() {
-        owned.keySet().forEach(this::waitForStart);
+        owned.keySet().forEach(subscriptionId -> waitForStart(subscriptionId, false));
     }
 
-    // Ends a start counted by startBegins or by start(true). Once the last start under way ended, decides the proposal
-    // of every id, and still decides the other ids when the decision of one throws. Answers failure, the first failure
-    // of a decision when failure is null, with each other distinct failure of a decision suppressed on it.
-    @Nullable Throwable startEnds(@Nullable Throwable failure) {
-        if (startsUnderWay.decrementAndGet() > 0) {
-            return failure;
-        }
+    // Ends a start counted by startBegins or by start(true). True once the last start under way ended, and then
+    // decideAfterStart decides what waited for it.
+    boolean startEnds() {
+        return startsUnderWay.decrementAndGet() == 0;
+    }
+
+    // Decides the proposal of every id, and still decides the other ids when the decision of one throws. Answers
+    // failure, the first failure of a decision when failure is null, with each other distinct failure of a decision
+    // suppressed on it.
+    @Nullable Throwable decideAfterStart(@Nullable Throwable failure) {
         for (String subscriptionId : owned.keySet()) {
             try {
                 decideAfterReopens(subscriptionId);
