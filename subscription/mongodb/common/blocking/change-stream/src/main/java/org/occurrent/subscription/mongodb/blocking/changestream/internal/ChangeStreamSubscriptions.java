@@ -1227,13 +1227,23 @@ public final class ChangeStreamSubscriptions {
     private void waitUntilStartedOrNoLongerRunning(String subscriptionId, ResumedByStart resumedByStart) {
         Subscription subscription = resumedByStart.subscription();
         InternalSubscription internalSubscription = resumedByStart.run();
-        while (!subscription.waitUntilStarted(Duration.ofMillis(100))) {
-            if (shutdown || runningRun(subscriptionId) != internalSubscription || internalSubscription.hasStoppedRestarting()) {
-                // Asked once more, since a refused or held run has recorded its failure by then, which the handle
-                // throws
-                subscription.waitUntilStarted(Duration.ZERO);
-                return;
+        try {
+            while (!subscription.waitUntilStarted(Duration.ofMillis(100))) {
+                if (shutdown || runningRun(subscriptionId) != internalSubscription || internalSubscription.hasStoppedRestarting()) {
+                    // Asked once more, since a refused or held run has recorded its failure by then, which the handle
+                    // throws
+                    subscription.waitUntilStarted(Duration.ZERO);
+                    return;
+                }
             }
+        } catch (CancelledBeforeItStarted e) {
+            // A subscription cancelled while start waited for it is no longer there to start, which is not a failure to start
+        }
+    }
+
+    private static final class CancelledBeforeItStarted extends IllegalStateException {
+        CancelledBeforeItStarted(String subscriptionId) {
+            super("Subscription \"" + subscriptionId + "\" was cancelled before it started.");
         }
     }
 
@@ -1730,6 +1740,10 @@ public final class ChangeStreamSubscriptions {
         private volatile @Nullable Hold hold;
         // Set once a cancel or a shutdown replaced the hold of a subscription that never started
         private boolean cancelledWhileHeld;
+        // The first run whose waiters a cancel found unanswered, 0 for one that never started. Set once, before the
+        // waiters are released, so they find it
+        private volatile @Nullable Integer cancelledFromRun;
+        private volatile @Nullable String cancelledSubscriptionId;
         // The started latch of each run a resume made, until that run or a later one starts or fails. A run paused
         // before it started never releases its own latch, so the handle the resume returned for it waits for a later
         // run, as the handle subscribe returned does
@@ -1775,6 +1789,7 @@ public final class ChangeStreamSubscriptions {
         // started answers true again, as after a stop. One that never started goes on throwing, since its waiters were
         // given the hold already, now with what a caller can still do
         synchronized void cancelled(String subscriptionId) {
+            recordCancel(subscriptionId);
             Hold heldFor = hold;
             if (heldFor == null || cancelledWhileHeld) {
                 return;
@@ -1790,13 +1805,37 @@ public final class ChangeStreamSubscriptions {
             cancelledWhileHeld = true;
         }
 
+        // Nothing can start the subscription once it is cancelled, so every waiter that no run answered is released,
+        // and told it was cancelled rather than started. A waiter of a run that started keeps its answer
+        private void recordCancel(String subscriptionId) {
+            if (cancelledFromRun == null) {
+                if (!started) {
+                    cancelledFromRun = 0;
+                } else if (!runsNotYetAnswered.isEmpty()) {
+                    cancelledFromRun = runsNotYetAnswered.firstKey();
+                }
+                if (cancelledFromRun != null) {
+                    cancelledSubscriptionId = subscriptionId;
+                }
+            }
+            if (cancelledFromRun != null) {
+                latch.countDown();
+                answerRunsUpTo(Integer.MAX_VALUE);
+            }
+        }
+
         @Nullable RuntimeException failure(int run) {
             UnsupportedStartAtException refused = refusal.get();
             if (refused != null) {
                 return copyOf(refused);
             }
             Hold heldFor = hold;
-            return heldFor == null || heldFor.run < run ? null : copyOf(heldFor.refusal);
+            if (heldFor != null && heldFor.run >= run) {
+                return copyOf(heldFor.refusal);
+            }
+            Integer cancelledFrom = cancelledFromRun;
+            return cancelledFrom == null || run < cancelledFrom ? null
+                    : new CancelledBeforeItStarted(requireNonNull(cancelledSubscriptionId));
         }
 
         private record Hold(UnsupportedStartAtException refusal, int run) {
