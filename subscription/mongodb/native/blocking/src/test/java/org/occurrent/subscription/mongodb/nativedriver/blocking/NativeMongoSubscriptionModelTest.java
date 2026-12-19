@@ -1459,11 +1459,9 @@ public class NativeMongoSubscriptionModelTest {
                 subscriptionModel.cancelSubscription(subscriptionId);
                 holdsTheRefusal.release.countDown();
 
-                // Then the handle of the subscribe doesn't throw the refusal and has not started
-                AtomicBoolean startedInTime = new AtomicBoolean(true);
-                Throwable thrown = catchThrowable(() -> startedInTime.set(first.waitUntilStarted(Duration.ofMillis(500))));
-                assertThat(thrown).isNull();
-                assertThat(startedInTime).isFalse();
+                // Then the handle of the subscribe doesn't throw the refusal, and says it was cancelled before it started
+                Throwable thrown = catchThrowable(() -> first.waitUntilStarted(Duration.ofMillis(500)));
+                assertThat(thrown).isInstanceOf(IllegalStateException.class).hasMessageContaining("cancelled before it started");
 
                 // And nothing is registered under the id, which can be used again
                 assertAll(

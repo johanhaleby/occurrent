@@ -59,7 +59,9 @@ public interface Subscription {
      * That holds for the handle {@code subscribe(..)} returned and for a handle a resume returned up to the held run. A
      * handle a later resume returned answers for that later run, so it answers {@code false} while that run opens. A
      * cancel or a shutdown ends the hold. A handle that threw the hold then answers {@code true} again when the
-     * subscription had started, and otherwise throws an exception saying it was cancelled while held paused.
+     * subscription had started, and otherwise throws an exception saying it was cancelled while held paused. A
+     * subscription cancelled before it started, held or not, releases every caller waiting on it, with an
+     * {@link IllegalStateException} saying so, for the MongoDB blocking models.
      * The MongoDB change stream models refuse a subscription that ran when its change stream's history is lost and
      * restarts after such a loss are off, and hold it paused when a restart after such a loss gets no position to open
      * at.

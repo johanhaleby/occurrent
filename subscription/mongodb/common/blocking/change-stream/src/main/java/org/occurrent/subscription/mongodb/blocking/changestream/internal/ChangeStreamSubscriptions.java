@@ -1098,8 +1098,7 @@ public final class ChangeStreamSubscriptions {
     public void cancelSubscription(String subscriptionId) {
         Held removed = held.remove(subscriptionId);
         if (removed != null) {
-            removed.run().cancel();
-            removed.run().firstStart.cancelled(subscriptionId);
+            removed.run().cancel(subscriptionId);
         }
     }
 
@@ -1108,15 +1107,18 @@ public final class ChangeStreamSubscriptions {
      */
     public void shutdown() {
         synchronized (monitor) {
-            shutdown = true;
             running = false;
+            // Every waiter is released before the first close, since a close waits for the server, and one that stalls
+            // or throws would keep the waiters of the subscriptions after it. Before the flag too, since a Spring
+            // handle that sees the flag stops waiting and answers false unless the cancel is already recorded
+            held.forEach((subscriptionId, current) -> current.run().publishCancel(subscriptionId));
+            shutdown = true;
             idsThatAre(false).forEach(model::cancelSubscription);
             // Cancelled too, so a question for the present still waiting for an executor thread isn't asked while the
             // executor shuts down below
             held.forEach((subscriptionId, current) -> {
                 if (current.paused()) {
-                    current.run().cancel();
-                    current.run().firstStart.cancelled(subscriptionId);
+                    current.run().cancel(subscriptionId);
                 }
             });
             held.clear();
@@ -1227,13 +1229,23 @@ public final class ChangeStreamSubscriptions {
     private void waitUntilStartedOrNoLongerRunning(String subscriptionId, ResumedByStart resumedByStart) {
         Subscription subscription = resumedByStart.subscription();
         InternalSubscription internalSubscription = resumedByStart.run();
-        while (!subscription.waitUntilStarted(Duration.ofMillis(100))) {
-            if (shutdown || runningRun(subscriptionId) != internalSubscription || internalSubscription.hasStoppedRestarting()) {
-                // Asked once more, since a refused or held run has recorded its failure by then, which the handle
-                // throws
-                subscription.waitUntilStarted(Duration.ZERO);
-                return;
+        try {
+            while (!subscription.waitUntilStarted(Duration.ofMillis(100))) {
+                if (shutdown || runningRun(subscriptionId) != internalSubscription || internalSubscription.hasStoppedRestarting()) {
+                    // Asked once more, since a refused or held run has recorded its failure by then, which the handle
+                    // throws
+                    subscription.waitUntilStarted(Duration.ZERO);
+                    return;
+                }
             }
+        } catch (CancelledBeforeItStarted e) {
+            // A subscription cancelled while start waited for it is no longer there to start, which is not a failure to start
+        }
+    }
+
+    private static final class CancelledBeforeItStarted extends IllegalStateException {
+        CancelledBeforeItStarted(String subscriptionId) {
+            super("Subscription \"" + subscriptionId + "\" was cancelled before it started.");
         }
     }
 
@@ -1730,6 +1742,10 @@ public final class ChangeStreamSubscriptions {
         private volatile @Nullable Hold hold;
         // Set once a cancel or a shutdown replaced the hold of a subscription that never started
         private boolean cancelledWhileHeld;
+        // The first run whose waiters a cancel found unanswered, 0 for one that never started. Set once, before the
+        // waiters are released, so they find it
+        private volatile @Nullable Integer cancelledFromRun;
+        private volatile @Nullable String cancelledSubscriptionId;
         // The started latch of each run a resume made, until that run or a later one starts or fails. A run paused
         // before it started never releases its own latch, so the handle the resume returned for it waits for a later
         // run, as the handle subscribe returned does
@@ -1775,6 +1791,7 @@ public final class ChangeStreamSubscriptions {
         // started answers true again, as after a stop. One that never started goes on throwing, since its waiters were
         // given the hold already, now with what a caller can still do
         synchronized void cancelled(String subscriptionId) {
+            recordCancel(subscriptionId);
             Hold heldFor = hold;
             if (heldFor == null || cancelledWhileHeld) {
                 return;
@@ -1790,13 +1807,36 @@ public final class ChangeStreamSubscriptions {
             cancelledWhileHeld = true;
         }
 
+        // Nothing can start the subscription once it is cancelled, so every waiter that no run answered is released,
+        // and told it was cancelled rather than started. A waiter of a run that started keeps its answer
+        private void recordCancel(String subscriptionId) {
+            if (cancelledFromRun == null) {
+                // The id first, since a timed wait can read the run before the latch is released
+                cancelledSubscriptionId = subscriptionId;
+                if (!started) {
+                    cancelledFromRun = 0;
+                } else if (!runsNotYetAnswered.isEmpty()) {
+                    cancelledFromRun = runsNotYetAnswered.firstKey();
+                }
+            }
+            if (cancelledFromRun != null) {
+                latch.countDown();
+                answerRunsUpTo(Integer.MAX_VALUE);
+            }
+        }
+
         @Nullable RuntimeException failure(int run) {
             UnsupportedStartAtException refused = refusal.get();
             if (refused != null) {
                 return copyOf(refused);
             }
             Hold heldFor = hold;
-            return heldFor == null || heldFor.run < run ? null : copyOf(heldFor.refusal);
+            if (heldFor != null && heldFor.run >= run) {
+                return copyOf(heldFor.refusal);
+            }
+            Integer cancelledFrom = cancelledFromRun;
+            return cancelledFrom == null || run < cancelledFrom ? null
+                    : new CancelledBeforeItStarted(String.valueOf(cancelledSubscriptionId));
         }
 
         private record Hold(UnsupportedStartAtException refusal, int run) {
@@ -2160,18 +2200,29 @@ public final class ChangeStreamSubscriptions {
 
         // Unlike a pause, a cancel or a shutdown also stops an outstanding question for the present, since nothing
         // opens after it
-        void cancel() {
-            lock.lock();
-            try {
-                cancelled = true;
-            } finally {
-                lock.unlock();
-            }
+        // The waiters are released before any cursor is closed, since a close waits for the server and the waiters must
+        // not
+        void cancel(String subscriptionId) {
+            publishCancel(subscriptionId);
             try {
                 close();
             } finally {
                 presentAtSubscribe.cancel();
             }
+        }
+
+        // Marks the run closed under the lock started() shares, then releases the waiters no run answered. It never
+        // waits for the server, so a shutdown runs it for every subscription before it closes any. A second call changes
+        // nothing
+        void publishCancel(String subscriptionId) {
+            lock.lock();
+            try {
+                cancelled = true;
+                intentionallyClosed = true;
+            } finally {
+                lock.unlock();
+            }
+            firstStart.cancelled(subscriptionId);
         }
 
         // Marked before closing so the change-stream error this deliberately triggers is recognized as benign
