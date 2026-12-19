@@ -30,7 +30,10 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.occurrent.application.converter.CloudEventConverter;
+import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventMapper;
+import org.occurrent.broker.rabbitmq.blocking.RabbitMqDestination;
+import org.occurrent.broker.rabbitmq.blocking.RecordingRabbitMqSourceListener;
 import org.occurrent.dsl.projection.blocking.DomainEventFeed;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import org.occurrent.filter.Filter;
@@ -47,6 +50,8 @@ import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -233,6 +238,150 @@ class RabbitMqDomainEventSourceConnectionRecoveryTest {
                 releaseOrder1.countDown();
                 sourceLogger.detachAppender(sourceLog);
             }
+        }
+    }
+
+    /**
+     * The client drops the acknowledgement of a delivery tag issued before a recovery, so the blocked projection's
+     * acknowledgement never reaches the broker and the message comes back. Only the redelivery's acknowledgement is
+     * sent, so the listener is told {@code delivered} once.
+     */
+    @Test
+    void a_projection_that_succeeds_after_a_recovery_tells_the_listener_delivered_once_for_the_redelivery_since_the_client_dropped_the_first_acknowledgement() throws Exception {
+        String queue = "test-queue-" + UUID.randomUUID();
+        adminChannel.queueDeclare(queue, false, false, false, null);
+        adminChannel.queueBind(queue, exchange, TestOrderPlaced.class.getName());
+        CountDownLatch recovered = new CountDownLatch(1);
+        ((Recoverable) connection).addRecoveryListener(new RecoveryListener() {
+            @Override
+            public void handleRecovery(Recoverable recoverable) {
+                recovered.countDown();
+            }
+
+            @Override
+            public void handleRecoveryStarted(Recoverable recoverable) {
+            }
+        });
+
+        RecordingRabbitMqSourceListener listener = new RecordingRabbitMqSourceListener();
+        CountDownLatch firstAttemptEntered = new CountDownLatch(1);
+        CountDownLatch releaseFirstAttempt = new CountDownLatch(1);
+        AtomicInteger attempts = new AtomicInteger();
+        AtomicBoolean recoveredWhenFirstAttemptReturned = new AtomicBoolean();
+        DomainEventFeed<TestOrderPlaced> feed = new DomainEventFeed<>(new InMemoryEventStore(), new TestOrderPlacedConverter(), TestOrderPlaced::orderId);
+        feed.register("proj", event -> {
+            if (attempts.incrementAndGet() == 1) {
+                firstAttemptEntered.countDown();
+                blockUntilReleased(releaseFirstAttempt);
+                recoveredWhenFirstAttemptReturned.set(recovered.getCount() == 0);
+            }
+        }, Filter.type(TestOrderPlaced.class.getName()));
+        feed.goLive("proj");
+
+        try (RabbitMqDomainEventSource<TestOrderPlaced> source = RabbitMqDomainEventSource.builder(connection, feed, queue)
+                .declareTopology(false)
+                .pollInterval(Duration.ofMillis(200))
+                .listener(listener)
+                .build()) {
+            publish("order-1");
+            assertThat(firstAttemptEntered.await(15, TimeUnit.SECONDS)).isTrue();
+
+            forceCloseAllConnectionsOrFail();
+            assertThat(recovered.await(30, TimeUnit.SECONDS)).as("the connection must have recovered").isTrue();
+            // The recovered consumer has taken the requeued copy once the queue has nothing ready on it.
+            await().atMost(Duration.ofSeconds(10)).ignoreExceptions()
+                    .untilAsserted(() -> assertThat(adminChannel.queueDeclarePassive(queue).getMessageCount()).isZero());
+            releaseFirstAttempt.countDown();
+
+            await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(listener.callbacks()).contains("delivered"));
+            // The feed does not hand the redelivery of an event it has already applied to the projection again, so
+            // the redelivery is acknowledged without a second attempt. Its acknowledgement is the one sent.
+            Thread.sleep(2000);
+
+            assertThat(recoveredWhenFirstAttemptReturned).as("the blocked call returned only after the recovery").isTrue();
+            assertThat(listener.callbacks().stream().filter("delivered"::equals).count())
+                    .as("delivered callbacks, one acknowledgement having been dropped by the client")
+                    .isEqualTo(1L);
+        } finally {
+            releaseFirstAttempt.countDown();
+        }
+    }
+
+    /**
+     * Same as above for a projection that fails: the park is confirmed but the acknowledgement of the original is
+     * dropped by the client, so the broker redelivers it and only that second park is acknowledged.
+     */
+    @Test
+    void a_projection_that_fails_after_a_recovery_tells_the_listener_parked_once_for_the_redelivery_since_the_client_dropped_the_first_acknowledgement() throws Exception {
+        String queue = "test-queue-" + UUID.randomUUID();
+        adminChannel.queueDeclare(queue, false, false, false, null);
+        adminChannel.queueBind(queue, exchange, TestOrderPlaced.class.getName());
+        String parkingQueue = "test-parking-queue-" + UUID.randomUUID();
+        adminChannel.queueDeclare(parkingQueue, false, false, false, null);
+        adminChannel.queueBind(parkingQueue, exchange, "parked");
+        CountDownLatch recovered = new CountDownLatch(1);
+        ((Recoverable) connection).addRecoveryListener(new RecoveryListener() {
+            @Override
+            public void handleRecovery(Recoverable recoverable) {
+                recovered.countDown();
+            }
+
+            @Override
+            public void handleRecoveryStarted(Recoverable recoverable) {
+            }
+        });
+
+        RecordingRabbitMqSourceListener listener = new RecordingRabbitMqSourceListener();
+        CountDownLatch firstAttemptEntered = new CountDownLatch(1);
+        CountDownLatch releaseFirstAttempt = new CountDownLatch(1);
+        AtomicInteger attempts = new AtomicInteger();
+        AtomicBoolean recoveredWhenFirstAttemptReturned = new AtomicBoolean();
+        DomainEventFeed<TestOrderPlaced> feed = new DomainEventFeed<>(new InMemoryEventStore(), new TestOrderPlacedConverter(), TestOrderPlaced::orderId);
+        feed.register("proj", event -> {
+            if (attempts.incrementAndGet() == 1) {
+                firstAttemptEntered.countDown();
+                blockUntilReleased(releaseFirstAttempt);
+                recoveredWhenFirstAttemptReturned.set(recovered.getCount() == 0);
+            }
+            throw new IllegalStateException("projection failed");
+        }, Filter.type(TestOrderPlaced.class.getName()));
+        feed.goLive("proj");
+
+        try (RabbitMqDomainEventSource<TestOrderPlaced> source = RabbitMqDomainEventSource.builder(connection, feed, queue)
+                .declareTopology(false)
+                .pollInterval(Duration.ofMillis(200))
+                .onDeliveryFailure(DeliveryFailurePolicy.PARK)
+                .parkingDestination(RabbitMqDestination.of(exchange, "parked"))
+                .listener(listener)
+                .build()) {
+            publish("order-1");
+            assertThat(firstAttemptEntered.await(15, TimeUnit.SECONDS)).isTrue();
+
+            forceCloseAllConnectionsOrFail();
+            assertThat(recovered.await(30, TimeUnit.SECONDS)).as("the connection must have recovered").isTrue();
+            // The recovered consumer has taken the requeued copy once the queue has nothing ready on it.
+            await().atMost(Duration.ofSeconds(10)).ignoreExceptions()
+                    .untilAsserted(() -> assertThat(adminChannel.queueDeclarePassive(queue).getMessageCount()).isZero());
+            releaseFirstAttempt.countDown();
+
+            await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(attempts).hasValue(2));
+            await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(listener.callbacks()).contains("parked"));
+            Thread.sleep(1000);
+
+            assertThat(recoveredWhenFirstAttemptReturned).as("the blocked call returned only after the recovery").isTrue();
+            assertThat(listener.callbacks().stream().filter("parked"::equals).count())
+                    .as("parked callbacks, one acknowledgement having been dropped by the client")
+                    .isEqualTo(1L);
+        } finally {
+            releaseFirstAttempt.countDown();
+        }
+    }
+
+    private static void blockUntilReleased(CountDownLatch latch) {
+        try {
+            latch.await(60, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 

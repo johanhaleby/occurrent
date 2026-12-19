@@ -43,9 +43,9 @@ public interface RabbitMqSourceListener {
 | `unroutable` | The broker returned a publish attempt, under both unroutable policies. |
 | `unresolved` | A publish attempt failed before the sink knew where the event goes, because the destination resolver threw or returned `null`. |
 | `failed` (sink) | A publish attempt to a resolved destination threw for any other reason, the outbound mapper included. |
-| `delivered` | The source handed the client the acknowledgement of a delivery its subscriber took or filtered out. |
+| `delivered` | The client sent the acknowledgement of a delivery its subscriber took or filtered out, on the channel that delivered it. |
 | `failed` (source) | A delivery went to the delivery failure policy. `failure` is `null` for a `NOT_DELIVERABLE` outcome. |
-| `parked` | The parking destination confirmed a parked copy and the source handed the client the acknowledgement of the original. |
+| `parked` | The parking destination confirmed a parked copy and the client sent the acknowledgement of the original, on the channel that delivered it. |
 | `redelivered` | The source handed a failed delivery back to the queue, under `REDELIVER` or after a park that failed. |
 
 A listener that throws is logged and ignored, so a broken metrics binding never fails a publish or a delivery. That
@@ -53,8 +53,9 @@ includes an `Error`, such as the `LinkageError` from a listener that cannot link
 `VirtualMachineError`, such as an `OutOfMemoryError`, is not caught.
 
 The sink calls its listener once per attempt, so a publish it retries reports every attempt. The client drops the
-acknowledgement of a delivery from before an automatic connection recovery and the broker delivers it again, so
-`delivered` and `parked` can count that delivery twice.
+acknowledgement of a delivery from before an automatic connection recovery and the broker delivers it again, so a
+source calls neither `delivered` nor `parked` for an acknowledgement sent after a recovery replaced the channel that
+delivered it. A recovery right after the acknowledgement was sent can leave that delivery uncounted instead.
 
 **The sink and the sources say whether they work.** `RabbitMqCloudEventSink#isOpen()` is `false` once the sink is
 closed or its connection is. `status()` on both sources returns a `RabbitMqSourceStatus`, `OPEN`, `STOPPED` after a

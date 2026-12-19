@@ -54,7 +54,7 @@ class RabbitMqDeliveryFailureActionListenerTest {
     void a_park_whose_publish_fails_with_no_copy_parked_tells_the_listener_nothing_and_leaves_the_delivery_for_the_source_to_hold() throws Exception {
         doThrow(new RabbitMqPublishException("publish failed")).when(parkingPublisher).publish("exchange", "routingKey", new BasicProperties(), new byte[0]);
 
-        RabbitMqHeldWindow.Outcome outcome = parking().apply(42L, new BasicProperties(), new byte[0]);
+        RabbitMqHeldWindow.Outcome outcome = parking().apply(42L, new BasicProperties(), new byte[0], () -> true);
 
         assertThat(outcome).isEqualTo(RabbitMqHeldWindow.Outcome.FAILED);
         assertThat(listener.calls()).isEmpty();
@@ -63,16 +63,25 @@ class RabbitMqDeliveryFailureActionListenerTest {
 
     @Test
     void a_park_that_succeeds_tells_the_listener_parked_only() {
-        parking().apply(42L, new BasicProperties(), new byte[0]);
+        parking().apply(42L, new BasicProperties(), new byte[0], () -> true);
 
         assertThat(listener.calls()).containsExactly(new RecordingRabbitMqSourceListener.Call("parked", QUEUE, null));
+    }
+
+    @Test
+    void a_confirmed_park_whose_acknowledgement_the_client_did_not_send_acknowledges_the_original_but_tells_the_listener_nothing() throws Exception {
+        RabbitMqHeldWindow.Outcome outcome = parking().apply(42L, new BasicProperties(), new byte[0], () -> false);
+
+        assertThat(outcome).isEqualTo(RabbitMqHeldWindow.Outcome.TERMINAL);
+        verify(channel).basicAck(42L, false);
+        assertThat(listener.calls()).isEmpty();
     }
 
     @Test
     void a_park_whose_acknowledgement_fails_tells_the_listener_neither_parked_nor_redelivered() throws Exception {
         doThrow(new IOException("ack failed")).when(channel).basicAck(42L, false);
 
-        assertThatThrownBy(() -> parking().apply(42L, new BasicProperties(), new byte[0])).isInstanceOf(RabbitMqSourceException.class);
+        assertThatThrownBy(() -> parking().apply(42L, new BasicProperties(), new byte[0], () -> true)).isInstanceOf(RabbitMqSourceException.class);
 
         assertThat(listener.calls()).isEmpty();
     }

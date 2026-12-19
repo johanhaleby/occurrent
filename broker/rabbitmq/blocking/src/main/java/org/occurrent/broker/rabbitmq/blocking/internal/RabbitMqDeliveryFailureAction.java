@@ -43,6 +43,7 @@ import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.TimeoutException;
+import java.util.function.BooleanSupplier;
 
 import static java.util.Objects.requireNonNull;
 
@@ -55,7 +56,7 @@ import static java.util.Objects.requireNonNull;
  * Neither branch ever acknowledges the original directly on the failure path. That is the one thing this class
  * exists to make impossible to get wrong twice.
  * <p>
- * {@link #apply(long, BasicProperties, byte[])} always parks or redelivers the delivery's own raw {@code properties}
+ * {@link #apply(long, BasicProperties, byte[], BooleanSupplier)} always parks or redelivers the delivery's own raw {@code properties}
  * and {@code body}, unchanged apart from {@link RabbitMqDestination#headers() parkingDestination}'s own configured
  * headers layered on top, whether or not the source managed to rebuild a CloudEvent from them. A parked message
  * therefore keeps every AMQP field outside the CloudEvents mapping, a caller-supplied {@code correlationId},
@@ -174,7 +175,9 @@ public final class RabbitMqDeliveryFailureAction implements AutoCloseable {
      * {@code properties} and {@code body}, plus the parking destination's own configured headers, when
      * {@link DeliveryFailurePolicy#PARK} is configured, whether or not the source managed to rebuild a CloudEvent
      * from them. {@link DeliveryFailurePolicy#PARK} acknowledges {@code deliveryTag} only once that publish has
-     * been confirmed and not returned as unroutable, and then tells the listener it was parked. Never acknowledges
+     * been confirmed and not returned as unroutable, and then tells the listener it was parked if
+     * {@code acknowledgementSent} says the client sent that acknowledgement on the channel that delivered it rather
+     * than dropping it for a channel a recovery replaced. Never acknowledges
      * {@code deliveryTag} directly. A park that fails leaves the delivery unacknowledged for the source to hold.
      * {@link DeliveryFailurePolicy#REDELIVER} puts the delivery back on the queue.
      *
@@ -182,17 +185,20 @@ public final class RabbitMqDeliveryFailureAction implements AutoCloseable {
      * the queue. {@link RabbitMqHeldWindow.Outcome#FAILED} when the broker refused the park, so no copy was parked.
      * {@link RabbitMqHeldWindow.Outcome#UNCERTAIN} when a copy may or may not have been parked.
      */
-    public RabbitMqHeldWindow.Outcome apply(long deliveryTag, BasicProperties properties, byte[] body) {
+    public RabbitMqHeldWindow.Outcome apply(long deliveryTag, BasicProperties properties, byte[] body,
+                                            BooleanSupplier acknowledgementSent) {
         requireNonNull(properties, "properties cannot be null");
         requireNonNull(body, "body cannot be null");
+        requireNonNull(acknowledgementSent, "acknowledgementSent cannot be null");
         if (policy == DeliveryFailurePolicy.REDELIVER) {
             redeliverFailure(deliveryTag);
             return RabbitMqHeldWindow.Outcome.TERMINAL;
         }
-        return park(deliveryTag, properties, body);
+        return park(deliveryTag, properties, body, acknowledgementSent);
     }
 
-    private RabbitMqHeldWindow.Outcome park(long deliveryTag, BasicProperties properties, byte[] body) {
+    private RabbitMqHeldWindow.Outcome park(long deliveryTag, BasicProperties properties, byte[] body,
+                                            BooleanSupplier acknowledgementSent) {
         RabbitMqDestination destination = requireNonNull(parkingDestination);
         BasicProperties parkedProperties = withDestinationHeaders(properties, destination);
         try {
@@ -210,7 +216,9 @@ public final class RabbitMqDeliveryFailureAction implements AutoCloseable {
         ack(deliveryTag);
         log.warn("Parked a copy of delivery tag {} to exchange \"{}\" routing key \"{}\" and sent the acknowledgement " +
                 "for the original.", deliveryTag, destination.exchange(), destination.routingKey());
-        listener.parked();
+        if (acknowledgementSent.getAsBoolean()) {
+            listener.parked();
+        }
         return RabbitMqHeldWindow.Outcome.TERMINAL;
     }
 
@@ -269,7 +277,7 @@ public final class RabbitMqDeliveryFailureAction implements AutoCloseable {
 
     /**
      * Whether {@code failure}, thrown by {@link #ack(long)}, {@link #redeliver(long)} or
-     * {@link #apply(long, BasicProperties, byte[])}, or reported to a shutdown listener on the delivery's channel, can
+     * {@link #apply(long, BasicProperties, byte[], BooleanSupplier)}, or reported to a shutdown listener on the delivery's channel, can
      * mean that the connection under that channel went away and the RabbitMQ client is going to recover it. RabbitMQ
      * puts the delivery back on the queue when the connection drops, and delivers it again once a consumer is
      * registered on the recovered channel. The client registers it with topology recovery turned on, and the source
@@ -341,7 +349,7 @@ public final class RabbitMqDeliveryFailureAction implements AutoCloseable {
     /**
      * Negatively acknowledges {@code deliveryTag} with requeue, on the delivery's own channel, unconditionally,
      * bypassing {@link DeliveryFailurePolicy} entirely, and logging nothing itself. Public, unlike
-     * {@link #apply(long, BasicProperties, byte[])}, for {@link RoutingOutcome#DEFERRED} and
+     * {@link #apply(long, BasicProperties, byte[], BooleanSupplier)}, for {@link RoutingOutcome#DEFERRED} and
      * {@link RoutingOutcome#UNAVAILABLE}. A message a catch-up-then-live engine cannot accept yet, or a
      * subscription paused or not running, is never a candidate for {@link DeliveryFailurePolicy#PARK}, whatever
      * this source is configured with, since nothing here is broken or wrong, only not ready yet, and pacing a
@@ -363,7 +371,7 @@ public final class RabbitMqDeliveryFailureAction implements AutoCloseable {
      * {@link #redeliver(long)}, plus a single {@code warn} log line, for a genuine {@link DeliveryFailurePolicy#REDELIVER}
      * failure rather than pacing: a handler or filter that failed, say. The one line an operator needs for that
      * event. A caller reaching this must not also log the same failure itself, the same way a caller of
-     * {@link #apply(long, BasicProperties, byte[])}'s {@code PARK} branch already relies on {@link #park} alone to
+     * {@link #apply(long, BasicProperties, byte[], BooleanSupplier)}'s {@code PARK} branch already relies on {@link #park} alone to
      * log it. Tells the listener the delivery was redelivered once the negative acknowledgement was handed to the
      * client, and not when it throws.
      */

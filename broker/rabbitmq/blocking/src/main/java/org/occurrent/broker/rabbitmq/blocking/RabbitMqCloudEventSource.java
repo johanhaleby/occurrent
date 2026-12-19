@@ -781,7 +781,7 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
     private Outcome act(@Nullable ReceivedDelivery received, RoutingOutcome outcome,
                         long deliveryTag, BasicProperties properties, byte[] body) {
         return switch (outcome.disposition()) {
-            case ACKNOWLEDGE -> ackNow(deliveryTag);
+            case ACKNOWLEDGE -> ackNow(received, deliveryTag);
             // DEFERRED (a catch-up-then-live wrapper still replaying or draining) and UNAVAILABLE (the sole
             // subscription paused, or the model not running at all) hold the delivery unacknowledged, and the poll
             // offers it again, so nothing behind it is applied first and no attempt counts against a quorum queue's
@@ -810,19 +810,37 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
 
     // Under consumeLock, the lock reconcileConsumption also holds across its own blocking Channel calls, so two
     // threads never talk to consumeChannel at once. The listener runs after the lock is released. Past the close
-    // deadline nothing is acknowledged, and the channel close puts the delivery back on the queue.
-    private Outcome ackNow(long deliveryTag) {
+    // deadline nothing is acknowledged, and the channel close puts the delivery back on the queue. The listener isn't
+    // told about an acknowledgement the client dropped for a channel a recovery replaced.
+    private Outcome ackNow(@Nullable ReceivedDelivery received, long deliveryTag) {
+        boolean sent;
         consumeLock.lock();
         try {
             if (closeDeadlinePassed()) {
                 return Outcome.UNCERTAIN;
             }
             failureAction.ack(deliveryTag);
+            sent = onDeliveringChannel(received, deliveryTag);
         } finally {
             consumeLock.unlock();
         }
-        listener.delivered();
+        if (sent) {
+            listener.delivered();
+        }
         return Outcome.TERMINAL;
+    }
+
+    // Read after the acknowledgement, so a recovery that replaced the channel before it is always seen. A recovery
+    // right after an acknowledgement that was sent is seen too, and the listener then misses that delivery. received
+    // is null only when driven through route(..), with no channel behind it.
+    private boolean onDeliveringChannel(@Nullable ReceivedDelivery received, long deliveryTag) {
+        if (received == null || received.channelGeneration() == channelGeneration.current()) {
+            return true;
+        }
+        log.warn("The channel that delivered delivery tag {} on queue \"{}\" was replaced by a connection recovery "
+                + "before it was acknowledged, so the client dropped the acknowledgement. RabbitMQ delivers it again "
+                + "on the recovered channel.", deliveryTag, queue);
+        return false;
     }
 
     private Outcome routeFailure(@Nullable ReceivedDelivery received, long deliveryTag, BasicProperties properties,
@@ -840,7 +858,7 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
             if (closeDeadlinePassed()) {
                 return Outcome.UNCERTAIN;
             }
-            parked = failureAction.apply(deliveryTag, properties, body);
+            parked = failureAction.apply(deliveryTag, properties, body, () -> onDeliveringChannel(received, deliveryTag));
         } finally {
             consumeLock.unlock();
         }
