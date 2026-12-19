@@ -544,12 +544,30 @@ class RabbitMqDomainEventSourceTeardownTest {
     @Test
     void an_error_forgetting_the_consumer_still_closes_the_channel() throws Exception {
         AutorecoveringChannel channel = mock(AutorecoveringChannel.class);
-        doThrow(new Error("forget failed")).when(channel).deleteRecordedConsumer("consumer-tag-1");
+        Error forgetFailure = new Error("forget failed");
+        doThrow(forgetFailure).when(channel).deleteRecordedConsumer("consumer-tag-1");
         RabbitMqDomainEventSource<Object> source = withRegisteredConsumer(sourceOver(channel, mock(RabbitMqDeliveryFailureAction.class), SHORT_CLOSE_TIMEOUT));
 
-        catchThrowable(source::close);
+        Throwable thrown = catchThrowable(source::close);
 
+        verify(channel).deleteRecordedConsumer("consumer-tag-1");
         verify(channel, timeout(5000)).close();
+        assertThat(thrown).isSameAs(forgetFailure);
+    }
+
+    @Test
+    void a_failure_forgetting_the_consumer_stays_the_one_thrown_with_a_failed_channel_close_suppressed_on_it() throws Exception {
+        AutorecoveringChannel channel = mock(AutorecoveringChannel.class);
+        Error forgetFailure = new Error("forget failed");
+        IllegalStateException closeFailure = new IllegalStateException("close failed");
+        doThrow(forgetFailure).when(channel).deleteRecordedConsumer("consumer-tag-1");
+        doThrow(closeFailure).when(channel).close();
+        RabbitMqDomainEventSource<Object> source = withRegisteredConsumer(sourceOver(channel, mock(RabbitMqDeliveryFailureAction.class), SHORT_CLOSE_TIMEOUT));
+
+        Throwable thrown = catchThrowable(source::close);
+
+        assertThat(thrown).isSameAs(forgetFailure);
+        assertThat(thrown.getSuppressed()).contains(closeFailure);
     }
 
     @Test
@@ -580,6 +598,7 @@ class RabbitMqDomainEventSourceTeardownTest {
             // The shared wait end is 1 s after the channel wait starts, so close() returns after about 1 s. Two separate waits of 1 s each would take about 2 s, so 1.7 s leaves 0.7 s of slack for a slow CI machine and still fails on two waits.
             assertThat(closeTook.get()).as("close() waited for the channel and the parking sink one after the other instead of against one shared wait end")
                     .isLessThan(Duration.ofMillis(1700));
+            verify(failureAction, timeout(5000)).close();
             assertThat(logged.list).filteredOn(event -> event.getLevel() == Level.WARN)
                     .extracting(ILoggingEvent::getFormattedMessage)
                     .as("the warnings logged by close()")

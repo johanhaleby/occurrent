@@ -891,14 +891,12 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
     // The client's AutorecoveringChannel forgets a consumer on close() only once the broker has answered, so without
     // this a recovery while the close waits would register it again. No basicCancel, which waits for the broker too
     // and, with no RPC timeout, could keep the close from ever starting. The close ends the consumer on the broker.
-    private void forgetConsumerAndCloseChannelUntil(long waitEndNanos, RabbitMqTeardown.BlockingStep closeChannel) {
-        boolean finished = channelClose.runUntil(() -> {
-            try {
-                forgetConsumer();
-            } finally {
-                closeChannel.run();
-            }
-        }, waitEndNanos);
+    private void forgetConsumerAndCloseChannelUntil(long waitEndNanos, Runnable closeChannel) {
+        // The close runs whatever the forget throws, and a forget failure stays the one thrown
+        boolean finished = channelClose.runUntil(() -> new RabbitMqTeardown(null)
+                .run(this::forgetConsumer)
+                .run(closeChannel)
+                .finish(), waitEndNanos);
         if (!finished) {
             logStillClosing("the channel");
         }

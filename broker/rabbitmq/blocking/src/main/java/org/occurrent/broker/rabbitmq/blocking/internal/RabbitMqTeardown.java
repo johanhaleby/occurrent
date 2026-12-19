@@ -27,9 +27,6 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 /**
@@ -153,9 +150,11 @@ public final class RabbitMqTeardown {
     public static final class BackgroundStep {
         private final String threadName;
         private final Consumer<Throwable> failureNoCallerSaw;
-        private final AtomicReference<@Nullable FutureTask<@Nullable Void>> run = new AtomicReference<>();
-        private final AtomicInteger callersWaiting = new AtomicInteger();
-        private final AtomicBoolean outcomeTaken = new AtomicBoolean();
+        // All guarded by this, so who is waiting, whether the step ended and who took its outcome change together
+        private @Nullable FutureTask<@Nullable Void> run;
+        private int callersWaiting;
+        private boolean ended;
+        private boolean outcomeTaken;
 
         /**
          * @param threadName         The name of the thread the step runs on.
@@ -177,16 +176,17 @@ public final class RabbitMqTeardown {
          * Throws what the step threw, as it is and undeclared, to the one caller that first sees it finish.
          */
         public boolean runUntil(BlockingStep step, long waitEndNanos) {
-            FutureTask<@Nullable Void> candidate = new FutureTask<>(() -> {
-                step.run();
-                return null;
-            });
-            // Counted before the step can start, so its thread never finds no caller waiting while this one still is
-            callersWaiting.incrementAndGet();
-            FutureTask<@Nullable Void> task = run.compareAndExchange(null, candidate);
-            if (task == null) {
-                task = candidate;
-                start(candidate);
+            FutureTask<@Nullable Void> task;
+            synchronized (this) {
+                callersWaiting++;
+                if (run == null) {
+                    run = new FutureTask<>(() -> {
+                        step.run();
+                        return null;
+                    });
+                    start(run);
+                }
+                task = run;
             }
             try {
                 task.get(Math.max(0, waitEndNanos - System.nanoTime()), TimeUnit.NANOSECONDS);
@@ -195,28 +195,41 @@ public final class RabbitMqTeardown {
                     Thread.currentThread().interrupt();
                 }
                 // The step may have ended after the wait and before this caller left, when its thread saw it waiting
-                if (callersWaiting.decrementAndGet() == 0 && task.isDone()) {
+                if (leave(false)) {
                     passOnFailureNoCallerSaw(task);
                 }
                 return false;
             } catch (ExecutionException e) {
-                // Claimed before this caller stops counting, so the step's thread cannot log it first
-                boolean seenFirst = outcomeTaken.compareAndSet(false, true);
-                callersWaiting.decrementAndGet();
-                if (seenFirst) {
+                if (leave(true)) {
                     throw RabbitMqTeardown.<RuntimeException>sneakyThrow(e.getCause());
                 }
                 return true;
             }
-            outcomeTaken.set(true);
-            callersWaiting.decrementAndGet();
+            leave(true);
+            return true;
+        }
+
+        // Whether this caller takes the outcome. One that saw the step end takes it if no one has, and one that gave
+        // up takes it only when it is the last caller to leave a step that has already ended.
+        private synchronized boolean leave(boolean sawItEnd) {
+            callersWaiting--;
+            if (outcomeTaken || !(sawItEnd || (callersWaiting == 0 && ended))) {
+                return false;
+            }
+            outcomeTaken = true;
             return true;
         }
 
         private void start(FutureTask<@Nullable Void> task) {
             Thread thread = new Thread(() -> {
                 task.run();
-                if (callersWaiting.get() == 0) {
+                boolean noCallerWaits;
+                synchronized (this) {
+                    ended = true;
+                    noCallerWaits = callersWaiting == 0 && !outcomeTaken;
+                    outcomeTaken |= noCallerWaits;
+                }
+                if (noCallerWaits) {
                     passOnFailureNoCallerSaw(task);
                 }
             }, threadName);
@@ -224,10 +237,8 @@ public final class RabbitMqTeardown {
             thread.start();
         }
 
+        // Only once the step's thread is past task.run(), so get() returns at once
         private void passOnFailureNoCallerSaw(FutureTask<@Nullable Void> task) {
-            if (!outcomeTaken.compareAndSet(false, true)) {
-                return;
-            }
             try {
                 task.get();
             } catch (ExecutionException e) {
