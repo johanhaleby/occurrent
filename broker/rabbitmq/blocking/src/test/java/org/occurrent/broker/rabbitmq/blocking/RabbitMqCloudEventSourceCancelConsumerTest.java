@@ -262,11 +262,12 @@ class RabbitMqCloudEventSourceCancelConsumerTest {
     }
 
     @Test
-    void a_permanent_stop_closes_the_channel_of_a_consuming_source_without_cancelling_the_consumer() throws Exception {
+    void a_permanent_stop_cancels_the_consumer_of_a_consuming_source_and_then_closes_the_channel() throws Exception {
         source.route(RoutingOutcome.REFUSED, 1L, new BasicProperties(), new byte[0]);
 
-        verify(channel).close();
-        verify(channel, never()).basicCancel(anyString());
+        InOrder inOrder = inOrder(channel);
+        inOrder.verify(channel).basicCancel(CONSUMER_TAG);
+        inOrder.verify(channel).close();
         assertThat(cancelLines()).isEmpty();
     }
 

@@ -16,11 +16,9 @@
 
 package org.occurrent.broker.rabbitmq.blocking.internal;
 
-import com.rabbitmq.client.Channel;
 import org.jspecify.annotations.Nullable;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventSource;
 
-import java.io.IOException;
 import java.time.Duration;
 import java.util.Collections;
 import java.util.IdentityHashMap;
@@ -29,6 +27,9 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 /**
  * What {@link RabbitMqCloudEventSource} and {@code RabbitMqDomainEventSource} share when they close. Public only
@@ -42,7 +43,7 @@ public final class RabbitMqTeardown {
     private static final Duration LONGEST_TIMEOUT = Duration.ofNanos(LONGEST_TIMEOUT_NANOS);
     // Long enough for a broker that answers to close a channel, so a handler that used up the close deadline does not
     // also leave the channel open when close() returns
-    private static final long CHANNEL_CLOSE_GRACE_NANOS = TimeUnit.SECONDS.toNanos(1);
+    private static final long BACKGROUND_GRACE_NANOS = TimeUnit.SECONDS.toNanos(1);
 
     private final @Nullable Throwable primary;
     private @Nullable Throwable firstFailure;
@@ -125,38 +126,110 @@ public final class RabbitMqTeardown {
     }
 
     /**
-     * Closes {@code channel} on a new daemon thread named {@code threadName} and waits for it until
-     * {@code deadlineNanos}, or for one second when less than that is left. {@link Channel#close()} waits for the
-     * broker's reply for up to the channel RPC timeout, ten minutes by default, and a broker under a memory alarm
-     * never sends it.
-     * <p>
-     * A close still waiting when this returns goes on on that thread until the broker answers or the RPC timeout
-     * ends it, and the thread then ends. Nothing else is left behind.
-     *
-     * @return {@code true} when the close finished in time, {@code false} when it is still waiting or the calling
-     * thread was interrupted, whose interrupt status is then set again.
-     * @throws IOException      What the close threw, when it finished in time.
-     * @throws TimeoutException What the close threw, when it finished in time.
+     * How long to wait for a {@link BackgroundStep} that starts now: until {@code deadlineNanos}, or one second from
+     * now when less than that is left. Computed once, so steps waited for one after the other share the same end.
      */
-    public static boolean closeChannelBefore(Channel channel, long deadlineNanos, String threadName) throws IOException, TimeoutException {
-        FutureTask<@Nullable Void> close = new FutureTask<>(() -> {
-            channel.close();
-            return null;
-        });
-        Thread closing = new Thread(close, threadName);
-        closing.setDaemon(true);
-        closing.start();
-        long waitNanos = Math.max(deadlineNanos - System.nanoTime(), CHANNEL_CLOSE_GRACE_NANOS);
-        try {
-            close.get(waitNanos, TimeUnit.NANOSECONDS);
+    public static long backgroundWaitEnd(long deadlineNanos) {
+        long graceEnd = System.nanoTime() + BACKGROUND_GRACE_NANOS;
+        return deadlineNanos - graceEnd > 0 ? deadlineNanos : graceEnd;
+    }
+
+    /**
+     * A teardown step that waits for the broker, such as {@code basicCancel} or {@code Channel.close()}. Each waits
+     * for the broker's reply for up to the channel RPC timeout, ten minutes by default, and a broker under a memory
+     * alarm never sends it.
+     */
+    @FunctionalInterface
+    public interface BlockingStep {
+        void run() throws Exception;
+    }
+
+    /**
+     * Runs one {@link BlockingStep} on a daemon thread of its own, once, however many callers ask for it, and lets
+     * each caller wait for it only until a deadline. A step still waiting for the broker when its callers have stopped
+     * waiting goes on on that thread until the broker answers or the RPC timeout ends it, and the thread then ends.
+     */
+    public static final class BackgroundStep {
+        private final String threadName;
+        private final Consumer<Throwable> failureNoCallerSaw;
+        private final AtomicReference<@Nullable FutureTask<@Nullable Void>> run = new AtomicReference<>();
+        private final AtomicBoolean aCallerGaveUp = new AtomicBoolean();
+        private final AtomicBoolean outcomeTaken = new AtomicBoolean();
+
+        /**
+         * @param threadName         The name of the thread the step runs on.
+         * @param failureNoCallerSaw Gets what the step threw when it ends after every caller stopped waiting for it,
+         *                           on the step's own thread or on the last caller's.
+         */
+        public BackgroundStep(String threadName, Consumer<Throwable> failureNoCallerSaw) {
+            this.threadName = threadName;
+            this.failureNoCallerSaw = failureNoCallerSaw;
+        }
+
+        /**
+         * Starts {@code step} the first time this is called, and waits for it until {@code waitEndNanos}. A later
+         * call starts nothing and waits for the step already started, whichever step it passes, so a second close
+         * never runs alongside the first.
+         *
+         * @return {@code true} when the step has finished, {@code false} when it is still running or the calling thread
+         * was interrupted, whose interrupt status is then set again.
+         * Throws what the step threw, as it is and undeclared, to the one caller that first sees it finish.
+         */
+        public boolean runUntil(BlockingStep step, long waitEndNanos) {
+            FutureTask<@Nullable Void> candidate = new FutureTask<>(() -> {
+                step.run();
+                return null;
+            });
+            FutureTask<@Nullable Void> task = run.compareAndExchange(null, candidate);
+            if (task == null) {
+                task = candidate;
+                start(candidate);
+            }
+            try {
+                task.get(Math.max(0, waitEndNanos - System.nanoTime()), TimeUnit.NANOSECONDS);
+            } catch (TimeoutException | InterruptedException e) {
+                if (e instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                }
+                aCallerGaveUp.set(true);
+                // The step may have ended after the wait and before the flag, when its own thread no longer looks
+                if (task.isDone()) {
+                    passOnFailureNoCallerSaw(task);
+                }
+                return false;
+            } catch (ExecutionException e) {
+                if (outcomeTaken.compareAndSet(false, true)) {
+                    throw RabbitMqTeardown.<RuntimeException>sneakyThrow(e.getCause());
+                }
+                return true;
+            }
+            outcomeTaken.set(true);
             return true;
-        } catch (TimeoutException stillClosing) {
-            return false;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return false;
-        } catch (ExecutionException e) {
-            throw RabbitMqTeardown.<RuntimeException>sneakyThrow(e.getCause());
+        }
+
+        private void start(FutureTask<@Nullable Void> task) {
+            Thread thread = new Thread(() -> {
+                task.run();
+                if (aCallerGaveUp.get()) {
+                    passOnFailureNoCallerSaw(task);
+                }
+            }, threadName);
+            thread.setDaemon(true);
+            thread.start();
+        }
+
+        private void passOnFailureNoCallerSaw(FutureTask<@Nullable Void> task) {
+            if (!outcomeTaken.compareAndSet(false, true)) {
+                return;
+            }
+            try {
+                task.get();
+            } catch (ExecutionException e) {
+                failureNoCallerSaw.accept(e.getCause());
+            } catch (InterruptedException e) {
+                // Not reached, the task has ended
+                Thread.currentThread().interrupt();
+            }
         }
     }
 }
