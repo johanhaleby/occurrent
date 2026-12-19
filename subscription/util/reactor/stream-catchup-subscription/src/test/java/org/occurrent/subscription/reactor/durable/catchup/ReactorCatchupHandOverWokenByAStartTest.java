@@ -77,6 +77,7 @@ class ReactorCatchupHandOverWokenByAStartTest {
     private static final String HELD = "held";
     private static final String LOSING = "losing";
     private static final String PARKED = "parked";
+    private static final String UNRELATED = "unrelated";
     private static final String LIVE_EVENT = "live-1";
     private static final String START_FAILED = "the wrapped model failed to start";
     private static final String HOOK = ReactorCatchupHandOverWokenByAStartTest.class.getName();
@@ -384,6 +385,67 @@ class ReactorCatchupHandOverWokenByAStartTest {
         assertAll(
                 () -> assertThat(start.isAlive()).as("start still running once the wrapped subscribe was released").isFalse(),
                 () -> assertThat(startFailure.get()).as("failure of the start").isNull()
+        );
+    }
+
+    @Test
+    void a_start_wakes_the_handover_of_a_held_pause_while_a_replay_it_did_not_hold_blocks_its_own_handover_in_the_wrapped_subscribe() throws InterruptedException {
+        // Given a running model with a paused replay of HELD whose reads wait
+        ScriptedReader reader = new ScriptedReader();
+        RunReportingModel wrapped = new RunReportingModel();
+        ReactorStreamCatchupSubscriptionModel catchup = new ReactorStreamCatchupSubscriptionModel(wrapped, reader);
+        Sinks.Empty<Void> heldReads = reader.blockReads();
+        catchup.subscribe(HELD, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), new BlockingAction(cloudEvent -> false));
+        catchup.pauseSubscription(HELD);
+
+        // And a replay of UNRELATED that is not paused, whose reads wait on their own
+        Sinks.Empty<Void> unrelatedReads = reader.blockReads();
+        catchup.subscribe(UNRELATED, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), new BlockingAction(cloudEvent -> false));
+
+        // And a wrapped start inside which UNRELATED's replay finishes on another thread, whose handover blocks in the
+        // wrapped subscribe holding the monitor of its state, and then HELD's replay finishes, so the start holds its pause
+        CountDownLatch subscribeBlocked = new CountDownLatch(1);
+        CountDownLatch releaseSubscribe = new CountDownLatch(1);
+        AtomicBoolean subscribeReturned = new AtomicBoolean();
+        AtomicReference<@Nullable Throwable> unrelatedFailure = new AtomicReference<>();
+        Thread unrelatedReader = new Thread(() -> run(unrelatedReads::tryEmitEmpty, unrelatedFailure), "unrelated-reads");
+        wrapped.beforeTheNextStart = () -> {
+            wrapped.beforeTheNextSubscribe = () -> {
+                subscribeBlocked.countDown();
+                awaitInside(releaseSubscribe, "the wrapped subscribe was never released");
+                subscribeReturned.set(true);
+            };
+            unrelatedReader.start();
+            awaitInside(subscribeBlocked, "the handover of " + UNRELATED + " never subscribed");
+            heldReads.tryEmitEmpty();
+        };
+        AtomicReference<@Nullable Throwable> startFailure = new AtomicReference<>();
+        Thread start = new Thread(() -> run(() -> catchup.start(true), startFailure), "start");
+        try {
+            // When the running model is started, resuming every subscription
+            start.start();
+            awaitLatch(subscribeBlocked, "the handover of " + UNRELATED + " never subscribed");
+
+            // Then the start returned and the handover it woke subscribed while the handover of UNRELATED still blocks
+            assertAll(
+                    () -> await().atMost(DEADLINE).untilAsserted(() -> assertThat(wrapped.heldIds())
+                            .as("subscriptions the wrapped model holds while the handover of " + UNRELATED + " blocks in the wrapped subscribe")
+                            .contains(HELD).doesNotContain(UNRELATED)),
+                    () -> await().atMost(DEADLINE).untilAsserted(() -> assertThat(start.isAlive())
+                            .as("start(true) still running while the handover of " + UNRELATED + " blocks in the wrapped subscribe").isFalse()),
+                    () -> assertThat(subscribeReturned.get()).as("the wrapped subscribe returned").isFalse()
+            );
+        } finally {
+            releaseSubscribe.countDown();
+            unrelatedReader.join(BLOCKED_DEADLINE.toMillis());
+            start.join(BLOCKED_DEADLINE.toMillis());
+            catchup.shutdown();
+        }
+        assertAll(
+                () -> assertThat(start.isAlive()).as("start still running once released").isFalse(),
+                () -> assertThat(unrelatedReader.isAlive()).as("reads of " + UNRELATED + " still running once released").isFalse(),
+                () -> assertThat(startFailure.get()).as("failure of the start").isNull(),
+                () -> assertThat(unrelatedFailure.get()).as("failure of the handover of " + UNRELATED).isNull()
         );
     }
 

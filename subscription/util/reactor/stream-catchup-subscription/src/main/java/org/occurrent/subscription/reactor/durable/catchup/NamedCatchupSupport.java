@@ -1593,11 +1593,18 @@ final class NamedCatchupSupport {
                 // Also when the start threw, which clears none of the pauses it held
                 releaseHeldPauses(held, woken);
             }
-            // Each parked replay is claimed before the wakes below, since a woken handover holds the monitor of its state
-            // across the wrapped subscribe or resume, and taking that monitor here would wait for that call to return. A
-            // decision that threw launches none.
+            // Each parked replay, and each takeover this start unpaused before its first launch, is claimed before the
+            // wakes below, since a woken handover holds the monitor of its state across the wrapped subscribe or resume,
+            // and taking that monitor here would wait for that call to return. Picked without the monitor, so a replay in
+            // flight, which can be handing over on its own thread, is never waited for. Neither kind can be handing
+            // over, since a handover runs only for a replay that is launched and not parked. A resume or another start
+            // can launch a parked replay between the pick and the monitor, and its handover then holds this start up,
+            // as every start(true) of 0.34.0 waits on any handover. A decision that threw launches none.
             if (resumeSubscriptionsAutomatically && decisionFailure == null) {
                 catchingUp.values().forEach(state -> {
+                    if (!state.parked.get() && !(state.launchPending && unpaused.contains(state))) {
+                        return;
+                    }
                     Object launched;
                     synchronized (state) {
                         Object unparked = launch(state, true);
@@ -2205,8 +2212,9 @@ final class NamedCatchupSupport {
         // state is published. Run only with a launch that launch(..) named, once the state monitor is released.
         volatile Consumer<Object> launcher = launched -> {
         };
-        // Read and written under the state monitor. Set until nextLaunch names the first launch.
-        boolean launchPending = true;
+        // Written under the state monitor. Set until nextLaunch names the first launch. Volatile, since start(true)
+        // reads it without the monitor to pick the states it claims before its wakes.
+        volatile boolean launchPending = true;
 
         CatchupState(@Nullable HandedOver takesOver) {
             this.takesOver = takesOver;
