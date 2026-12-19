@@ -812,7 +812,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
             if (resolved != null && tracked.isDynamic()) {
                 // After a 280, the answer of a dynamic position never opens past the token MongoDB refused, or the event that
                 // made it refuse is skipped. An answer at or before the token's time is used as given
-                resolved = MongoCommons.notAfter(resolved, refusedResumeTokens.latestTime());
+                resolved = MongoCommons.notAfter(resolved, refusedResumeTokens.latestTime(), refusedResumeTokens.latestToken());
             }
             if (!MongoCommons.opensAtThePresent(resolved)) {
                 OpenedAt openedAt = OpenedAt.of(requireNonNull(resolved), tracked, refusedResumeTokens);
@@ -820,7 +820,9 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
                 return Mono.just(openedAt.changeStreamPosition());
             }
             return operationTimeAsOf(presentAt.get())
-                    .flatMap(operationTime -> {
+                    .flatMap(serverTime -> {
+                        // A dynamic position that answers the present after a 280 opens no later than the refused token either
+                        BsonTimestamp operationTime = tracked.isDynamic() ? MongoCommons.notAfter(serverTime, refusedResumeTokens.latestTime()) : serverTime;
                         StartAt pinned = MongoCommons.pinnedTo(tracked, new MongoOperationTimeCheckpoint(operationTime));
                         if (record.test(tracked, pinned)) {
                             StartAt openingPosition = StartAt.checkpoint(new MongoOperationTimeCheckpoint(operationTime));

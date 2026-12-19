@@ -336,6 +336,71 @@ class ReactorMongoSubscriptionModelResumeTokenRefusedTest {
     }
 
     @Test
+    void a_dynamic_start_that_answers_now_after_a_resume_token_of_another_collection_is_refused_still_delivers_the_event_that_provoked_the_refusal() throws InterruptedException {
+        // Given
+        String otherCollection = "other-" + UUID.randomUUID();
+        ReactorMongoEventStore otherStore = eventStoreOn(otherCollection);
+        MongoResumeTokenCheckpoint tokenOfTheOtherCollection;
+        try (RawChanges raw = new RawChanges(otherCollection)) {
+            write(otherStore, event("other", "Something"));
+            tokenOfTheOtherCollection = new MongoResumeTokenCheckpoint(raw.awaitChanges(1).get(0).getResumeToken());
+        }
+        write(eventStore, event("matching", "Something"));
+        // The present of the subscription is then a later second than the event, so a retry that opens there skips it
+        Thread.sleep(1_100);
+        useTheChangeStreamOfSpring();
+        AtomicInteger supplierCalls = new AtomicInteger();
+        List<String> delivered = new CopyOnWriteArrayList<>();
+
+        // When
+        subscriptionModel.subscribe(SUBSCRIPTION_ID, StartAt.dynamic(context -> supplierCalls.incrementAndGet() == 1 ? StartAt.checkpoint(tokenOfTheOtherCollection) : StartAt.now()), cloudEvent -> {
+            delivered.add(cloudEvent.getId());
+            return Mono.empty();
+        });
+        try {
+            await().atMost(Duration.ofSeconds(15)).until(() -> delivered.contains("matching"));
+        } catch (RuntimeException ignored) {
+            // Observed below
+        }
+
+        // Then
+        assertThat(delivered).as("the event written after the refused token and before the subscription, which the retry must reopen at the time inside the token rather than at now"
+                + "\nsupplier calls: " + supplierCalls.get() + "\nmodel log (WARN and above): " + logLines(Level.WARN)).containsExactly("matching");
+    }
+
+    @Test
+    void a_dynamic_start_that_answers_the_resume_token_of_a_later_change_of_the_transaction_of_the_refused_resume_token_still_delivers_the_earlier_change_of_that_transaction() {
+        // Given
+        List<ChangeStreamDocument<Document>> changesOfOneTransaction;
+        try (RawChanges raw = new RawChanges(eventCollection)) {
+            eventStore.write("stream-" + UUID.randomUUID(), Flux.just(event("refused", "Something"), event("first", "Other"), event("second", "Other"))).block(Duration.ofSeconds(10));
+            changesOfOneTransaction = raw.awaitChanges(3);
+        }
+        BsonDocument refusedToken = changesOfOneTransaction.get(0).getResumeToken();
+        BsonDocument tokenOfTheSecondChange = changesOfOneTransaction.get(1).getResumeToken();
+        assertThat(changesOfOneTransaction.stream().map(ChangeStreamDocument::getClusterTime).distinct().toList()).as("the changes of one transaction share one cluster time").hasSize(1);
+        assertThat(tokenOfTheSecondChange).as("the token answered after the refusal is not the refused one").isNotEqualTo(refusedToken);
+        useTheChangeStreamOfSpring();
+        AtomicInteger supplierCalls = new AtomicInteger();
+        List<String> delivered = new CopyOnWriteArrayList<>();
+
+        // When
+        subscriptionModel.subscribe(SUBSCRIPTION_ID, OTHER_ONLY, StartAt.dynamic(context -> StartAt.checkpoint(new MongoResumeTokenCheckpoint(supplierCalls.incrementAndGet() == 1 ? refusedToken : tokenOfTheSecondChange))), cloudEvent -> {
+            delivered.add(cloudEvent.getId());
+            return Mono.empty();
+        });
+        try {
+            await().atMost(Duration.ofSeconds(15)).until(() -> delivered.contains("second"));
+        } catch (RuntimeException ignored) {
+            // Observed below
+        }
+
+        // Then
+        assertThat(delivered).as("the changes of the transaction that the filter selects, which share the cluster time of the refused token, so the retry must reopen at that time rather than after the token that the supplier answers next"
+                + "\nsupplier calls: " + supplierCalls.get() + "\nmodel log (WARN and above): " + logLines(Level.WARN)).containsExactly("first", "second");
+    }
+
+    @Test
     void the_events_written_at_exactly_the_time_of_a_refused_resume_token_are_delivered() {
         // Given
         List<ChangeStreamDocument<Document>> sameWrite;

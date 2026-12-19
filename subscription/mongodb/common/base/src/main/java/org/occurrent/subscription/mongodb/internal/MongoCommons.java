@@ -314,16 +314,32 @@ public class MongoCommons {
     }
 
     /**
-     * {@code resolved}, or the position at {@code refusedTime} when {@code resolved} is a resume token or an operation
-     * time after it. A position that holds no time this can read, or is at or before {@code refusedTime}, is returned as
-     * it is, and so is any position when {@code refusedTime} is {@code null}.
+     * {@code resolved}, or the position at {@code refusedTime} as an operation time, which includes what was written at
+     * that time, when {@code resolved} is an operation time after it or a resume token at or after it. A resume token
+     * at {@code refusedTime} is replaced too, since changes of one transaction share a cluster time and a token opens
+     * after its own change. The refused token itself is returned as it is, since opening at its time is already what
+     * {@link OpenedAt#of(StartAt, StartAt, RefusedResumeTokens)} does with it. A position that holds no time this can
+     * read, or is an operation time at or before {@code refusedTime}, is returned as it is, and so is any position
+     * when {@code refusedTime} is {@code null}.
      */
-    public static StartAt notAfter(StartAt resolved, @Nullable BsonTimestamp refusedTime) {
+    public static StartAt notAfter(StartAt resolved, @Nullable BsonTimestamp refusedTime, @Nullable BsonDocument refusedToken) {
         if (refusedTime == null) {
             return resolved;
         }
-        BsonTimestamp time = applyResolvedStartPosition((BsonTimestamp) null, (none, resumeToken) -> clusterTimeOf(resumeToken), (none, operationTime) -> operationTime, resolved);
-        return time != null && time.compareTo(refusedTime) > 0 ? StartAt.checkpoint(new MongoOperationTimeCheckpoint(refusedTime)) : resolved;
+        boolean replace = applyResolvedStartPosition(false,
+                (none, resumeToken) -> {
+                    BsonTimestamp time = clusterTimeOf(resumeToken);
+                    return time != null && time.compareTo(refusedTime) >= 0 && !resumeToken.equals(refusedToken);
+                },
+                (none, operationTime) -> operationTime.compareTo(refusedTime) > 0, resolved);
+        return replace ? StartAt.checkpoint(new MongoOperationTimeCheckpoint(refusedTime)) : resolved;
+    }
+
+    /**
+     * {@code operationTime}, or {@code refusedTime} when it is after it, for a change stream that opens at the present.
+     */
+    public static BsonTimestamp notAfter(BsonTimestamp operationTime, @Nullable BsonTimestamp refusedTime) {
+        return refusedTime != null && operationTime.compareTo(refusedTime) > 0 ? refusedTime : operationTime;
     }
 
     /**
@@ -1279,6 +1295,14 @@ public class MongoCommons {
         private static final int MAX_TOKENS = 64;
         private final LinkedHashMap<BsonDocument, BsonTimestamp> times = new LinkedHashMap<>();
         private @Nullable BsonTimestamp latestTime;
+        private @Nullable BsonDocument latestToken;
+
+        /**
+         * The token MongoDB refused last, until {@link #forgetLatestTime()}.
+         */
+        public synchronized @Nullable BsonDocument latestToken() {
+            return latestToken;
+        }
 
         /**
          * The cluster time of the token MongoDB refused last, until {@link #forgetLatestTime()}. Used by a model that
@@ -1290,6 +1314,7 @@ public class MongoCommons {
 
         public synchronized void forgetLatestTime() {
             latestTime = null;
+            latestToken = null;
         }
 
         /**
@@ -1299,6 +1324,7 @@ public class MongoCommons {
          */
         public synchronized boolean add(BsonDocument resumeToken, BsonTimestamp time) {
             latestTime = time;
+            latestToken = resumeToken.clone();
             if (times.containsKey(resumeToken)) {
                 return false;
             }
