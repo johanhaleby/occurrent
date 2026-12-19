@@ -1142,7 +1142,9 @@ public final class ChangeStreamSubscriptions {
         }
         if (!failures.isEmpty()) {
             RuntimeException first = failures.getFirst();
-            failures.subList(1, failures.size()).forEach(first::addSuppressed);
+            // An override can throw the same instance for more than one subscription, and adding an exception to itself
+            // as suppressed throws IllegalArgumentException, which would replace the failure thrown here
+            failures.subList(1, failures.size()).stream().filter(failure -> failure != first).forEach(first::addSuppressed);
             throw first;
         }
     }

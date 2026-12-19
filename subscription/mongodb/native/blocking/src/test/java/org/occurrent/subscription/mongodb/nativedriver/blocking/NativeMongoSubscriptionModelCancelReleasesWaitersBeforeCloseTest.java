@@ -91,6 +91,7 @@ class NativeMongoSubscriptionModelCancelReleasesWaitersBeforeCloseTest {
     private final CountDownLatch closingTheReadOfThePresent = new CountDownLatch(1);
     private final CountDownLatch closeOfTheReadMayReturn = new CountDownLatch(1);
     private final Set<String> idsWhoseCancelThrows = ConcurrentHashMap.newKeySet();
+    private volatile RuntimeException failureEveryCancelThrows;
     // One entry for each read of the present that is held, in the order they were opened, set once its cursor is closed
     private final List<AtomicBoolean> readsOfThePresentThatWereClosed = new CopyOnWriteArrayList<>();
     private final AtomicInteger questionsForThePresent = new AtomicInteger();
@@ -116,6 +117,9 @@ class NativeMongoSubscriptionModelCancelReleasesWaitersBeforeCloseTest {
             @Override
             public synchronized void cancelSubscription(String subscriptionId) {
                 if (idsWhoseCancelThrows.contains(subscriptionId)) {
+                    if (failureEveryCancelThrows != null) {
+                        throw failureEveryCancelThrows;
+                    }
                     throw new IllegalStateException(cancelThrowsOnPurpose(subscriptionId));
                 }
                 super.cancelSubscription(subscriptionId);
@@ -251,6 +255,20 @@ class NativeMongoSubscriptionModelCancelReleasesWaitersBeforeCloseTest {
         List<String> messages = Stream.concat(Stream.of(shutdown.thrown()), Stream.of(shutdown.thrown().getSuppressed())).map(Throwable::getMessage).toList();
         assertThat(messages).as("messages of what shutdown() threw, the first failure and the other one added as suppressed")
                 .containsExactlyInAnyOrder(cancelThrowsOnPurpose(shutdown.subscriptionIds().get(0)), cancelThrowsOnPurpose(shutdown.subscriptionIds().get(1)));
+    }
+
+    @Test
+    void shutting_down_a_model_throws_that_failure_and_forgets_every_subscription_when_cancelling_each_of_two_running_subscriptions_throws_the_same_failure() throws Exception {
+        // Given
+        RuntimeException sharedFailure = new IllegalStateException("cancelSubscription(..) throws the same failure on purpose");
+        failureEveryCancelThrows = sharedFailure;
+
+        // When
+        ShutdownWhoseCancelsThrow shutdown = shutDownWhileCancellingEachOfTwoRunningSubscriptionsThrows();
+
+        // Then
+        assertThat(shutdown.thrown()).as("what shutdown() threw although cancelSubscription(..) threw the same failure for each of two running subscriptions").isSameAs(sharedFailure);
+        assertThat(model.subscriptionIds()).as("subscriptions the model holds after shutdown() although cancelSubscription(..) threw the same failure for each").isEmpty();
     }
 
     @Test
