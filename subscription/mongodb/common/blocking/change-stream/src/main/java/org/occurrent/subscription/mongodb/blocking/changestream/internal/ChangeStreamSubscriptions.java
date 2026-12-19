@@ -71,7 +71,6 @@ import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeoutException;
@@ -233,10 +232,28 @@ public final class ChangeStreamSubscriptions {
      * Registers a subscription and opens its change stream, or holds it paused when {@code holdPaused} is true or the
      * model doesn't run.
      *
+     * Takes the model's monitor itself while it registers the subscription. A subscription held paused then asks
+     * MongoDB for the present once without the monitor, so a start, a pause or a cancel doesn't wait for that attempt.
+     *
      * @param pipeline Builds the pipeline of the change stream, and throws when the model can't apply the filter it
      *                 builds it from. Called after the id is known to be free.
      */
     public Subscription subscribe(String subscriptionId, Supplier<List<Bson>> pipeline, StartAt startAt, Consumer<CloudEvent> action, boolean holdPaused) {
+        InternalSubscription internalSubscription;
+        boolean heldPaused;
+        synchronized (monitor) {
+            heldPaused = !running || holdPaused;
+            internalSubscription = registered(subscriptionId, pipeline, startAt, action, heldPaused);
+        }
+        if (heldPaused) {
+            askForThePresentOnce(subscriptionId, internalSubscription);
+        }
+        // Follows every run of the subscription, so it answers true once start() or a resume opens the change stream of
+        // one subscribed while the model was stopped, or paused before its change stream opened
+        return model.subscription(subscriptionId, internalSubscription.firstStart.latch, failureOf(subscriptionId, internalSubscription));
+    }
+
+    private InternalSubscription registered(String subscriptionId, Supplier<List<Bson>> pipeline, StartAt startAt, Consumer<CloudEvent> action, boolean heldPaused) {
         requireNonNull(subscriptionId, "subscriptionId cannot be null");
         requireNonNull(action, "Action cannot be null");
         requireNonNull(startAt, StartAt.class.getSimpleName() + " cannot be null");
@@ -261,29 +278,43 @@ public final class ChangeStreamSubscriptions {
         FirstStart firstStart = new FirstStart();
         StartAt subscribedAt = MongoCommons.refusingCatchupPositionUntilOpened(ownInstanceOf(startAt), subscriptionId, firstStart::hasStarted);
         AtomicReference<StartAt> currentStartAt = new AtomicReference<>(subscribedAt);
-        PresentAtSubscribe presentAtSubscribe = new PresentAtSubscribe(subscribedAt, log, (present, cancelled) -> recordThePresent(subscriptionId, currentStartAt, present, cancelled));
+        PresentAtSubscribe presentAtSubscribe = new PresentAtSubscribe(subscribedAt, log, (present, cancelled) -> recordThePresent(subscriptionId, currentStartAt, present, cancelled), heldPaused);
         InternalSubscription internalSubscription = new InternalSubscription(log, currentStartAt, new RefusedResumeTokens(), action, changeStreamPipeline, presentAtSubscribe, firstStart, 0);
         // Known from here on rather than once its change stream opens, so a pause or a cancel reaches it while MongoDB
         // cannot be reached, and a wrapper asking which subscriptions the model runs gets the right answer. On a
         // running model a run that opens at the present asks for it first.
-        if (running && !holdPaused) {
+        if (heldPaused) {
+            // Opens nothing until start() or a resume does, like a subscription that stop() paused
+            held.put(subscriptionId, Held.paused(internalSubscription));
+        } else {
             held.put(subscriptionId, Held.running(internalSubscription));
             startSubscription(subscriptionId, internalSubscription, () -> removeRunning(subscriptionId, internalSubscription));
-        } else {
-            // Opens nothing until start() or a resume does, like a subscription that stop() paused. The present is
-            // asked for on the executor, so this returns without waiting for MongoDB, and a change stream that opens
-            // at the answer waits for it.
-            held.put(subscriptionId, Held.paused(internalSubscription));
-            try {
-                model.execute(presentAtSubscribe::ask);
-            } catch (RuntimeException e) {
-                held.remove(subscriptionId, Held.paused(internalSubscription));
-                throw e;
-            }
         }
-        // Follows every run of the subscription, so it answers true once start() or a resume opens the change stream of
-        // one subscribed while the model was stopped, or paused before its change stream opened
-        return model.subscription(subscriptionId, internalSubscription.firstStart.latch, failureOf(subscriptionId, internalSubscription));
+        return internalSubscription;
+    }
+
+    // Asks for the present once on the subscribing thread, so an event written after subscribe returns is delivered
+    // once the change stream opens. Subscribe waits for that one attempt at most, and a failed attempt isn't asked
+    // again, since an answer after subscribe returned would skip what was written in between. A start or a resume
+    // meanwhile waits for the attempt rather than asking too.
+    // A failed attempt at a fixed position, or an Error, is thrown to the caller of subscribe whatever a start, a
+    // resume, a pause or a stop did meanwhile, and leaves nothing registered under the id for this subscription. A
+    // later registration under the same id is left as it is. A failed attempt at a dynamic position is logged and
+    // subscribe returns, since the position can resolve to a checkpoint that needs no present
+    private void askForThePresentOnce(String subscriptionId, InternalSubscription internalSubscription) {
+        PresentAtSubscribe present = internalSubscription.presentAtSubscribe;
+        try {
+            present.askedOnce(() -> pinThePresentUnlessNoPosition(internalSubscription.currentStartAt, present),
+                    e -> log.warn("Asking MongoDB where the present is for subscription {} failed with {}: {}. It isn't asked again, and its start is refused if its dynamic position resolves to the present.", subscriptionId, e.getClass().getName(), e.getMessage(), e));
+        } catch (RuntimeException | Error e) {
+            synchronized (monitor) {
+                Held current = held.get(subscriptionId);
+                if (current != null && current.run().presentAtSubscribe == present) {
+                    cancelSubscription(subscriptionId);
+                }
+            }
+            throw e;
+        }
     }
 
     // A position of the subscription's own, so a resume given the very instance subscribe was given isn't taken for the
@@ -391,11 +422,12 @@ public final class ChangeStreamSubscriptions {
         MongoCommons.checkStartPosition(startAt, subscriptionModelContext());
     }
 
-    // Records the present for a subscription started at the present, so the events written from then on are delivered
-    // to it whatever pause, stop, resume or start comes before its change stream opens. A position that isn't the
-    // present is left as it is. Retried like opening a change stream, and a pause doesn't end it, so an outage that
-    // ends while the subscription is paused loses nothing. A cancel or a shutdown stops it before the next attempt
-    // rather than interrupting it, since the thread it runs on belongs to the executor and runs other subscriptions.
+    // Records the present for a subscription started at the present on a running model, so the events written from
+    // then on are delivered to it whatever pause, stop or resume comes before its change stream opens. A position that
+    // isn't the present is left as it is. Retried like opening a change stream, and a pause doesn't end it, so an
+    // outage that ends while the subscription is paused loses nothing. A cancel or a shutdown stops it before the next
+    // attempt rather than interrupting it, since the thread it runs on belongs to the executor and runs other
+    // subscriptions.
     private void recordThePresent(String subscriptionId, AtomicReference<StartAt> currentStartAt, PresentAtSubscribe present, BooleanSupplier cancelled) {
         try {
             Predicate<Throwable> retried = RETRYABLE.and(__ -> !cancelled.getAsBoolean() && !Thread.currentThread().isInterrupted());
@@ -408,7 +440,7 @@ public final class ChangeStreamSubscriptions {
             if (cancelled.getAsBoolean() || shutdown || e instanceof MongoInterruptedException || Thread.currentThread().isInterrupted()) {
                 log.debug("Stopped asking MongoDB where the present is for subscription {} because it was cancelled or the model shut down.", subscriptionId, e);
             } else {
-                log.warn("Gave up asking MongoDB where the present is for subscription {}, as its retry strategy says. This can keep its change stream from opening, and pausing and resuming the subscription after that starts it again.", subscriptionId, e);
+                log.warn("Gave up asking MongoDB where the present is for subscription {}, as its retry strategy says. The present isn't asked for again, and the start of the subscription is refused once a run of it opens at the present it was subscribed at.", subscriptionId, e);
             }
             throw e;
         } catch (Error e) {
@@ -465,13 +497,19 @@ public final class ChangeStreamSubscriptions {
     // running, so a pause and a resume start it again.
     private void runUntilStopped(String subscriptionId, InternalSubscription internalSubscription) {
         try {
+            // Every run of a subscription held paused waits for the subscribe's attempt at the present, whatever its
+            // position, so no run opens its change stream or calls the action for a subscribe that then throws
+            if (!internalSubscription.presentAtSubscribe.subscribeSucceededFor(internalSubscription)) {
+                if (Thread.currentThread().isInterrupted() && !internalSubscription.presentAtSubscribe.isCancelled()) {
+                    heldPausedAfterAnInterrupt(subscriptionId, internalSubscription);
+                }
+                return;
+            }
             // Even when the run is already closed, so a pause doesn't end the question. Outside the retry below, so a
-            // question the strategy gave up on is thrown like an open it gave up on rather than asked again. A position
-            // that is fixed and isn't the present needs no answer, such as one a resume was given, so the run doesn't
-            // wait for the question or throw its give-up. A dynamic one is only known once resolved, so it waits.
-            if (!needsThePresent(internalSubscription.currentStartAt.get())) {
-                internalSubscription.presentAtSubscribe.passedBy();
-            } else if (!awaitedThePresent(subscriptionId, internalSubscription)) {
+            // question that ended without a position isn't asked again. A position that is fixed
+            // and isn't the present needs no answer, such as one a resume was given, so the run doesn't wait for the
+            // question or take its give-up. A dynamic one is only known once resolved, so it waits.
+            if (needsThePresent(internalSubscription.currentStartAt.get()) && !awaitedThePresent(subscriptionId, internalSubscription)) {
                 return;
             }
             executeWithRetry(() -> {
@@ -493,10 +531,10 @@ public final class ChangeStreamSubscriptions {
     }
 
     // False when the run stops here, closed or refused. Only the fixed position the subscription was made with is
-    // refused here. A dynamic position goes on without the present, since it can resolve to a checkpoint, and is
-    // refused as its change stream opens if it resolves to the present then. A fixed position a resume gave, or a
-    // restart from the present after a loss of history, goes on and reads the present for itself as its change stream
-    // opens
+    // refused here, when the question ended without a position, whether MongoDB gave none or asking it failed. A
+    // dynamic position goes on without the present, since it can resolve to a checkpoint, and is refused as its change
+    // stream opens if it resolves to the present then. A fixed position a resume gave, or a restart from the present
+    // after a loss of history, goes on and reads the present for itself as its change stream opens
     private boolean awaitedThePresent(String subscriptionId, InternalSubscription internalSubscription) {
         try {
             return internalSubscription.presentAtSubscribe.awaitedBy(internalSubscription);
@@ -728,6 +766,22 @@ public final class ChangeStreamSubscriptions {
             startRefused(subscriptionId, refusal);
         } else {
             log.debug("Subscription {} was paused, resumed or cancelled while its change stream failed to open, so it isn't refused.", subscriptionId);
+        }
+    }
+
+    // For a run whose thread was interrupted while it waited for the subscribe's attempt at the present. Paused rather
+    // than left running with no change stream, and its handles throw, so a start(true) and a waitUntilStarted(..) don't
+    // count it as started. A resume opens it again. The start refusal listeners are told it is held, as for a run held
+    // without a position, so a wrapper holding a lease for it gives the lease up
+    private void heldPausedAfterAnInterrupt(String subscriptionId, InternalSubscription internalSubscription) {
+        UnsupportedStartAtException failure = new UnsupportedStartAtException(internalSubscription.currentStartAt.get(), "The thread opening the change stream of subscription \""
+                + subscriptionId + "\" was interrupted while it waited for the subscribe's attempt at the present. It is paused, and resuming it opens the change stream again.");
+        if (pausedOnThisRun(subscriptionId, internalSubscription, () -> internalSubscription.recordHeld(failure))) {
+            internalSubscription.releaseWaitersOfAFailedStart();
+            log.error("Subscription {} was interrupted before its change stream opened. It is paused, and resuming it opens the change stream again.", subscriptionId, failure);
+            heldPaused(subscriptionId, failure);
+        } else {
+            log.debug("Subscription {} was interrupted before its change stream opened, but it was paused, resumed, cancelled or shut down meanwhile.", subscriptionId);
         }
     }
 
@@ -976,7 +1030,7 @@ public final class ChangeStreamSubscriptions {
             try {
                 listener.handleHeldPaused(subscriptionId, copyOf(refusal));
             } catch (RuntimeException e) {
-                log.error("A listener failed when told that subscription {} is held paused without a position at the present. The subscription stays paused, and the other listeners are told.", subscriptionId, e);
+                log.error("A listener failed when told that subscription {} is held paused. The subscription stays paused, and the other listeners are told.", subscriptionId, e);
             }
         }
     }
@@ -1031,8 +1085,8 @@ public final class ChangeStreamSubscriptions {
     }
 
     // The position the run's change stream opens at when its position resolves to the present. Refused for a dynamic
-    // position the subscription was made with whose read at the subscribe gave none, as a start at the present is, since
-    // a later present skips what was written since the subscribe
+    // position the subscription was made with whose question ended without a position, as a start at the present is,
+    // since a later present skips what was written since the subscribe
     private Checkpoint presentToOpenAt(InternalSubscription run) {
         NoPositionAtThePresent noPosition = run.presentAtSubscribe.noPositionAt(run.currentStartAt.get());
         if (noPosition != null) {
@@ -1529,32 +1583,65 @@ public final class ChangeStreamSubscriptions {
     }
 
     // The question to MongoDB for the position that fixes where a subscription started at the present opens.
-    // One question shared by every run of the subscription, asked again after the retry strategy gives up on it. MongoDB
-    // giving no position is an answer, not a give-up, and isn't asked again, since a later answer would skip what was
-    // written since the subscribe. It's asked on the executor right after subscribe(..) on a stopped model, or by the
-    // first run that gets to it. A pause doesn't stop it.
+    // One question shared by every run of the subscription, and never asked again, since a later answer would skip
+    // what was written since the subscribe. When it ends without a position, because MongoDB gave none or asking it
+    // failed, a run at the position the subscription was made with is refused once that position needs the present. A
+    // subscribe on a stopped model, or one held paused, asks once on its own thread and nobody asks after it.
+    // Otherwise the first run that gets to it asks, with the retry strategy. A pause doesn't stop it.
     private static final class PresentAtSubscribe {
         private final StartAt subscribedAt;
         private final BiConsumer<PresentAtSubscribe, BooleanSupplier> question;
         private volatile @Nullable Checkpoint answer;
-        private volatile FutureTask<Void> asking;
+        // Never replaced, so every attempt at the present counts against the one budget of its retry strategy
+        private final FutureTask<Void> asking;
         private volatile boolean cancelled;
-        // Set by the first run to get here, whether it waits for the answer or not
-        private volatile boolean reached;
-        // Set when the read gave no position, and kept, so the question isn't asked again
+        // Counted down once the subscribe's own attempt ends, so a run that a start or a resume opens meanwhile waits
+        // for it rather than asking MongoDB too
+        private final CountDownLatch attemptOfTheSubscribe;
+        // Set when the subscribe's own attempt answered or failed at a dynamic position, so the question ends without
+        // asking
+        private volatile boolean endedByTheSubscribe;
+        // Set when the question ended without a position, and kept, so the question isn't asked again
         private volatile @Nullable NoPositionAtThePresent noPosition;
         // Closed by a cancel, and not by a pause, which the question outlives
         final ReadOfThePresent readOfThePresent;
 
-        PresentAtSubscribe(StartAt subscribedAt, Logger log, BiConsumer<PresentAtSubscribe, BooleanSupplier> question) {
+        PresentAtSubscribe(StartAt subscribedAt, Logger log, BiConsumer<PresentAtSubscribe, BooleanSupplier> question, boolean askedOnceByTheSubscribe) {
             this.subscribedAt = subscribedAt;
             this.question = question;
             this.readOfThePresent = new ReadOfThePresent(log);
             this.asking = newQuestion();
+            this.attemptOfTheSubscribe = new CountDownLatch(askedOnceByTheSubscribe ? 1 : 0);
         }
 
-        void ask() {
-            asking.run();
+        // The subscribe's one attempt, on its own thread, which ends the question. A failure at a fixed position is
+        // thrown, since that position needs the present. A failure at a dynamic position is handed to failed and ends
+        // the question without a position, since the position can resolve to a checkpoint. A run that a start or a
+        // resume opens meanwhile waits for the attempt rather than asking too. A failure that is thrown, an Error, or
+        // anything thrown by failed cancels the question first, so a run waiting for it stops rather than asking for
+        // itself
+        void askedOnce(Runnable attempt, Consumer<RuntimeException> failed) {
+            try {
+                if (cancelled) {
+                    return;
+                }
+                try {
+                    attempt.run();
+                } catch (RuntimeException e) {
+                    if (!subscribedAt.isDynamic()) {
+                        throw e;
+                    }
+                    failed.accept(e);
+                    noPosition = new GaveUpOnThePresent("failed when it was subscribed", e);
+                }
+                endedByTheSubscribe = true;
+                asking.run();
+            } catch (RuntimeException | Error e) {
+                cancel();
+                throw e;
+            } finally {
+                attemptOfTheSubscribe.countDown();
+            }
         }
 
         void answered(Checkpoint position) {
@@ -1596,29 +1683,24 @@ public final class ChangeStreamSubscriptions {
         // Without an interrupt, since the question runs on an executor thread that a later task reuses, and some
         // executors don't clear the interrupt between tasks
         void cancel() {
-            synchronized (this) {
-                cancelled = true;
-                asking.cancel(false);
-            }
+            cancelled = true;
+            asking.cancel(false);
             readOfThePresent.close();
         }
 
         // Asks here when nobody has yet, and otherwise waits for the answer, so the change stream never opens later
         // than the position it records. A run closed meanwhile stops waiting and frees its thread, and the question goes
-        // on without it. False when the run was closed or the question cancelled first. When the retry strategy gives
-        // up, or MongoDB gives no position, its error is thrown to the open run waiting for the answer, or to the first
-        // run of all when the give-up came before it, as when the strategy gives up opening the change stream. Any
-        // later run that finds the question given up asks again. Every run that gets the answer after MongoDB gave no
-        // position has that answer thrown.
+        // on without it. False when the run was closed or the question cancelled first. Since the question isn't asked
+        // again, every open run that waits for it after the retry strategy gave up has that GaveUpOnThePresent thrown,
+        // and every run after MongoDB gave no position, or after the subscribe's attempt failed at a dynamic position,
+        // has that one thrown, also a run that came after the question ended.
         boolean awaitedBy(InternalSubscription run) {
-            boolean anEarlierRunReached = reached;
-            reached = true;
-            FutureTask<Void> current = asking;
-            if (anEarlierRunReached && current.state() == Future.State.FAILED) {
-                askAgainAfter(current);
-                current = asking;
+            boolean attemptOfTheSubscribeEndedBeforeThisRun = attemptOfTheSubscribe.getCount() == 0;
+            if (!attemptOfTheSubscribeEnded(run)) {
+                return false;
             }
-            boolean answeredBeforeThisRun = current.isDone();
+            FutureTask<Void> current = asking;
+            boolean answeredBeforeThisRun = attemptOfTheSubscribeEndedBeforeThisRun && current.isDone();
             current.run();
             while (true) {
                 try {
@@ -1644,32 +1726,57 @@ public final class ChangeStreamSubscriptions {
                     if (run.isIntentionallyClosed()) {
                         return false;
                     }
-                    askAgainAfter(current);
-                    Throwable gaveUpOn = e.getCause();
-                    if (gaveUpOn instanceof RuntimeException runtimeException) {
-                        throw runtimeException;
-                    } else if (gaveUpOn instanceof Error error) {
+                    if (e.getCause() instanceof Error error) {
                         throw error;
                     }
-                    throw new IllegalStateException(gaveUpOn);
+                    // Recorded by the question as it gave up, so presentToOpenAt finds the same one
+                    throw requireNonNull(noPosition);
                 }
             }
         }
 
-        // For a run whose position needs no answer, so a give-up it never saw is asked again by a later run rather
-        // than thrown to it
-        void passedBy() {
-            reached = true;
+        // False when the run was closed or the thread interrupted before the subscribe's attempt ended, or when the
+        // question was cancelled, as a subscribe that throws cancels it before the attempt ends. An attempt that has
+        // ended, or that was never made, isn't waited for, so a run whose thread is interrupted goes on as it would
+        // without the attempt
+        boolean subscribeSucceededFor(InternalSubscription run) {
+            boolean ended = attemptOfTheSubscribe.getCount() == 0 || attemptOfTheSubscribeEnded(run);
+            return ended && !cancelled;
         }
 
-        private synchronized void askAgainAfter(FutureTask<Void> failed) {
-            if (!cancelled && asking == failed) {
-                asking = newQuestion();
+        boolean isCancelled() {
+            return cancelled;
+        }
+
+        // False when the run was closed, the question cancelled or the thread interrupted before the attempt ended
+        private boolean attemptOfTheSubscribeEnded(InternalSubscription run) {
+            while (true) {
+                try {
+                    if (attemptOfTheSubscribe.await(100, MILLISECONDS)) {
+                        return true;
+                    }
+                    if (cancelled || run.isIntentionallyClosed()) {
+                        return false;
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
             }
         }
 
         private FutureTask<Void> newQuestion() {
-            return new FutureTask<>(() -> question.accept(this, () -> cancelled), null);
+            return new FutureTask<>(() -> {
+                if (endedByTheSubscribe) {
+                    return;
+                }
+                try {
+                    question.accept(this, () -> cancelled);
+                } catch (RuntimeException e) {
+                    noPosition = new GaveUpOnThePresent("failed until its retry strategy gave up", e);
+                    throw e;
+                }
+            }, null);
         }
     }
 
@@ -1722,9 +1829,13 @@ public final class ChangeStreamSubscriptions {
 
     // What a read of the present throws when MongoDB gives no position to record. Private, so an action or a dynamic
     // position can't throw it
-    private static final class NoPositionAtThePresent extends RuntimeException {
+    private static class NoPositionAtThePresent extends RuntimeException {
         NoPositionAtThePresent(String what) {
             super(what);
+        }
+
+        NoPositionAtThePresent(String what, Throwable cause) {
+            super(what, cause);
         }
 
         UnsupportedStartAtException refusalOf(String subscriptionId, StartAt position) {
@@ -1742,6 +1853,27 @@ public final class ChangeStreamSubscriptions {
         private UnsupportedStartAtException refusal(StartAt position, String message) {
             UnsupportedStartAtException refusal = new UnsupportedStartAtException(position, message);
             refusal.initCause(this);
+            return refusal;
+        }
+    }
+
+    // The answer of a question for the present that asking MongoDB failed, when the retry strategy gave up or the
+    // subscribe's one attempt at a dynamic position failed. The question isn't asked again, since a later answer would
+    // skip what was written since the subscribe
+    private static final class GaveUpOnThePresent extends NoPositionAtThePresent {
+        private final String how;
+
+        GaveUpOnThePresent(String how, Throwable lastError) {
+            super("Asking MongoDB where the present is " + how + ".", lastError);
+            this.how = how;
+        }
+
+        // With the last error as its cause
+        @Override
+        UnsupportedStartAtException refusalOf(String subscriptionId, StartAt position) {
+            UnsupportedStartAtException refusal = new UnsupportedStartAtException(position, "Asking MongoDB where the present is for subscription \""
+                    + subscriptionId + "\" " + how + ", so it can't start at the present it was subscribed at. Subscribe it again once MongoDB can be reached.");
+            refusal.initCause(getCause());
             return refusal;
         }
     }
