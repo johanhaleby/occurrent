@@ -70,6 +70,7 @@ import java.net.URI;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
@@ -271,6 +272,27 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         return currentStreamVersion;
     }
 
+    private @Nullable Document latestEventOfStream(String streamId, ClientSession clientSession) {
+        FindIterable<Document> documents = eventCollection.find(clientSession, streamIdEqualTo(streamId));
+        return queryOptions.apply(documents.sort(descending(STREAM_VERSION)).limit(1).projection(Projections.include(STREAM_VERSION, OccurrentCloudEventExtension.POSITION))).first();
+    }
+
+    // Absent on an event written before the store wrote positions
+    private static @Nullable Long positionOf(Document document) {
+        Object position = document.get(OccurrentCloudEventExtension.POSITION);
+        if (position instanceof Number number) {
+            return number.longValue();
+        }
+        return position instanceof String string ? Long.parseLong(string) : null;
+    }
+
+    // Thrown inside the transaction, so it aborts and the write retries with a new block
+    private static final class ReservedPositionsBelowStreamException extends RuntimeException {
+        ReservedPositionsBelowStreamException() {
+            super("The reserved positions are below the latest event of the stream", null, false, false);
+        }
+    }
+
     // Find events, joining the transaction an external executor opened on this thread when one is bound (see
     // ClientSessionHolder). With no ambient session this is a plain, non-transactional find, exactly as before.
     private FindIterable<Document> findEvents(Bson query) {
@@ -341,42 +363,60 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         // call that persists no events reports no append id (ADR 132, decision 4).
         final Optional<AppendId> appendId = events.isEmpty() ? Optional.empty() : Optional.of(AppendId.mint());
 
+        // Reserved before the session is used, so the counter update never waits for a second connection while a
+        // transaction holds the first one, which a load-balanced client pins to the transaction
+        LongSupplier reservePositions = () -> streamPositionEnabled && !events.isEmpty() ? reservePositions(events.size()) : 0;
+
         ClientSession ambientSession = ClientSessionHolder.get();
         if (ambientSession != null && ambientSession.hasActiveTransaction()) {
             // Join the transaction an external executor opened on this thread. The executor owns the session and its
             // commit/abort, so run the write body once directly on the ambient session, without opening a session,
-            // starting a transaction, or retrying here.
-            StreamVersionDiff streamVersionDiff = writeInSession(ambientSession, streamId, writeCondition, events, appendId);
+            // starting a transaction, or retrying here. A block below the stream is replaced in place instead.
+            StreamVersionDiff streamVersionDiff = writeInSession(ambientSession, streamId, writeCondition, events, reservePositions.getAsLong(), reservePositions, appendId);
             return new WriteResult(streamId, streamVersionDiff.oldStreamVersion, streamVersionDiff.newStreamVersion, appendId);
         }
 
         // A bound session with no transaction gets one of its own, so a failed batch stores none of its events
-        Function<ClientSession, WriteResult> writeInTransaction = clientSession -> {
-            StreamVersionDiff streamVersionDiff = clientSession.withTransaction(() -> writeInSession(clientSession, streamId, writeCondition, events, appendId), transactionOptions);
+        BiFunction<ClientSession, Long, WriteResult> writeInTransaction = (clientSession, firstReservedPosition) -> {
+            StreamVersionDiff streamVersionDiff = clientSession.withTransaction(() -> writeInSession(clientSession, streamId, writeCondition, events, firstReservedPosition, null, appendId), transactionOptions);
             return new WriteResult(streamId, streamVersionDiff.oldStreamVersion, streamVersionDiff.newStreamVersion, appendId);
         };
         Supplier<WriteResult> writeEvents = () -> {
+            long firstReservedPosition = reservePositions.getAsLong();
             if (ambientSession != null) {
-                return writeInTransaction.apply(ambientSession);
+                return writeInTransaction.apply(ambientSession, firstReservedPosition);
             }
             try (ClientSession clientSession = mongoClient.startSession()) {
-                return writeInTransaction.apply(clientSession);
+                return writeInTransaction.apply(clientSession, firstReservedPosition);
             }
         };
 
-        return RetryStrategy.retry().retryIf(e -> e instanceof WriteConditionNotFulfilledException && writeCondition.isAnyStreamVersion()).execute(writeEvents);
+        return RetryStrategy.retry()
+                .retryIf(e -> e instanceof ReservedPositionsBelowStreamException || (e instanceof WriteConditionNotFulfilledException && writeCondition.isAnyStreamVersion()))
+                .execute(writeEvents);
     }
 
-    private StreamVersionDiff writeInSession(ClientSession clientSession, String streamId, WriteCondition writeCondition, List<CloudEvent> events, Optional<AppendId> appendId) {
-        long currentStreamVersion = currentStreamVersion(streamId, clientSession);
+    // reserveAgain replaces a block below the stream in place, and without it the attempt fails so its retry reserves a new block
+    private StreamVersionDiff writeInSession(ClientSession clientSession, String streamId, WriteCondition writeCondition, List<CloudEvent> events, long reservedPosition,
+                                             @Nullable LongSupplier reserveAgain, Optional<AppendId> appendId) {
+        Document latestEvent = latestEventOfStream(streamId, clientSession);
+        long currentStreamVersion = latestEvent == null ? 0 : latestEvent.getLong(STREAM_VERSION);
 
         if (!isFulfilled(currentStreamVersion, writeCondition)) {
             throw new WriteConditionNotFulfilledException(streamId, currentStreamVersion, writeCondition);
         }
 
-        // Reserved on every attempt, after the stream version read, so the positions are above every event of the
-        // stream this attempt has read. An attempt that never commits leaves a gap in the positions.
-        long firstReservedPosition = streamPositionEnabled && !events.isEmpty() ? reservePositions(events.size()) : 0;
+        // A write that committed between the reservation and the stream version read can hold higher positions, and
+        // writing below it would put this stream's versions out of position order. An attempt that never commits leaves
+        // a gap in the positions.
+        long firstReservedPosition = reservedPosition;
+        Long latestPosition = latestEvent == null || !streamPositionEnabled || events.isEmpty() ? null : positionOf(latestEvent);
+        while (latestPosition != null && firstReservedPosition <= latestPosition) {
+            if (reserveAgain == null) {
+                throw new ReservedPositionsBelowStreamException();
+            }
+            firstReservedPosition = reserveAgain.getAsLong();
+        }
         List<Document> cloudEventDocuments = convertCloudEventsToDocuments(streamId, events.stream(), currentStreamVersion, firstReservedPosition, appendId);
 
         if (cloudEventDocuments.isEmpty()) {
@@ -395,7 +435,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     private List<Document> convertCloudEventsToDocuments(String streamId, Stream<CloudEvent> cloudEvents, long currentStreamVersion, long firstReservedPosition, Optional<AppendId> appendId) {
         List<Document> documents = mapWithIndex(cloudEvents, currentStreamVersion, pair -> convertToDocument(timeRepresentation, streamId, pair.t1, pair.t2)).toList();
         if (streamPositionEnabled && !documents.isEmpty()) {
-            // Stamp the positions reserved outside the transaction (see writeInSession). They may have gaps, like the
+            // Stamp the positions reserved outside the transaction (see write(...)). They may have gaps, like the
             // DCB write path.
             long position = firstReservedPosition;
             for (Document document : documents) {

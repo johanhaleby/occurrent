@@ -126,25 +126,21 @@ class MongoEventStoreConformanceFixture implements EventStoreFixture {
     }
 
     /**
-     * A stream write reserves its positions inside its transaction, after it reads the stream version, so it is held
-     * after its transaction body has run and before the transaction commits, with its positions assigned and its events
-     * invisible. A DCB append reserves before its transaction starts, and holding it after its body has run would keep
-     * the marker writes of its transaction, which the append that has to overtake it on the same marker waits for. So
-     * it is held before its session starts. Both stores share one {@link AppendHold}, so only the first append through
-     * either of them is held.
+     * The store reserves the position block before the append transaction starts, so an append can be held between the
+     * two. The hold is a client that blocks the first {@code startSession}, which the store calls after it has reserved
+     * its position and before it begins the transaction.
      */
     @Override
     public LateCommits lateCommits() {
         return LateCommits.holding(() -> {
             AppendHold hold = new AppendHold();
-            Runnable holdFirstAppend = () -> {
+            MongoClient holdingClient = HoldingMongoClient.beforeEachSession(mongoClient, () -> {
                 if (hold.engage()) {
                     hold.awaitRelease();
                 }
-            };
-            MongoEventStore holdingStreamWrites = new MongoEventStore(HoldingMongoClient.beforeEachCommit(mongoClient, holdFirstAppend), database, "events", eventStoreConfig);
-            MongoEventStore holdingDcbAppends = new MongoEventStore(HoldingMongoClient.beforeEachSession(mongoClient, holdFirstAppend), database, "events", eventStoreConfig);
-            return HeldAppend.of(hold, holdingDcbAppends, holdingStreamWrites, () -> {
+            });
+            MongoEventStore holding = new MongoEventStore(holdingClient, database, "events", eventStoreConfig);
+            return HeldAppend.of(hold, holding, () -> {
             });
         });
     }

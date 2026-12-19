@@ -148,17 +148,16 @@ class ReactorDurableSubscriptionModelFixture implements RestartableSubscriptionM
     }
 
     /**
-     * The store in front of the model reserves an event's position inside the transaction that writes it, so a write
-     * can be held after the work in its transaction has completed and before the transaction commits. The hold is a
-     * {@link TransactionalOperator} that parks the first transaction it wraps once its work has completed, without
-     * blocking a thread, on the same event collection as {@link #eventStore}, so the subscription sees the held write
-     * once it commits.
+     * The store in front of the model reserves an event's position before the transaction that writes it begins, so a
+     * write can be held between the two. The hold is a {@link TransactionalOperator} that parks the first transaction
+     * it is asked to wrap without blocking a thread, on the same event collection as {@link #eventStore}, so the
+     * subscription sees the held write once it commits.
      */
     @Override
     public LateCommits lateCommits() {
         return LateCommits.holding(() -> {
             AppendHold hold = new AppendHold();
-            TransactionalOperator holding = HoldingTransactionalOperator.beforeCommit(TransactionalOperator.create(reactiveMongoTransactionManager),
+            TransactionalOperator holding = new HoldingTransactionalOperator(TransactionalOperator.create(reactiveMongoTransactionManager),
                     () -> hold.engage() ? Mono.fromFuture(hold.released()).timeout(AppendHold.RELEASE_TIMEOUT) : Mono.empty());
             ReactorMongoEventStore holdingStore = new ReactorMongoEventStore(reactiveMongoTemplate, eventStoreConfig(builder -> builder.transactionConfig(holding)));
             return HeldAppend.of(hold, BlockingEventStoreOverReactive.of(holdingStore), () -> {

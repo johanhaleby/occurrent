@@ -183,16 +183,16 @@ class CatchupSubscriptionModelFixture implements RestartableSubscriptionModelFix
     }
 
     /**
-     * The event store in front of the model reserves an event's position inside the transaction that writes it, so a
-     * write can be held after its transaction body has run and before the transaction commits. The hold is a client
-     * that blocks the first {@code withTransaction} after its body returns, on the same event collection as
-     * {@link #eventStore}, so the change stream sees the held write once it commits.
+     * The event store in front of the model reserves an event's position before the transaction that writes it begins,
+     * so a write can be held between the two. The hold is a client that blocks the first {@code startSession}, which
+     * the store calls after it has reserved its position and before it begins the transaction, on the same event
+     * collection as {@link #eventStore}, so the change stream sees the held write once it commits.
      */
     @Override
     public LateCommits lateCommits() {
         return LateCommits.holding(() -> {
             AppendHold hold = new AppendHold();
-            MongoClient holdingClient = HoldingMongoClient.beforeEachCommit(mongoClient, () -> {
+            MongoClient holdingClient = HoldingMongoClient.beforeEachSession(mongoClient, () -> {
                 if (hold.engage()) {
                     hold.awaitRelease();
                 }
