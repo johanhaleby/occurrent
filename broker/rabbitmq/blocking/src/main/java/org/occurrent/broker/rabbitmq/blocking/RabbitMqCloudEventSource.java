@@ -23,6 +23,7 @@ import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.Delivery;
 import com.rabbitmq.client.ShutdownSignalException;
+import com.rabbitmq.client.impl.recovery.AutorecoveringChannel;
 import io.cloudevents.CloudEvent;
 import org.jspecify.annotations.Nullable;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
@@ -872,7 +873,7 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
                 .run(worker::stopAcceptingWork)
                 .run(consumerRecovery::detach)
                 .run(this::forgetHeld)
-                .run(() -> cancelAndCloseChannelUntil(
+                .run(() -> forgetConsumerAndCloseChannelUntil(
                         RabbitMqTeardown.backgroundWaitEnd(System.nanoTime() + RabbitMqTeardown.timeoutNanos(closeTimeout)),
                         this::closeChannelIgnoringFailure))
                 .run(consumeLock::unlock)
@@ -886,29 +887,27 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
         heldWindow.discard();
     }
 
-    // Cancels the consumer and then closes the channel on channelClose's own thread, waiting for both only until
-    // waitEndNanos. The cancel comes first, since on the client's AutorecoveringChannel it forgets the consumer before
-    // it asks the broker, so a recovery while the close waits does not register it again. The close forgets it only
-    // once the broker has answered.
-    private void cancelAndCloseChannelUntil(long waitEndNanos, RabbitMqTeardown.BlockingStep closeChannel) {
+    // Forgets the consumer and then closes the channel on channelClose's own thread, waiting only until waitEndNanos.
+    // The client's AutorecoveringChannel forgets a consumer on close() only once the broker has answered, so without
+    // this a recovery while the close waits would register it again. No basicCancel, which waits for the broker too
+    // and, with no RPC timeout, could keep the close from ever starting. The close ends the consumer on the broker.
+    private void forgetConsumerAndCloseChannelUntil(long waitEndNanos, RabbitMqTeardown.BlockingStep closeChannel) {
         boolean finished = channelClose.runUntil(() -> {
-            cancelConsumerIgnoringFailure();
-            closeChannel.run();
+            try {
+                forgetConsumer();
+            } finally {
+                closeChannel.run();
+            }
         }, waitEndNanos);
         if (!finished) {
             logStillClosing("the channel");
         }
     }
 
-    // Best effort, the channel close that follows cancels the consumer too
-    private void cancelConsumerIgnoringFailure() {
+    private void forgetConsumer() {
         String tag = consumerTag.getAndSet(null);
-        if (tag != null) {
-            try {
-                consumeChannel.basicCancel(tag);
-            } catch (IOException | RuntimeException e) {
-                log.debug("Didn't cancel the consumer on queue \"{}\" while closing its channel.", queue, e);
-            }
+        if (tag != null && consumeChannel instanceof AutorecoveringChannel recovering) {
+            recovering.deleteRecordedConsumer(tag);
         }
     }
 
@@ -951,9 +950,9 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
 
     /**
      * Stops the background poll, waits up to {@link Builder#closeTimeout(Duration)} for a delivery already being
-     * handled to finish, cancels this source's consumer, and closes the {@link Channel} (and, with
-     * {@link DeliveryFailurePolicy#PARK}, the parking sink) this source created. Does not close the {@link Connection}
-     * it was built from.
+     * handled to finish, and closes the {@link Channel} (and, with {@link DeliveryFailurePolicy#PARK}, the parking
+     * sink) this source created, which ends this source's consumer. Does not close the {@link Connection} it was
+     * built from.
      * <p>
      * A delivery that arrived but was not yet being handled is not started, and a handler still running after
      * {@code closeTimeout} is interrupted and logged at {@code warn}. Neither was acknowledged, so closing the channel
@@ -1023,7 +1022,7 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
                 // One end for both waits, so the two together stay within closeTimeout, or a second past the deadline
                 .run(() -> {
                     waitEnd[0] = RabbitMqTeardown.backgroundWaitEnd(deadline);
-                    cancelAndCloseChannelUntil(waitEnd[0], this::closeChannelIgnoringIoFailure);
+                    forgetConsumerAndCloseChannelUntil(waitEnd[0], this::closeChannelIgnoringIoFailure);
                 })
                 .run(() -> {
                     if (!parkingClose.runUntil(failureAction::close, waitEnd[0])) {

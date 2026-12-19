@@ -32,6 +32,7 @@ import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.RecoveryListener;
 import com.rabbitmq.client.ShutdownListener;
 import com.rabbitmq.client.ShutdownSignalException;
+import com.rabbitmq.client.impl.recovery.AutorecoveringChannel;
 import com.rabbitmq.client.impl.recovery.AutorecoveringConnection;
 import com.rabbitmq.client.impl.recovery.ConsumerRecoveryListener;
 import org.junit.jupiter.api.AfterEach;
@@ -74,9 +75,8 @@ import static org.mockito.Mockito.when;
  * way that says nothing about the consumer, may have left it registered, so the next poll cancels again. A cancel
  * made while a recovery runs could miss the consumer the recovery registers again, so it waits for the recovery to
  * finish and cancels that consumer under its new tag. The poll is driven directly
- * against a mocked {@link Channel}, since nothing schedules it on a source built this way. A cancel that fails while
- * the source stops for good is logged at debug when the channel is already closed, since it has no consumer left,
- * and as a warning otherwise.
+ * against a mocked {@link Channel}, since nothing schedules it on a source built this way. A source that stops for good
+ * makes the client forget its consumer and closes the channel, and never cancels it.
  */
 class RabbitMqDomainEventSourceCancelConsumerTest {
 
@@ -260,13 +260,36 @@ class RabbitMqDomainEventSourceCancelConsumerTest {
     }
 
     @Test
-    void a_permanent_stop_cancels_the_consumer_of_a_consuming_source_and_then_closes_the_channel() throws Exception {
-        source.route(RoutingOutcome.REFUSED, 1L, new BasicProperties(), new byte[0]);
+    @SuppressWarnings("unchecked")
+    void a_permanent_stop_forgets_the_consumer_of_a_consuming_source_and_then_closes_the_channel_without_cancelling_it() throws Exception {
+        AutorecoveringChannel recording = mock(AutorecoveringChannel.class);
+        when(recording.basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class))).thenReturn(CONSUMER_TAG);
+        DomainEventFeed<Object> feed = mock(DomainEventFeed.class);
+        when(feed.hasProjection()).thenReturn(true);
+        when(feed.isReadyForLiveDelivery()).thenReturn(true);
+        RabbitMqDeliveryFence recordingFence = RabbitMqDeliveryFence.withoutShutdownCount();
+        RabbitMqDeliveryWorker recordingWorker = new RabbitMqDeliveryWorker("rabbitmq-domainevent-source-worker-queue-recording", "queue",
+                LoggerFactory.getLogger(RabbitMqDomainEventSourceCancelConsumerTest.class), recordingFence);
+        RabbitMqDeliveryFailureAction failureAction = new RabbitMqDeliveryFailureAction(recording, DeliveryFailurePolicy.REDELIVER, null, null,
+                LoggerFactory.getLogger(RabbitMqDomainEventSourceCancelConsumerTest.class));
+        RabbitMqDomainEventSource<Object> recordingSource = new RabbitMqDomainEventSource<>(feed, recording, "queue", 1, Duration.ofSeconds(1), failureAction,
+                Duration.ofSeconds(1), RabbitMqInboundMapper.cloudEventHeaders(), RabbitMqSourceListenerCalls.none(), recordingFence, recordingWorker);
+        try {
+            Method reconcileConsumption = RabbitMqDomainEventSource.class.getDeclaredMethod("reconcileConsumption");
+            reconcileConsumption.setAccessible(true);
+            reconcileConsumption.invoke(recordingSource);
+            verify(recording).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
 
-        InOrder inOrder = inOrder(channel);
-        inOrder.verify(channel).basicCancel(CONSUMER_TAG);
-        inOrder.verify(channel).close();
-        assertThat(cancelLines()).isEmpty();
+            recordingSource.route(RoutingOutcome.REFUSED, 1L, new BasicProperties(), new byte[0]);
+
+            InOrder inOrder = inOrder(recording);
+            inOrder.verify(recording).deleteRecordedConsumer(CONSUMER_TAG);
+            inOrder.verify(recording).close();
+            verify(recording, never()).basicCancel(anyString());
+            assertThat(cancelLines()).isEmpty();
+        } finally {
+            recordingSource.close();
+        }
     }
 
     private List<ILoggingEvent> cancelLines() {

@@ -28,6 +28,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
@@ -135,7 +136,7 @@ public final class RabbitMqTeardown {
     }
 
     /**
-     * A teardown step that waits for the broker, such as {@code basicCancel} or {@code Channel.close()}. Each waits
+     * A teardown step that waits for the broker, such as {@code Channel.close()}. It waits
      * for the broker's reply for up to the channel RPC timeout, ten minutes by default, and a broker under a memory
      * alarm never sends it.
      */
@@ -153,7 +154,7 @@ public final class RabbitMqTeardown {
         private final String threadName;
         private final Consumer<Throwable> failureNoCallerSaw;
         private final AtomicReference<@Nullable FutureTask<@Nullable Void>> run = new AtomicReference<>();
-        private final AtomicBoolean aCallerGaveUp = new AtomicBoolean();
+        private final AtomicInteger callersWaiting = new AtomicInteger();
         private final AtomicBoolean outcomeTaken = new AtomicBoolean();
 
         /**
@@ -180,6 +181,8 @@ public final class RabbitMqTeardown {
                 step.run();
                 return null;
             });
+            // Counted before the step can start, so its thread never finds no caller waiting while this one still is
+            callersWaiting.incrementAndGet();
             FutureTask<@Nullable Void> task = run.compareAndExchange(null, candidate);
             if (task == null) {
                 task = candidate;
@@ -191,26 +194,29 @@ public final class RabbitMqTeardown {
                 if (e instanceof InterruptedException) {
                     Thread.currentThread().interrupt();
                 }
-                aCallerGaveUp.set(true);
-                // The step may have ended after the wait and before the flag, when its own thread no longer looks
-                if (task.isDone()) {
+                // The step may have ended after the wait and before this caller left, when its thread saw it waiting
+                if (callersWaiting.decrementAndGet() == 0 && task.isDone()) {
                     passOnFailureNoCallerSaw(task);
                 }
                 return false;
             } catch (ExecutionException e) {
-                if (outcomeTaken.compareAndSet(false, true)) {
+                // Claimed before this caller stops counting, so the step's thread cannot log it first
+                boolean seenFirst = outcomeTaken.compareAndSet(false, true);
+                callersWaiting.decrementAndGet();
+                if (seenFirst) {
                     throw RabbitMqTeardown.<RuntimeException>sneakyThrow(e.getCause());
                 }
                 return true;
             }
             outcomeTaken.set(true);
+            callersWaiting.decrementAndGet();
             return true;
         }
 
         private void start(FutureTask<@Nullable Void> task) {
             Thread thread = new Thread(() -> {
                 task.run();
-                if (aCallerGaveUp.get()) {
+                if (callersWaiting.get() == 0) {
                     passOnFailureNoCallerSaw(task);
                 }
             }, threadName);
