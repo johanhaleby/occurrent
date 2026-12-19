@@ -16,9 +16,12 @@
 
 package org.occurrent.broker.rabbitmq.blocking.internal;
 
+import com.rabbitmq.client.Channel;
+import com.rabbitmq.client.Connection;
 import org.jspecify.annotations.Nullable;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventSource;
 
+import java.io.IOException;
 import java.time.Duration;
 import java.util.Collections;
 import java.util.IdentityHashMap;
@@ -113,6 +116,24 @@ public final class RabbitMqTeardown {
             }
         }
         primary.addSuppressed(secondary);
+    }
+
+    /**
+     * Closes {@code channel}, unless the broker already closed it while its connection is open, after a channel error
+     * say. The broker frees that channel number at once, so another channel can have opened with it, and the client's
+     * {@code AutorecoveringChannel.close()} unregisters whatever channel holds the number from its recovery registry,
+     * even when the close throws. That channel would then not be recovered after the next connection loss. A channel
+     * that is closed because the connection is down is still closed, since no other channel can have taken its number
+     * then. The skipped channel stays in the registry until the connection is closed, an idle channel after a recovery.
+     */
+    public static void closeUnlessBrokerClosed(Channel channel) throws IOException, TimeoutException {
+        if (!channel.isOpen()) {
+            Connection connection = channel.getConnection();
+            if (connection != null && connection.isOpen()) {
+                return;
+            }
+        }
+        channel.close();
     }
 
     /**
