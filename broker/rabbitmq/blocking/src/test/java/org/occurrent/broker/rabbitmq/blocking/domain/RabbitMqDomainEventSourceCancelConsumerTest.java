@@ -50,6 +50,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
@@ -234,6 +235,7 @@ class RabbitMqDomainEventSourceCancelConsumerTest {
 
         verify(channel).basicCancel(CONSUMER_TAG);
         verify(channel, times(1)).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
+        await().atMost(FIVE_SECONDS).until(worker::isIdle);
 
         poll();
 
@@ -241,6 +243,44 @@ class RabbitMqDomainEventSourceCancelConsumerTest {
         inOrder.verify(channel).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
         inOrder.verify(channel).basicCancel(CONSUMER_TAG);
         inOrder.verify(channel).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
+    }
+
+    /**
+     * The worker records that the consumer ended only after it has handled every delivery ahead of it. Until then the
+     * client's record of the consumer may still be live, so each poll cancels it again.
+     */
+    @Test
+    void a_consumer_whose_end_has_not_reached_the_worker_is_cancelled_again_by_the_next_poll() throws Exception {
+        ArgumentCaptor<com.rabbitmq.client.Consumer> consumer = ArgumentCaptor.forClass(com.rabbitmq.client.Consumer.class);
+        verify(channel).basicConsume(anyString(), anyBoolean(), consumer.capture());
+        doThrow(new IOException("Unknown consumerTag")).when(channel).basicCancel(CONSUMER_TAG);
+        CountDownLatch release = new CountDownLatch(1);
+        worker.submitAfterDeliveries(() -> awaitUninterruptibly(release));
+        try {
+            consumer.getValue().handleCancel(new String(CONSUMER_TAG));
+
+            poll();
+            poll();
+
+            verify(channel, times(2)).basicCancel(CONSUMER_TAG);
+            verify(channel, times(1)).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
+        } finally {
+            release.countDown();
+        }
+        await().atMost(FIVE_SECONDS).until(worker::isIdle);
+
+        poll();
+
+        verify(channel, times(2)).basicCancel(CONSUMER_TAG);
+        verify(channel, times(2)).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
+    }
+
+    private static void awaitUninterruptibly(CountDownLatch latch) {
+        try {
+            latch.await();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     /**
