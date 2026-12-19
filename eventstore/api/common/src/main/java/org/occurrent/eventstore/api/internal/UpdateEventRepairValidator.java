@@ -49,6 +49,20 @@ public final class UpdateEventRepairValidator {
     }
 
     /**
+     * Create the {@link IllegalStateException} to throw when the position counter of a store that writes position is
+     * below zero, whether or not {@code requireRepairedEvents(true)} is set.
+     *
+     * @param eventStoreCollectionName the name of the event collection whose position counter is negative
+     * @return the exception to throw
+     */
+    public static IllegalStateException negativeCounter(String eventStoreCollectionName) {
+        return new IllegalStateException("The position counter of the event collection '" + eventStoreCollectionName + "'"
+                + " is below 0, so the next append would store an event at a position at or below 0, which a replay"
+                + " from position 0 never returns. This store will not start. Raise the counter to at least the highest"
+                + " position an event holds, as the position counter section of " + RUNBOOK + " describes.");
+    }
+
+    /**
      * Create the {@link IllegalStateException} to throw when {@code requireRepairedEvents(true)} is set and the event
      * collection holds an event whose position or tag index is wrong, whether Occurrent's own {@code updateEvent}
      * damaged it or a position was set by hand, or when the position counter is one the stores cannot use.

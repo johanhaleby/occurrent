@@ -70,6 +70,9 @@ final class DcbTagsIndexRestrictedMongo {
                 .append("privileges", List.of(
                         new Document("resource", new Document("db", DATABASE).append("collection", collection))
                                 .append("actions", List.of("find", "createIndex")),
+                        // The store reads the position counter at startup, so a negative one refuses to start.
+                        new Document("resource", new Document("db", DATABASE).append("collection", collection + "_position"))
+                                .append("actions", List.of("find")),
                         // The store asks whether its collections exist before it creates indexes.
                         new Document("resource", new Document("db", DATABASE).append("collection", ""))
                                 .append("actions", List.of("listCollections"))))

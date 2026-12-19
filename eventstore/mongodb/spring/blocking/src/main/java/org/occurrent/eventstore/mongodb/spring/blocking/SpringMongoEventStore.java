@@ -1651,6 +1651,11 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
      * collection scan.
      */
     private static void warnOrFailOnEventsDamagedByUpdateEvent(String eventStoreCollectionName, String positionCollectionName, MongoTemplate mongoTemplate, boolean requireRepairedEvents) {
+        // A negative counter is refused whatever requireRepairedEvents says, the next append would lose its event.
+        // With it set, wrongCounter below refuses it with the repair message.
+        if (!requireRepairedEvents && UpdateEventDamage.negativeCounter(mongoTemplate.findById(DcbMarkerModel.POSITION_DOCUMENT_ID, Document.class, positionCollectionName))) {
+            throw UpdateEventRepairValidator.negativeCounter(eventStoreCollectionName);
+        }
         if (!mongoTemplate.collectionExists(eventStoreCollectionName)) {
             return;
         }
