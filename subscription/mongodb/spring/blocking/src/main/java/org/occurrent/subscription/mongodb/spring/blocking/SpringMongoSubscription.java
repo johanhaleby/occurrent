@@ -58,7 +58,8 @@ public class SpringMongoSubscription implements Subscription {
      * at the position {@code subscribe(..)} read for it, unless its change stream opens right after that read on the
      * first try. One made while the model was stopped and started later, one resumed after a pause before its first
      * reply, and one whose first try to open failed wait, since that position can have left the oplog by then. The wait
-     * also ends, with {@code false}, when the subscription model is shut down.
+     * also ends when the subscription model is shut down, and for a subscription that had not started it then throws
+     * an {@link IllegalStateException} saying it was cancelled before it started.
      * <p>
      * An open change stream doesn't mean that MongoDB has confirmed it is healthy. After a failure the model restarts
      * the change stream, apart from a loss of its history with {@code restartSubscriptionsOnChangeStreamHistoryLost}
