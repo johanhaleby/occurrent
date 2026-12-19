@@ -150,7 +150,8 @@ public interface StartRefusalReportingSubscriptions extends SubscriptionModelCap
 
         /**
          * Called once the model holds {@code subscriptionId} paused because it got no position to open its change
-         * stream at the present, after a loss of history or at a resume. Unlike {@link #handleStartRefusal}, the model
+         * stream at the present, after a loss of history or at a resume, or because the thread that would have opened
+         * it was interrupted while it waited for the subscribe's attempt at the present. Unlike {@link #handleStartRefusal}, the model
          * keeps the subscription and its id, a {@link SubscriptionModelLifeCycle#resumeSubscription(String)} asks for
          * the present again, and every handle returned up to the held run throws {@code refusal} until a resume starts
          * it. A resume or a cancel may already have run by the time the listener runs, and once the model no longer has

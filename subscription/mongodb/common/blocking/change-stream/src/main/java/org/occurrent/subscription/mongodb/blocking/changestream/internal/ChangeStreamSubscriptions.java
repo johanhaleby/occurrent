@@ -769,27 +769,28 @@ public final class ChangeStreamSubscriptions {
         }
     }
 
-    // The start refusal listeners are told it is held, not refused, since a refusal tells them the id is free and this
-    // run keeps it. The history loss listeners were asked about a loss before the restart, and there is no position to
-    // tell them it restarts from. The handle a resume returned for this run throws the refusal from its next wait on,
-    // also when an earlier wait counted this run as started, and so does the handle subscribe returned, until a later
-    // run starts. The refusal is recorded before the run is changed to paused, as refuseStart records it before it
-    // removes the run, so a start(true) that finds the run no longer running reads the refusal
     // For a run whose thread was interrupted while it waited for the subscribe's attempt at the present. Paused rather
     // than left running with no change stream, and its handles throw, so a start(true) and a waitUntilStarted(..) don't
-    // count it as started. A resume opens it again. The start refusal listeners aren't told, since the position wasn't
-    // refused
+    // count it as started. A resume opens it again. The start refusal listeners are told it is held, as for a run held
+    // without a position, so a wrapper holding a lease for it gives the lease up
     private void heldPausedAfterAnInterrupt(String subscriptionId, InternalSubscription internalSubscription) {
         UnsupportedStartAtException failure = new UnsupportedStartAtException(internalSubscription.currentStartAt.get(), "The thread opening the change stream of subscription \""
                 + subscriptionId + "\" was interrupted while it waited for the subscribe's attempt at the present. It is paused, and resuming it opens the change stream again.");
         if (pausedOnThisRun(subscriptionId, internalSubscription, () -> internalSubscription.recordHeld(failure))) {
             internalSubscription.releaseWaitersOfAFailedStart();
             log.error("Subscription {} was interrupted before its change stream opened. It is paused, and resuming it opens the change stream again.", subscriptionId, failure);
+            heldPaused(subscriptionId, failure);
         } else {
             log.debug("Subscription {} was interrupted before its change stream opened, but it was paused, resumed, cancelled or shut down meanwhile.", subscriptionId);
         }
     }
 
+    // The start refusal listeners are told it is held, not refused, since a refusal tells them the id is free and this
+    // run keeps it. The history loss listeners were asked about a loss before the restart, and there is no position to
+    // tell them it restarts from. The handle a resume returned for this run throws the refusal from its next wait on,
+    // also when an earlier wait counted this run as started, and so does the handle subscribe returned, until a later
+    // run starts. The refusal is recorded before the run is changed to paused, as refuseStart records it before it
+    // removes the run, so a start(true) that finds the run no longer running reads the refusal
     private void heldPausedWithoutAPosition(String subscriptionId, InternalSubscription internalSubscription, NoPositionAtThePresent noPosition) {
         UnsupportedStartAtException refusal = noPosition.heldRefusalOf(subscriptionId, internalSubscription.currentStartAt.get());
         if (pausedOnThisRun(subscriptionId, internalSubscription, () -> internalSubscription.recordHeld(refusal))) {
@@ -1029,7 +1030,7 @@ public final class ChangeStreamSubscriptions {
             try {
                 listener.handleHeldPaused(subscriptionId, copyOf(refusal));
             } catch (RuntimeException e) {
-                log.error("A listener failed when told that subscription {} is held paused without a position at the present. The subscription stays paused, and the other listeners are told.", subscriptionId, e);
+                log.error("A listener failed when told that subscription {} is held paused. The subscription stays paused, and the other listeners are told.", subscriptionId, e);
             }
         }
     }

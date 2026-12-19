@@ -296,7 +296,7 @@ class SpringMongoSubscriptionModelStartAtNowWhileStoppedTest {
         assertThat(model.isRunning(subscriptionId)).as("running").isFalse();
         assertThat(model.isPaused(subscriptionId)).as("paused").isTrue();
         assertThat(thrown).as("thrown by waiting for the interrupted resume to start").isInstanceOf(UnsupportedStartAtException.class);
-        assertThat(toldTheListener).as("calls to the start refusal listener").isEmpty();
+        assertThat(toldTheListener).as("calls to the start refusal listener").containsExactly("held paused " + subscriptionId);
         assertThat(model.resumeSubscription(subscriptionId).waitUntilStarted(Duration.ofSeconds(15))).as("a later resume started").isTrue();
         CloudEvent event = anEvent();
         eventStore().write(UUID.randomUUID().toString(), 0, List.of(event));
@@ -308,6 +308,8 @@ class SpringMongoSubscriptionModelStartAtNowWhileStoppedTest {
         // Given: the subscribe's ping held until the started run was interrupted while it waited for the attempt at the present
         model = modelWith(RetryStrategy.fixed(Duration.ofMillis(10)));
         executor.release();
+        List<String> toldTheListener = new CopyOnWriteArrayList<>();
+        model.addStartRefusalListener(listenerThatRecordsEachCallIn(toldTheListener));
         CountDownLatch pinging = new CountDownLatch(1);
         CountDownLatch pingAnswers = new CountDownLatch(1);
         onPing = ping -> {
@@ -337,6 +339,7 @@ class SpringMongoSubscriptionModelStartAtNowWhileStoppedTest {
         // Then
         assertThat(thrown).as("thrown by start").isInstanceOf(ExecutionException.class).cause().isInstanceOf(UnsupportedStartAtException.class);
         assertThat(model.isPaused(subscriptionId)).as("paused").isTrue();
+        assertThat(toldTheListener).as("calls to the start refusal listener").containsExactly("held paused " + subscriptionId);
     }
 
     @Test
