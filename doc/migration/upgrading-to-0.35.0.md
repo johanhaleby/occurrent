@@ -5224,6 +5224,43 @@ affected too.
 Give an action that can block for good a timeout of its own, since a resume no longer gets past it. The code compiles
 unchanged, and there is no OpenRewrite recipe, because no signature changes. Nothing stored changes.
 
+## A subscription on a stopped MongoDB model asks for the present before subscribe returns
+
+### Who is affected
+
+You are affected if you call `subscribe(..)` on a `NativeMongoSubscriptionModel` or a `SpringMongoSubscriptionModel`
+that is stopped, or call `subscribePaused(..)` on one, with `StartAt.now()`, no position, or a `StartAt.dynamic(..)`
+position. A Spring model with `autoStartup` off is stopped until `start(..)` runs. `DurableSubscriptionModel`, the
+blocking catch-up models and `CompetingConsumerSubscriptionModel` can call `subscribePaused(..)` on the model they
+wrap, so a subscribe through them can be affected too.
+
+### What changes
+
+In 0.34.0 `subscribe(..)` returned at once and asked MongoDB where the present is on the model's executor. An event
+written after `subscribe(..)` returned and before MongoDB answered was never delivered, although the javadoc of
+`subscribePaused(..)` said the subscription gets the events written from the call on.
+
+In 0.35.0 `subscribe(..)` asks MongoDB once on the calling thread, and records the answer before it returns. An event
+written after `subscribe(..)` returns is delivered once `start(..)` or a resume opens the change stream.
+
+* While MongoDB can't be reached, `subscribe(..)` blocks until that one attempt fails, which is up to the driver's
+  server selection timeout, 30 seconds by default. It then returns, and the model asks again on its executor with its
+  `RetryStrategy`, as in 0.34.0. An event written before that later answer isn't delivered.
+* The model's monitor isn't held during the attempt, so `start(..)`, `stop()`, a pause and a cancel on the model don't
+  wait for it. A change stream that a `start(..)` or a resume opens during the attempt waits for its answer, and a
+  cancel during it keeps the model from asking again.
+* `DurableSubscriptionModel` and the blocking catch-up models hold a lock for the subscription id while they subscribe,
+  and so during the attempt too. A cancel or a resume of that id through `DurableSubscriptionModel` waits for the
+  attempt. A cancel through a catch-up model waits up to its lifecycle wait and then throws an `IllegalStateException`.
+* A subscription on a running model, and one at a checkpoint or another fixed position, behaves as in 0.34.0.
+
+### What to do
+
+Nothing, unless a subscribe on a stopped model runs on a thread that can't wait for the server selection timeout while
+MongoDB is down, such as a request thread with a short deadline. Subscribe on another thread, or lower
+`serverSelectionTimeoutMS` on the `MongoClient`. The code compiles unchanged, there is no OpenRewrite recipe, and
+nothing stored changes.
+
 ## A MongoDB subscription at the present is refused when the server gives it no position
 
 `NativeMongoSubscriptionModel` and `SpringMongoSubscriptionModel` record a position for a subscription started at the
@@ -5235,7 +5272,9 @@ at a later present and skipped what was written in between.
 
 When that read returns neither an event nor a resume token, the subscription can't start at the present:
 
-* `subscribe(..)` returns without waiting for MongoDB, as in 0.34.0.
+* `subscribe(..)` doesn't throw. On a stopped model it does the read before it returns, as
+  [A subscription on a stopped MongoDB model asks for the present before subscribe returns](#a-subscription-on-a-stopped-mongodb-model-asks-for-the-present-before-subscribe-returns)
+  describes.
 * `waitUntilStarted(..)` on the handle it returned throws an `UnsupportedStartAtException`, and so does `start(true)`
   when it starts the subscription. The message says MongoDB gave neither an operation time nor a change stream
   position. The subscription is removed from the model, and the listeners added through

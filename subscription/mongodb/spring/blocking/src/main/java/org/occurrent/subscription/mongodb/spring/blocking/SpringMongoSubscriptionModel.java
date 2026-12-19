@@ -75,6 +75,11 @@ import static org.occurrent.subscription.mongodb.spring.blocking.SpringMongoSubs
  * each subscription's change stream on a thread of its own from the configured executor.
  * This Subscription doesn't maintain the checkpoint, you need to store it yourself in order to continue the stream
  * from where it's left off on application restart/crash etc.
+ * <p>
+ * A subscription made while this model is stopped, or with {@link #subscribePaused(String, SubscriptionFilter, StartAt, Consumer)},
+ * and started at the present asks MongoDB once where the present is before {@code subscribe} returns, so the events
+ * written after it returns are delivered once its change stream opens. While MongoDB can't be reached that attempt
+ * takes up to the driver's server selection timeout, and the question is then asked again on the executor.
  */
 @NullMarked
 public class SpringMongoSubscriptionModel implements CheckpointAwareSubscriptionModel, IntrospectableSubscriptions, RepositionableSubscriptions, HistoryLossReportingSubscriptions, QuietPositionReportingSubscriptions, StartRefusalReportingSubscriptions, CommitOrderedSubscriptions, RedeliveringSubscriptions, SmartLifecycle {
@@ -91,8 +96,8 @@ public class SpringMongoSubscriptionModel implements CheckpointAwareSubscription
      * pause and resume, or a restart, opens there. That position is MongoDB's operation time, which a replica set and a
      * sharded cluster send with every reply. On a server that doesn't send it, the subscription reads the change stream
      * once and records the commit time of the event that read returns, or the resume token of an empty read. When the
-     * read returns neither, the subscription can't start at the present. {@code subscribe(..)} still returns without
-     * waiting for MongoDB, and {@code waitUntilStarted(..)} and {@code start(true)} throw an
+     * read returns neither, the subscription can't start at the present. {@code subscribe(..)} still returns normally,
+     * and {@code waitUntilStarted(..)} and {@code start(true)} throw an
      * {@code UnsupportedStartAtException}. A resume at {@link StartAt#now()} records its own position the same way,
      * when its change stream opens. A {@code StartAt.dynamic(..)} start does that read at the subscribe too, and when
      * the read returns neither, the start is refused the same way if its function resolves to the present as the change
@@ -263,18 +268,23 @@ public class SpringMongoSubscriptionModel implements CheckpointAwareSubscription
         }
     }
 
+    // Takes the monitor itself while it registers the subscription, and asks MongoDB for the present without it
     @Override
-    public synchronized Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
+    public Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
         return subscriptions.subscribe(subscriptionId, () -> pipelineFor(filter), startAt, action, false);
     }
 
     /**
      * Holds the subscription paused as a subscription made while this model is stopped, so its change stream opens on
      * {@link #resumeSubscription(String)} or {@link #start(boolean) start(true)}. A subscription started at the present
-     * is delivered the events written from this call on.
+     * is delivered the events written from this call on, once MongoDB answers where the present is. This call asks
+     * once before it returns, and can take up to the driver's server selection timeout while MongoDB can't be reached.
+     * When that attempt fails, the question is asked again on the executor, and an event written before MongoDB answers
+     * it is not delivered.
      */
+    // Takes the monitor itself while it registers the subscription, and asks MongoDB for the present without it
     @Override
-    public synchronized Subscription subscribePaused(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
+    public Subscription subscribePaused(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
         return subscriptions.subscribe(subscriptionId, () -> pipelineFor(filter), startAt, action, true);
     }
 
@@ -526,12 +536,12 @@ public class SpringMongoSubscriptionModel implements CheckpointAwareSubscription
      * <p>
      * A subscription made while the model is stopped is paused until this call or a resume starts it. For one given
      * {@link StartAt#now()}, no position, or a {@code StartAt.dynamic(..)} position that resolves to one of those,
-     * {@code subscribe(..)} asks MongoDB for its operation time on the executor, or reads the change stream once when the
-     * reply has none, and returns without waiting for the answer. The subscription starts at that position, so its
-     * position is fixed when MongoDB answers, shortly after {@code subscribe(..)} returns, and an event written before
-     * then isn't delivered to it. To be sure an event is
-     * delivered, call this method and wait for the subscription's {@link Subscription#waitUntilStarted()} before
-     * writing it. While MongoDB can't be reached, the question is retried with the model's {@code RetryStrategy}.
+     * {@code subscribe(..)} asks MongoDB once for its operation time, or reads the change stream once when the reply has
+     * none, before it returns. The subscription starts at that position, so an event written after
+     * {@code subscribe(..)} returns is delivered to it. While MongoDB can't be reached, that attempt takes up to the
+     * driver's server selection timeout, {@code subscribe(..)} then returns, and the question is retried on the executor
+     * with the model's {@code RetryStrategy}. The position is then fixed when MongoDB answers, and an event written
+     * before that isn't delivered.
      */
     @Override
     public void start(boolean resumeSubscriptionsAutomatically) {
