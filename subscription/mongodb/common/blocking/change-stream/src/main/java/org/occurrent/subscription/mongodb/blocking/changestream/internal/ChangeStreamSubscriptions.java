@@ -1809,13 +1809,12 @@ public final class ChangeStreamSubscriptions {
         // and told it was cancelled rather than started. A waiter of a run that started keeps its answer
         private void recordCancel(String subscriptionId) {
             if (cancelledFromRun == null) {
+                // The id first, since a timed wait can read the run before the latch is released
+                cancelledSubscriptionId = subscriptionId;
                 if (!started) {
                     cancelledFromRun = 0;
                 } else if (!runsNotYetAnswered.isEmpty()) {
                     cancelledFromRun = runsNotYetAnswered.firstKey();
-                }
-                if (cancelledFromRun != null) {
-                    cancelledSubscriptionId = subscriptionId;
                 }
             }
             if (cancelledFromRun != null) {
@@ -1835,7 +1834,7 @@ public final class ChangeStreamSubscriptions {
             }
             Integer cancelledFrom = cancelledFromRun;
             return cancelledFrom == null || run < cancelledFrom ? null
-                    : new CancelledBeforeItStarted(requireNonNull(cancelledSubscriptionId));
+                    : new CancelledBeforeItStarted(String.valueOf(cancelledSubscriptionId));
         }
 
         private record Hold(UnsupportedStartAtException refusal, int run) {
