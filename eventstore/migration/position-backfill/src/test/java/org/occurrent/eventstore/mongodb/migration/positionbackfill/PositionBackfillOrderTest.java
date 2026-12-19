@@ -142,11 +142,12 @@ class PositionBackfillOrderTest {
         givenABackfilledCollectionWithStreamSReversed();
         PositionBackfill backfill = new PositionBackfill(mongoClient, databaseName, COLLECTION_NAME, PositionBackfillOptions.defaults());
 
-        long outOfOrderBefore = backfill.checkStreamOrder();
+        StreamOrderCheck checkBefore = backfill.checkStreamOrder();
         long counterBeforeRun = backfill.seedCounter();
         PositionBackfillResult result = backfill.run();
 
-        assertThat(outOfOrderBefore).isEqualTo(1L);
+        assertThat(checkBefore.streamsOutOfOrder()).isEqualTo(1L);
+        assertThat(checkBefore.streamsReordered()).isZero();
         assertThat(result.eventsPositioned()).isZero();
         assertThat(result.streamsReordered()).isEqualTo(1L);
         assertThat(streamVersionsInPositionOrder()).containsExactly(1L, 2L);
@@ -155,7 +156,73 @@ class PositionBackfillOrderTest {
         assertThat(positionOf(OTHER_STREAM_ID, 1L)).isEqualTo(11L);
         assertThat(positionOf(OTHER_STREAM_ID, 2L)).isEqualTo(12L);
         assertThat(counterPosition()).isEqualTo(counterBeforeRun);
-        assertThat(backfill.checkStreamOrder()).isZero();
+        assertThat(backfill.checkStreamOrder()).isEqualTo(new StreamOrderCheck(0L, 1L));
+
+        List<Document> records = reorderedStreamRecords();
+        assertThat(records).hasSize(1);
+        assertThat(records.get(0).get("_id")).isEqualTo(STREAM_ID);
+        List<Document> repairs = repairsOf(records.get(0));
+        assertThat(repairs).hasSize(1);
+        assertThat(repairs.get(0).get("reorderedAt")).isInstanceOf(Date.class);
+        assertThat(movesOf(repairs.get(0))).containsExactly(List.of(1L, 20L, 10L), List.of(2L, 10L, 20L));
+    }
+
+    @Test
+    void a_stream_reordered_by_an_interrupted_run_stays_in_the_record_of_the_next_run() {
+        givenABackfilledCollectionWithStreamSReversed();
+        PositionBackfill interrupted = new PositionBackfill(mongoClient, databaseName, COLLECTION_NAME, PositionBackfillOptions.defaults());
+        interrupted.afterStreamReordered(() -> {
+            throw new RuntimeException("interrupted after commit");
+        });
+
+        assertThatThrownBy(interrupted::run).isInstanceOf(RuntimeException.class).hasMessageContaining("interrupted after commit");
+
+        assertThat(streamVersionsInPositionOrder()).containsExactly(1L, 2L);
+        PositionBackfillResult result = new PositionBackfill(mongoClient, databaseName, COLLECTION_NAME, PositionBackfillOptions.defaults()).run();
+
+        assertThat(result.streamsReordered()).isEqualTo(1L);
+        assertThat(reorderedStreamRecords()).extracting(record -> record.get("_id")).containsExactly(STREAM_ID);
+    }
+
+    @Test
+    void streams_reordered_by_an_earlier_run_are_still_counted_by_a_later_run_on_another_instance() {
+        givenABackfilledCollectionWithStreamSReversed();
+        new PositionBackfill(mongoClient, databaseName, COLLECTION_NAME, PositionBackfillOptions.defaults()).run();
+
+        PositionBackfillResult secondRun = new PositionBackfill(mongoClient, databaseName, COLLECTION_NAME, PositionBackfillOptions.defaults()).run();
+
+        assertThat(secondRun.streamsReordered()).isEqualTo(1L);
+        assertThat(reorderedStreamRecords()).extracting(record -> record.get("_id")).containsExactly(STREAM_ID);
+    }
+
+    @Test
+    void a_stream_with_all_its_positions_reversed_is_recorded_with_one_move_per_event() {
+        eventCollection().createIndex(Indexes.ascending(OccurrentCloudEventExtension.POSITION), new IndexOptions().unique(true).sparse(true));
+        eventStoreWithoutPosition.write(STREAM_ID, List.of(event(), event(), event(), event()));
+        setPosition(STREAM_ID, 1L, 40L);
+        setPosition(STREAM_ID, 2L, 30L);
+        setPosition(STREAM_ID, 3L, 20L);
+        setPosition(STREAM_ID, 4L, 10L);
+        setCounter(40L);
+
+        new PositionBackfill(mongoClient, databaseName, COLLECTION_NAME, PositionBackfillOptions.defaults()).run();
+
+        assertThat(streamVersionsInPositionOrder()).containsExactly(1L, 2L, 3L, 4L);
+        assertThat(List.of(positionOf(STREAM_ID, 1L), positionOf(STREAM_ID, 2L), positionOf(STREAM_ID, 3L), positionOf(STREAM_ID, 4L))).containsExactly(10L, 20L, 30L, 40L);
+        List<Document> records = reorderedStreamRecords();
+        assertThat(records).hasSize(1);
+        List<Document> repairs = repairsOf(records.get(0));
+        assertThat(repairs).hasSize(1);
+        assertThat(movesOf(repairs.get(0))).containsExactly(List.of(1L, 40L, 10L), List.of(2L, 30L, 20L), List.of(3L, 20L, 30L), List.of(4L, 10L, 40L));
+    }
+
+    @Test
+    void check_stream_order_ignores_dcb_events_whose_positions_run_against_their_stream_version() {
+        insertDcbPartitionEvent(1L, 31L);
+        insertDcbPartitionEvent(2L, 30L);
+        PositionBackfill backfill = new PositionBackfill(mongoClient, databaseName, COLLECTION_NAME, PositionBackfillOptions.defaults());
+
+        assertThat(backfill.checkStreamOrder()).isEqualTo(new StreamOrderCheck(0L, 0L));
     }
 
     @Test
@@ -173,6 +240,7 @@ class PositionBackfillOrderTest {
         assertThat(result.streamsReordered()).isZero();
         assertThat(allEvents()).isEqualTo(eventsBefore);
         assertThat(counterDocument()).isEqualTo(counterBefore);
+        assertThat(reorderedStreamRecords()).isEmpty();
     }
 
     @Test
@@ -251,6 +319,20 @@ class PositionBackfillOrderTest {
 
     private long counterPosition() {
         return ((Number) counterDocument().get(OccurrentCloudEventExtension.POSITION)).longValue();
+    }
+
+    private List<Document> reorderedStreamRecords() {
+        return database.getCollection(PositionBackfill.reorderedStreamsCollectionName(COLLECTION_NAME)).find().sort(new Document("_id", 1)).into(new java.util.ArrayList<>());
+    }
+
+    private static List<Document> repairsOf(Document record) {
+        return record.getList("repairs", Document.class);
+    }
+
+    private static List<List<Long>> movesOf(Document repair) {
+        return repair.getList("moves", Document.class).stream()
+                .map(move -> List.of(((Number) move.get("streamVersion")).longValue(), ((Number) move.get("from")).longValue(), ((Number) move.get("to")).longValue()))
+                .toList();
     }
 
     private List<Document> allEvents() {

@@ -36,16 +36,20 @@ The tool does three things. All of them connect straight to MongoDB and all of t
   written after the position-writing deploy gets a lower position than older events of its stream that the backfill
   reaches later. So `run()` ends by giving every stream whose positions don't ascend by stream version its own
   positions back, sorted, in version order, in one transaction per stream. The counter and the set of positions in
-  use stay the same. Events with DCB tags are never reordered, because DCB orders them by position.
+  use stay the same. The same transaction records the stream in the `<events>_position_backfill_reordered_streams`
+  collection, with the time and the positions that moved, so the record survives a run that dies right after a
+  repair. Events with DCB tags are never reordered, because DCB orders them by position.
 - **Check stream order** (`checkStreamOrder()`). Logs a WARN for every stream whose positions don't ascend by stream
-  version and returns how many there are, without changing anything.
+  version, without changing anything. It returns a `StreamOrderCheck` with how many streams are out of order and how
+  many the record of reordered streams holds.
 
 `seedCounter()` runs the seed on its own. `run()` calls it first, so you don't need it in the sequence below.
 
 `run()` is:
 
 - **Idempotent.** It only gives a position to events that are missing one, and it leaves a stream that is already in
-  order as it is, so running it twice is safe. A second run positions nothing and reorders nothing.
+  order as it is, so running it twice is safe. A second run positions nothing and reorders nothing, and the record
+  of reordered streams keeps what the first run wrote.
 - **Resumable.** It records the last processed `_id` in a checkpoint document (`_id: "positionBackfill"` in the
   `<events>_position_backfill_checkpoint` collection). If the process is killed, running it again continues from
   where it stopped. On successful completion the checkpoint document is removed, so a finished backfill leaves no
@@ -87,10 +91,10 @@ mandatory. Steps marked **[tool]** are calls into the Java program described abo
    ```
 
    ```java
-   backfill.checkStreamOrder();
+   StreamOrderCheck check = backfill.checkStreamOrder();
    ```
 
-   Both should return `0`.
+   The count and `check.streamsOutOfOrder()` should both be `0`.
 
 5. **[you] Deploy the new version and start it.** Every event has a position now, so the store keeps stream position
    on by itself and you don't need `EventStoreConfig.Builder.withStreamPosition()`.
@@ -105,9 +109,11 @@ start while events are unpositioned. The
 the details.
 
 A collection backfilled by Occurrent 0.34.0 or earlier can already have streams out of order. Run `checkStreamOrder()`
-to find out, and if it returns more than `0`, follow
-[the runbook's repair steps](../../../doc/runbooks/position-backfill.md#a-collection-backfilled-before-0350), which
-also say which consumers to rebuild.
+to find out, and if `streamsOutOfOrder()` is more than `0`, follow
+[the runbook's repair steps](../../../doc/runbooks/position-backfill.md#a-collection-backfilled-before-0350). A
+consumer that read a stream in the record of reordered streams by position has to be rebuilt.
+[The record of reordered streams](../../../doc/runbooks/position-backfill.md#the-record-of-reordered-streams) says how
+to read the collection and when to drop it.
 
 ## How to run the module
 
@@ -126,7 +132,7 @@ try (MongoClient mongoClient = MongoClients.create("mongodb://localhost:27017"))
 
     PositionBackfill backfill = new PositionBackfill(mongoClient, "my-database", "events", options);
     backfill.run();
-    long streamsOutOfOrder = backfill.checkStreamOrder();
+    StreamOrderCheck check = backfill.checkStreamOrder();
 }
 ```
 

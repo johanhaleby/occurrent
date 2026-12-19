@@ -117,9 +117,11 @@ Properties of this step:
   the same second can give version 2 the smaller `_id`.
 - **Stream order.** After the last batch, every stream whose positions don't ascend by stream version gets its own
   positions back, sorted, in version order, in one transaction per stream. The counter and the set of positions in use
-  stay the same. Each stream it changes is logged at WARN with its stream id, and
-  `PositionBackfillResult.streamsReordered()` counts them. Events with DCB tags are never reordered, because DCB orders
-  them by position.
+  stay the same. The same transaction records the stream in the collection `<events>_position_backfill_reordered_streams`
+  (`events_position_backfill_reordered_streams` for a collection named `events`), so a run that ends right after a
+  repair still leaves the stream in the record, see [The record of reordered streams](#the-record-of-reordered-streams).
+  `PositionBackfillResult.streamsReordered()` counts the streams in that collection. Events with DCB tags are never
+  reordered, because DCB orders them by position.
 - **Needs a `MongoClient`.** The transaction for each stream is opened with the client given to the constructor. A
   `PositionBackfill` built from a `MongoDatabase` has no client, so `run()` throws an `IllegalStateException` when a
   stream needs to be put back in order. The positions assigned by then stay, and running it again with a client
@@ -131,7 +133,8 @@ Properties of this step:
   mid-run, starting it again resumes from that checkpoint instead of rescanning from the beginning.
 - **Idempotent.** Only events missing `position` get one (`exists(position: false)`), and a stream already in order
   is left as it is, so re-running after a partial or a complete run is always safe. A completed run reports zero
-  events positioned and zero streams reordered on a repeat call.
+  events positioned on a repeat call, and the same `streamsReordered()` as before, since the record keeps every stream
+  until you drop it.
 
 `run()` also seeds the position counter first, so the separate `seedCounter()` call is not needed. For very large
 collections, run this as a long-lived job (a Kubernetes Job, a one-off ECS task, or similar) rather than a local
@@ -148,11 +151,16 @@ db.events.countDocuments({ position: { $exists: false } })
 This should return `0`. Then confirm every stream is in order:
 
 ```java
-long streamsOutOfOrder = backfill.checkStreamOrder();
+StreamOrderCheck check = backfill.checkStreamOrder();
 ```
 
-This should return `0` as well. It only reads, and it logs a WARN with the stream id of every stream whose positions
-don't ascend by stream version.
+`check.streamsOutOfOrder()` should be `0` as well. It only reads, and it logs a WARN with the stream id of every stream
+whose positions don't ascend by stream version. `check.streamsReordered()` is the number of streams in the record of
+reordered streams.
+
+On a fresh upgrade nothing has read by position yet, so no consumer needs a rebuild for a stream in the record. If
+something did read by position before this step passed, rebuild it as
+[A collection backfilled before 0.35.0](#a-collection-backfilled-before-0350) describes.
 
 ### 5. Deploy the new version and start it
 
@@ -171,23 +179,50 @@ kept writing. Either can have left a stream whose positions don't ascend by stre
 delivers that stream's events out of order.
 
 To find out, run `checkStreamOrder()` from the 0.35.0 tool against the collection. It only reads, so the application
-can keep running while it does. A result of `0` means nothing needs repairing.
+can keep running while it does. A `streamsOutOfOrder()` of `0` means nothing needs repairing.
 
 Otherwise, repair the collection:
 
 1. Stop the application, as in step 2.
-2. Run `run()` from the 0.35.0 tool, built with a `MongoClient` as in step 3. It positions nothing new and puts every
-   out-of-order stream back in order, logging the stream id of each one at WARN.
-3. Run `checkStreamOrder()` again and confirm it returns `0`.
-4. Rebuild every consumer that read a repaired stream by position. Delete its checkpoint and its read model, then start
-   it so it replays the whole history from position 0.
+2. Run `run()` from the 0.35.0 tool, built with a `MongoClient` as in step 3. It positions nothing new, puts every
+   out-of-order stream back in order and records each one in the record of reordered streams. If it stops partway,
+   run it again. A stream it repaired before it stopped stays in the record.
+3. Run `checkStreamOrder()` again and confirm `streamsOutOfOrder()` is `0`.
+4. Rebuild every consumer that read a stream in the record by position. Delete its checkpoint and its read model, then
+   start it so it replays the whole history from position 0.
 5. Start the application.
 
 The consumers to rebuild in point 4 are the catch-up subscriptions on `CatchupSubscriptionModel`,
 `ReactorCatchupSubscriptionModel`, `StreamCatchupSubscriptionModel` or `ReactorStreamCatchupSubscriptionModel` whose
-filter matches events of a repaired stream, and any read model of your own that you built from a query sorted by
-position over one. DCB projections and DCB command handlers read only events with DCB tags, which the repair leaves
-alone, so they need no rebuild.
+filter matches events of a stream in the record, and any read model of your own that you built from a query sorted by
+position over one. DCB projections and DCB command handlers read only events with DCB tags, which the repair never
+moves, so they need no rebuild.
+
+## The record of reordered streams
+
+`run()` records every stream it puts back in order in the collection named after the event collection with
+`_position_backfill_reordered_streams` appended, which `PositionBackfill.reorderedStreamsCollectionName("events")`
+returns. It writes the record in the same transaction as the new positions, so the record holds every stream whose
+positions changed, also when the process died right after a repair. The collection only exists once a stream has
+been repaired.
+
+List the stream ids with:
+
+```javascript
+db.events_position_backfill_reordered_streams.find({}, { _id: 1 })
+```
+
+Each document has the stream id as `_id` and a `repairs` array with one entry per repair. An entry has `reorderedAt`,
+the time of the repair, and `moves`, with the `streamVersion`, the `from` position and the `to` position of every
+event whose position changed. A later run that finds the stream in order leaves its document as it is.
+
+Keep the collection until every consumer that read a stream in it by position has been rebuilt, then drop it:
+
+```javascript
+db.events_position_backfill_reordered_streams.drop()
+```
+
+Nothing in Occurrent reads it, so dropping it changes nothing but what `streamsReordered()` reports.
 
 ## Resume-token transition for live subscriptions
 

@@ -16,6 +16,7 @@
 
 package org.occurrent.eventstore.mongodb.migration.positionbackfill;
 
+import com.mongodb.MongoCommandException;
 import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
@@ -27,6 +28,7 @@ import com.mongodb.client.model.Projections;
 import com.mongodb.client.model.ReturnDocument;
 import com.mongodb.client.model.Sorts;
 import com.mongodb.client.model.UpdateOneModel;
+import com.mongodb.client.model.UpdateOptions;
 import com.mongodb.client.model.Updates;
 import com.mongodb.client.model.WriteModel;
 import org.bson.Document;
@@ -43,6 +45,7 @@ import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
@@ -68,8 +71,10 @@ import static org.occurrent.cloudevents.OccurrentCloudEventExtension.STREAM_VERS
  * {@code _id} order is not stream version order, and a write made after the position-writing deploy takes a position
  * above events positioned later, so {@link #run()} ends by putting every stream back in order. A stream whose
  * positions don't ascend by stream version gets its own positions back, sorted, in version order, in one transaction
- * per stream, so the counter and the set of positions in use don't change. {@link #checkStreamOrder()} reports such
- * streams without changing them. Events with DCB tags are left out of both, because DCB orders them by position and its
+ * per stream, so the counter and the set of positions in use don't change. The same transaction records the stream
+ * in {@link #reorderedStreamsCollectionName(String)}, so the record survives a run that ends right after the commit,
+ * and a consumer that read a recorded stream by position has to be rebuilt. {@link #checkStreamOrder()} reports streams
+ * out of order without changing them. Events with DCB tags are left out of both, because DCB orders them by position and its
  * markers store those positions.
  * <p>
  * A call to MongoDB that fails with an error a later attempt can pass, such as a lost connection or a primary that
@@ -94,6 +99,14 @@ public final class PositionBackfill {
     private static final Logger log = LoggerFactory.getLogger(PositionBackfill.class);
 
     private static final String ID = "_id";
+    private static final int NAMESPACE_EXISTS = 48;
+
+    private static final String REORDERED_REPAIRS = "repairs";
+    private static final String REORDERED_AT = "reorderedAt";
+    private static final String REORDERED_MOVES = "moves";
+    private static final String REORDERED_STREAM_VERSION = "streamVersion";
+    private static final String REORDERED_FROM = "from";
+    private static final String REORDERED_TO = "to";
 
     // Stream events only, since every DCB event has a dcbTags field and a stream write refuses one. A document with no
     // stream id or version has no stream order to keep
@@ -108,6 +121,11 @@ public final class PositionBackfill {
     private final MongoCollection<Document> eventCollection;
     private final MongoCollection<Document> positionCollection;
     private final MongoCollection<Document> checkpointCollection;
+    private final MongoCollection<Document> reorderedStreamsCollection;
+
+    // Runs after a stream's repair commits, so a test can end the run there
+    private volatile Runnable afterStreamReordered = () -> {
+    };
 
     /**
      * Retries a call to MongoDB that failed with an error a later attempt can pass, with exponential backoff from
@@ -178,6 +196,7 @@ public final class PositionBackfill {
         this.eventCollection = database.getCollection(eventStoreCollectionName);
         this.positionCollection = database.getCollection(DcbMarkerModel.positionCollectionName(eventStoreCollectionName));
         this.checkpointCollection = database.getCollection(checkpointCollectionName(eventStoreCollectionName));
+        this.reorderedStreamsCollection = database.getCollection(reorderedStreamsCollectionName(eventStoreCollectionName));
     }
 
     /**
@@ -204,23 +223,37 @@ public final class PositionBackfill {
             }
         }
         deleteCheckpoint();
-        long streamsReordered = withRetry(() -> walkStreams(true));
-        log.info("Position backfill for collection '{}' finished: {} events positioned and {} streams put back in stream version order this run, counter seeded to {}.",
-                eventStoreCollectionName, positioned, streamsReordered, seededTo);
+        long reorderedThisRun = withRetry(() -> walkStreams(true));
+        long streamsReordered = countReorderedStreams();
+        log.info("Position backfill for collection '{}' finished: {} events positioned and {} streams put back in stream version order this run, counter seeded to {}. "
+                        + "Collection '{}' records {} streams put back in order.",
+                eventStoreCollectionName, positioned, reorderedThisRun, seededTo, reorderedStreamsCollection.getNamespace().getCollectionName(), streamsReordered);
         return new PositionBackfillResult(positioned, seededTo, true, streamsReordered);
     }
 
     /**
-     * Reports every stream whose positions don't ascend by stream version, without changing anything. Each one is
-     * logged at WARN with its stream id. Events with DCB tags are left out. Run it after {@link #run()} to verify the
-     * order, it should return {@code 0}.
+     * Reports every stream whose positions don't ascend by stream version, without changing anything, and how many
+     * streams {@link #run()} has recorded as put back in order. Each stream out of order is logged at WARN with its
+     * stream id. Events with DCB tags are left out. Run it after {@link #run()} to verify the order,
+     * {@link StreamOrderCheck#streamsOutOfOrder()} should be {@code 0}.
      *
-     * @return the number of streams out of stream version order.
+     * @return the number of streams out of stream version order, and the number recorded in
+     * {@link #reorderedStreamsCollectionName(String)}.
      */
-    public long checkStreamOrder() {
+    public StreamOrderCheck checkStreamOrder() {
         long outOfOrder = withRetry(() -> walkStreams(false));
-        log.info("Checked stream order in collection '{}': {} streams have positions out of stream version order.", eventStoreCollectionName, outOfOrder);
-        return outOfOrder;
+        long reordered = countReorderedStreams();
+        log.info("Checked stream order in collection '{}': {} streams have positions out of stream version order, and collection '{}' records {} streams put back in order.",
+                eventStoreCollectionName, outOfOrder, reorderedStreamsCollection.getNamespace().getCollectionName(), reordered);
+        return new StreamOrderCheck(outOfOrder, reordered);
+    }
+
+    private long countReorderedStreams() {
+        return withRetry(() -> reorderedStreamsCollection.countDocuments());
+    }
+
+    void afterStreamReordered(Runnable hook) {
+        this.afterStreamReordered = requireNonNull(hook, "hook cannot be null");
     }
 
     // Walks the stream events in (streamid, streamversion) order, the order of the store's unique stream version index.
@@ -262,23 +295,27 @@ public final class PositionBackfill {
                     + "and putting it back in order needs a transaction. Build the PositionBackfill with a MongoClient and run it again.");
         }
         long moved = reorderStream(mongoClient, streamId);
-        log.warn("Stream '{}' in collection '{}' had positions out of stream version order. Gave its own positions back in version order, {} events moved.",
-                streamId, eventStoreCollectionName, moved);
+        log.warn("Stream '{}' in collection '{}' had positions out of stream version order. Gave its own positions back in version order, {} events moved, and recorded it in collection '{}'.",
+                streamId, eventStoreCollectionName, moved, reorderedStreamsCollection.getNamespace().getCollectionName());
         return 1;
     }
 
     // Reads the stream again inside the transaction, so it reorders what is stored, not what the walk saw. The position
-    // index is unique, so every moved event's position is unset before any is set.
+    // index is unique, so every moved event's position is unset before any is set. The record of the repair is written
+    // in the same transaction, so a run that ends after the commit still leaves the stream in the record
     private long reorderStream(MongoClient client, String streamId) {
+        createReorderedStreamsCollectionIfMissing();
+        long moved;
         try (ClientSession session = client.startSession()) {
-            return session.withTransaction(() -> {
+            moved = session.withTransaction(() -> {
                 List<Document> events = eventCollection.find(session, and(eq(STREAM_ID, streamId), STREAM_EVENTS_WITH_POSITION))
                         .sort(Sorts.ascending(STREAM_VERSION))
-                        .projection(Projections.include(POSITION))
+                        .projection(Projections.include(STREAM_VERSION, POSITION))
                         .into(new ArrayList<>());
                 List<Long> sortedPositions = events.stream().map(PositionBackfill::positionOf).sorted().toList();
                 List<WriteModel<Document>> unsets = new ArrayList<>();
                 List<WriteModel<Document>> sets = new ArrayList<>();
+                List<Document> moves = new ArrayList<>();
                 for (int i = 0; i < events.size(); i++) {
                     Document event = events.get(i);
                     long position = sortedPositions.get(i);
@@ -287,16 +324,41 @@ public final class PositionBackfill {
                         PositionDocumentMapper.addPosition(positionHolder, position);
                         unsets.add(new UpdateOneModel<>(eq(ID, event.get(ID)), Updates.unset(POSITION)));
                         sets.add(new UpdateOneModel<>(eq(ID, event.get(ID)), Updates.set(POSITION, positionHolder.get(POSITION))));
+                        moves.add(new Document(REORDERED_STREAM_VERSION, event.get(STREAM_VERSION))
+                                .append(REORDERED_FROM, positionOf(event))
+                                .append(REORDERED_TO, position));
                     }
                 }
                 if (!unsets.isEmpty()) {
                     List<WriteModel<Document>> writes = new ArrayList<>(unsets);
                     writes.addAll(sets);
                     eventCollection.bulkWrite(session, writes);
+                    reorderedStreamsCollection.updateOne(session, eq(ID, streamId),
+                            Updates.push(REORDERED_REPAIRS, new Document(REORDERED_AT, new Date()).append(REORDERED_MOVES, moves)),
+                            new UpdateOptions().upsert(true));
                 }
                 return (long) sets.size();
             });
         }
+        afterStreamReordered.run();
+        return moved;
+    }
+
+    // Created outside the transaction, since MongoDB before 4.4 cannot create a collection inside one
+    private void createReorderedStreamsCollectionIfMissing() {
+        String name = reorderedStreamsCollection.getNamespace().getCollectionName();
+        withRetry(() -> {
+            if (database.listCollectionNames().filter(eq("name", name)).first() == null) {
+                try {
+                    database.createCollection(name);
+                } catch (MongoCommandException e) {
+                    if (e.getErrorCode() != NAMESPACE_EXISTS) {
+                        throw e;
+                    }
+                }
+            }
+            return null;
+        });
     }
 
     private static boolean isAscending(List<Long> positions) {
@@ -449,6 +511,19 @@ public final class PositionBackfill {
 
     private static String checkpointCollectionName(String eventStoreCollectionName) {
         return eventStoreCollectionName + "_position_backfill_checkpoint";
+    }
+
+    /**
+     * The name of the collection where {@link #run()} records every stream it puts back in stream version order, the
+     * event collection's name followed by {@code _position_backfill_reordered_streams}. A document's {@code _id} is the
+     * stream id, and its {@code repairs} array has one entry per repair, with {@code reorderedAt} and a {@code moves}
+     * array of {@code streamVersion}, {@code from} and {@code to} for every event whose position changed.
+     *
+     * @param eventStoreCollectionName the name of the event collection.
+     * @return the name of the collection that records the reordered streams.
+     */
+    public static String reorderedStreamsCollectionName(String eventStoreCollectionName) {
+        return eventStoreCollectionName + "_position_backfill_reordered_streams";
     }
 
     private static void sleep(long millis) {
