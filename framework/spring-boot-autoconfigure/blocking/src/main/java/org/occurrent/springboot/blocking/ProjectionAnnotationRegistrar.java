@@ -559,6 +559,17 @@ class ProjectionAnnotationRegistrar {
         }
     }
 
+    // A live-only start that finished has nothing for close() to cancel, but its registration stays on the feed and the
+    // application can still ask it for a catch-up, so close() must withdraw its key like any other. Moved under the same
+    // lock close() reads both collections under, so close() has it in one of them or already withdrew it.
+    private void retireLiveOnly(LiveOnlyFeedActivation activation) {
+        synchronized (recordingLock) {
+            if (liveOnlyActivations.remove(activation) && !closing) {
+                domainFeedRegistrations.add(activation);
+            }
+        }
+    }
+
     private boolean goLive(DomainEventFeed<?> feed, String id, LiveOnlyFeedActivation registered) {
         Runnable activation = () -> {
             if (registered.goLive()) {
@@ -575,7 +586,7 @@ class ProjectionAnnotationRegistrar {
             try {
                 return runTrackedOnThisThread(activation, registered::cancel, Thread.currentThread());
             } finally {
-                forgetLiveOnly(registered);
+                retireLiveOnly(registered);
             }
         };
         return deferDomainFeedActivation(feed, id, start::getAsBoolean) || start.getAsBoolean();

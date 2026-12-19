@@ -277,6 +277,28 @@ class DomainEventFeedStartHandoffKeepsEntryVisibleToCloseTest {
         aRegistrationPublishedBeforeClosingWasSetDoesNotReplayWhileCloseIsHeld(LiveOnlyProjection.class);
     }
 
+    @Test
+    void close_withdraws_the_key_of_a_live_only_registration_whose_start_already_finished() {
+        run(LiveOnlyProjection.class, fixture -> {
+            // Given a live-only projection whose start has finished
+            Running start = fixture.startFromTestThread();
+            start.result().get(BOUND_SECONDS, SECONDS);
+            // Given the start has finished without reading the store
+            assertNoReads(fixture);
+
+            // When close() has run to completion
+            fixture.closeOnVirtualThread().result().get(BOUND_SECONDS, SECONDS);
+
+            // Then the application going on with the feed replays nothing
+            Running goingOn = runOnVirtualThread("handoff-application", () -> {
+                fixture.projectionFeed().liveFeedReady();
+                fixture.projectionFeed().catchUpAll();
+            });
+            goingOn.result().get(BOUND_SECONDS, SECONDS);
+            assertNoReads(fixture);
+        });
+    }
+
     private void aRegistrationPublishedAfterClosingWasSetDoesNotReplayWhileCloseIsHeld(Class<?> projectionType) {
         run(projectionType, fixture -> {
             // Given the start thread held right before the feed publishes its registration
