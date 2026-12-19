@@ -867,6 +867,77 @@ class ReactorCatchupRunBoundHistoryLossTest {
     }
 
     @Test
+    void a_start_that_throws_after_a_paused_replay_in_flight_handed_over_and_was_paused_and_resumed_during_it_leaves_the_subscription_running() {
+        // Given a takeover replay in flight, whose reads wait, and a pause of the subscription during it
+        Run run = new Run();
+        HistoryLossHandling.TakeOver takeOver = report(run);
+        wrapped.pauseSubscription(ID);
+        run.open = false;
+        Sinks.Empty<Void> reads = reader.blockReads();
+        takeOver.afterPause().run();
+        Throwable pause = catchThrowable(() -> catchup.pauseSubscription(ID));
+
+        // And a wrapped model whose start throws once the replay handed over during it, and the subscription was then
+        // paused and resumed
+        AtomicReference<Throwable> pauseDuringTheStart = new AtomicReference<>();
+        AtomicReference<Throwable> resumeDuringTheStart = new AtomicReference<>();
+        IllegalStateException refusal = new IllegalStateException("start refused");
+        wrapped.beforeTheNextStart = () -> {
+            reads.tryEmitEmpty();
+            awaitNoReplayInFlight(catchup);
+            pauseDuringTheStart.set(catchThrowable(() -> catchup.pauseSubscription(ID)));
+            resumeDuringTheStart.set(catchThrowable(() -> catchup.resumeSubscription(ID)));
+            throw refusal;
+        };
+
+        // When the model is started, resuming every subscription
+        Throwable start = catchThrowable(() -> catchup.start(true));
+
+        // Then the resume after the handover decides, and the wrapped model runs the subscription
+        assertAll(
+                () -> assertThat(pause).as("what the pause throws").isNull(),
+                () -> assertThat(pauseDuringTheStart.get()).as("what the pause during the start throws").isNull(),
+                () -> assertThat(resumeDuringTheStart.get()).as("what the resume during the start throws").isNull(),
+                () -> assertThat(start).as("what the start throws").isSameAs(refusal),
+                () -> assertThat(wrapped.isRunning(ID)).as("whether the wrapped model runs the subscription").isTrue()
+        );
+    }
+
+    @Test
+    void a_start_that_throws_after_a_paused_replay_in_flight_handed_over_and_its_id_was_cancelled_and_subscribed_again_during_it_leaves_the_new_subscription_running() {
+        // Given a takeover replay in flight, whose reads wait, and a pause of the subscription during it
+        Run run = new Run();
+        HistoryLossHandling.TakeOver takeOver = report(run);
+        wrapped.pauseSubscription(ID);
+        run.open = false;
+        Sinks.Empty<Void> reads = reader.blockReads();
+        takeOver.afterPause().run();
+        Throwable pause = catchThrowable(() -> catchup.pauseSubscription(ID));
+
+        // And a wrapped model whose start throws once the replay handed over during it, and the id was then cancelled
+        // and subscribed again, with a replay that handed over to the wrapped model
+        IllegalStateException refusal = new IllegalStateException("start refused");
+        wrapped.beforeTheNextStart = () -> {
+            reads.tryEmitEmpty();
+            awaitNoReplayInFlight(catchup);
+            catchup.cancelSubscription(ID).block(Duration.ofSeconds(5));
+            subscribeAndAwaitTheHandover();
+            throw refusal;
+        };
+
+        // When the model is started, resuming every subscription
+        Throwable start = catchThrowable(() -> catchup.start(true));
+
+        // Then the pause asked for of the cancelled subscription leaves the new one running
+        assertAll(
+                () -> assertThat(pause).as("what the pause throws").isNull(),
+                () -> assertThat(start).as("what the start throws").isSameAs(refusal),
+                () -> assertThat(catchup.isPaused(ID)).as("whether the new subscription is paused").isFalse(),
+                () -> assertThat(wrapped.isRunning(ID)).as("whether the wrapped model runs the new subscription").isTrue()
+        );
+    }
+
+    @Test
     void a_start_that_throws_stays_the_exception_it_throws_when_the_decisions_after_it_fail_with_one_exception() {
         // Given three subscriptions, each with a report of an open run
         String other = "other";
