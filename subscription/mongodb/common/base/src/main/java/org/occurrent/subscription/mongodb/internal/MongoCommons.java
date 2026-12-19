@@ -336,10 +336,20 @@ public class MongoCommons {
     }
 
     /**
-     * {@code operationTime}, or {@code refusedTime} when it is after it, for a change stream that opens at the present.
+     * The dynamic position {@code tracked} with a bound: what it answers never opens later than {@code refusedTime},
+     * the cluster time of the resume token MongoDB refused, or the event that made MongoDB refuse it is skipped. An
+     * answer at the present opens at {@code refusedTime}, since the present is after it, and any other answer goes
+     * through {@link #notAfter(StartAt, BsonTimestamp, BsonDocument)}. A model keeps the bound in the position it
+     * tracks, so reading a document or choosing another position drops it.
      */
-    public static BsonTimestamp notAfter(BsonTimestamp operationTime, @Nullable BsonTimestamp refusedTime) {
-        return refusedTime != null && operationTime.compareTo(refusedTime) > 0 ? refusedTime : operationTime;
+    public static StartAt boundedByRefusedToken(StartAt tracked, BsonTimestamp refusedTime, BsonDocument refusedToken) {
+        return StartAt.dynamic(context -> {
+            StartAt answered = tracked.get(context);
+            if (answered != null && opensAtThePresent(answered)) {
+                return StartAt.checkpoint(new MongoOperationTimeCheckpoint(refusedTime));
+            }
+            return answered == null ? null : notAfter(answered, refusedTime, refusedToken);
+        });
     }
 
     /**
@@ -1294,28 +1304,6 @@ public class MongoCommons {
     public static final class RefusedResumeTokens {
         private static final int MAX_TOKENS = 64;
         private final LinkedHashMap<BsonDocument, BsonTimestamp> times = new LinkedHashMap<>();
-        private @Nullable BsonTimestamp latestTime;
-        private @Nullable BsonDocument latestToken;
-
-        /**
-         * The token MongoDB refused last, until {@link #forgetLatestTime()}.
-         */
-        public synchronized @Nullable BsonDocument latestToken() {
-            return latestToken;
-        }
-
-        /**
-         * The cluster time of the token MongoDB refused last, until {@link #forgetLatestTime()}. Used by a model that
-         * can't tell whether the server refused the token while opening, to keep a retry from opening after it.
-         */
-        public synchronized @Nullable BsonTimestamp latestTime() {
-            return latestTime;
-        }
-
-        public synchronized void forgetLatestTime() {
-            latestTime = null;
-            latestToken = null;
-        }
 
         /**
          * Records a refused {@code resumeToken} and the cluster time it contains.
@@ -1323,8 +1311,6 @@ public class MongoCommons {
          * @return {@code true} when the token was added to the record
          */
         public synchronized boolean add(BsonDocument resumeToken, BsonTimestamp time) {
-            latestTime = time;
-            latestToken = resumeToken.clone();
             if (times.containsKey(resumeToken)) {
                 return false;
             }
