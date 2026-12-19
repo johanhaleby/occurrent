@@ -73,8 +73,6 @@ import reactor.test.StepVerifier;
 import java.net.URI;
 import java.time.Duration;
 import java.time.LocalDateTime;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -142,14 +140,9 @@ class ReactorMongoSubscriptionModelHistoryLossTest {
         Logger logger = (Logger) LoggerFactory.getLogger(ReactorMongoSubscriptionModel.class);
         originalLogLevel = logger.getLevel();
         logger.setLevel(Level.INFO);
+        modelLog.list = new CopyOnWriteArrayList<>();
         modelLog.start();
         logger.addAppender(modelLog);
-    }
-
-    private List<ILoggingEvent> modelLogSnapshot() {
-        synchronized (modelLog) {
-            return new ArrayList<>(modelLog.list);
-        }
     }
 
     @AfterEach
@@ -173,7 +166,7 @@ class ReactorMongoSubscriptionModelHistoryLossTest {
 
         subscriptionModel.subscribe("sub", null, StartAt.now(), event -> Mono.empty());
 
-        await().atMost(10, SECONDS).untilAsserted(() -> assertThat(modelLogSnapshot()).as("what the model logged about the lost history")
+        await().atMost(10, SECONDS).untilAsserted(() -> assertThat(modelLog.list).as("what the model logged about the lost history")
                 .filteredOn(event -> event.getLevel() == Level.ERROR && event.getFormattedMessage().contains("will not restart subscription"))
                 .singleElement().satisfies(event -> assertThat(event.getFormattedMessage()).contains("subscription sub")
                         .contains("Consider removing its checkpoint from the durable storage when one stores it, or use a catch-up subscription to get up to speed if needed. ")
@@ -190,7 +183,7 @@ class ReactorMongoSubscriptionModelHistoryLossTest {
         }, error -> {
         });
 
-        await().atMost(10, SECONDS).untilAsserted(() -> assertThat(modelLogSnapshot()).as("what the model logged about the lost history")
+        await().atMost(10, SECONDS).untilAsserted(() -> assertThat(modelLog.list).as("what the model logged about the lost history")
                 .filteredOn(event -> event.getLevel() == Level.ERROR && event.getFormattedMessage().contains("will not restart subscription"))
                 .singleElement().satisfies(event -> assertThat(event.getFormattedMessage()).contains("the subscription").doesNotContain("stop every instance")
                         .contains("will not restart subscription! Consider using a catch-up subscription to get up to speed if needed.")
