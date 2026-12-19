@@ -210,6 +210,96 @@ class ReactorCatchupCrossRouteStartTest {
     }
 
     @Test
+    void an_agnostic_takeover_reported_and_committed_during_the_last_wrapped_start_applies_while_the_stream_routes_takeover_launch_holds_the_start() throws InterruptedException {
+        // Given
+        subscribeHandedOver(STREAM, StreamSubscriptionFilter.filter(Filter.all()));
+        subscribeHandedOver(AGNOSTIC, AgnosticSubscriptionFilter.filter(Filter.all()));
+        Sinks.Empty<Void> reads = reader.blockReads();
+        HeldThread launch = reader.blockTheNextCallingThread();
+        wrapped.beforeTheNextStart = () -> wrapped.afterTheNextStart = () -> {
+            report(STREAM, new Run()).afterPause().run();
+            report(AGNOSTIC, new Run()).afterPause().run();
+        };
+        AtomicReference<@Nullable Throwable> startFailure = new AtomicReference<>();
+        Thread starting = new Thread(() -> {
+            try {
+                catchup.start(true);
+            } catch (Throwable e) {
+                startFailure.set(e);
+            }
+        });
+        boolean startHeldInALaunch;
+        boolean agnosticCatchingUp;
+
+        // When
+        try {
+            starting.start();
+            startHeldInALaunch = launch.entered().await(10, TimeUnit.SECONDS);
+            agnosticCatchingUp = catchup.isCatchingUp(AGNOSTIC);
+        } finally {
+            launch.released().countDown();
+            starting.join(TimeUnit.SECONDS.toMillis(10));
+            reads.tryEmitEmpty();
+        }
+
+        // Then
+        assertAll(
+                () -> assertThat(startHeldInALaunch).as("whether a read held the start").isTrue(),
+                () -> assertThat(agnosticCatchingUp).as("whether the agnostic takeover replay is in flight while the start is held").isTrue(),
+                () -> assertThat(starting.isAlive()).as("whether the start is still running once released").isFalse(),
+                () -> assertThat(startFailure.get()).as("what the start threw").isNull());
+    }
+
+    @Test
+    void an_agnostic_takeover_reported_during_the_last_wrapped_start_and_committed_while_the_stream_routes_takeover_launch_holds_the_start_applies_at_once() throws InterruptedException {
+        // Given
+        subscribeHandedOver(STREAM, StreamSubscriptionFilter.filter(Filter.all()));
+        subscribeHandedOver(AGNOSTIC, AgnosticSubscriptionFilter.filter(Filter.all()));
+        Sinks.Empty<Void> reads = reader.blockReads();
+        HeldThread launch = reader.blockTheNextCallingThread();
+        AtomicReference<HistoryLossHandling.@Nullable TakeOver> agnosticTakeOver = new AtomicReference<>();
+        wrapped.beforeTheNextStart = () -> wrapped.afterTheNextStart = () -> {
+            report(STREAM, new Run()).afterPause().run();
+            agnosticTakeOver.set(report(AGNOSTIC, new Run()));
+        };
+        AtomicReference<@Nullable Throwable> startFailure = new AtomicReference<>();
+        Thread starting = new Thread(() -> {
+            try {
+                catchup.start(true);
+            } catch (Throwable e) {
+                startFailure.set(e);
+            }
+        });
+        boolean startHeldInTheStreamLaunch;
+        boolean agnosticReportedDuringTheStart;
+        boolean agnosticCatchingUp;
+
+        // When
+        try {
+            starting.start();
+            startHeldInTheStreamLaunch = launch.entered().await(10, TimeUnit.SECONDS);
+            HistoryLossHandling.@Nullable TakeOver takeOver = agnosticTakeOver.get();
+            agnosticReportedDuringTheStart = takeOver != null;
+            if (takeOver != null) {
+                takeOver.afterPause().run();
+            }
+            agnosticCatchingUp = catchup.isCatchingUp(AGNOSTIC);
+        } finally {
+            launch.released().countDown();
+            starting.join(TimeUnit.SECONDS.toMillis(10));
+            reads.tryEmitEmpty();
+        }
+
+        // Then
+        assertAll(
+                () -> assertThat(startHeldInTheStreamLaunch).as("whether a read held the start").isTrue(),
+                () -> assertThat(agnosticReportedDuringTheStart).as("whether the agnostic loss was reported during the start").isTrue(),
+                () -> assertThat(agnosticCatchingUp).as("whether the agnostic takeover replay is in flight while the start is held").isTrue(),
+                () -> assertThat(starting.isAlive()).as("whether the start is still running once released").isFalse(),
+                () -> assertThat(startFailure.get()).as("what the start threw").isNull());
+    }
+
+    @Test
     void a_start_that_fails_in_the_stream_routes_wrapped_start_keeps_the_pause_asked_for_an_agnostic_takeover_waiting_for_its_commit() {
         // Given
         subscribeHandedOver(AGNOSTIC, AgnosticSubscriptionFilter.filter(Filter.all()));
