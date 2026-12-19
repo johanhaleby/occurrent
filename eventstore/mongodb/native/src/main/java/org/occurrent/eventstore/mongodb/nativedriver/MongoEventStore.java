@@ -135,6 +135,8 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     private final TimeRepresentation timeRepresentation;
     private final TransactionOptions transactionOptions;
     private final Function<FindIterable<Document>, FindIterable<Document>> queryOptions;
+    // Set by readCompleteInPositionOrder around its call to the overridable readInPositionOrder, which builds its query on the calling thread
+    private final ThreadLocal<Boolean> completeHistoryRead = ThreadLocal.withInitial(() -> false);
     private final Set<EventStoreCapability> eventStoreCapabilities;
     private final DcbStreamIdGenerator dcbStreamIdGenerator;
     private final boolean streamPositionEnabled;
@@ -671,17 +673,23 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     @Override
     public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
         requirePosition();
-        return readInPositionOrder(filter, range, this::currentPosition, this::findEvents, queryOptions);
+        return readInPositionOrder(filter, range, this::currentPosition, this::findEvents,
+                completeHistoryRead.get() ? this::withoutPartialResults : queryOptions);
     }
 
     /**
      * Internal. Reads like {@link #readInPositionOrder(Filter, PositionRange)} with partial results turned off, see
-     * {@link CompleteHistoryReads}.
+     * {@link CompleteHistoryReads}. It goes through {@link #readInPositionOrder(Filter, PositionRange)} itself, so a
+     * subclass that overrides that method decides what the read returns, as it does for any other caller.
      */
     @Override
     public Stream<CloudEvent> readCompleteInPositionOrder(Filter filter, PositionRange range) {
-        requirePosition();
-        return readInPositionOrder(filter, range, this::currentPosition, this::findEvents, this::withoutPartialResults);
+        completeHistoryRead.set(true);
+        try {
+            return readInPositionOrder(filter, range);
+        } finally {
+            completeHistoryRead.remove();
+        }
     }
 
     // A partial cursor can omit an entire shard, and a catch-up replay would then move past events it never read

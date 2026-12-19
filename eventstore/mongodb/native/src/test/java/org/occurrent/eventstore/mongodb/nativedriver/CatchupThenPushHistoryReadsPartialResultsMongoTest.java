@@ -19,7 +19,9 @@ import com.mongodb.ConnectionString;
 import com.mongodb.MongoClientSettings;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
+import io.cloudevents.CloudEvent;
 import org.bson.BsonBoolean;
+import org.occurrent.condition.Condition;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayNameGeneration;
@@ -43,6 +45,7 @@ import org.testcontainers.mongodb.MongoDBContainer;
 
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
@@ -64,6 +67,7 @@ class CatchupThenPushHistoryReadsPartialResultsMongoTest {
     private final RecordingCommandListener commands = new RecordingCommandListener();
     private MongoClient mongoClient;
     private MongoEventStore eventStore;
+    private String databaseName;
 
     @BeforeEach
     void open_a_store_that_allows_partial_results() {
@@ -73,7 +77,8 @@ class CatchupThenPushHistoryReadsPartialResultsMongoTest {
                 .timeRepresentation(TimeRepresentation.RFC_3339_STRING)
                 .queryOptions(query -> query.partial(true))
                 .build();
-        eventStore = new MongoEventStore(mongoClient, connectionString.getDatabase(), COLLECTION, config);
+        databaseName = connectionString.getDatabase();
+        eventStore = new MongoEventStore(mongoClient, databaseName, COLLECTION, config);
     }
 
     @AfterEach
@@ -113,6 +118,55 @@ class CatchupThenPushHistoryReadsPartialResultsMongoTest {
         List<Command> finds = commands.commands("find", COLLECTION);
         assertThat(finds).as("finds of %s", COLLECTION).isNotEmpty()
                 .allSatisfy(find -> assertThat(allowsPartialResults(find)).as("allowPartialResults of %s", find).isTrue());
+    }
+
+    @Test
+    void a_complete_read_returns_what_an_overriding_store_narrows_the_read_to_and_still_does_not_allow_partial_results() {
+        eventStore.write("stream", List.of(event("first", "Happened"), event("second", "Happened")));
+        MongoEventStore narrowingStore = narrowingStore();
+        commands.clear();
+
+        List<String> read;
+        try (var events = narrowingStore.readCompleteInPositionOrder(Filter.all(), PositionRange.fromBeginning())) {
+            read = idsOf(events);
+        }
+
+        assertThat(read).containsExactly("second");
+        List<Command> finds = commands.commands("find", COLLECTION);
+        assertThat(finds).as("finds of %s", COLLECTION).isNotEmpty()
+                .allSatisfy(find -> assertThat(allowsPartialResults(find)).as("allowPartialResults of %s", find).isFalse());
+    }
+
+    @Test
+    void the_catchup_replay_delivers_what_an_overriding_store_narrows_the_read_to() {
+        eventStore.write("stream", List.of(event("first", "Happened"), event("second", "Happened")));
+        MongoEventStore narrowingStore = narrowingStore();
+        commands.clear();
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        PushSubscriptionModel liveFeed = new PushSubscriptionModel();
+        liveFeed.liveFeedReady();
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(narrowingStore, liveFeed, null);
+
+        model.subscribe("history", null, StartAt.subscriptionModelDefault(), cloudEvent -> delivered.add(cloudEvent.getId())).waitUntilStarted();
+
+        await().untilAsserted(() -> assertThat(delivered).containsExactly("second"));
+        List<Command> finds = commands.commands("find", COLLECTION);
+        assertThat(finds).as("finds of %s", COLLECTION).isNotEmpty()
+                .allSatisfy(find -> assertThat(allowsPartialResults(find)).as("allowPartialResults of %s", find).isFalse());
+        model.shutdown();
+    }
+
+    private MongoEventStore narrowingStore() {
+        EventStoreConfig config = new EventStoreConfig.Builder()
+                .timeRepresentation(TimeRepresentation.RFC_3339_STRING)
+                .queryOptions(query -> query.partial(true))
+                .build();
+        return new MongoEventStore(mongoClient, databaseName, COLLECTION, config) {
+            @Override
+            public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
+                return super.readInPositionOrder(filter.and(Filter.id(Condition.ne("first"))), range);
+            }
+        };
     }
 
     private static boolean allowsPartialResults(Command find) {

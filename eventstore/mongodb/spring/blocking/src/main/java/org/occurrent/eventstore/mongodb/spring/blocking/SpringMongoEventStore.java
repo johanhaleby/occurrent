@@ -175,6 +175,8 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
     private final TimeRepresentation timeRepresentation;
     private final TransactionTemplate transactionTemplate;
     private final Function<Query, Query> queryOptions;
+    // Set by readCompleteInPositionOrder around its call to the overridable readInPositionOrder, which builds its query on the calling thread
+    private final ThreadLocal<Boolean> completeHistoryRead = ThreadLocal.withInitial(() -> false);
     private final Function<Query, Query> readOptions;
     private final Set<EventStoreCapability> eventStoreCapabilities;
     private final DcbStreamIdGenerator dcbStreamIdGenerator;
@@ -1266,17 +1268,23 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
     @Override
     public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
         requirePosition();
-        return readInPositionOrder(filter, range, this::currentPosition, mongoTemplate, queryOptions);
+        return readInPositionOrder(filter, range, this::currentPosition, mongoTemplate,
+                completeHistoryRead.get() ? query -> withoutPartialResults(queryOptions.apply(query)) : queryOptions);
     }
 
     /**
      * Internal. Reads like {@link #readInPositionOrder(Filter, PositionRange)} with partial results turned off, see
-     * {@link CompleteHistoryReads}.
+     * {@link CompleteHistoryReads}. It goes through {@link #readInPositionOrder(Filter, PositionRange)} itself, so a
+     * subclass that overrides that method decides what the read returns, as it does for any other caller.
      */
     @Override
     public Stream<CloudEvent> readCompleteInPositionOrder(Filter filter, PositionRange range) {
-        requirePosition();
-        return readInPositionOrder(filter, range, this::currentPosition, mongoTemplate, query -> withoutPartialResults(queryOptions.apply(query)));
+        completeHistoryRead.set(true);
+        try {
+            return readInPositionOrder(filter, range);
+        } finally {
+            completeHistoryRead.remove();
+        }
     }
 
     // The head, the template and the query options are passed in so a catch-up read scope can read through its own

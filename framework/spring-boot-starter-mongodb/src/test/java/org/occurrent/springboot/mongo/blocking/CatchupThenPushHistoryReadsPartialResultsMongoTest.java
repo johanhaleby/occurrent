@@ -28,6 +28,7 @@ import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.occurrent.condition.Condition;
 import org.occurrent.eventstore.api.PositionRange;
 import org.occurrent.eventstore.mongodb.spring.blocking.EventStoreConfig;
 import org.occurrent.eventstore.mongodb.spring.blocking.SpringMongoEventStore;
@@ -54,7 +55,9 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.BiFunction;
 import java.util.function.Function;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -80,18 +83,68 @@ class CatchupThenPushHistoryReadsPartialResultsMongoTest {
     }
 
     private SpringMongoEventStore openStore(Function<Query, Query> queryOptions) {
+        return openStore(queryOptions, SpringMongoEventStore::new);
+    }
+
+    private SpringMongoEventStore openStore(Function<Query, Query> queryOptions, BiFunction<MongoTemplate, EventStoreConfig, SpringMongoEventStore> storeFactory) {
         String databaseName = "catchup-partial-" + UUID.randomUUID();
         mongoClient = MongoClients.create(MongoClientSettings.builder()
                 .applyConnectionString(new ConnectionString(mongoDBContainer.getReplicaSetUrl()))
                 .addCommandListener(commands)
                 .build());
         SimpleMongoClientDatabaseFactory databaseFactory = new SimpleMongoClientDatabaseFactory(mongoClient, databaseName);
-        return new SpringMongoEventStore(new MongoTemplate(databaseFactory), new EventStoreConfig.Builder()
+        return storeFactory.apply(new MongoTemplate(databaseFactory), new EventStoreConfig.Builder()
                 .eventStoreCollectionName(COLLECTION)
                 .transactionConfig(new MongoTransactionManager(databaseFactory))
                 .timeRepresentation(TimeRepresentation.RFC_3339_STRING)
                 .queryOptions(queryOptions)
                 .build());
+    }
+
+    private void open_a_store_whose_read_override_withholds_the_first_event() {
+        mongoClient.close();
+        eventStore = openStore(Query::partialResults, (template, config) -> new SpringMongoEventStore(template, config) {
+            @Override
+            public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
+                return super.readInPositionOrder(filter.and(Filter.id(Condition.ne("first"))), range);
+            }
+        });
+    }
+
+    @Test
+    void a_complete_read_returns_what_an_overriding_store_narrows_the_read_to_and_still_does_not_allow_partial_results() {
+        open_a_store_whose_read_override_withholds_the_first_event();
+        write("first", "second");
+        commands.clear();
+
+        List<String> read;
+        try (var events = eventStore.readCompleteInPositionOrder(Filter.all(), PositionRange.fromBeginning())) {
+            read = events.map(CloudEvent::getId).toList();
+        }
+
+        assertThat(read).containsExactly("second");
+        List<Command> finds = commands.commands("find", COLLECTION);
+        assertThat(finds).as("finds of %s", COLLECTION).isNotEmpty()
+                .allSatisfy(find -> assertThat(allowsPartialResults(find)).as("allowPartialResults of %s", find).isFalse());
+    }
+
+    @Test
+    void the_catchup_replay_delivers_what_an_overriding_store_narrows_the_read_to() {
+        open_a_store_whose_read_override_withholds_the_first_event();
+        write("first", "second");
+        commands.clear();
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        PushSubscriptionModel liveFeed = new PushSubscriptionModel();
+        liveFeed.liveFeedReady();
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(eventStore, liveFeed, null);
+
+        model.subscribe("history", null, StartAt.subscriptionModelDefault(), cloudEvent -> delivered.add(cloudEvent.getId())).waitUntilStarted();
+
+        await().untilAsserted(() -> assertThat(delivered).containsExactly("second"));
+        List<Command> finds = commands.commands("find", COLLECTION);
+        assertThat(finds).as("finds of %s", COLLECTION).isNotEmpty()
+                .allSatisfy(find -> assertThat(allowsPartialResults(find)).as("allowPartialResults of %s", find).isFalse());
+        model.shutdown();
     }
 
     @Test
