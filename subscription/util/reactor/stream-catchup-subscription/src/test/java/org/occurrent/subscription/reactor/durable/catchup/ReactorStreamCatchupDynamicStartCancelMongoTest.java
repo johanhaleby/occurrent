@@ -199,6 +199,9 @@ class ReactorStreamCatchupDynamicStartCancelMongoTest {
                 })).waitUntilStarted().block(STARTUP);
         writeAnEvent();
         awaitLatch(bInAction, STARTUP, "The action of b never got the event");
+        // The request is counted before the demand reaches Mono.fromFuture, so wait for its completion handler
+        Awaitility.await("The action of b has a completion handler").atMost(DEADLINE)
+                .until(() -> actionOfBEnds.getNumberOfDependents() > 0);
         AtomicBoolean cancelled = new AtomicBoolean();
         CompletableFuture<Void> subscribeOfA = new CompletableFuture<>();
         daemon("subscribe-a", subscribeOfA, () -> catchup.subscribe("a", FILTER, StartAt.dynamic(context -> {
