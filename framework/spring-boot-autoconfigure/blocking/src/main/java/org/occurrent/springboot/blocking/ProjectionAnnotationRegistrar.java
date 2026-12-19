@@ -143,8 +143,8 @@ class ProjectionAnnotationRegistrar {
 
     // The points the test hook is called at, see handoffTestHook.
     enum Handoff {
-        // close(), after it set closing and before it withdraws the registrations it holds keys for.
-        CLOSE_BEFORE_WITHDRAWAL,
+        // close(), after it set closing and withdrew the keys it holds, before it stops anything.
+        CLOSE_AFTER_TRANSITION,
         // close(), after it set closing and before it drains backgroundCatchUps.
         CLOSE_BEFORE_DRAIN,
         // A feed's register(), after it has built the registration and before it takes the lock that publishes it.
@@ -220,6 +220,10 @@ class ProjectionAnnotationRegistrar {
             closing = true;
             activationsToCancel = List.copyOf(liveOnlyActivations);
             liveOnlyActivations.clear();
+            // Withdrawn in the same step as closing is set, so no catch-up of a registration this registrar made is let
+            // in once closing is set, see registeredForCatchUp. A registration published later is withdrawn by its gate.
+            domainFeedRegistrations.forEach(CatchUpWanted::withdraw);
+            activationsToCancel.forEach(CatchUpWanted::withdraw);
             pollSchedulerToClose = recordingPollScheduler;
             if (pollSchedulerToClose != null) {
                 pollSchedulerToClose.shutdownNow();
@@ -229,9 +233,8 @@ class ProjectionAnnotationRegistrar {
                 tickExecutorToClose.shutdownNow();
             }
         }
-        handoffTestHook.accept(Handoff.CLOSE_BEFORE_WITHDRAWAL);
-        // Before anything is stopped, see registeredForCatchUp
-        domainFeedRegistrations.forEach(CatchUpWanted::withdraw);
+        handoffTestHook.accept(Handoff.CLOSE_AFTER_TRANSITION);
+        // Before anything is stopped
         activationsToCancel.forEach(LiveOnlyFeedActivation::cancel);
         awaitTermination(pollSchedulerToClose);
         awaitTermination(tickExecutorToClose);
@@ -304,13 +307,13 @@ class ProjectionAnnotationRegistrar {
     // Registering puts the feed into buffering mode, so a delivery can wait in acceptAndWait from then on, and only a
     // stop of the feed releases it. The entry close() stops it with is therefore queued before register() runs, under
     // the same lock as the closing check, and the caller hands it to the start that follows, see
-    // startDomainFeedCatchUp. A feed with no registration ignores a stop, and close() withdraws its keys only after it
-    // released the lock it set closing under, so the key is a PublicationGate. The feed publishes the registration
-    // through it, under that lock. If closing is set the gate has the registration withdrawn and stopped before it is
-    // visible, so no thread sees one that a catch-up could still run on. Otherwise close() sets closing after the
-    // registration is visible and finds it, through the key it holds. The entry stops the feed only if this registration
-    // was published, since a register() that throws because the application registered a projection already must not stop
-    // that one.
+    // startDomainFeedCatchUp. A feed with no registration ignores a stop, so the key is a PublicationGate. close() sets
+    // closing and withdraws every key it holds in one step under recordingLock, so once closing is set no catch-up of a
+    // registration it holds a key for is let in. The feed publishes the registration through the gate, under that lock.
+    // If closing is set the gate has the registration withdrawn and stopped before it is visible, so no thread sees one
+    // that a catch-up could still run on. Otherwise close() runs after the registration is visible and withdraws it with
+    // the others. The entry stops the feed only if this registration was published, since a register() that throws
+    // because the application registered a projection already must not stop that one.
     // Answers the queued entry, or null when the context was closing before anything was queued.
     private <E> @Nullable BackgroundCatchUp registeredForCatchUp(DomainEventFeed<E> feed, String id, MaterializedView<E> view, Filter replayFilter) {
         PublicationGate gate = new PublicationGate();

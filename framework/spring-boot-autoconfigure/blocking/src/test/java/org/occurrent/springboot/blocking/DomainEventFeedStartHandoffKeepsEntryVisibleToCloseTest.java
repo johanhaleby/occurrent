@@ -258,29 +258,39 @@ class DomainEventFeedStartHandoffKeepsEntryVisibleToCloseTest {
     }
 
     @Test
-    void close_that_has_set_closing_but_not_withdrawn_yet_does_not_let_a_published_catching_up_registration_replay() {
-        closeHasSetClosingBeforeTheFeedPublishesItsRegistration(BackgroundProjection.class);
+    void close_held_right_after_its_transition_does_not_let_a_catching_up_registration_published_after_closing_was_set_replay() {
+        aRegistrationPublishedAfterClosingWasSetDoesNotReplayWhileCloseIsHeld(BackgroundProjection.class);
     }
 
     @Test
-    void close_that_has_set_closing_but_not_withdrawn_yet_does_not_let_a_published_live_only_registration_replay() {
-        closeHasSetClosingBeforeTheFeedPublishesItsRegistration(LiveOnlyProjection.class);
+    void close_held_right_after_its_transition_does_not_let_a_live_only_registration_published_after_closing_was_set_replay() {
+        aRegistrationPublishedAfterClosingWasSetDoesNotReplayWhileCloseIsHeld(LiveOnlyProjection.class);
     }
 
-    private void closeHasSetClosingBeforeTheFeedPublishesItsRegistration(Class<?> projectionType) {
+    @Test
+    void close_held_right_after_its_transition_does_not_let_a_catching_up_registration_published_before_closing_was_set_replay() {
+        aRegistrationPublishedBeforeClosingWasSetDoesNotReplayWhileCloseIsHeld(BackgroundProjection.class);
+    }
+
+    @Test
+    void close_held_right_after_its_transition_does_not_let_a_live_only_registration_published_before_closing_was_set_replay() {
+        aRegistrationPublishedBeforeClosingWasSetDoesNotReplayWhileCloseIsHeld(LiveOnlyProjection.class);
+    }
+
+    private void aRegistrationPublishedAfterClosingWasSetDoesNotReplayWhileCloseIsHeld(Class<?> projectionType) {
         run(projectionType, fixture -> {
             // Given the start thread held right before the feed publishes its registration
             Pause beforePublication = new Pause(Handoff.BEFORE_PUBLICATION, START_THREAD);
-            Pause beforeWithdrawal = new Pause(Handoff.CLOSE_BEFORE_WITHDRAWAL, CLOSE_THREAD);
+            Pause afterTransition = new Pause(Handoff.CLOSE_AFTER_TRANSITION, CLOSE_THREAD);
             Pause feedRegistered = new Pause(Handoff.FEED_REGISTERED, START_THREAD);
-            Pauses pauses = fixture.install(beforePublication, beforeWithdrawal, feedRegistered);
+            Pauses pauses = fixture.install(beforePublication, afterTransition, feedRegistered);
             try {
                 Running start = fixture.startFromTestThread();
                 beforePublication.awaitReached();
 
-                // And close() held after it set closing and before it withdraws the registrations
+                // And close() held right after it set closing and withdrew the registrations it holds
                 Running closing = fixture.closeOnVirtualThread();
-                beforeWithdrawal.awaitReached();
+                afterTransition.awaitReached();
 
                 // When the start thread is released and the feed has published its registration
                 beforePublication.release();
@@ -288,16 +298,10 @@ class DomainEventFeedStartHandoffKeepsEntryVisibleToCloseTest {
                         .until(() -> start.result().isDone() || feedRegistered.hasReached());
 
                 // Then the application going on with the feed replays nothing while close() is still held
-                Running goingOn = runOnVirtualThread("handoff-application", () -> {
-                    fixture.projectionFeed().liveFeedReady();
-                    fixture.projectionFeed().catchUpAll();
-                });
-                goingOn.result().get(BOUND_SECONDS, SECONDS);
-                assertNoReads(fixture);
-                assertStillHeld(closing, "close()");
+                goOnWithTheFeedWhileCloseIsHeld(fixture, closing);
 
                 // And close() and the start thread return once they are released
-                beforeWithdrawal.release();
+                afterTransition.release();
                 closing.result().get(BOUND_SECONDS, SECONDS);
                 feedRegistered.release();
                 start.result().get(BOUND_SECONDS, SECONDS);
@@ -306,6 +310,45 @@ class DomainEventFeedStartHandoffKeepsEntryVisibleToCloseTest {
                 pauses.releaseAll();
             }
         });
+    }
+
+    private void aRegistrationPublishedBeforeClosingWasSetDoesNotReplayWhileCloseIsHeld(Class<?> projectionType) {
+        run(projectionType, fixture -> {
+            // Given the start thread held right after the feed published its registration, with closing not set
+            Pause feedRegistered = new Pause(Handoff.FEED_REGISTERED, START_THREAD);
+            Pause afterTransition = new Pause(Handoff.CLOSE_AFTER_TRANSITION, CLOSE_THREAD);
+            Pauses pauses = fixture.install(feedRegistered, afterTransition);
+            try {
+                Running start = fixture.startFromTestThread();
+                feedRegistered.awaitReached();
+
+                // And close() held right after it set closing and withdrew the registration it holds
+                Running closing = fixture.closeOnVirtualThread();
+                afterTransition.awaitReached();
+
+                // When the application goes on with the feed, then it replays nothing while close() is still held
+                goOnWithTheFeedWhileCloseIsHeld(fixture, closing);
+
+                // And close() and the start thread return once they are released
+                afterTransition.release();
+                closing.result().get(BOUND_SECONDS, SECONDS);
+                feedRegistered.release();
+                start.result().get(BOUND_SECONDS, SECONDS);
+                assertNoReads(fixture);
+            } finally {
+                pauses.releaseAll();
+            }
+        });
+    }
+
+    private void goOnWithTheFeedWhileCloseIsHeld(Fixture fixture, Running closing) throws Exception {
+        Running goingOn = runOnVirtualThread("handoff-application", () -> {
+            fixture.projectionFeed().liveFeedReady();
+            fixture.projectionFeed().catchUpAll();
+        });
+        goingOn.result().get(BOUND_SECONDS, SECONDS);
+        assertNoReads(fixture);
+        assertStillHeld(closing, "close()");
     }
 
     private void closeStopsTheReplacementEntryOfAStartThatSeesClosing(Class<?> projectionType) {
