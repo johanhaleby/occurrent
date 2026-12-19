@@ -1796,7 +1796,16 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     @Override
     public boolean isRunning(String subscriptionId) {
         return runningCatchupSubscriptions.containsKey(subscriptionId) || isReplayingToResume(subscriptionId)
-                || isRepositioning(subscriptionId) || getWrappedSubscriptionModel().isRunning(subscriptionId);
+                || isRepositioning(subscriptionId) || isHeldByAPauseWhileItsActionRuns(subscriptionId)
+                || getWrappedSubscriptionModel().isRunning(subscriptionId);
+    }
+
+    // A replay a pause held reads as running until the action it was in then has returned, as it read while the pause
+    // waited for the handover. So a caller that gives the subscription up once it no longer runs here, as a competing
+    // consumer gives up its lease after a stop from that action, waits for that action
+    private boolean isHeldByAPauseWhileItsActionRuns(String subscriptionId) {
+        ParkedReplay parked = parkedReplays.get(subscriptionId);
+        return parked != null && parked.replay().heldByAPause && !parked.replay().actionWhenHeld.isDone();
     }
 
     @Override
@@ -2562,8 +2571,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                         // subscribe. When it answers nothing here, the live delegate asks it for itself.
                         StartAt answered = answeredForThisModel(startAt);
                         @Nullable StartAt forThisModel = answered.isDynamic() ? answered.get(generateSubscriptionModelContext()) : answered;
-                        // Nothing is stored while a replay a subscribe started runs after a pause asked for during
-                        // it, since its handover reads what is stored to decide where it goes live from
+                        // Nothing is stored while a replay a subscribe started still runs, since its handover reads
+                        // what is stored to decide where it goes live from. A pause holds such a replay at once, so
+                        // one still runs here when the pause was recorded for its handover instead
                         replaced = aSubscribeReplays(subscriptionId) ? null : owner.replaceTheStoredPosition(subscriptionId, forThisModel, true, repositionable);
                         Checkpoint present = replaced == null ? null : replaced.present;
                         StartAt liveStartAt = present != null ? StartAt.checkpoint(present) : forThisModel;
@@ -3630,11 +3640,13 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * Pauses {@code subscriptionId}, under its {@link #claim}. Takes the handover lock, so a pause that comes while a
      * finishing replay hands over waits until the handover has gone live, failed, or held the replay.
      * <p>
-     * While a replay a subscribe started still runs, the subscription is paused once the live delegate has it. While a
-     * replay a resume started still runs, the replay is held when it hands over, and the live delegate keeps the
-     * subscription paused. When that replay waits to run again after it failed, it is held at once. A held replay runs
-     * again once the subscription is resumed. It reads as paused, so pausing it throws
-     * {@link SubscriptionNotRunningException}.
+     * While a replay still runs, whether a subscribe or a resume started it, the replay is held at once, so it lets no
+     * event through to the subscriber's action once this returns. A call to the action that the replay let through
+     * before is waited for up to a second, as {@link #stop()} waits for it, and past the second this returns all the
+     * same and logs a {@code WARN}. It isn't waited for when this is called from that action. A held replay runs again
+     * once the subscription is resumed or {@code start(true)} is called, from the last position it stored, or from where
+     * it started when it stored none, so the action gets the events after that position again. A {@code start(false)} leaves it held. A held replay reads as
+     * paused, so pausing it throws {@link SubscriptionNotRunningException}.
      * <p>
      * A paused subscription that a {@code start(true)} still has to resume, because the start's read of its stored
      * position hadn't answered by the end of the start's turn, counts as resumed by that start. Pausing it returns, and
@@ -3707,10 +3719,12 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     }
 
     private void pauseHoldingTheClaim(String subscriptionId) {
+        @Nullable ActionInFlight admitted = null;
         try (HandoverLock ignored = lockHandover(subscriptionId)) {
             CatchupAttempt running = currentAttempt.get(subscriptionId);
             HandedOver takeover = handedOver.get(subscriptionId);
             if (running != null && running.backingOff && !running.abandoned()) {
+                // Only a replay a resume started backs off, so heldByAPause isn't needed here
                 hold(subscriptionId, running);
             } else if (parkedReplays.containsKey(subscriptionId)) {
                 // Refused here, since the live delegate doesn't have the subscription yet when a subscribe started the
@@ -3720,10 +3734,21 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 if (pauseRequestedDuringCatchup.containsKey(subscriptionId)) {
                     throw alreadyPausedByAPendingPause(subscriptionId);
                 }
-                // Recorded for the handover, or for runAgainAfter when the replay fails first. The replay itself keeps
-                // running until the handover since interrupting and resuming it would require persisting the exact
-                // replay cursor, which this class does not do.
-                pauseRequestedDuringCatchup.put(subscriptionId, true);
+                // Held at once, as a stop parks it, so the replay lets no event through to the action once the pause
+                // returns. A resume or a start(true) runs it again from the last position it stored. Every replay this
+                // model starts registers an attempt along with the running marker, under this lock, so the pause is
+                // recorded for the handover only for a marker a subclass put in the protected map itself. A cancelled
+                // attempt is only ended by the hold, and nothing is recorded for it
+                if (running == null) {
+                    pauseRequestedDuringCatchup.put(subscriptionId, true);
+                } else if (hold(subscriptionId, running)) {
+                    running.replay.heldByAPause = true;
+                    running.replay.actionWhenHeld = running.actionReturned;
+                    // Not waited for from inside that action, which would wait for itself
+                    if (running != CURRENT_ATTEMPT.get()) {
+                        admitted = new ActionInFlight(subscriptionId, running.actionReturned, running.actionUnwanted);
+                    }
+                }
             } else if (takeover != null && takeover.owner() == this && (takeover.takeOverAsked().get() || takeover.takingOver().get())) {
                 if (pauseRequestedDuringCatchup.containsKey(subscriptionId)) {
                     throw alreadyPausedByAPendingPause(subscriptionId);
@@ -3750,6 +3775,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             } else {
                 getWrappedSubscriptionModel().pauseSubscription(subscriptionId);
             }
+        }
+        if (admitted != null) {
+            awaitTheAdmittedActions(List.of(admitted), "pause");
         }
     }
 
@@ -3862,6 +3890,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         private volatile boolean lostItsLiveStart = false;
         // What its handle failed with and the held-paused listeners were told, set along with lostItsLiveStart
         private volatile @Nullable CatchupCannotResumeException heldFor;
+        // Set under the handover lock once a pause held the replay, and cleared once it runs again. A replay a subscribe
+        // started never reached the live delegate then, so a resume at a given position subscribes it in its place
+        private volatile boolean heldByAPause = false;
+        // Set along with heldByAPause. Completes once the action the replay was in when the pause held it has returned
+        private volatile CompletableFuture<Void> actionWhenHeld = CompletableFuture.completedFuture(null);
         // The last position an attempt at this replay stored, which the next attempt replays from
         private final AtomicReference<@Nullable Checkpoint> lastStored = new AtomicReference<>();
         // Done once the position store an attempt at this replay last began has returned, which a cancel waits for
@@ -4237,7 +4270,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     }
 
     // Tells every call in admitted that its event is no longer wanted, then waits up to ACTION_WAIT, in all, for each of
-    // them to return. call names the cancel or the stop for the WARN logged when one hasn't.
+    // them to return. call names the cancel, the pause or the stop for the WARN logged when one hasn't.
     static void awaitTheAdmittedActions(List<ActionInFlight> admitted, String call) {
         admitted.forEach(action -> action.unwanted().complete(null));
         CompletableFuture<Void> returned = CompletableFuture.allOf(admitted.stream().map(ActionInFlight::returned).toArray(CompletableFuture[]::new));
@@ -4249,10 +4282,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         if (stillInTheAction.isEmpty()) {
             return;
         }
-        // A stopped replay runs again on start(true) or a resume, a cancelled one never does
-        String afterwards = call.equals("stop")
-                ? "The replay lets no further event through until start(true) or resumeSubscription(..) runs it again."
-                : "The replay lets no further event through.";
+        // A stopped or paused replay runs again on start(true) or a resume, a cancelled one never does
+        String afterwards = call.equals("cancel")
+                ? "The replay lets no further event through."
+                : "The replay lets no further event through until start(true) or resumeSubscription(..) runs it again.";
         log.warn("A {} returned while the action of {} still ran for an event its catch-up replay delivered, after it waited {} ms for the action. {}",
                 call, stillInTheAction.size() == 1 ? "subscription " + stillInTheAction.getFirst() : "subscriptions " + String.join(", ", stillInTheAction), ACTION_WAIT.toMillis(), afterwards);
     }
@@ -4640,6 +4673,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             }
             if (resuming) {
                 pauseRequestedDuringCatchup.remove(subscriptionId);
+                parked.replay().heldByAPause = false;
             }
             attempt = registerOrPark(subscriptionId, parked.replay(), parked.earlierAttemptsDone(), false, owed, since);
         }
@@ -5763,11 +5797,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 running = null;
             }
             ParkedReplay parked = parkedReplays.get(subscriptionId);
-            // A replay a subscribe started is in the way only once the live delegate lost its live start, since the
-            // live delegate then holds nothing for the id, and the resume subscribes the catch-up at the given position
-            // in its place
+            // A replay a subscribe started is in the way only once the live delegate lost its live start or a pause held
+            // it, since the live delegate then holds nothing for the id, and the resume subscribes the catch-up at the
+            // given position in its place
             CompletableFuture<Void> storeOfAParkedSubscribe = CompletableFuture.completedFuture(null);
-            if (parked != null && !parked.replay().resuming && !parked.replay().lostItsLiveStart) {
+            if (parked != null && !parked.replay().resuming && !parked.replay().lostItsLiveStart && !parked.replay().heldByAPause) {
                 // A stop doesn't wait for a position store the replay began, and that store would otherwise write
                 // over the position the resume stores
                 storeOfAParkedSubscribe = parked.replay().storeUnderWay;
@@ -5839,8 +5873,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             actionUnwanted.complete(null);
         }
 
-        // A replay a subscribe started that is held because the live delegate lost its live start, so the live delegate
-        // has no subscription for the id to resume
+        // A replay a subscribe started that is held because the live delegate lost its live start or a pause held it, so
+        // the live delegate has no subscription for the id to resume
         boolean neverWentLive() {
             return held != null && !held.replay().resuming;
         }

@@ -958,6 +958,11 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
      * wrapped model that it takes the subscription over after the wrapped model lost its history, or in the wrapped
      * model otherwise.
      * <p>
+     * A replay that still runs is held at once, so it lets no event through to the subscriber's action once this
+     * returns, and runs again from the last position it stored once the subscription is resumed or {@code start(true)}
+     * is called. A call to the action it let through before is waited for up to a second, apart from when this is
+     * called from that action.
+     * <p>
      * A paused subscription that a {@code start(true)} still has to resume, because the start's read of its stored
      * position hadn't answered by the end of the start's turn, counts as resumed by that start. Pausing it returns, and
      * the start then leaves it paused. After a {@link #stop()} that began since that start's turn, pausing it throws

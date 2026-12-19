@@ -214,6 +214,9 @@ other sections compile fine and behave differently, so read them first.
   describes. Compiles unchanged.
 - [A blocking catch-up's cancel and stop wait for a replayed event in the action](#a-blocking-catch-ups-cancel-and-stop-wait-for-a-replayed-event-in-the-action).
   The call waits up to a second for an action the replay already started, and logs a `WARN` past that. Compiles unchanged.
+- [A blocking catch-up's pause holds a replay at once](#a-blocking-catch-ups-pause-holds-a-replay-at-once).
+  The action gets no event of the replay once `pauseSubscription(id)` has returned, and a resume replays again from the
+  last stored position. Compiles unchanged.
 - [A blocking catch-up's start, stop and resume from inside an action take effect once the action has returned](#a-blocking-catch-ups-start-stop-and-resume-from-inside-an-action-take-effect-once-the-action-has-returned).
   A `start(..)`, `stop()` or `resumeSubscription(id)` from a replay's or a live call's action returns at once and takes
   effect once the action has returned. Compiles unchanged.
@@ -1035,9 +1038,10 @@ Delivery stays at-least-once in these cases:
   the `CompetingConsumerStrategy.hasLock` javadoc describes.
 * An action still running when the lease is given up runs on, since the pause of a MongoDB subscription waits at most a
   second for it. See [#1513](https://github.com/johanhaleby/occurrent/issues/1513).
-* A catch-up replay that loses the lease while it reads history can run an event on two nodes. A pause during a
-  replay that a subscribe started takes effect only at the handover, so the replay hands the next event to the action
-  after the pause has returned, and that event runs once the node gets the lease back. 0.34.0 did the same. See
+* A catch-up replay that loses the lease while it reads history is held by the pause at once, and runs again from the
+  last position it stored once the node gets the lease back. It delivers again the events after that position, also
+  those another node delivered meanwhile. In 0.34.0 the replay went on until the handover, so the next event reached the
+  action after the pause had returned. See [#1256](https://github.com/johanhaleby/occurrent/issues/1256) and
   [#1528](https://github.com/johanhaleby/occurrent/issues/1528).
 * A catch-up replay that runs again starts from this node's own last stored position, not the stored checkpoint, so
   after a failover it delivers again what another node delivered meanwhile. See
@@ -3083,9 +3087,8 @@ when a restart starts from it, so a resume after a later pause doesn't replay fr
 the instance whose `subscribe(..)` started the held replay, a position a restart starts from is stored over whatever
 was stored, a resume token another instance stored too, and also when nothing was.
 
-While a replay that `subscribe(..)` started is still running for a subscription paused during that replay, the resume
-stores nothing and reads no present position, since that replay reads the stored position to decide where it goes live
-from.
+A pause during a replay that `subscribe(..)` started holds that replay at once. A `resumeSubscription(id, startAt)`
+then subscribes the catch-up at `startAt` in place of the held replay, and stores that position as above.
 
 A resume token or another checkpoint the MongoDB model restarts at is stored as given, and so is a checkpoint the
 catch-up replays from with a live start or at the beginning. A time after the beginning that a stream catch-up replays
@@ -4911,6 +4914,40 @@ With `PersistCheckpointDuringCatchupPhase` configured, a cancel also waits for a
 runs, so give a checkpoint storage that can block a timeout of its own. A live subscription model of your own that a
 catch-up wraps must return from `cancelSubscription` without waiting for a call to the action under way, and must
 not store its position past an event whose action threw `AttemptNotMade`.
+
+## A blocking catch-up's pause holds a replay at once
+
+In 0.34.0 `pauseSubscription(id)` on the blocking `StreamCatchupSubscriptionModel` and `CatchupSubscriptionModel`
+returned while the replay of `id` went on handing history to the subscriber's action until
+it reached the live subscription. Now the pause holds the replay at once, so the action gets no event of the replay
+once the pause has returned. See [#1256](https://github.com/johanhaleby/occurrent/issues/1256).
+
+### Who is affected
+
+Code that pauses a blocking catch-up subscription while its replay reads history, whether `subscribe(..)` or
+`resumeSubscription(id)` started the replay. That includes a `CompetingConsumerSubscriptionModel` over a catch-up,
+which pauses the subscription when this node loses the lease.
+
+### What changes
+
+* The pause waits up to a second for a call to the action that the replay already started, as a `stop()` does, and
+  logs a `WARN` past that. A pause made from inside that action doesn't wait for it.
+* While that call still runs, `isRunning(id)` answers `true` and `resumeSubscription(id)` throws
+  `SubscriptionAlreadyRunningException`. So a `CompetingConsumerSubscriptionModel` stopped from inside that call hands
+  the lease on only once the call has returned.
+* `resumeSubscription(id)` or `start(true)` runs the held replay again from the last position it stored, or from where
+  it started when it stored none. The action then gets the events after that position a second time. With the Spring
+  Boot starter that is up to 999 events, since it stores a position every 1,000 events.
+* A `resumeSubscription(id, startAt)` of a replay that `subscribe(..)` started and the pause held subscribes the
+  catch-up at `startAt` in its place.
+* `start(false)` leaves the replay held, and `isPaused(id)` answers `true` until a resume or a `start(true)`.
+* A second `pauseSubscription(id)` throws `SubscriptionNotRunningException`, as for any paused subscription.
+
+### What to do
+
+Nothing, unless the action can't take the events after the last stored position twice. Then store positions more
+often during the replay with `PersistCheckpointDuringCatchupPhase`, or make the action skip an event it has already
+handled.
 
 ## A blocking catch-up's start, stop and resume from inside an action take effect once the action has returned
 

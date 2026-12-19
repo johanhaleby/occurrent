@@ -1,6 +1,5 @@
 package org.occurrent.subscription.blocking.durable.catchup.lifecycle;
 
-import net.jqwik.api.Disabled;
 import net.jqwik.api.Example;
 import org.occurrent.subscription.SubscriptionNotRunningException;
 import org.occurrent.subscription.blocking.durable.catchup.lifecycle.InterleavingRunner.Run;
@@ -8,10 +7,18 @@ import org.occurrent.subscription.blocking.durable.catchup.lifecycle.LifecycleCa
 import org.occurrent.subscription.blocking.durable.catchup.lifecycle.LifecycleCall.Scenario;
 import org.occurrent.subscription.blocking.durable.catchup.lifecycle.LifecycleCall.StartFailure;
 
+import org.occurrent.subscription.blocking.durable.catchup.StartAtTime;
+
+import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -44,7 +51,6 @@ class CatchupLifecycleExamplesTest {
         }
     }
 
-    @Disabled("#1256: the replay delivers after the pause returned")
     @Example
     void no_event_is_delivered_to_the_action_once_a_pause_during_a_subscribe_started_replay_has_returned() throws Exception {
         Run run = plainRun();
@@ -55,6 +61,119 @@ class CatchupLifecycleExamplesTest {
             assertThat(InterleavingRunner.execute(run, call(Kind.PAUSE, "a"))).isEqualTo("ok");
             run.history.gate.countDown();
             InterleavingRunner.quiesce(run);
+            assertThat(run.monitor.s2Violations).isEmpty();
+        } finally {
+            run.history.gate.countDown();
+            run.model.shutdown();
+        }
+    }
+
+    private static void awaitReceived(ExclusiveAction.Generation generation, int distinct) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (System.nanoTime() < deadline && generation.received.stream().distinct().count() < distinct) {
+            LockSupport.parkNanos(5_000_000);
+        }
+    }
+
+    @Example
+    void a_resume_after_a_pause_during_a_subscribe_started_replay_delivers_the_whole_history_and_nothing_before_it() throws Exception {
+        Run run = plainRun();
+        try {
+            run.history.gate = new CountDownLatch(1);
+            assertThat(InterleavingRunner.execute(run, call(Kind.SUBSCRIBE, "a"))).isEqualTo("ok");
+            assertThat(run.history.queried.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(InterleavingRunner.execute(run, call(Kind.PAUSE, "a"))).isEqualTo("ok");
+            ExclusiveAction.Generation generation = run.monitor.currentGeneration("a");
+            assertThat(generation).isNotNull();
+            run.history.gate.countDown();
+            InterleavingRunner.quiesce(run);
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(200));
+            assertThat(generation.received).as("events delivered between the pause returning and the resume being made").isEmpty();
+
+            assertThat(InterleavingRunner.execute(run, call(Kind.RESUME, "a"))).isEqualTo("ok");
+            awaitReceived(generation, 2);
+            InterleavingRunner.quiesce(run);
+            assertThat(generation.received).as("events delivered after the resume").contains("1", "2");
+            assertThat(run.monitor.s1Violations).isEmpty();
+            assertThat(run.monitor.s2Violations).isEmpty();
+        } finally {
+            run.history.gate.countDown();
+            run.model.shutdown();
+        }
+    }
+
+    @Example
+    void a_pause_from_inside_the_action_of_a_replay_returns_at_once_and_holds_the_replay_until_a_resume() throws Exception {
+        Run run = plainRun();
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        AtomicInteger calls = new AtomicInteger();
+        AtomicBoolean pauseFromTheAction = new AtomicBoolean(true);
+        AtomicLong pauseNanos = new AtomicLong(-1);
+        AtomicReference<Throwable> pauseFailure = new AtomicReference<>();
+        CountDownLatch pauseReturned = new CountDownLatch(1);
+        try {
+            run.model.subscribe("a", StartAtTime.beginningOfTime(), event -> {
+                calls.incrementAndGet();
+                delivered.add(event.getId());
+                if (pauseFromTheAction.compareAndSet(true, false)) {
+                    long started = System.nanoTime();
+                    try {
+                        run.model.pauseSubscription("a");
+                    } catch (Throwable e) {
+                        pauseFailure.set(e);
+                    } finally {
+                        pauseNanos.set(System.nanoTime() - started);
+                        pauseReturned.countDown();
+                    }
+                }
+            });
+            assertThat(pauseReturned.await(5, TimeUnit.SECONDS)).as("the pause made from inside the action returned").isTrue();
+            assertThat(pauseFailure.get()).isNull();
+            assertThat(Duration.ofNanos(pauseNanos.get())).as("time the pause from inside its own action took").isLessThan(Duration.ofMillis(500));
+            int callsWhenThePauseReturned = calls.get();
+            assertThat(callsWhenThePauseReturned).isEqualTo(1);
+            InterleavingRunner.quiesce(run);
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(200));
+            assertThat(calls.get()).as("action calls started after the pause returned").isEqualTo(callsWhenThePauseReturned);
+            assertThat(run.model.isPaused("a")).isTrue();
+
+            run.model.resumeSubscription("a");
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (System.nanoTime() < deadline && !delivered.containsAll(List.of("1", "2"))) {
+                LockSupport.parkNanos(5_000_000);
+            }
+            assertThat(delivered).as("events delivered after the resume").contains("1", "2");
+        } finally {
+            run.model.shutdown();
+        }
+    }
+
+    @Example
+    void a_start_without_resume_leaves_a_pause_made_during_a_subscribe_started_replay_in_place_and_start_with_resume_runs_it() throws Exception {
+        Run run = plainRun();
+        try {
+            run.history.gate = new CountDownLatch(1);
+            assertThat(InterleavingRunner.execute(run, call(Kind.SUBSCRIBE, "a"))).isEqualTo("ok");
+            assertThat(run.history.queried.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(InterleavingRunner.execute(run, call(Kind.PAUSE, "a"))).isEqualTo("ok");
+            ExclusiveAction.Generation generation = run.monitor.currentGeneration("a");
+            assertThat(generation).isNotNull();
+            run.history.gate.countDown();
+            InterleavingRunner.quiesce(run);
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(200));
+            assertThat(generation.received).as("events delivered between the pause returning and the stop").isEmpty();
+            assertThat(InterleavingRunner.execute(run, call(Kind.STOP, "a"))).isEqualTo("ok");
+            assertThat(InterleavingRunner.execute(run, call(Kind.START_FALSE, null))).isEqualTo("ok");
+            InterleavingRunner.quiesce(run);
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(200));
+            assertThat(run.model.isPaused("a")).as("whether a start without resume left a paused").isTrue();
+            assertThat(generation.received).as("events delivered before a start with resume").isEmpty();
+
+            assertThat(InterleavingRunner.execute(run, call(Kind.START_TRUE, null))).isEqualTo("ok");
+            awaitReceived(generation, 2);
+            InterleavingRunner.quiesce(run);
+            assertThat(generation.received).as("events delivered after the start with resume").contains("1", "2");
+            assertThat(run.monitor.s1Violations).isEmpty();
             assertThat(run.monitor.s2Violations).isEmpty();
         } finally {
             run.history.gate.countDown();

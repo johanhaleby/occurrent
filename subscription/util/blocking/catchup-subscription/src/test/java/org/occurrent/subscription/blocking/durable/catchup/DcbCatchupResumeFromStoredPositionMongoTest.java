@@ -243,7 +243,7 @@ class DcbCatchupResumeFromStoredPositionMongoTest {
             int pausesAskedBeforeThePause = liveOfB.pauseCalls.get();
             liveOfB.failTheNextPause();
 
-            // When the subscription is paused, and the replay then hands over
+            // When the subscription is paused, which holds the replay, and the action then returns
             assertThatCode(() -> catchupB.pauseSubscription(subscriptionId)).as("the pause").doesNotThrowAnyException();
             releaseB.countDown();
             appendTagged("name:1", nameDefined("afterPause"));

@@ -128,7 +128,6 @@ class CatchupLifecyclePropertyTest {
         assertThat(run.monitor.s2Violations).as(run.toString()).isEmpty();
     }
 
-    @Disabled("#1256: pause(a) returns ok during a subscribe-started replay and the replay delivers afterwards. Shrunk plain [[subscribe(a)], [subscribe(a), pause(a)]], seed 2650826291686904161")
     @Property(tries = 200)
     void s2_no_action_starts_after_a_cancel_a_pause_or_a_stop_has_returned(@ForAll("mixedScenarios") Scenario scenario) {
         Run run = InterleavingRunner.run(scenario, false);
@@ -177,7 +176,7 @@ class CatchupLifecyclePropertyTest {
         assertThat(CatchupLifecycleSpec.accepts(scenario, run.outcomes, run.timing(), run.observed, InterleavingRunner.IDS)).as(run.toString()).isTrue();
     }
 
-    @Disabled("#1256: a pause during a replay takes effect at the handover, so a start(true) after it finds nothing to run again and a stays paused. Shrunk plain [[subscribe(a)], [pause(a), start(true)]], seed 1398733071185951526")
+    @Disabled("#1772: a start(..) on a stopped model clears its stopped flag before the live model starts, so a subscribe and a pause made before then return ok though the start then fails before it took effect and the model stays stopped. Shrunk plain [[stop, start(false)!BEFORE_EFFECT], [subscribe(a), pause(a)]]")
     @Property(tries = 200)
     void mixed_calls_end_equal_to_some_serial_order(@ForAll("mixedScenarios") Scenario scenario) {
         Run run = InterleavingRunner.run(scenario, false);

@@ -74,7 +74,7 @@ final class LifecycleScripts {
                 && has(scenario, call -> call.kind() == Kind.START_TRUE || call.kind() == Kind.START_FALSE || call.kind() == Kind.RESUME)));
     }
 
-    /** Without a scenario that has a pause together with a start(true), since a pause during a replay takes effect at the handover and the start(true) finds nothing to run again, the shape of #1256 */
+    /** Without a scenario that has a pause together with a start(true), the case #1256 broke, where a pause during a replay took effect at the handover and the start(true) found nothing to run again */
     static Arbitrary<Scenario> withoutAPauseTogetherWithAStartTrue(Arbitrary<Scenario> scenarios) {
         return scenarios.filter(scenario -> !(has(scenario, call -> call.kind() == Kind.PAUSE) && has(scenario, call -> call.kind() == Kind.START_TRUE)));
     }

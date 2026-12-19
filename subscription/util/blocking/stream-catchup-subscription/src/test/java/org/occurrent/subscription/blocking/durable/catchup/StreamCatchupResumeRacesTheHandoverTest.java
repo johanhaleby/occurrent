@@ -63,7 +63,8 @@ import static org.occurrent.subscription.blocking.durable.catchup.CheckpointStor
 
 /**
  * A resume at the present position that runs while a replay a subscribe started is on its way to the handover, which
- * nothing holds, and the live start that replay hands over.
+ * nothing holds, and the live start that replay hands over. And a resume at the present position of such a replay that
+ * a pause held, which goes live from the position the resume stores.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 @Timeout(60)
@@ -200,37 +201,73 @@ class StreamCatchupResumeRacesTheHandoverTest {
     }
 
     @Test
-    void goes_live_from_the_live_start_of_the_replay_and_stores_nothing_for_a_resume_from_now_after_a_pause_asked_for_during_the_subscribe_replay() {
-        // Given
+    void goes_live_from_the_present_position_the_resume_stores_for_a_resume_from_now_of_a_subscribe_replay_a_pause_held_before_the_handover() {
+        // Given a subscribe replay in the check of its live start, held there by a pause
         catchup = new StreamCatchupSubscriptionModel(new HoldingTheLiveStartCheck(liveModel), eventStore, config());
         catchup.subscribe(ID, StartAt.checkpoint(GlobalCheckpoint.of(0)), action());
         assertThat(reached(replayHeldBeforeTheHandover)).as("the replay reached the check of its live start after the bulk read and the reconcile").isTrue();
         Checkpoint liveStartOfTheReplay = liveModel.readLiveStarts.get(0);
         catchup.pauseSubscription(ID);
-        write(nameDefined(LocalDateTime.now(), "committed-after-the-live-start-of-the-replay"));
+        boolean pausedBeforeTheResume = catchup.isPaused(ID);
+        NameDefined committedBeforeTheResume = nameDefined(LocalDateTime.now(), "committed-after-the-pause-before-the-resume");
+        write(committedBeforeTheResume);
 
-        // When
+        // When the resume from now races the thread of the held replay as it leaves the check
         CompletableFuture<Throwable> resumed = CompletableFuture.supplyAsync(() -> {
             storage.theResumeThread = Thread.currentThread();
             return catchThrowable(() -> catchup.resumeSubscription(ID, StartAt.now()));
         });
-        boolean resumeEnded = reached(resumed);
         releaseTheReplay.countDown();
-        Throwable thrown = resumed.orTimeout(WAIT.toSeconds(), TimeUnit.SECONDS).join();
-        await().atMost(WAIT).untilAsserted(() -> assertThat(liveModel.openedAt).as("live starts the live model opened").isNotEmpty());
+        Throwable thrown = resumed.orTimeout(2 * WAIT.toSeconds(), TimeUnit.SECONDS).join();
+        NameDefined committedAfterTheResume = nameDefined(LocalDateTime.now(), "committed-after-the-resume");
+        write(committedAfterTheResume);
 
         // Then
-        assertAll("the test entered the window, with the replay held and a pause asked for during it when the resume ran",
-                () -> assertThat(catchup.isPaused(ID)).as("window: the subscription reads as paused after the pause asked for during the replay").isTrue(),
-                () -> assertThat(resumeEnded).as("window: the resume returned or threw while the replay was held").isTrue()
+        assertThat(pausedBeforeTheResume).as("window: the subscription reads as paused once the pause returned").isTrue();
+        assertThat(thrown).as("what resumeSubscription(id, StartAt.now()) of the replay the pause held threw").isNull();
+        await().atMost(WAIT).untilAsserted(() -> assertThat(received).as("events delivered once the resume from now returned").extracting(DomainEvent::eventId)
+                .containsExactlyInAnyOrderElementsOf(List.of(replayed.get(0).eventId(), replayed.get(1).eventId(), replayed.get(2).eventId(), committedAfterTheResume.eventId())));
+        assertAll("the stored position at the end is " + storage.read(ID) + ", the live model opened at " + liveModel.openedAt,
+                () -> assertThat(catchup.isPaused(ID)).as("whether the subscription is paused after the resume").isFalse(),
+                () -> assertThat(catchup.isRunning(ID)).as("whether the subscription runs after the resume").isTrue(),
+                () -> assertThat(storage.presentPositionSaved).as("the resume from now saved the present position").isDone(),
+                () -> assertThat(liveModel.openedAt).as("live starts the live model opened, once, at the position stored at the end").containsExactly(storage.read(ID)),
+                () -> assertThat(liveModel.openedAt).as("live starts the live model opened, none of them the live start of the replay the pause held").doesNotContain(liveStartOfTheReplay)
         );
-        assertAll("the resume threw " + thrown + ", the stored position at the end is " + storage.read(ID),
-                () -> assertThat(liveModel.openedAt).as("live starts the live model opened").containsExactly(liveStartOfTheReplay),
-                () -> assertThat(storage.presentPositionSaved).as("the resume saved no present position while the subscribe replay ran").isNotDone(),
-                () -> assertThat(storage.read(ID)).as("stored position at the end is the live start the handover of the replay stored").isEqualTo(liveStartOfTheReplay),
-                () -> assertThat(thrown).as("the resume is refused by the live model, which does not hold the subscription while its replay runs")
-                        .isExactlyInstanceOf(IllegalStateException.class).hasMessage("Subscription " + ID + " is not paused")
-        );
+    }
+
+    @Test
+    void a_resume_from_now_of_a_subscribe_replay_a_pause_held_in_its_action_goes_live_and_delivers_an_event_written_after_it() {
+        // Given a subscribe replay in its action for the first event, with no hook in the live model
+        CountDownLatch inTheAction = new CountDownLatch(1);
+        CountDownLatch leaveTheAction = new CountDownLatch(1);
+        catchup = new StreamCatchupSubscriptionModel(liveModel, eventStore, config());
+        catchup.subscribe(ID, StartAt.checkpoint(GlobalCheckpoint.of(0)), cloudEvent -> {
+            if (inTheAction.getCount() == 1) {
+                inTheAction.countDown();
+                awaitLatch(leaveTheAction);
+            }
+            received.add(cloudEventConverter.toDomainEvent(cloudEvent));
+        });
+        assertThat(reached(inTheAction)).as("the replay reached its action").isTrue();
+
+        // And a pause that holds the replay, which returns once the action has
+        CompletableFuture<Void> paused = CompletableFuture.runAsync(() -> catchup.pauseSubscription(ID));
+        await().atMost(WAIT).until(() -> catchup.isPaused(ID));
+        leaveTheAction.countDown();
+        paused.orTimeout(WAIT.toSeconds(), TimeUnit.SECONDS).join();
+
+        // When
+        storage.theResumeThread = Thread.currentThread();
+        Throwable thrown = catchThrowable(() -> catchup.resumeSubscription(ID, StartAt.now()));
+        NameDefined committedAfterTheResume = nameDefined(LocalDateTime.now(), "committed-after-the-resume");
+        write(committedAfterTheResume);
+
+        // Then
+        assertThat(thrown).as("what resumeSubscription(id, StartAt.now()) of the replay the pause held threw").isNull();
+        await().atMost(WAIT).untilAsserted(() -> assertThat(received).as("events delivered after the resume from now").extracting(DomainEvent::eventId)
+                .contains(committedAfterTheResume.eventId()));
+        assertThat(catchup.isRunning(ID)).as("whether the subscription runs after the resume").isTrue();
     }
 
     @Test
