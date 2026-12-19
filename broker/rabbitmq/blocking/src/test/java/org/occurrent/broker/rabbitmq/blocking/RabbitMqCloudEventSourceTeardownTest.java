@@ -19,13 +19,15 @@ package org.occurrent.broker.rabbitmq.blocking;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFailureAction;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryWorker;
 import com.rabbitmq.client.AMQP.BasicProperties;
-import com.rabbitmq.client.AlreadyClosedException;
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.Consumer;
 import com.rabbitmq.client.Delivery;
 import com.rabbitmq.client.Envelope;
-import com.rabbitmq.client.ShutdownSignalException;
+import com.rabbitmq.client.impl.recovery.AutorecoveringChannel;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
 import org.junit.jupiter.api.Test;
@@ -33,6 +35,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.mockito.InOrder;
+import org.mockito.stubbing.Answer;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
 import org.occurrent.filtermatching.DataFieldReader;
 import org.occurrent.retry.RetryStrategy;
@@ -45,9 +48,11 @@ import java.lang.reflect.Field;
 import java.net.URI;
 import java.time.Duration;
 import java.time.temporal.ChronoUnit;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -57,16 +62,18 @@ import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.atMost;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
@@ -84,37 +91,58 @@ class RabbitMqCloudEventSourceTeardownTest {
 
     private static final long HELD_DELIVERY_TAG = 42L;
     private static final long HANDLED_DELIVERY_TAG = 7L;
+    private static final Duration SHORT_CLOSE_TIMEOUT = Duration.ofMillis(200);
+    private static final Duration TEARDOWN_BOUND = SHORT_CLOSE_TIMEOUT.plusSeconds(3);
+    private static final String CLOSE_THREAD = "rabbitmq-cloudevent-source-close-queue";
 
     /**
-     * A permanent stop nacks nothing it holds, since the channel close requeues it, so the step in front of the close
-     * that can still throw is the cancel of the registered consumer.
+     * A permanent stop nacks nothing it holds, since the channel close requeues it. It makes the client forget the
+     * tracked consumer first, so recovery does not bring it back, and it never asks the broker to cancel it.
      */
     @Test
-    void an_error_cancelling_the_consumer_on_a_permanent_stop_still_closes_the_channel() throws Exception {
-        Channel channel = mock(Channel.class);
-        doThrow(new StackOverflowError("cancel")).when(channel).basicCancel("consumer-tag-1");
+    void a_permanent_stop_forgets_the_consumer_and_then_closes_the_channel_without_cancelling_it() throws Exception {
+        AutorecoveringChannel channel = mock(AutorecoveringChannel.class);
         RabbitMqCloudEventSource source = sourceWithRegisteredConsumer(channel);
 
         Throwable thrown = catchThrowable(() -> source.route(RoutingOutcome.REFUSED, HELD_DELIVERY_TAG + 1, new BasicProperties(), new byte[0]));
 
-        verify(channel).close();
-        assertThat(thrown).isInstanceOf(StackOverflowError.class);
+        assertThat(thrown).isNull();
+        InOrder inOrder = inOrder(channel);
+        inOrder.verify(channel).deleteRecordedConsumer("consumer-tag-1");
+        inOrder.verify(channel).close();
+        verify(channel, never()).basicCancel(anyString());
     }
 
-    /**
-     * The control for the test above. A {@code RuntimeException} out of the same cancel was always caught, so this
-     * passes with or without the {@code finally} and shows the harness reaches the close.
-     */
     @Test
-    void a_runtime_exception_cancelling_the_consumer_on_a_permanent_stop_closes_the_channel() throws Exception {
+    void a_permanent_stop_only_closes_a_channel_that_does_not_record_consumers_and_never_cancels() throws Exception {
         Channel channel = mock(Channel.class);
-        doThrow(new IOException("cancel")).when(channel).basicCancel("consumer-tag-1");
         RabbitMqCloudEventSource source = sourceWithRegisteredConsumer(channel);
 
         Throwable thrown = catchThrowable(() -> source.route(RoutingOutcome.REFUSED, HELD_DELIVERY_TAG + 1, new BasicProperties(), new byte[0]));
 
-        verify(channel).close();
         assertThat(thrown).isNull();
+        verify(channel).close();
+        verify(channel, never()).basicCancel(anyString());
+    }
+
+    @Test
+    void a_permanent_stop_forgets_the_consumer_and_then_closes_the_channel_on_the_close_thread_when_the_broker_never_answers() throws Exception {
+        CountDownLatch brokerAnswers = new CountDownLatch(1);
+        List<String> calls = new CopyOnWriteArrayList<>();
+        Channel channel = channelThatNeverAnswersRecording(brokerAnswers, calls);
+        RabbitMqCloudEventSource source = withRegisteredConsumer(sourceOver(channel, mock(RabbitMqDeliveryFailureAction.class), SHORT_CLOSE_TIMEOUT));
+        CompletableFuture<Void> stopping = CompletableFuture.runAsync(() -> source.route(RoutingOutcome.REFUSED, HELD_DELIVERY_TAG, new BasicProperties(), new byte[0]));
+        try {
+            assertThat(stopping).as("the permanent stop did not return within the close timeout plus %s with a broker that never answers", TEARDOWN_BOUND)
+                    .succeedsWithin(TEARDOWN_BOUND);
+        } finally {
+            brokerAnswers.countDown();
+            stopping.get(5, TimeUnit.SECONDS);
+        }
+
+        verify(channel, timeout(5000)).close();
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(calls).as("a permanent stop calls deleteRecordedConsumer(tag) and then close(), both on the close thread, and never basicCancel")
+                .containsExactly("deleteRecordedConsumer(consumer-tag-1)@" + CLOSE_THREAD, "close()@" + CLOSE_THREAD));
     }
 
     @ParameterizedTest
@@ -194,9 +222,9 @@ class RabbitMqCloudEventSourceTeardownTest {
 
     @ParameterizedTest
     @MethodSource("waitingCloseTimeouts")
-    void close_with_any_close_timeout_that_waits_cancels_the_consumer_before_closing_the_channel(Duration closeTimeout) throws Exception {
+    void close_with_any_close_timeout_that_waits_forgets_the_consumer_and_then_closes_the_channel_without_cancelling_it(Duration closeTimeout) throws Exception {
         Connection connection = mock(Connection.class);
-        Channel channel = mock(Channel.class);
+        AutorecoveringChannel channel = mock(AutorecoveringChannel.class);
         when(connection.openChannel()).thenReturn(Optional.of(channel));
         when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class))).thenReturn("consumer-tag-1");
         PushSubscriptionModel model = new PushSubscriptionModel(DataFieldReader.refusing());
@@ -213,33 +241,9 @@ class RabbitMqCloudEventSourceTeardownTest {
 
         assertThat(thrown).isNull();
         InOrder inOrder = inOrder(channel);
-        inOrder.verify(channel).basicCancel("consumer-tag-1");
+        inOrder.verify(channel).deleteRecordedConsumer("consumer-tag-1");
         inOrder.verify(channel).close();
-    }
-
-    /**
-     * A channel the broker closed has no consumer left to cancel, and the client says so with a runtime exception.
-     */
-    @Test
-    void close_does_not_throw_and_still_closes_the_channel_when_cancelling_the_consumer_fails_with_a_runtime_exception() throws Exception {
-        Connection connection = mock(Connection.class);
-        Channel channel = mock(Channel.class);
-        when(connection.openChannel()).thenReturn(Optional.of(channel));
-        when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class))).thenReturn("consumer-tag-1");
-        doThrow(new AlreadyClosedException(new ShutdownSignalException(false, false, null, channel))).when(channel).basicCancel("consumer-tag-1");
-        PushSubscriptionModel model = new PushSubscriptionModel(DataFieldReader.refusing());
-        model.subscribe("sub", cloudEvent -> {
-        });
-        RabbitMqCloudEventSource source = RabbitMqCloudEventSource.builder(connection, model, "queue")
-                .declareTopology(false)
-                .pollInterval(Duration.ofMillis(20))
-                .build();
-        verify(channel, timeout(2000)).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
-
-        Throwable thrown = catchThrowable(source::close);
-
-        assertThat(thrown).isNull();
-        verify(channel).close();
+        verify(channel, never()).basicCancel(anyString());
     }
 
     /**
@@ -301,49 +305,23 @@ class RabbitMqCloudEventSourceTeardownTest {
     }
 
     /**
-     * Built through the builder rather than the constructor, since only the lifecycle poll registers a consumer and
-     * there is nothing to cancel without one.
+     * The channel close fails first with an {@code Error}, then closing the failure action fails with something else.
+     * The close failure is the one that leaves close().
      */
     @Test
-    void an_error_cancelling_the_consumer_on_close_still_closes_the_channel() throws Exception {
-        Connection connection = mock(Connection.class);
+    void an_exception_closing_the_failure_action_does_not_replace_the_failure_already_leaving_close() throws Exception {
         Channel channel = mock(Channel.class);
-        when(connection.openChannel()).thenReturn(Optional.of(channel));
-        when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class))).thenReturn("consumer-tag-1");
-        doThrow(new StackOverflowError("cancel")).when(channel).basicCancel("consumer-tag-1");
-        PushSubscriptionModel model = new PushSubscriptionModel(DataFieldReader.refusing());
-        model.subscribe("sub", cloudEvent -> {
-        });
-        RabbitMqCloudEventSource source = RabbitMqCloudEventSource.builder(connection, model, "queue")
-                .declareTopology(false)
-                .pollInterval(Duration.ofMillis(20))
-                .build();
-        verify(channel, timeout(2000)).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
-
-        Throwable thrown = catchThrowable(source::close);
-
-        verify(channel).close();
-        assertThat(thrown).isInstanceOf(StackOverflowError.class);
-    }
-
-    /**
-     * The consumer cancel is what fails first, then the channel close fails with something that is not a
-     * {@link com.rabbitmq.client.ShutdownSignalException}, which close() does not swallow.
-     */
-    @Test
-    void an_exception_closing_the_channel_does_not_replace_the_failure_already_leaving_close() throws Exception {
-        Channel channel = mock(Channel.class);
-        StackOverflowError primary = new StackOverflowError("cancel");
-        IllegalStateException closeFailure = new IllegalStateException("close");
-        doThrow(primary).when(channel).basicCancel("consumer-tag-1");
-        doThrow(closeFailure).when(channel).close();
-        RabbitMqDeliveryFailureAction failureAction = spy(redeliveringAction(channel));
+        StackOverflowError primary = new StackOverflowError("close");
+        IllegalStateException actionFailure = new IllegalStateException("action");
+        doThrow(primary).when(channel).close();
+        RabbitMqDeliveryFailureAction failureAction = mock(RabbitMqDeliveryFailureAction.class);
+        doThrow(actionFailure).when(failureAction).close();
         RabbitMqCloudEventSource source = withRegisteredConsumer(sourceOver(channel, failureAction));
 
         Throwable thrown = catchThrowable(source::close);
 
         assertThat(thrown).isSameAs(primary);
-        assertThat(thrown.getSuppressed()).containsExactly(closeFailure);
+        assertThat(thrown.getSuppressed()).containsExactly(actionFailure);
         verify(channel).close();
         verify(failureAction).close();
     }
@@ -370,9 +348,9 @@ class RabbitMqCloudEventSourceTeardownTest {
     void the_channel_close_throwing_the_very_failure_already_leaving_close_does_not_suppress_it_on_itself() throws Exception {
         Channel channel = mock(Channel.class);
         StackOverflowError primary = new StackOverflowError("shared");
-        doThrow(primary).when(channel).basicCancel("consumer-tag-1");
         doThrow(primary).when(channel).close();
-        RabbitMqDeliveryFailureAction failureAction = spy(redeliveringAction(channel));
+        RabbitMqDeliveryFailureAction failureAction = mock(RabbitMqDeliveryFailureAction.class);
+        doThrow(primary).when(failureAction).close();
         RabbitMqCloudEventSource source = withRegisteredConsumer(sourceOver(channel, failureAction));
 
         Throwable thrown = catchThrowable(source::close);
@@ -383,29 +361,29 @@ class RabbitMqCloudEventSourceTeardownTest {
     }
 
     /**
-     * The channel close failing with an {@code Error} of its own is what used to replace the one from the consumer
-     * cancel. Everything the stop does after the close still has to happen, and the lock has to be free for the next
-     * thread, which a following {@code close()} on another thread shows by completing. The cancel was sent before it
-     * failed and forgets the tag, so that close does not cancel it a second time.
+     * Everything the stop does after the channel close still has to happen when that close fails with an
+     * {@code Error}, and the lock has to be free for the next thread, which a following {@code close()} on another
+     * thread shows by completing.
      */
     @Test
-    void an_error_closing_the_channel_on_a_permanent_stop_does_not_replace_the_error_from_the_cancel_and_the_stop_completes() throws Exception {
-        Channel channel = mock(Channel.class);
-        StackOverflowError primary = new StackOverflowError("cancel");
+    void an_error_closing_the_channel_on_a_permanent_stop_propagates_and_the_stop_completes() throws Exception {
+        AutorecoveringChannel channel = mock(AutorecoveringChannel.class);
         LinkageError closeFailure = new LinkageError("close");
-        doThrow(primary).doNothing().when(channel).basicCancel("consumer-tag-1");
         doThrow(closeFailure).doNothing().when(channel).close();
         RabbitMqCloudEventSource source = sourceWithRegisteredConsumer(channel);
 
         Throwable thrown = catchThrowable(() -> source.route(RoutingOutcome.REFUSED, HELD_DELIVERY_TAG + 1, new BasicProperties(), new byte[0]));
 
-        assertThat(thrown).isSameAs(primary);
-        assertThat(thrown.getSuppressed()).containsExactly(closeFailure);
+        assertThat(thrown).isSameAs(closeFailure);
         assertThat(schedulerOf(source).isShutdown()).as("the poll is stopped").isTrue();
         assertThat(workerAcceptsWork(source)).as("the worker accepts work").isFalse();
         Throwable closeOnAnotherThread = CompletableFuture.supplyAsync(() -> catchThrowable(source::close)).get(5, TimeUnit.SECONDS);
         assertThat(closeOnAnotherThread).isNull();
-        verify(channel, times(1)).basicCancel("consumer-tag-1");
+        InOrder inOrder = inOrder(channel);
+        inOrder.verify(channel).deleteRecordedConsumer("consumer-tag-1");
+        inOrder.verify(channel).close();
+        verify(channel, times(1)).close();
+        verify(channel, never()).basicCancel(anyString());
     }
 
     /**
@@ -461,6 +439,336 @@ class RabbitMqCloudEventSourceTeardownTest {
         verify(channel).close();
     }
 
+    /**
+     * A broker that never replies to {@code channel.close} leaves it blocked. Closing the channel on its own thread
+     * bounds how long close() waits for it. Forgetting the consumer and the close both run on that thread.
+     */
+    @Test
+    void close_returns_within_the_close_timeout_plus_a_grace_when_the_broker_never_answers_the_channel_close() throws Exception {
+        CountDownLatch brokerAnswers = new CountDownLatch(1);
+        Channel channel = channelThatNeverAnswers(brokerAnswers);
+        RabbitMqCloudEventSource source = withRegisteredConsumer(sourceOver(channel, mock(RabbitMqDeliveryFailureAction.class), SHORT_CLOSE_TIMEOUT));
+        CompletableFuture<Void> closing = CompletableFuture.runAsync(source::close);
+        try {
+            assertThat(closing).as("close() did not return within the close timeout plus %s with a broker that never answers", TEARDOWN_BOUND)
+                    .succeedsWithin(TEARDOWN_BOUND);
+        } finally {
+            brokerAnswers.countDown();
+            closing.get(5, TimeUnit.SECONDS);
+        }
+        verify(channel, timeout(5000)).close();
+    }
+
+    @Test
+    void close_forgets_the_consumer_and_then_closes_the_channel_on_the_close_thread_when_the_broker_never_answers() throws Exception {
+        CountDownLatch brokerAnswers = new CountDownLatch(1);
+        List<String> calls = new CopyOnWriteArrayList<>();
+        Channel channel = channelThatNeverAnswersRecording(brokerAnswers, calls);
+        RabbitMqCloudEventSource source = withRegisteredConsumer(sourceOver(channel, mock(RabbitMqDeliveryFailureAction.class), SHORT_CLOSE_TIMEOUT));
+        CompletableFuture<Void> closing = CompletableFuture.runAsync(source::close);
+        try {
+            assertThat(closing).as("close() did not return within the close timeout plus %s with a broker that never answers", TEARDOWN_BOUND)
+                    .succeedsWithin(TEARDOWN_BOUND);
+        } finally {
+            brokerAnswers.countDown();
+            closing.get(5, TimeUnit.SECONDS);
+        }
+
+        verify(channel, timeout(5000)).close();
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(calls).as("close() calls deleteRecordedConsumer(tag) and then close(), both on the close thread, and never basicCancel")
+                .containsExactly("deleteRecordedConsumer(consumer-tag-1)@" + CLOSE_THREAD, "close()@" + CLOSE_THREAD));
+    }
+
+    @Test
+    void close_returns_within_the_bound_and_logs_that_it_stopped_waiting_for_the_parking_sink_when_closing_it_never_returns() throws Exception {
+        ch.qos.logback.classic.Logger sourceLog = (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(RabbitMqCloudEventSource.class);
+        ListAppender<ILoggingEvent> logged = new ListAppender<>();
+        logged.start();
+        sourceLog.addAppender(logged);
+        CountDownLatch sinkCloses = new CountDownLatch(1);
+        Channel channel = mock(Channel.class);
+        RabbitMqDeliveryFailureAction failureAction = mock(RabbitMqDeliveryFailureAction.class);
+        doAnswer(invocation -> {
+            sinkCloses.await();
+            return null;
+        }).when(failureAction).close();
+        RabbitMqCloudEventSource source = sourceOver(channel, failureAction, SHORT_CLOSE_TIMEOUT);
+        CompletableFuture<Void> closing = CompletableFuture.runAsync(source::close);
+        try {
+            assertThat(closing).as("close() did not return within the close timeout plus %s with a parking sink that never closes", TEARDOWN_BOUND)
+                    .succeedsWithin(TEARDOWN_BOUND);
+
+            assertThat(logged.list).filteredOn(event -> event.getLevel() == Level.WARN)
+                    .extracting(ILoggingEvent::getFormattedMessage)
+                    .as("the warnings logged by close()")
+                    .anySatisfy(message -> assertThat(message).startsWith("Stopped waiting for the parking sink of the source on queue"));
+            verify(failureAction, timeout(5000)).close();
+        } finally {
+            sourceLog.detachAppender(logged);
+            sinkCloses.countDown();
+            closing.get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void a_failure_closing_the_channel_after_close_stopped_waiting_is_logged_with_its_exception() throws Exception {
+        ch.qos.logback.classic.Logger sourceLog = (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(RabbitMqCloudEventSource.class);
+        ListAppender<ILoggingEvent> logged = new ListAppender<>();
+        logged.start();
+        sourceLog.addAppender(logged);
+        CountDownLatch brokerAnswers = new CountDownLatch(1);
+        IllegalStateException late = new IllegalStateException("late");
+        Channel channel = mock(Channel.class);
+        doAnswer(invocation -> {
+            brokerAnswers.await();
+            throw late;
+        }).when(channel).close();
+        RabbitMqCloudEventSource source = sourceOver(channel, mock(RabbitMqDeliveryFailureAction.class), SHORT_CLOSE_TIMEOUT);
+        CompletableFuture<Void> closing = CompletableFuture.runAsync(source::close);
+        try {
+            assertThat(closing).as("close() did not return within the close timeout plus %s with a channel close that is still blocked", TEARDOWN_BOUND)
+                    .succeedsWithin(TEARDOWN_BOUND);
+            brokerAnswers.countDown();
+
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (System.nanoTime() < deadline && lateFailureLogged(logged) == null) {
+                Thread.sleep(10);
+            }
+            ILoggingEvent event = lateFailureLogged(logged);
+            assertThat(event).as("a WARN starting with \"Closing the channel of the source on queue\" was not logged after the channel close failed late").isNotNull();
+            assertThat(event.getThrowableProxy()).as("the late failure is attached to the warning").isNotNull();
+            assertThat(event.getThrowableProxy().getMessage()).isEqualTo("late");
+            assertThat(event.getThrowableProxy().getClassName()).isEqualTo(IllegalStateException.class.getName());
+        } finally {
+            sourceLog.detachAppender(logged);
+            brokerAnswers.countDown();
+            closing.get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void a_second_close_waits_on_the_close_already_running_and_closes_neither_the_channel_nor_the_parking_sink_again() throws Exception {
+        CountDownLatch brokerAnswers = new CountDownLatch(1);
+        Channel channel = mock(Channel.class);
+        doAnswer(invocation -> {
+            brokerAnswers.await();
+            return null;
+        }).when(channel).close();
+        RabbitMqDeliveryFailureAction failureAction = mock(RabbitMqDeliveryFailureAction.class);
+        RabbitMqCloudEventSource source = sourceOver(channel, failureAction, SHORT_CLOSE_TIMEOUT);
+        CompletableFuture<Void> firstClose = CompletableFuture.runAsync(source::close);
+        CompletableFuture<Void> secondClose = null;
+        AtomicReference<Duration> secondCloseTook = new AtomicReference<>();
+        try {
+            assertThat(firstClose).as("the first close() did not return within %s", TEARDOWN_BOUND).succeedsWithin(TEARDOWN_BOUND);
+            secondClose = CompletableFuture.runAsync(() -> {
+                long startedAt = System.nanoTime();
+                source.close();
+                secondCloseTook.set(Duration.ofNanos(System.nanoTime() - startedAt));
+            });
+            assertThat(secondClose).as("the second close() did not return within %s while the channel close is still running", TEARDOWN_BOUND).succeedsWithin(TEARDOWN_BOUND);
+
+            assertThat(secondCloseTook.get()).as("the second close() returned at once instead of waiting on the channel close that is still running, which its own wait end is at least 1 s out")
+                    .isGreaterThanOrEqualTo(Duration.ofMillis(800));
+            verify(channel, times(1)).close();
+            verify(failureAction, atMost(1)).close();
+        } finally {
+            brokerAnswers.countDown();
+            firstClose.get(5, TimeUnit.SECONDS);
+            if (secondClose != null) {
+                secondClose.get(5, TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    @Test
+    void a_close_after_a_permanent_stop_with_a_channel_close_still_running_does_not_close_the_channel_again() throws Exception {
+        CountDownLatch brokerAnswers = new CountDownLatch(1);
+        Channel channel = mock(Channel.class);
+        doAnswer(invocation -> {
+            brokerAnswers.await();
+            return null;
+        }).when(channel).close();
+        RabbitMqCloudEventSource source = sourceOver(channel, mock(RabbitMqDeliveryFailureAction.class), SHORT_CLOSE_TIMEOUT);
+        CompletableFuture<Void> stopping = CompletableFuture.runAsync(() -> source.route(RoutingOutcome.REFUSED, HELD_DELIVERY_TAG, new BasicProperties(), new byte[0]));
+        CompletableFuture<Void> closing = null;
+        AtomicReference<Duration> closeTook = new AtomicReference<>();
+        try {
+            assertThat(stopping).as("the permanent stop did not return within %s", TEARDOWN_BOUND).succeedsWithin(TEARDOWN_BOUND);
+            closing = CompletableFuture.runAsync(() -> {
+                long startedAt = System.nanoTime();
+                source.close();
+                closeTook.set(Duration.ofNanos(System.nanoTime() - startedAt));
+            });
+            assertThat(closing).as("close() after the permanent stop did not return within %s while the channel close is still running", TEARDOWN_BOUND).succeedsWithin(TEARDOWN_BOUND);
+
+            assertThat(closeTook.get()).as("close() after the permanent stop returned at once instead of waiting on the channel close that is still running, which its own wait end is at least 1 s out")
+                    .isGreaterThanOrEqualTo(Duration.ofMillis(800));
+            verify(channel, times(1)).close();
+        } finally {
+            brokerAnswers.countDown();
+            stopping.get(5, TimeUnit.SECONDS);
+            if (closing != null) {
+                closing.get(5, TimeUnit.SECONDS);
+            }
+        }
+        verify(channel, times(1)).close();
+    }
+
+    @Test
+    void an_error_forgetting_the_consumer_still_closes_the_channel() throws Exception {
+        AutorecoveringChannel channel = mock(AutorecoveringChannel.class);
+        Error forgetFailure = new Error("forget failed");
+        doThrow(forgetFailure).when(channel).deleteRecordedConsumer("consumer-tag-1");
+        RabbitMqCloudEventSource source = withRegisteredConsumer(sourceOver(channel, mock(RabbitMqDeliveryFailureAction.class), SHORT_CLOSE_TIMEOUT));
+
+        Throwable thrown = catchThrowable(source::close);
+
+        verify(channel).deleteRecordedConsumer("consumer-tag-1");
+        verify(channel, timeout(5000)).close();
+        assertThat(thrown).isSameAs(forgetFailure);
+    }
+
+    @Test
+    void a_failure_forgetting_the_consumer_stays_the_one_thrown_with_a_failed_channel_close_suppressed_on_it() throws Exception {
+        AutorecoveringChannel channel = mock(AutorecoveringChannel.class);
+        Error forgetFailure = new Error("forget failed");
+        IllegalStateException closeFailure = new IllegalStateException("close failed");
+        doThrow(forgetFailure).when(channel).deleteRecordedConsumer("consumer-tag-1");
+        doThrow(closeFailure).when(channel).close();
+        RabbitMqCloudEventSource source = withRegisteredConsumer(sourceOver(channel, mock(RabbitMqDeliveryFailureAction.class), SHORT_CLOSE_TIMEOUT));
+
+        Throwable thrown = catchThrowable(source::close);
+
+        assertThat(thrown).isSameAs(forgetFailure);
+        assertThat(thrown.getSuppressed()).contains(closeFailure);
+    }
+
+    @Test
+    void close_waits_for_the_channel_and_the_parking_sink_against_one_shared_wait_end_and_logs_that_it_stopped_waiting_for_both() throws Exception {
+        ch.qos.logback.classic.Logger sourceLog = (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(RabbitMqCloudEventSource.class);
+        ListAppender<ILoggingEvent> logged = new ListAppender<>();
+        logged.start();
+        sourceLog.addAppender(logged);
+        CountDownLatch release = new CountDownLatch(1);
+        Channel channel = mock(Channel.class);
+        RabbitMqDeliveryFailureAction failureAction = mock(RabbitMqDeliveryFailureAction.class);
+        Answer<Void> blockUntilReleased = invocation -> {
+            release.await();
+            return null;
+        };
+        doAnswer(blockUntilReleased).when(channel).close();
+        doAnswer(blockUntilReleased).when(failureAction).close();
+        RabbitMqCloudEventSource source = sourceOver(channel, failureAction, SHORT_CLOSE_TIMEOUT);
+        AtomicReference<Duration> closeTook = new AtomicReference<>();
+        CompletableFuture<Void> closing = CompletableFuture.runAsync(() -> {
+            long startedAt = System.nanoTime();
+            source.close();
+            closeTook.set(Duration.ofNanos(System.nanoTime() - startedAt));
+        });
+        try {
+            assertThat(closing).as("close() did not return within %s with a channel and a parking sink that never close", Duration.ofSeconds(5)).succeedsWithin(Duration.ofSeconds(5));
+
+            // The shared wait end is 1 s after the channel wait starts, so close() returns after about 1 s. Two separate waits of 1 s each would take about 2 s, so 1.7 s leaves 0.7 s of slack for a slow CI machine and still fails on two waits.
+            assertThat(closeTook.get()).as("close() waited for the channel and the parking sink one after the other instead of against one shared wait end")
+                    .isLessThan(Duration.ofMillis(1700));
+            verify(failureAction, timeout(5000)).close();
+            assertThat(logged.list).filteredOn(event -> event.getLevel() == Level.WARN)
+                    .extracting(ILoggingEvent::getFormattedMessage)
+                    .as("the warnings logged by close()")
+                    .anySatisfy(message -> assertThat(message).startsWith("Stopped waiting for the channel of the source on queue"))
+                    .anySatisfy(message -> assertThat(message).startsWith("Stopped waiting for the parking sink of the source on queue"));
+        } finally {
+            sourceLog.detachAppender(logged);
+            release.countDown();
+            closing.get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    private static ILoggingEvent lateFailureLogged(ListAppender<ILoggingEvent> logged) {
+        return logged.list.stream()
+                .filter(event -> event.getLevel() == Level.WARN)
+                .filter(event -> event.getFormattedMessage().startsWith("Closing the channel of the source on queue"))
+                .findFirst()
+                .orElse(null);
+    }
+
+    @Test
+    void close_logs_that_it_stopped_waiting_for_the_channel_when_the_broker_never_answers_the_channel_close() throws Exception {
+        ch.qos.logback.classic.Logger sourceLog = (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(RabbitMqCloudEventSource.class);
+        ListAppender<ILoggingEvent> logged = new ListAppender<>();
+        logged.start();
+        sourceLog.addAppender(logged);
+        CountDownLatch brokerAnswers = new CountDownLatch(1);
+        Channel channel = channelThatNeverAnswers(brokerAnswers);
+        RabbitMqCloudEventSource source = withRegisteredConsumer(sourceOver(channel, mock(RabbitMqDeliveryFailureAction.class), SHORT_CLOSE_TIMEOUT));
+        CompletableFuture<Void> closing = CompletableFuture.runAsync(source::close);
+        try {
+            closing.get(TEARDOWN_BOUND.toMillis(), TimeUnit.MILLISECONDS);
+
+            assertThat(logged.list).filteredOn(event -> event.getLevel() == Level.WARN)
+                    .extracting(ILoggingEvent::getFormattedMessage)
+                    .anySatisfy(message -> assertThat(message).startsWith("Stopped waiting for the channel of the source on queue"));
+        } finally {
+            sourceLog.detachAppender(logged);
+            brokerAnswers.countDown();
+            closing.get(5, TimeUnit.SECONDS);
+        }
+        verify(channel, timeout(5000)).close();
+    }
+
+    @Test
+    void a_permanent_stop_returns_within_the_close_timeout_plus_a_grace_when_the_broker_never_answers_the_channel_close() throws Exception {
+        CountDownLatch brokerAnswers = new CountDownLatch(1);
+        Channel channel = channelThatNeverAnswers(brokerAnswers);
+        RabbitMqCloudEventSource source = withRegisteredConsumer(sourceOver(channel, mock(RabbitMqDeliveryFailureAction.class), SHORT_CLOSE_TIMEOUT));
+        CompletableFuture<Void> stopping = CompletableFuture.runAsync(() -> source.route(RoutingOutcome.REFUSED, HELD_DELIVERY_TAG, new BasicProperties(), new byte[0]));
+        try {
+            assertThat(stopping).as("the permanent stop did not return within the close timeout plus %s with a broker that never answers", TEARDOWN_BOUND)
+                    .succeedsWithin(TEARDOWN_BOUND);
+            assertThat(schedulerOf(source).isShutdown()).as("the poll is stopped").isTrue();
+            assertThat(workerAcceptsWork(source)).as("the worker accepts work").isFalse();
+        } finally {
+            brokerAnswers.countDown();
+            stopping.get(5, TimeUnit.SECONDS);
+        }
+        verify(channel, timeout(5000)).close();
+    }
+
+    private static Channel channelThatNeverAnswersRecording(CountDownLatch brokerAnswers, List<String> calls) throws Exception {
+        AutorecoveringChannel channel = mock(AutorecoveringChannel.class);
+        doAnswer(invocation -> {
+            calls.add("deleteRecordedConsumer(" + invocation.getArgument(0) + ")@" + Thread.currentThread().getName());
+            return null;
+        }).when(channel).deleteRecordedConsumer(anyString());
+        doAnswer(invocation -> {
+            calls.add("basicCancel(" + invocation.getArgument(0) + ")@" + Thread.currentThread().getName());
+            brokerAnswers.await();
+            return null;
+        }).when(channel).basicCancel(anyString());
+        doAnswer(invocation -> {
+            calls.add("close()@" + Thread.currentThread().getName());
+            brokerAnswers.await();
+            return null;
+        }).when(channel).close();
+        return channel;
+    }
+
+    private static Channel channelThatNeverAnswers(CountDownLatch brokerAnswers) throws Exception {
+        AutorecoveringChannel channel = mock(AutorecoveringChannel.class);
+        Answer<Void> blockUntilTheBrokerAnswers = invocation -> {
+            brokerAnswers.await();
+            return null;
+        };
+        doAnswer(blockUntilTheBrokerAnswers).when(channel).basicCancel(anyString());
+        doAnswer(blockUntilTheBrokerAnswers).when(channel).close();
+        return channel;
+    }
+
+    private static RabbitMqCloudEventSource sourceOver(Channel channel, RabbitMqDeliveryFailureAction failureAction, Duration closeTimeout) {
+        return new RabbitMqCloudEventSource(null, channel, "queue", 1, Duration.ofSeconds(1), failureAction, null, closeTimeout);
+    }
+
     private static Stream<Duration> hugeCloseTimeouts() {
         return Stream.of(
                 Duration.ofSeconds(Long.MAX_VALUE, 999_999_999),
@@ -473,8 +781,7 @@ class RabbitMqCloudEventSourceTeardownTest {
         return Stream.concat(hugeCloseTimeouts(), Stream.of(Duration.ofNanos(Long.MAX_VALUE / 2 - 1)));
     }
 
-    // Zero is left out of waitingCloseTimeouts() because it does not wait for the consume lock. A poll holding the
-    // lock at that moment makes close() skip the consumer cancel and leave it to the channel close.
+    // Zero is left out of waitingCloseTimeouts() because close() then waits for no handler, only for the channel close
     private static Stream<Duration> closeTimeouts() {
         return Stream.concat(waitingCloseTimeouts(), Stream.of(Duration.ZERO));
     }
@@ -506,11 +813,6 @@ class RabbitMqCloudEventSourceTeardownTest {
         } finally {
             release.countDown();
         }
-    }
-
-    private static RabbitMqDeliveryFailureAction redeliveringAction(Channel channel) {
-        return new RabbitMqDeliveryFailureAction(channel, DeliveryFailurePolicy.REDELIVER, null, null,
-                LoggerFactory.getLogger(RabbitMqCloudEventSourceTeardownTest.class));
     }
 
     private static Delivery delivery(long deliveryTag) {
