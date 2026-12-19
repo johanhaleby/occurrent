@@ -41,9 +41,12 @@ import org.occurrent.subscription.RoutingOutcome;
 public interface RabbitMqSourceListener {
 
     /**
-     * The source handed the client the acknowledgement of a delivery its subscriber took or filtered out. Not called
-     * when that call threw. The client drops the acknowledgement of a delivery from before an automatic connection
-     * recovery, so the broker delivers it again and it can be counted twice.
+     * The client sent the acknowledgement of a delivery its subscriber took or filtered out, on the channel that
+     * delivered it. Not called when that call threw. Not called either when an automatic connection recovery replaced
+     * that channel first, since the client then drops the acknowledgement and the broker delivers the message again.
+     * A recovery right after the acknowledgement was sent can also leave it uncalled. On a channel that wraps the
+     * client's own, the source learns of a recovery underneath only when the wrapper's shutdown listener reports it, so
+     * it can still call this for an acknowledgement the client dropped.
      *
      * @param queue The queue the source consumes from.
      */
@@ -65,9 +68,9 @@ public interface RabbitMqSourceListener {
     }
 
     /**
-     * The parking destination confirmed a copy of a failed delivery, and the source handed the client the
-     * acknowledgement of the original, which the client drops across an automatic connection recovery like the one
-     * {@link #delivered(String)} describes.
+     * The parking destination confirmed a copy of a failed delivery, and the client sent the acknowledgement of the
+     * original on the channel that delivered it. Not called when a recovery replaced that channel first, in the same
+     * way as {@link #delivered(String)}. The parked copy stays, and the redelivery can park a second one.
      *
      * @param queue The queue the source consumes from.
      */

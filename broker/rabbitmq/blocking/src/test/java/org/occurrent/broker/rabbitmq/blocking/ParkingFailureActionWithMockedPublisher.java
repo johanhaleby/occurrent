@@ -22,6 +22,10 @@ import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqSourceListenerCalls;
 import org.slf4j.LoggerFactory;
 
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 
 /**
@@ -35,7 +39,19 @@ public final class ParkingFailureActionWithMockedPublisher {
     }
 
     public static RabbitMqDeliveryFailureAction over(Channel channel, RabbitMqSourceListenerCalls listener) {
-        return new RabbitMqDeliveryFailureAction(channel, DeliveryFailurePolicy.PARK, mock(RabbitMqConfirmPublisher.class),
+        return over(channel, listener, new AtomicInteger());
+    }
+
+    /**
+     * @param publishes Incremented for every parking copy the returned action publishes
+     */
+    public static RabbitMqDeliveryFailureAction over(Channel channel, RabbitMqSourceListenerCalls listener, AtomicInteger publishes) {
+        RabbitMqConfirmPublisher publisher = mock(RabbitMqConfirmPublisher.class);
+        doAnswer(invocation -> {
+            publishes.incrementAndGet();
+            return null;
+        }).when(publisher).publish(any(), any(), any(), any());
+        return new RabbitMqDeliveryFailureAction(channel, DeliveryFailurePolicy.PARK, publisher,
                 RabbitMqDestination.of("exchange", "routingKey"), LoggerFactory.getLogger(ParkingFailureActionWithMockedPublisher.class), listener);
     }
 }
