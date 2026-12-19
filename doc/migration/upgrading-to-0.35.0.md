@@ -5240,15 +5240,23 @@ In 0.34.0 `subscribe(..)` returned at once and asked MongoDB where the present i
 written after `subscribe(..)` returned and before MongoDB answered was never delivered, although the javadoc of
 `subscribePaused(..)` said the subscription gets the events written from the call on.
 
-In 0.35.0 `subscribe(..)` asks MongoDB once on the calling thread, and records the answer before it returns. An event
-written after `subscribe(..)` returns is delivered once `start(..)` or a resume opens the change stream.
+In 0.35.0 `subscribe(..)` asks MongoDB once on the calling thread, and records the answer before it returns. When
+that attempt succeeds, an event written after `subscribe(..)` returns is delivered once `start(..)` or a resume opens
+the change stream.
 
-* While MongoDB can't be reached, `subscribe(..)` blocks until that one attempt fails, which is up to the driver's
-  server selection timeout, 30 seconds by default. It then returns, and the model asks again on its executor with its
-  `RetryStrategy`, as in 0.34.0. An event written before that later answer isn't delivered.
-* The model's monitor isn't held during the attempt, so `start(..)`, `stop()`, a pause and a cancel on the model don't
-  wait for it. A change stream that a `start(..)` or a resume opens during the attempt waits for its answer, and a
-  cancel during it keeps the model from asking again.
+* While MongoDB can't be reached, `subscribe(..)` blocks until that one attempt fails. While no server can be
+  selected, the driver ends the attempt after its server selection timeout, 30 seconds unless you set another. Once a
+  server is selected, the attempt waits as long as the client's socket timeout or `timeoutMS` lets it.
+* A failed attempt is the first attempt of the model's `RetryStrategy`. `subscribe(..)` then returns, and the model
+  asks again on its executor with the attempts and backoff the strategy has left. With `RetryStrategy.none()` it
+  doesn't ask again, and the strategy's error listeners are called for the first failure too. An event written after
+  `subscribe(..)` returns and before a later attempt answers isn't delivered.
+* If the executor refuses that retry, or the attempt throws an `Error`, `subscribe(..)` throws it and the subscription
+  id is free again.
+* The model's monitor isn't held during the attempt, so `stop()`, a pause and a cancel don't wait for it.
+  `start(true)` can, because it waits for the change streams it opens, and one of those waits for the attempt. A
+  change stream that a `start(..)` or a resume opens during the attempt waits for its answer, and a cancel during it
+  keeps the model from asking again.
 * `DurableSubscriptionModel` and the blocking catch-up models hold a lock for the subscription id while they subscribe,
   and so during the attempt too. A cancel or a resume of that id through `DurableSubscriptionModel` waits for the
   attempt. A cancel through a catch-up model waits up to its lifecycle wait and then throws an `IllegalStateException`.
@@ -5256,8 +5264,8 @@ written after `subscribe(..)` returns is delivered once `start(..)` or a resume 
 
 ### What to do
 
-Nothing, unless a subscribe on a stopped model runs on a thread that can't wait for the server selection timeout while
-MongoDB is down, such as a request thread with a short deadline. Subscribe on another thread, or lower
+Nothing, unless a subscribe on a stopped model runs on a thread that can't wait for that attempt while MongoDB is
+down, such as a request thread with a short deadline. Subscribe on another thread, or lower
 `serverSelectionTimeoutMS` on the `MongoClient`. The code compiles unchanged, there is no OpenRewrite recipe, and
 nothing stored changes.
 

@@ -72,9 +72,11 @@ import static java.util.Objects.requireNonNull;
  * module.
  * <p>
  * A subscription made while this model is stopped, or with {@link #subscribePaused(String, SubscriptionFilter, StartAt, Consumer)},
- * and started at the present asks MongoDB once where the present is before {@code subscribe} returns, so the events
- * written after it returns are delivered once its change stream opens. While MongoDB can't be reached that attempt
- * takes up to the driver's server selection timeout, and the question is then asked again on the executor.
+ * and started at the present, gets one attempt at asking MongoDB where the present is before {@code subscribe}
+ * returns. When MongoDB answers, the events written after {@code subscribe} returns are delivered once the change
+ * stream opens. While MongoDB can't be reached, {@code subscribe} waits for that attempt for as long as the driver's
+ * timeouts allow. A failed attempt is the first attempt of the {@code RetryStrategy}, and the rest are made on the
+ * executor.
  */
 @NullMarked
 public class NativeMongoSubscriptionModel implements CheckpointAwareSubscriptionModel, IntrospectableSubscriptions, RepositionableSubscriptions, HistoryLossReportingSubscriptions, QuietPositionReportingSubscriptions, StartRefusalReportingSubscriptions, CommitOrderedSubscriptions, RedeliveringSubscriptions {
@@ -311,11 +313,14 @@ public class NativeMongoSubscriptionModel implements CheckpointAwareSubscription
 
     /**
      * Holds the subscription paused as a subscription made while this model is stopped, so its change stream opens on
-     * {@link #resumeSubscription(String)} or {@link #start(boolean) start(true)}. A subscription started at the present
-     * is delivered the events written from this call on, once MongoDB answers where the present is. This call asks
-     * once before it returns, and can take up to the driver's server selection timeout while MongoDB can't be reached.
-     * When that attempt fails, the question is asked again on the executor, and an event written before MongoDB answers
-     * it is not delivered.
+     * {@link #resumeSubscription(String)} or {@link #start(boolean) start(true)}. For a subscription started at the
+     * present, this call asks MongoDB once where the present is before it returns, and when MongoDB answers, the
+     * subscription is delivered the events written after this call returns. While MongoDB can't be reached, the call
+     * waits for that attempt for as long as the driver's timeouts allow.
+     * <p>
+     * A failed attempt is the first attempt of the {@code RetryStrategy}, and the rest are made on the executor. An
+     * event written after this call returns and before one of them answers is not delivered. When the executor refuses
+     * them, or the attempt throws an {@code Error}, this call throws it, and the subscription id is free again.
      */
     // Takes the monitor itself while it registers the subscription, and asks MongoDB for the present without it
     @Override
@@ -522,11 +527,13 @@ public class NativeMongoSubscriptionModel implements CheckpointAwareSubscription
      * {@link StartAt#now()}, no position, or a {@code StartAt.dynamic(..)} position that resolves to one of those,
      * {@code subscribe(..)} asks MongoDB once for its operation time, or reads the change stream once when the reply has
      * none, before it returns. The subscription starts at that position, so an event written after
-     * {@code subscribe(..)} returns is delivered to it. While MongoDB can't be reached, that attempt takes up to the
-     * driver's server selection timeout, {@code subscribe(..)} then returns, and the question is retried on the
-     * dispatcher with the model's {@code RetryStrategy}. The position is then fixed when MongoDB answers, and an event
-     * written before that isn't delivered. This method waits for the answer when it opens the change stream at it.
-     * When the retry strategy gives up, the give-up can keep the change stream from opening, as a give-up on opening it does, and this method returns.
+     * {@code subscribe(..)} returns is delivered to it. While MongoDB can't be reached, it waits for that attempt for
+     * as long as the driver's timeouts allow. {@code subscribe(..)} then returns, and the question is retried on the dispatcher
+     * with what the model's {@code RetryStrategy} has left after that first attempt. The position is then fixed when
+     * MongoDB answers, and an event written before that isn't delivered. With {@code resumeSubscriptionsAutomatically}
+     * this method waits for the answer when it opens the change stream at it, and so waits for an attempt that a
+     * {@code subscribe(..)} on another thread is still making. When the retry strategy gives up, the give-up can keep
+     * the change stream from opening, as a give-up on opening it does, and this method returns.
      */
     @Override
     public void start(boolean resumeSubscriptionsAutomatically) {
