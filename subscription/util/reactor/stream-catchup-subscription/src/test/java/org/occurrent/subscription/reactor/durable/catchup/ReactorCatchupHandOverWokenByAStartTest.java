@@ -76,6 +76,7 @@ import static org.occurrent.subscription.reactor.durable.catchup.ReactorCatchupS
 class ReactorCatchupHandOverWokenByAStartTest {
     private static final String HELD = "held";
     private static final String LOSING = "losing";
+    private static final String PARKED = "parked";
     private static final String LIVE_EVENT = "live-1";
     private static final String START_FAILED = "the wrapped model failed to start";
     private static final String HOOK = ReactorCatchupHandOverWokenByAStartTest.class.getName();
@@ -313,6 +314,77 @@ class ReactorCatchupHandOverWokenByAStartTest {
             releaseTask.countDown();
             start.join(BLOCKED_DEADLINE.toMillis());
         }
+    }
+
+    @Test
+    void a_start_returns_and_launches_a_parked_replay_while_the_handover_it_woke_blocks_in_the_wrapped_subscribe() throws InterruptedException {
+        // Given a replay of PARKED that a stop() parked while its reads wait
+        ScriptedReader reader = new ScriptedReader();
+        RunReportingModel wrapped = new RunReportingModel();
+        ReactorStreamCatchupSubscriptionModel catchup = new ReactorStreamCatchupSubscriptionModel(wrapped, reader);
+        Sinks.Empty<Void> reads = reader.blockReads();
+        BlockingAction parkedAction = new BlockingAction(cloudEvent -> false);
+        catchup.subscribe(PARKED, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), parkedAction);
+        catchup.stop();
+        catchup.start(false);
+
+        // And a paused replay of HELD that finishes inside the wrapped start, so the start holds its pause and wakes its handover
+        catchup.subscribe(HELD, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), new BlockingAction(cloudEvent -> false));
+        catchup.pauseSubscription(HELD);
+        wrapped.beforeTheNextStart = () -> reads.tryEmitEmpty();
+
+        // And a wrapped subscribe that blocks
+        CountDownLatch subscribeBlocked = new CountDownLatch(1);
+        CountDownLatch releaseSubscribe = new CountDownLatch(1);
+        AtomicBoolean subscribeReturned = new AtomicBoolean();
+        wrapped.beforeTheNextSubscribe = () -> {
+            subscribeBlocked.countDown();
+            awaitInside(releaseSubscribe, "the wrapped subscribe was never released");
+            subscribeReturned.set(true);
+        };
+        AtomicReference<@Nullable Throwable> startFailure = new AtomicReference<>();
+        Thread start = new Thread(() -> run(() -> catchup.start(true), startFailure), "start");
+
+        // And the start goes on from its wake only once the handover it woke blocks in the wrapped subscribe
+        AtomicReference<@Nullable Thread> handover = new AtomicReference<>();
+        Schedulers.onScheduleHook(HOOK, task -> {
+            if (Thread.currentThread() != start || handover.get() != null) {
+                return task;
+            }
+            Thread handsOver = new Thread(task, "handover");
+            handover.set(handsOver);
+            handsOver.start();
+            awaitInside(subscribeBlocked, "the handover of " + HELD + " never subscribed");
+            return () -> {
+            };
+        });
+        try {
+            // When the model is started, resuming every subscription
+            start.start();
+            awaitLatch(subscribeBlocked, "the handover of " + HELD + " never subscribed");
+
+            // Then the start returned and launched the replay of PARKED while the wrapped subscribe of the handover still blocks
+            assertAll(
+                    () -> await().atMost(DEADLINE).untilAsserted(() -> assertThat(start.isAlive())
+                            .as("start(true) still running while the wrapped subscribe of the handover of " + HELD + " blocks").isFalse()),
+                    () -> await().atMost(DEADLINE).untilAsserted(() -> assertThat(parkedAction.received)
+                            .as("events the action of " + PARKED + " got while the wrapped subscribe of the handover of " + HELD + " blocks").contains("e1")),
+                    () -> assertThat(subscribeReturned.get()).as("the wrapped subscribe returned").isFalse()
+            );
+        } finally {
+            Schedulers.resetOnScheduleHook(HOOK);
+            releaseSubscribe.countDown();
+            start.join(BLOCKED_DEADLINE.toMillis());
+            Thread handsOver = handover.get();
+            if (handsOver != null) {
+                handsOver.join(BLOCKED_DEADLINE.toMillis());
+            }
+            catchup.shutdown();
+        }
+        assertAll(
+                () -> assertThat(start.isAlive()).as("start still running once the wrapped subscribe was released").isFalse(),
+                () -> assertThat(startFailure.get()).as("failure of the start").isNull()
+        );
     }
 
     private static CloudEvent liveEvent(ScriptedReader reader) {
