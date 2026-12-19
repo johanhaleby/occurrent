@@ -535,6 +535,16 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
     private void resumeOnceTheLiveDelegateStarted(boolean resumeSubscriptionsAutomatically, @Nullable AbstractCatchupSubscriptionModel replaysOnResume,
                                                   AbstractCatchupSubscriptionModel.StartResumes startResumes, AbstractCatchupSubscriptionModel.LifecycleCall call,
                                                   Map<AbstractCatchupSubscriptionModel, AbstractCatchupSubscriptionModel.StartAttempt> attempts, long shutdownsBegunBefore) {
+        try {
+            resumeAsTheStartAsked(resumeSubscriptionsAutomatically, replaysOnResume, startResumes, call, attempts, shutdownsBegunBefore);
+        } finally {
+            attempts.forEach(AbstractCatchupSubscriptionModel::forgetTheResumesMadeInside);
+        }
+    }
+
+    private void resumeAsTheStartAsked(boolean resumeSubscriptionsAutomatically, @Nullable AbstractCatchupSubscriptionModel replaysOnResume,
+                                       AbstractCatchupSubscriptionModel.StartResumes startResumes, AbstractCatchupSubscriptionModel.LifecycleCall call,
+                                       Map<AbstractCatchupSubscriptionModel, AbstractCatchupSubscriptionModel.StartAttempt> attempts, long shutdownsBegunBefore) {
         // A shutdown that didn't wait for this start has forgotten the catch-ups by now, so nothing is resumed after it.
         // A stop() made from inside this start has stopped the delegate, so nothing is resumed after it either. A
         // stopReplay() of a child made there leaves the delegate running, and the resumes go on
