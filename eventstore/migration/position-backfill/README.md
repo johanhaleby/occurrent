@@ -124,7 +124,7 @@ whole sequence,
 which consumers to rebuild whatever the counts are,
 [Rebuilding the consumers](../../../doc/runbooks/position-backfill.md#rebuilding-the-consumers) says how, and
 [The record of reordered streams](../../../doc/runbooks/position-backfill.md#the-record-of-reordered-streams) says how
-to read the collection. Drop it only after every listed consumer has finished its replay.
+to read the collection. No recovery step drops it, and dropping it is optional cleanup.
 
 ## How to run the module
 

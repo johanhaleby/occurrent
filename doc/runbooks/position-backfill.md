@@ -168,7 +168,7 @@ Everything the [rule](#the-rule-the-application-stays-stopped-until-step-4-passe
 
 If [When a consumer has to be rebuilt](#when-a-consumer-has-to-be-rebuilt) lists a consumer, do steps 1 and 2 of
 [Rebuilding the consumers](#rebuilding-the-consumers) before you start the application. Starting it is step 3 for a
-consumer that starts with it. Then do steps 4 and 5.
+consumer that starts with it.
 
 ## A collection backfilled before 0.35.0
 
@@ -191,11 +191,10 @@ stream version, and `streamsReordered()` is the number of streams in the record 
    [When a consumer has to be rebuilt](#when-a-consumer-has-to-be-rebuilt) lists. This applies whatever the counts
    say. A consumer that read by position while the earlier backfill ran can need a rebuild with both counts at `0`.
 5. Start the application. For a consumer that starts with it, this is step 3 of the rebuild.
-6. Do steps 4 and 5 of the rebuild. The record is dropped only there, after every listed consumer has replayed.
 
 If this stops after step 2, run `checkStreamOrder()` again and go on from step 2 when `streamsOutOfOrder()` is more
-than `0`, or from step 3 when it is `0`. The record still lists every stream a run repaired. If it stops anywhere in
-steps 4 to 6, go on from the rebuild step it stopped in, as
+than `0`, or from step 3 when it is `0`. The record still lists every stream a run repaired. If it stops in step 4
+or 5, go on from the rebuild step it stopped in, as
 [Rebuilding the consumers](#rebuilding-the-consumers) describes.
 
 ## The record of reordered streams
@@ -217,14 +216,16 @@ latest repair, and `repairs`, the number of repairs. A stream repaired twice kee
 The positions each event ended up at are on the events themselves. A later run that finds the stream in order leaves
 its document as it is.
 
-Keep the collection until step 4 of [Rebuilding the consumers](#rebuilding-the-consumers) has passed for every
-consumer it lists, then drop it in step 5:
+No recovery sequence in this runbook drops the collection. Dropping it is optional cleanup:
 
 ```javascript
 db.events_position_backfill_reordered_streams.drop()
 ```
 
-Nothing in Occurrent reads it, so dropping it changes nothing but what `streamsReordered()` reports.
+Nothing in Occurrent reads it, so dropping it changes nothing but what `streamsReordered()` reports. Drop it only once
+your own consumers show that they have replayed, by whatever progress signal each one has. The runbook defines no
+signal that covers every consumer. A later `run()` finds the repaired streams in order and records nothing, so once
+the collection is gone nothing lists them any more.
 
 ## When a consumer has to be rebuilt
 
@@ -275,19 +276,9 @@ step loses nothing, and you go on from the step that stopped.
 3. **Replay each listed consumer.** Start it so it replays the whole history from position 0. A consumer that starts
    with the application replays when the application starts. If the replay stops or fails, start the consumer again.
    It goes on from the checkpoint it saved during the replay, and the record still lists the streams of case 2.
-4. **Check that each replay has finished.** Read the highest position in the collection:
 
-   ```javascript
-   db.events.find({ position: { $exists: true } }, { position: 1 }).sort({ position: -1 }).limit(1)
-   ```
-
-   A replay has finished when the consumer has handled the event at that position. For a catch-up subscription, the
-   checkpoint it stores is at or above that position. For a read model of your own, the read model shows that event. Until every listed consumer passes,
-   go back to step 3 for the ones that don't.
-5. **Drop the record of reordered streams**, as [The record of reordered streams](#the-record-of-reordered-streams)
-   shows. Drop it only after step 4 has passed for every listed consumer. Before that, the record is the only list of
-   the case 2 streams. A later `run()` finds those streams in order and records nothing, so both counts would read
-   `0`.
+No step drops the record of reordered streams. It holds one small document per repaired stream, so keeping it costs
+nothing, and it stays the list of the case 2 streams if a replay has to be done again.
 
 ## Resume-token transition for live subscriptions
 
