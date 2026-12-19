@@ -47,8 +47,10 @@ import org.occurrent.eventstore.mongodb.spring.reactor.EventStoreConfig;
 import org.occurrent.eventstore.mongodb.spring.reactor.ReactorMongoEventStore;
 import org.occurrent.filter.Filter;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
+import org.occurrent.subscription.CatchupTimeCheckpoint;
 import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.CheckpointAwareCloudEvent;
+import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StreamSubscriptionFilter;
 import org.occurrent.subscription.SubscriptionFilter;
@@ -429,6 +431,68 @@ class ReactorMongoSubscriptionModelResumeTokenRefusedTest {
         // Then
         assertThat(delivered).as("the events delivered after the resume, which opens at the present of the resume rather than at the time inside the refused token"
                 + "\nsupplier calls: " + supplierCalls.get() + "\nmodel log (WARN and above): " + logLines(Level.WARN)).containsExactly("postResume");
+    }
+
+    @Test
+    void an_explicit_resume_with_a_dynamic_start_that_answers_a_catch_up_position_after_a_pause_that_followed_a_refused_resume_token_still_delivers_the_event_written_after_the_refused_token() throws InterruptedException {
+        // Given
+        String otherCollection = "other-" + UUID.randomUUID();
+        ReactorMongoEventStore otherStore = eventStoreOn(otherCollection);
+        MongoResumeTokenCheckpoint tokenOfTheOtherCollection;
+        try (RawChanges raw = new RawChanges(otherCollection)) {
+            write(otherStore, event("other", "Something"));
+            tokenOfTheOtherCollection = new MongoResumeTokenCheckpoint(raw.awaitChanges(1).get(0).getResumeToken());
+        }
+        BsonTimestamp wellAfterTheEvent = new BsonTimestamp(MongoCommons.clusterTimeOf(tokenOfTheOtherCollection.resumeToken).getTime() + 3600, 0);
+        write(eventStore, event("betweenTheRefusedTokenAndTheLaterPosition", "Something"));
+        useTheChangeStreamOfSpring();
+        AtomicInteger supplierCalls = new AtomicInteger();
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        CountDownLatch refusalLogged = new CountDownLatch(1);
+        CountDownLatch letTheRefusalGo = new CountDownLatch(1);
+        AtomicBoolean held = new AtomicBoolean();
+        // Holds the thread that logs the refusal, so the subscription is paused before it has read a document
+        ListAppender<ILoggingEvent> holdingTheRefusal = new ListAppender<>() {
+            @Override
+            protected void append(ILoggingEvent entry) {
+                if (entry.getLevel() == Level.WARN && entry.getFormattedMessage().startsWith("MongoDB refused to resume") && held.compareAndSet(false, true)) {
+                    refusalLogged.countDown();
+                    try {
+                        letTheRefusalGo.await(30, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            }
+        };
+        holdingTheRefusal.start();
+        Logger modelLogger = (Logger) LoggerFactory.getLogger(ReactorMongoSubscriptionModel.class);
+        modelLogger.addAppender(holdingTheRefusal);
+        try {
+            subscriptionModel.subscribe(SUBSCRIPTION_ID, StartAt.dynamic(context -> StartAt.checkpoint(supplierCalls.incrementAndGet() == 1 ? tokenOfTheOtherCollection : new MongoOperationTimeCheckpoint(wellAfterTheEvent))), cloudEvent -> {
+                delivered.add(cloudEvent.getId());
+                return Mono.empty();
+            });
+            assertThat(refusalLogged.await(20, TimeUnit.SECONDS)).as("the model logged that MongoDB refused the token").isTrue();
+            subscriptionModel.pauseSubscription(SUBSCRIPTION_ID);
+        } finally {
+            letTheRefusalGo.countDown();
+            modelLogger.detachAppender(holdingTheRefusal);
+            holdingTheRefusal.stop();
+        }
+        StartAt catchUpPosition = StartAt.checkpoint(CatchupTimeCheckpoint.of("2026-01-01T00:00:00Z", GlobalCheckpoint.of(7), "2026-01-01T00:00:00Z"));
+
+        // When
+        subscriptionModel.resumeSubscription(SUBSCRIPTION_ID, StartAt.dynamic(context -> catchUpPosition)).waitUntilStarted(Duration.ofSeconds(10)).block(Duration.ofSeconds(15));
+        try {
+            await().atMost(Duration.ofSeconds(15)).until(() -> delivered.contains("betweenTheRefusedTokenAndTheLaterPosition"));
+        } catch (RuntimeException ignored) {
+            // Observed below
+        }
+
+        // Then
+        assertThat(delivered).as("the event written after the refused token and before the later position the paused subscription falls back to, which the resume must still reach since it replaced no position"
+                + "\nsupplier calls: " + supplierCalls.get() + "\nmodel log (WARN and above): " + logLines(Level.WARN)).containsExactly("betweenTheRefusedTokenAndTheLaterPosition");
     }
 
     @Test

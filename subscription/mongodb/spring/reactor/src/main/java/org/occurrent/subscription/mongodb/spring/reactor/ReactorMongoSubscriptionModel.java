@@ -1255,8 +1255,6 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
                 // under way moves
                 runStart = startRun(paused);
             } else {
-                // The caller picked where to start, so the cap after the 280 of the position it replaces no longer applies
-                paused.refusedResumeTokens.forgetLatestTime();
                 // A position of its own, since a step of the paused run that is still under way can move the old one
                 AtomicReference<Present> presentAt = new AtomicReference<>(presentNow());
                 InternalSubscription repositioned = new InternalSubscription(subscriptionId, paused.filter, new AtomicReference<>(repositioned(subscriptionId, startAt, paused, presentAt)), presentAt, paused.opened, paused.refusedResumeTokens, paused.action);
@@ -1273,14 +1271,21 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
     // subscription paused before its change stream opened doesn't skip what was written during the pause. Reads the
     // position before the present, since a restart sets the present first
     private StartAt repositioned(String subscriptionId, StartAt startAt, InternalSubscription paused, AtomicReference<Present> presentAt) {
+        // The caller picked where to start, so the cap after the 280 of the position it replaces no longer applies. A dynamic
+        // position clears it when its first answer replaces the paused one, not when it falls back to the paused position,
+        // which may be dynamic too and still needs the cap
         if (!startAt.isDynamic()) {
+            paused.refusedResumeTokens.forgetLatestTime();
             return startAt;
         }
         Present resumedAt = presentAt.get();
+        AtomicBoolean cleared = new AtomicBoolean();
         return StartAt.dynamic(ctx -> {
             StartAt answered = startAt.get(ctx);
             if (MongoCommons.isCatchupPosition(answered)) {
                 logResumingFromItsOwnPosition(subscriptionId, answered);
+                // Only the first answer decides, so a retry after a new 280 keeps its cap
+                cleared.set(true);
                 // Answered before the present is read, since a paused position that is itself a resume at a dynamic
                 // position sets the present it was made with when it answers
                 StartAt readTo = paused.currentStartAt.get().get(ctx);
@@ -1288,6 +1293,9 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
                 return readTo;
             }
             presentAt.set(resumedAt);
+            if (cleared.compareAndSet(false, true)) {
+                paused.refusedResumeTokens.forgetLatestTime();
+            }
             return answered;
         });
     }
