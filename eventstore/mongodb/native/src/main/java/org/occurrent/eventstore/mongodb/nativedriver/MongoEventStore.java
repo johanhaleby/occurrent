@@ -371,9 +371,8 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         if (ambientSession != null && ambientSession.hasActiveTransaction()) {
             // Join the transaction an external executor opened on this thread. The executor owns the session and its
             // commit/abort, so run the write body once directly on the ambient session, without opening a session,
-            // starting a transaction, or retrying here. The positions are reserved inside that transaction, after the
-            // write condition check, so a write that fails its condition reserves nothing.
-            StreamVersionDiff streamVersionDiff = writeInSession(ambientSession, streamId, writeCondition, events, null, reservePositions, appendId);
+            // starting a transaction, or retrying here. A block below the stream is replaced in place instead.
+            StreamVersionDiff streamVersionDiff = writeInSession(ambientSession, streamId, writeCondition, events, reservePositions.getAsLong(), reservePositions, appendId);
             return new WriteResult(streamId, streamVersionDiff.oldStreamVersion, streamVersionDiff.newStreamVersion, appendId);
         }
 
@@ -397,9 +396,8 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
                 .execute(writeEvents);
     }
 
-    // A null reservedPosition reserves after the write condition check with reserveAgain. reserveAgain also replaces a
-    // block below the stream in place, and without it the attempt fails so its retry reserves a new block
-    private StreamVersionDiff writeInSession(ClientSession clientSession, String streamId, WriteCondition writeCondition, List<CloudEvent> events, @Nullable Long reservedPosition,
+    // reserveAgain replaces a block below the stream in place, and without it the attempt fails so its retry reserves a new block
+    private StreamVersionDiff writeInSession(ClientSession clientSession, String streamId, WriteCondition writeCondition, List<CloudEvent> events, long reservedPosition,
                                              @Nullable LongSupplier reserveAgain, Optional<AppendId> appendId) {
         Document latestEvent = latestEventOfStream(streamId, clientSession);
         long currentStreamVersion = latestEvent == null ? 0 : latestEvent.getLong(STREAM_VERSION);
@@ -411,7 +409,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         // A write that committed between the reservation and the stream version read can hold higher positions, and
         // writing below it would put this stream's versions out of position order. An attempt that never commits leaves
         // a gap in the positions.
-        long firstReservedPosition = reservedPosition != null ? reservedPosition : requireNonNull(reserveAgain).getAsLong();
+        long firstReservedPosition = reservedPosition;
         Long latestPosition = latestEvent == null || !streamPositionEnabled || events.isEmpty() ? null : positionOf(latestEvent);
         while (latestPosition != null && firstReservedPosition <= latestPosition) {
             if (reserveAgain == null) {

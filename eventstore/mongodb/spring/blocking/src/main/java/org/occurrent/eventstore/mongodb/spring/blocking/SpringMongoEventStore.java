@@ -257,16 +257,13 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         // call that persists no events reports no append id (ADR 132, decision 4).
         final Optional<AppendId> appendId = events.isEmpty() ? Optional.empty() : Optional.of(AppendId.mint());
 
-        // Reserved before a transaction this store owns reads anything, so the counter update never waits for a second
-        // connection while the transaction holds the first one, which a load-balanced client pins to the transaction.
-        // Joined to a caller's transaction, the positions are reserved inside the callback after the write condition
-        // check, so a failed reservation marks the caller's transaction rollback-only and a failed condition reserves
-        // nothing.
+        // Reserved before the transaction reads anything, so the counter update never waits for a second connection
+        // while the transaction holds the first one, which a load-balanced client pins to the transaction
         boolean reservesPositions = writesPosition() && !events.isEmpty();
         LongSupplier reservePositions = () -> reservesPositions ? reservePositions(events.size()) : 0;
         boolean joinsATransaction = joinsATransaction();
 
-        Function<@Nullable Long, TransactionCallback<StreamVersionDiff>> writeLogic = reservedPosition -> transactionStatus -> {
+        Function<Long, TransactionCallback<StreamVersionDiff>> writeLogic = reservedPosition -> transactionStatus -> {
             Document latestEvent = latestEventOfStream(streamId);
             long currentStreamVersion = latestEvent == null ? 0 : latestEvent.getLong(STREAM_VERSION);
 
@@ -278,7 +275,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
             // and writing below it would put this stream's versions out of position order. Joined to a caller's
             // transaction there is no retry, so the block is replaced in place. An attempt that never commits leaves a
             // gap in the positions.
-            long firstReservedPosition = reservedPosition != null ? reservedPosition : reservePositions.getAsLong();
+            long firstReservedPosition = reservedPosition;
             Long latestPosition = latestEvent == null || !reservesPositions ? null : positionOf(latestEvent);
             while (latestPosition != null && firstReservedPosition <= latestPosition) {
                 if (!joinsATransaction) {
@@ -317,7 +314,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         // transaction whose inner commit is a no-op and could report a success the caller cannot keep. See ADR 0074.
         StreamVersionDiff streamVersion = recordingAWriteInABoundSession(() -> retryOnlyWhenThisStoreOwnsTheTransaction(
                 RetryStrategy.retry().retryIf(e -> e instanceof ReservedPositionsBelowStreamException || (e instanceof WriteConditionNotFulfilledException && writeCondition.isAnyStreamVersion())),
-                () -> transactionTemplate.execute(writeLogic.apply(joinsATransaction ? null : reservePositions.getAsLong()))));
+                () -> transactionTemplate.execute(writeLogic.apply(reservePositions.getAsLong()))));
         return new WriteResult(streamId, streamVersion.oldStreamVersion, streamVersion.newStreamVersion, appendId);
     }
 

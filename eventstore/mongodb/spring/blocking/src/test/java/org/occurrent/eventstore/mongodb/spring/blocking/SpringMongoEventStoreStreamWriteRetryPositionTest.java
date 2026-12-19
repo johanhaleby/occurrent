@@ -37,8 +37,6 @@ import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
 import org.springframework.data.mongodb.MongoTransactionManager;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.SimpleMongoClientDatabaseFactory;
-import org.springframework.transaction.UnexpectedRollbackException;
-import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.mongodb.MongoDBContainer;
@@ -49,13 +47,10 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicReference;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.catchThrowable;
-import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.occurrent.cloudevents.OccurrentCloudEventExtension.POSITION;
 import static org.occurrent.cloudevents.OccurrentCloudEventExtension.STREAM_ID;
 import static org.occurrent.cloudevents.OccurrentCloudEventExtension.STREAM_VERSION;
@@ -145,48 +140,9 @@ class SpringMongoEventStoreStreamWriteRetryPositionTest {
         assertThat(streamVersionsInPositionOrder()).containsExactly(1L, 2L, 3L);
     }
 
-    @Test
-    void a_failed_position_reservation_of_a_write_joined_to_a_callers_transaction_rolls_back_the_callers_earlier_writes_even_when_the_caller_catches_it() {
-        // Given
-        SimpleMongoClientDatabaseFactory databaseFactory = new SimpleMongoClientDatabaseFactory(writerBClient, databaseName);
-        MongoTemplate callersTemplate = new MongoTemplate(databaseFactory);
-        MongoTransactionManager callersTransactionManager = new MongoTransactionManager(databaseFactory);
-        SpringMongoEventStore joiningStore = eventStoreOn(callersTemplate, callersTransactionManager);
-        AtomicReference<Exception> caughtInsideTheTransaction = new AtomicReference<>();
-
-        // When
-        Throwable commitFailure = catchThrowable(() -> new TransactionTemplate(callersTransactionManager).executeWithoutResult(status -> {
-            callersTemplate.insert(new Document("_id", "earlier write"), "caller");
-            failTheNextPositionReservation();
-            try {
-                joiningStore.write("stream", WriteCondition.anyStreamVersion(), List.of(event("A")));
-            } catch (Exception e) {
-                caughtInsideTheTransaction.set(e);
-            }
-        }));
-
-        // Then
-        assertAll(
-                () -> assertThat(caughtInsideTheTransaction.get()).hasStackTraceContaining("failCommand"),
-                () -> assertThat(commitFailure).isInstanceOf(UnexpectedRollbackException.class),
-                () -> assertThat(writerBClient.getDatabase(databaseName).getCollection("caller").countDocuments()).isZero()
-        );
-    }
-
-    private void failTheNextPositionReservation() {
-        Document data = new Document("failCommands", List.of("findAndModify"))
-                .append("errorCode", 2)
-                .append("namespace", databaseName + "." + EVENTS + "_position");
-        writerBClient.getDatabase("admin").runCommand(new Document("configureFailPoint", "failCommand").append("mode", new Document("times", 1)).append("data", data));
-    }
-
     private SpringMongoEventStore eventStoreOn(MongoClient mongoClient) {
         MongoTemplate mongoTemplate = new MongoTemplate(mongoClient, databaseName);
         MongoTransactionManager transactionManager = new MongoTransactionManager(new SimpleMongoClientDatabaseFactory(mongoClient, databaseName));
-        return eventStoreOn(mongoTemplate, transactionManager);
-    }
-
-    private SpringMongoEventStore eventStoreOn(MongoTemplate mongoTemplate, MongoTransactionManager transactionManager) {
         EventStoreConfig eventStoreConfig = new EventStoreConfig.Builder()
                 .eventStoreCollectionName(EVENTS)
                 .transactionConfig(transactionManager)
