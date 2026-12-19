@@ -88,14 +88,15 @@ Two properties are true at every instant, not only at the end:
   pause or a cancel that came after the turn.
 
 S2 covers pause in every phase. A `pauseSubscription(X)` that returns while X still replays its history stops the
-replay before the next event, and X is then held paused. Today a pause during a subscribe-started catch-up takes effect
-only at the handover ([#1256](https://github.com/johanhaleby/occurrent/issues/1256)). A `resumeSubscription(X)` takes
-such a pause back under X's handover lock, which the handover holds while it applies the pause. So the handover either
+replay before the next event, and X is then held paused, whether a subscribe or a resume started the replay
+([#1256](https://github.com/johanhaleby/occurrent/issues/1256)). A `resumeSubscription(X)` or a `start(true)` runs the
+held replay again from the last position it stored. A pause the catch-up records for the handover instead is taken back
+by a `resumeSubscription(X)` under X's handover lock, which the handover holds while it applies the pause. So the handover either
 goes live paused, and the resume then has the wrapped model resume X, or finds no pause and goes live running. Taken
 back before the resume waits for that lock, the handover could go live running while the resume still waited, and the
 wrapped model's resume then threw `SubscriptionAlreadyRunningException` for a subscription that ran.
 
-A call to the action that a replay started before a `cancelSubscription(X)` or `stop()` took effect can still be
+A call to the action that a replay started before a `cancelSubscription(X)`, a `pauseSubscription(X)` or a `stop()` took effect can still be
 running when that call has taken effect. Once the call has let go of the handover lock, it waits up
 to 1 second for the action to return. Past that it returns all the same and logs a `WARN` naming X. A cancel then also
 waits, with no time limit, for a catch-up position store the replay began before the cancel took effect, so that store
@@ -105,7 +106,7 @@ handover lock, checks under the lock that the replay may still store, and stores
 pause or a stop doesn't wait for the store, and a predicate that waits for a `stop()` made on another thread doesn't
 hold that stop up. A `resumeSubscription(X, startAt)` that comes after the stop waits up to 10
 seconds for that store before it stores the position it was given, and throws when the store takes longer. After a cancel the
-replay delivers no further event, and after a stop none until `start(true)` or `resumeSubscription(X)` runs it again. S2 holds either way, because the replay let the event through before the call took effect. A cancel made from inside
+replay delivers no further event, and after a pause or a stop none until `start(true)` or `resumeSubscription(X)` runs it again. S2 holds either way, because the replay let the event through before the call took effect. A cancel made from inside
 X's action doesn't wait for that action, which can only return after the cancel does. In the blocking catch-up a
 `stop()` made there is handed to the lifecycle thread and takes effect once the action has returned, so it has no
 action of X to wait for. A cancel of X after a `stop()`
@@ -115,10 +116,9 @@ nothing a caller asked for. Like a stop, it tells the call to X's action that th
 action that waits for a competing consumer's lease returns, and a later `start(true)` runs the replay again instead of
 waiting behind that action. A `resumeSubscription(X, startAt)` that holds a running replay an earlier resume started
 also tells the call to X's action that the event is no longer wanted, before it waits for that action, so an action
-that waits for a competing consumer's lease returns instead of keeping the resume waiting. A `pauseSubscription(X)` doesn't
-wait either. It ends a replay at once only while the replay waits to run again after a failure, when no action runs,
-and otherwise takes effect at the handover ([#1256](https://github.com/johanhaleby/occurrent/issues/1256)), after the
-replay's last call to the action has returned.
+that waits for a competing consumer's lease returns instead of keeping the resume waiting. A `pauseSubscription(X)`
+during a replay waits for the call to X's action as a stop does, and tells that call the event is no longer wanted first.
+Made from inside X's action, it doesn't wait for that action, as a cancel made there doesn't.
 
 ### Blocking catch-up
 
@@ -696,22 +696,22 @@ that fixes that issue enables it. The timeout results are not exercised, because
 
 These are disabled today:
 
-* [#1256](https://github.com/johanhaleby/occurrent/issues/1256), a pause during a replay that a subscribe started
-  returns, and the replay keeps delivering to the action until the handover. S2 with a pause, the mixed serial-order
-  property with a pause, and 1 example.
 * [#1293](https://github.com/johanhaleby/occurrent/issues/1293) item 32, a catch-up that is cancelled once its history
   has been read still returns true and writes the marker. 2 handover properties and 2 examples.
+* [#1772](https://github.com/johanhaleby/occurrent/issues/1772), a `start(..)` on a stopped model clears its stopped
+  flag before the live model starts, so a subscribe and a pause made before then return normally even when the start then
+  fails before it took effect and the model stays stopped. The mixed serial-order property.
 
 A second `pauseSubscription(X)` of a paused subscription throws `SubscriptionNotRunningException`, since [#1524](https://github.com/johanhaleby/occurrent/issues/1524). Queued from an event action it returns at once, and the refusal is logged by the per-subscription worker the lifecycle thread dispatches to.
 
-Each disabled serial-order property has an enabled copy that runs the same check on scripts without the calls its
-issues need, such as a second pause of one id, or a `stop()` in the same script as a `start(..)` or a resume. The
-copy's name says which calls it drops. Both S1 properties are enabled. Of the four S2 properties three are enabled.
+Each serial-order property that runs every call has a copy that runs the same check on scripts without the calls an
+issue broke it on, such as a second pause of one id, or a `stop()` in the same script as a `start(..)` or a resume. The
+copy's name says which calls it drops. Both S1 properties and all four S2 properties are enabled.
+`s2_no_action_starts_after_a_cancel_a_pause_or_a_stop_has_returned` runs every call,
 `s2_without_pause_no_action_starts_after_a_cancel_or_a_stop_has_returned` runs every call but a pause,
 `s2_with_only_subscribe_and_stop_calls_no_action_starts_after_a_stop_has_returned` runs scripts of only subscribes and
 a `stop()`, and `s2_with_only_subscribe_cancel_and_stop_calls_no_action_starts_after_a_cancel_or_a_stop_has_returned`
-adds cancels to them. `s2_no_action_starts_after_a_cancel_a_pause_or_a_stop_has_returned` is disabled for #1256, so
-S2 after a pause isn't checked by a property.
+adds cancels to them.
 
 The reactor harness comes with L3.
 
@@ -740,8 +740,10 @@ Four more issues are owned outside these units and built against the rule. #1291
   thread is in, the action and the event store read included, not only the retry.
 * **Change the `canResumeFrom` signature.** Every model written outside Occurrent would stop compiling, for a signal it
   can ignore.
-* **Let a pause during a replay take effect at the handover.** That keeps #1256, and the action can still run after
-  `pauseSubscription(X)` returned.
+* **Let a pause during a replay take effect at the handover.** The action then still runs after
+  `pauseSubscription(X)` returned, for as long as the rest of the history takes to read
+  ([#1256](https://github.com/johanhaleby/occurrent/issues/1256)). Holding the replay at once means it runs again from
+  the last position it stored, so the action gets the events after that position a second time.
 * **Keep the ADR 146 refusal.** A wrapped model that pauses a takeover's resume once more would then need a manual
   resume, although the takeover could take the new live start over the same way it took the first.
 

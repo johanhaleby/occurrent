@@ -563,7 +563,7 @@ class CompetingConsumerLeaseRegainResumesFromCheckpointTest {
 
     @Test
     @Timeout(120)
-    void a_resume_during_a_resume_replay_after_a_pause_is_refused_and_the_replay_is_held_until_a_second_resume_runs_it_again() throws Exception {
+    void a_pause_during_a_resume_replay_holds_the_replay_at_once_and_a_resume_is_refused_until_its_action_returned_after_which_a_resume_runs_the_held_replay_again() throws Exception {
         // Given B is stopped and registered, A's replay stored a position and stalls, and the lease moves to B whose resume replay stalls at h3
         String subscriptionId = UUID.randomUUID().toString();
         CopyOnWriteArrayList<CloudEvent> eventsA = new CopyOnWriteArrayList<>();
@@ -595,21 +595,26 @@ class CompetingConsumerLeaseRegainResumesFromCheckpointTest {
             nodeB.pauseSubscription(subscriptionId);
             Throwable resumeFailure = catchThrowable(() -> nodeB.resumeSubscription(subscriptionId));
 
-            // Then the resume is refused because the replay still runs
-            assertThat(resumeFailure).as("the resume during the replay").isInstanceOf(SubscriptionAlreadyRunningException.class);
+            // Then the replay is held at once, but the resume is refused while the action it was in still runs
+            assertSoftly(softly -> {
+                softly.assertThat(nodeB.isPaused(subscriptionId)).as("the subscription is held paused").isTrue();
+                softly.assertThat(nodeB.isRunning(subscriptionId)).as("the subscription runs while its action does").isTrue();
+                softly.assertThat(resumeFailure).as("the resume while the action runs").isInstanceOf(SubscriptionAlreadyRunningException.class);
+            });
 
-            // And once the replay has delivered the history it is held, so what is written afterwards is not delivered
+            // And once the action returned the replay delivers nothing more, so what is written afterwards is not delivered
             releaseB.countDown();
             positionedEventStore.write(streamId, serialize(new NameWasChanged("sentinel", LocalDateTime.of(2026, 1, 1, 0, 0, 5), "name", "sentinel")));
-            await("the replay delivers the history").atMost(10, SECONDS)
-                    .untilAsserted(() -> assertThat(eventsB).extracting(CloudEvent::getId).contains("h2", "h3"));
+            await("the held replay stops running once its action returned").atMost(10, SECONDS)
+                    .until(() -> !nodeB.isRunning(subscriptionId));
+            assertThat(eventsB).extracting(CloudEvent::getId).contains("h2", "h3");
             await("nothing written after the pause reaches B while the replay is held").during(2, SECONDS).atMost(6, SECONDS)
                     .untilAsserted(() -> assertThat(eventsB).extracting(CloudEvent::getId).doesNotContain("sentinel"));
-            assertThat(nodeB.isPaused(subscriptionId)).as("the subscription is held paused").isTrue();
+            assertThat(nodeB.isPaused(subscriptionId)).as("the subscription is still held paused").isTrue();
 
-            // And a second resume runs the replay again and delivers it
+            // And a resume now is accepted, runs the held replay again and delivers what was written
             nodeB.resumeSubscription(subscriptionId);
-            await("B delivers the sentinel after the second resume").atMost(10, SECONDS)
+            await("B delivers the sentinel after the resume").atMost(10, SECONDS)
                     .untilAsserted(() -> assertThat(eventsB).extracting(CloudEvent::getId).contains("sentinel"));
             assertThat(nodeB.isPaused(subscriptionId)).as("the subscription is no longer paused").isFalse();
         } finally {
@@ -766,7 +771,7 @@ class CompetingConsumerLeaseRegainResumesFromCheckpointTest {
 
     @Test
     @Timeout(120)
-    void a_node_that_loses_its_lease_during_the_replay_its_subscribe_started_pauses_the_replay_so_it_delivers_nothing_after_the_history_and_delivers_what_it_missed_once_it_regains_the_lease() throws Exception {
+    void a_node_that_loses_its_lease_during_the_replay_its_subscribe_started_holds_the_replay_at_once_so_it_delivers_nothing_after_the_history_and_delivers_what_it_missed_once_it_regains_the_lease() throws Exception {
         // Given A holds the lease and its replay, which its subscribe started, is in the action blocked on h3, the last of the history
         String subscriptionId = UUID.randomUUID().toString();
         CopyOnWriteArrayList<CloudEvent> eventsA = new CopyOnWriteArrayList<>();
@@ -799,9 +804,10 @@ class CompetingConsumerLeaseRegainResumesFromCheckpointTest {
                 softly.assertThat(pausedInTheModelAWraps).as("paused in the model A wraps").isTrue();
                 softly.assertThat(nodeA.isPaused(subscriptionId)).as("paused in A").isTrue();
             });
-            // And once the action returned the replay hands over, and the model A wraps holds the subscription paused
-            await("the model A wraps holds the subscription paused after the replay handed over").atMost(10, SECONDS)
-                    .until(() -> !catchupA.isCatchingUp(subscriptionId) && durableA.isPaused(subscriptionId));
+            // And once the action returned the replay stays held, so it never hands over to the live model
+            await("the model A wraps still reads the subscription as paused and not catching up after the action returned").atMost(10, SECONDS)
+                    .until(() -> catchupA.isPaused(subscriptionId) && !catchupA.isCatchingUp(subscriptionId));
+            assertThat(durableA.isPaused(subscriptionId)).as("paused in the live model the replay would have handed over to").isFalse();
             assertThat(ids(eventsA)).as("what A delivered").containsExactly("h1", "h2", "h3");
             // And what is written after that is not delivered to A while it is stood down
             positionedEventStore.write(streamId, serialize(new NameWasChanged("whileStoodDown", LocalDateTime.of(2026, 1, 1, 0, 0, 3), "name", "whileStoodDown")));
