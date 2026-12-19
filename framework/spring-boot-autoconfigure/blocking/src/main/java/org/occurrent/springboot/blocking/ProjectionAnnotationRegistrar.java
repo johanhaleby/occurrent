@@ -416,6 +416,11 @@ class ProjectionAnnotationRegistrar {
                         }
                     }
                 } finally {
+                    // An activation that does not run leaves its entry for close() to stop. If close() has not
+                    // drained yet it will miss the entry once it is removed here, so stop the feed first.
+                    if (queuedTask.isCancelled() || !queuedTask.isDone()) {
+                        queued.stop().run();
+                    }
                     backgroundCatchUps.remove(queued);
                 }
             });
@@ -431,6 +436,10 @@ class ProjectionAnnotationRegistrar {
             return true;
         }
         backgroundCatchUps.remove(queued);
+        if (closing) {
+            // close() may have drained between the add and this removal, and the replacements below refuse on closing.
+            feed.stopCatchUp();
+        }
         if (waitUntilStarted && BackgroundStartup.waitsForCatchUp("@Projection", id, feed.isLiveFeedReady())) {
             return runTrackedOnThisThread(recordingProgress(id, catchUp), feed::stopCatchUp);
         }
