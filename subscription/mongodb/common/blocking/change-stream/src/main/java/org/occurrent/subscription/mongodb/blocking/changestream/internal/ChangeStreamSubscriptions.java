@@ -295,29 +295,27 @@ public final class ChangeStreamSubscriptions {
     }
 
     // Asks for the present once on the subscribing thread, so an event written after subscribe returns is delivered
-    // when MongoDB answers. Only a failed attempt is asked again, on the executor with the retry strategy, so subscribe
-    // waits for one attempt at most, which a driver that can't select a server ends after its server selection
-    // timeout. A start or a resume meanwhile waits for this attempt rather than asking too, and a cancel or a shutdown
-    // meanwhile keeps the failure from being asked again.
+    // when MongoDB answers. The attempt is the first of the retry strategy, and a failed one is handed to the executor,
+    // which goes on from it with the attempts and backoff the strategy has left, so subscribe waits for one attempt at
+    // most. A start or a resume meanwhile waits for the attempt and the handoff rather than asking too, and a cancel
+    // or a shutdown meanwhile keeps the failure from being asked again.
+    // An executor that refuses the handoff, or an Error from the attempt, is thrown to the caller of subscribe whatever
+    // a start, a resume, a pause or a stop did meanwhile, and leaves nothing registered under the id for this
+    // subscription. A later registration under the same id is left as it is.
     private void askForThePresentOnce(String subscriptionId, InternalSubscription internalSubscription) {
         PresentAtSubscribe present = internalSubscription.presentAtSubscribe;
-        boolean answered = present.askedOnce(() -> pinThePresentUnlessNoPosition(internalSubscription.currentStartAt, present),
-                e -> log.warn("Asking MongoDB where the present is for subscription {} failed with {}: {}. It is asked again on the executor if the retry strategy retries.", subscriptionId, e.getClass().getName(), e.getMessage(), e));
-        if (answered || present.isCancelled() || shutdown) {
-            return;
-        }
         try {
-            model.execute(present::ask);
-        } catch (RuntimeException e) {
-            // Refused by the executor. Thrown only while nothing else took the subscription over, since a start or a
-            // resume meanwhile asks on its own run, and a cancel or a shutdown no longer wants the answer
+            present.askedOnce(() -> pinThePresentUnlessNoPosition(internalSubscription.currentStartAt, present),
+                    e -> log.warn("Asking MongoDB where the present is for subscription {} failed with {}: {}. It is asked again on the executor if the retry strategy retries.", subscriptionId, e.getClass().getName(), e.getMessage(), e),
+                    model::execute);
+        } catch (RuntimeException | Error e) {
             synchronized (monitor) {
-                if (held.remove(subscriptionId, Held.paused(internalSubscription))) {
-                    present.cancel();
-                    throw e;
+                Held current = held.get(subscriptionId);
+                if (current != null && current.run().presentAtSubscribe == present) {
+                    cancelSubscription(subscriptionId);
                 }
             }
-            log.debug("The executor refused to ask MongoDB where the present is for subscription {}, which a start, a resume, a cancel or a shutdown already took over.", subscriptionId, e);
+            throw e;
         }
     }
 
@@ -434,7 +432,13 @@ public final class ChangeStreamSubscriptions {
     private void recordThePresent(String subscriptionId, AtomicReference<StartAt> currentStartAt, PresentAtSubscribe present, BooleanSupplier cancelled) {
         try {
             Predicate<Throwable> retried = RETRYABLE.and(__ -> !cancelled.getAsBoolean() && !Thread.currentThread().isInterrupted());
+            // The first attempt of a question the subscribe asked once is the failure it got, so the strategy's budget,
+            // backoff and listeners count it and RetryStrategy.none() asks nothing more
             Supplier<@Nullable Void> pin = () -> {
+                RuntimeException failureOfTheSubscribe = present.takeFailureOfTheSubscribe();
+                if (failureOfTheSubscribe != null) {
+                    throw failureOfTheSubscribe;
+                }
                 pinThePresentUnlessNoPosition(currentStartAt, present);
                 return null;
             };
@@ -1545,6 +1549,8 @@ public final class ChangeStreamSubscriptions {
         private final CountDownLatch attemptOfTheSubscribe;
         // Set when the subscribe's own attempt answered, so the question ends without asking again
         private volatile boolean answeredByTheSubscribe;
+        // Set when the subscribe's own attempt failed, and taken by the first attempt of the retries
+        private volatile @Nullable RuntimeException failureOfTheSubscribe;
         // Set by the first run to get here, whether it waits for the answer or not
         private volatile boolean reached;
         // Set when the read gave no position, and kept, so the question isn't asked again
@@ -1564,28 +1570,42 @@ public final class ChangeStreamSubscriptions {
             asking.run();
         }
 
-        // The subscribe's one attempt, on its own thread. True when it answered, and the question is then answered
-        // too. A failure is handed to failed and the question stays unasked, so a run or the executor asks it rather
-        // than finding it given up
-        boolean askedOnce(Runnable attempt, Consumer<RuntimeException> failed) {
+        // The subscribe's one attempt, on its own thread, and the first attempt of the retry strategy. An answer
+        // answers the question. A failure is handed to failed and kept for the retries to start from, and the question
+        // goes to handOff unless a cancel came meanwhile. A run that a start or a resume opens meanwhile waits until
+        // then, so it finds the question handed off rather than asking too. A refused handOff, an Error from the
+        // attempt, or anything thrown by failed cancels the question before it is thrown, so a run waiting for it
+        // stops rather than asking for itself
+        void askedOnce(Runnable attempt, Consumer<RuntimeException> failed, Consumer<Runnable> handOff) {
             try {
                 if (cancelled) {
-                    return false;
+                    return;
                 }
-                attempt.run();
-                answeredByTheSubscribe = true;
-                asking.run();
-                return true;
-            } catch (RuntimeException e) {
-                failed.accept(e);
-                return false;
+                try {
+                    attempt.run();
+                    answeredByTheSubscribe = true;
+                    asking.run();
+                    return;
+                } catch (RuntimeException e) {
+                    failureOfTheSubscribe = e;
+                    failed.accept(e);
+                }
+                if (!cancelled) {
+                    handOff.accept(this::ask);
+                }
+            } catch (RuntimeException | Error e) {
+                cancel();
+                throw e;
             } finally {
                 attemptOfTheSubscribe.countDown();
             }
         }
 
-        boolean isCancelled() {
-            return cancelled;
+        // The failure of the subscribe's attempt, once, so the retries start from it as their first attempt
+        @Nullable RuntimeException takeFailureOfTheSubscribe() {
+            RuntimeException failure = failureOfTheSubscribe;
+            failureOfTheSubscribe = null;
+            return failure;
         }
 
         void answered(Checkpoint position) {
