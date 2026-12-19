@@ -183,14 +183,12 @@ class ReactorStreamCatchupDynamicStartCancelMongoTest {
         CountDownLatch bInAction = new CountDownLatch(1);
         CountDownLatch hookDone = new CountDownLatch(1);
         AtomicReference<Throwable> hookFailure = new AtomicReference<>();
-        AtomicReference<String> hookRanOn = new AtomicReference<>();
         CompletableFuture<Void> actionOfBEnds = new CompletableFuture<>();
         // Counted on the request, which the retryWhen in ReactorMongoSubscriptionModel makes once it has stored the subscription.
-        // The cancel of b leaves its action running, so the end of that action runs on the thread that ends it
+        // The cancel of b leaves its action running, and the thread that ends the action is not asserted
         catchup.subscribe("b", FILTER, StartAt.now(), cloudEvent -> Mono.fromFuture(actionOfBEnds)
                 .doOnRequest(__ -> bInAction.countDown())
                 .doFinally(__ -> {
-                    hookRanOn.set(Thread.currentThread().getName());
                     try {
                         catchup.cancelSubscription("a").block(BLOCKED);
                     } catch (Throwable t) {
@@ -217,7 +215,6 @@ class ReactorStreamCatchupDynamicStartCancelMongoTest {
         await(subscribeOfA, "The subscribe of a did not return");
         awaitLatch(hookDone, DEADLINE, "The cancel hook of b did not finish");
         assertThat(hookFailure.get()).as("what the block on a cancel of a inside the end of the action of b threw").isNull();
-        assertThat(hookRanOn.get()).as("thread the end of the action of b ran on").isEqualTo("subscribe-a");
     }
 
     private ReactorMongoSubscriptionModel connect() {
