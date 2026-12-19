@@ -172,6 +172,62 @@ class ReactorCatchupRunBoundHistoryLossTest {
     }
 
     @Test
+    void a_resume_that_the_wrapped_model_refuses_before_it_reopens_the_paused_reporting_run_leaves_the_takeover_to_what_runs_after_the_pause() {
+        // Given a report of an open run, which the wrapped model then pauses for the takeover
+        Run run = new Run();
+        HistoryLossHandling.TakeOver takeOver = report(run);
+        wrapped.pauseSubscription(ID);
+        run.open = false;
+
+        // And a wrapped model whose next resume throws before it reopens anything
+        IllegalStateException refusal = new IllegalStateException("The wrapped model refuses the resume");
+        wrapped.beforeTheNextResume = () -> {
+            throw refusal;
+        };
+
+        // When the subscription is resumed before what runs after that pause
+        Throwable resume = catchThrowable(() -> catchup.resumeSubscription(ID));
+        Sinks.Empty<Void> reads = reader.blockReads();
+        takeOver.afterPause().run();
+
+        // Then the run the wrapped model paused is still the one it holds the subscription at, so a replay takes it over
+        assertAll(
+                () -> assertThat(resume).as("what the resume throws").isSameAs(refusal),
+                () -> assertThat(wrapped.resumedWhereItWasHeld).as("how many times the wrapped model resumed the subscription where it held it").hasValue(0),
+                () -> assertThat(catchup.isCatchingUp(ID)).as("whether a replay of the id is in flight").isTrue()
+        );
+        reads.tryEmitEmpty();
+    }
+
+    @Test
+    void a_resume_that_the_wrapped_model_refuses_throws_that_refusal_with_the_failure_of_the_decision_after_it_suppressed() {
+        // Given a report of an open run, which the wrapped model then pauses for the takeover
+        Run run = new Run();
+        report(run);
+        wrapped.pauseSubscription(ID);
+        run.open = false;
+
+        // And a wrapped model whose next resume throws before it reopens anything, after which the latest run of the
+        // subscription cannot be told
+        IllegalStateException refusal = new IllegalStateException("The wrapped model refuses the resume");
+        IllegalStateException decisionFailure = new IllegalStateException("latest run unknown");
+        wrapped.beforeTheNextResume = () -> {
+            wrapped.latestRunThrows = decisionFailure;
+            throw refusal;
+        };
+
+        // When the subscription is resumed
+        Throwable resume = catchThrowable(() -> catchup.resumeSubscription(ID));
+        wrapped.latestRunThrows = null;
+
+        // Then the resume throws the refusal of the wrapped model, with the failure of the decision after it suppressed
+        assertAll(
+                () -> assertThat(resume).as("what the resume throws").isSameAs(refusal),
+                () -> assertThat(refusal.getSuppressed()).as("what the refusal suppressed").containsExactly(decisionFailure)
+        );
+    }
+
+    @Test
     void a_cancel_before_what_runs_after_the_pause_leaves_nothing_to_take_over() {
         // Given a report of an open run
         HistoryLossHandling.TakeOver takeOver = report(new Run());
@@ -866,6 +922,40 @@ class ReactorCatchupRunBoundHistoryLossTest {
             assertAll(
                     () -> assertThat(decidedFirst).as("the subscription whose latest run the end of the start asked for first").isIn(ID, other),
                     () -> assertThat(catchup.isCatchingUp(decidedSecond)).as("whether a replay of " + decidedSecond + " is in flight after the start").isTrue()
+            );
+        } finally {
+            Sinks.Empty<Void> blocked = reads.get();
+            if (blocked != null) {
+                blocked.tryEmitEmpty();
+            }
+        }
+    }
+
+    @Test
+    void a_takeover_whose_commit_came_during_a_start_launches_with_no_further_call_once_the_lookup_that_threw_as_the_start_ended_answers_again() {
+        // Given a report of an open run
+        HistoryLossHandling.TakeOver takeOver = report(new Run());
+
+        // And a wrapped model that, as it starts, pauses the reporting run and runs what it answered after the pause, and
+        // that, once started, throws as the latest run of the subscription is asked for
+        AtomicReference<Sinks.Empty<Void>> reads = new AtomicReference<>();
+        wrapped.beforeTheNextStart = () -> {
+            reads.set(reader.blockReads());
+            wrapped.pauseSubscription(ID);
+            takeOver.afterPause().run();
+        };
+        wrapped.afterTheNextStart = () -> wrapped.latestRunThrowsOnce.set(true);
+
+        // When the model is started, resuming every subscription
+        Throwable start = catchThrowable(() -> catchup.start(true));
+
+        // Then a replay takes the loss over once the latest run is known again
+        try {
+            assertAll(
+                    () -> assertThat(start).as("what the start throws").isInstanceOf(IllegalStateException.class),
+                    () -> assertThat(wrapped.latestRunThrewFor.get()).as("the subscription whose latest run the end of the start asked for").isEqualTo(ID),
+                    () -> await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
+                            assertThat(catchup.isCatchingUp(ID)).as("whether a replay of the id is in flight after the start").isTrue())
             );
         } finally {
             Sinks.Empty<Void> blocked = reads.get();
