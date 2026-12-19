@@ -31,9 +31,9 @@ The tool does exactly two things, and nothing else. Both connect straight to Mon
 than once.
 
 - **Seed the counter** (`seedCounter()`). Raises the shared position counter above the current event count plus a
-  slack margin, so positions written by the running application land above every position the backfill will assign
-  to the old events. The two never collide. It reuses the store's own counter, so a running store and this tool
-  share one sequence.
+  slack margin, so a position the running application writes never collides with one the backfill assigns. It does
+  not put live writes above the backfilled events, since the backfill reserves its positions from the same counter as
+  it goes. It reuses the store's own counter, so a running store and this tool share one sequence.
 - **Backfill** (`run()`). First seeds the counter (a no-op if you already did it), then sets `position` on every
   event that does not have one, walking the collection in `_id` order in batches. It reuses the store's own
   position mapper, so a backfilled event looks exactly like one a running store writes.
@@ -70,8 +70,8 @@ the position index over the whole collection at startup. It means you turn posit
    On MongoDB Atlas (or any replica set) this builds as a rolling index that does not block writes. Replace
    `events` with your event collection name.
 
-2. **[tool] Seed the counter**, before you deploy, so the positions the running application writes land above the
-   ones the backfill gives the old events.
+2. **[tool] Seed the counter**, before you deploy, so the positions the running application writes cannot collide with
+   the ones the backfill gives the old events.
 
    ```java
    MongoDatabase database = mongoClient.getDatabase("my-database");
@@ -82,7 +82,7 @@ the position index over the whole collection at startup. It means you turn posit
 3. **[you] Deploy the new version with stream position enabled explicitly** (`EventStoreConfig.Builder.withStreamPosition()`
    or `occurrent.event-store.stream.position=true`). Explicit is required on an existing store, otherwise the guard
    above keeps position off because the history is not backfilled yet. From here new events get a `position`.
-   Catch-up stays on the older time-based path until step 5 confirms full coverage, so nothing is missed meanwhile.
+   Only deploy before the backfill if nothing in the rule below runs in the application.
 
 4. **[tool] Run the backfill** to position every remaining old event.
 
@@ -98,11 +98,15 @@ the position index over the whole collection at startup. It means you turn posit
 
    This should return `0`.
 
-6. **Done.** Position-based catch-up is now safe for this collection. The store switches to it on its own.
+6. **Done.** Reading by position is now safe for this collection.
 
-If you can take a short write freeze, there is a simpler variant: stop writes, run the backfill first, then deploy
-with position left on its default. Once every event has a position the guard passes on its own, so you do not need
-the explicit setting in step 3. The runbook covers this.
+**The rule is that until step 5 returns `0`, nothing that reads by position runs.** That covers catch-up subscriptions on a
+store that writes position, DCB projections and every DCB command handler. A consumer that runs earlier can checkpoint
+above events the backfill has not written yet, and never read them. If the application runs any of these, stop it,
+run the backfill, verify, and start it. A DCB store refuses to start while events are unpositioned, so for it this is
+the only procedure. Once every event has a position the startup check passes on its own, so you do not need the explicit
+setting in step 3. The [runbook](../../../doc/runbooks/position-backfill.md#the-rule-nothing-reads-by-position-until-step-5-returns-0)
+has the details.
 
 ## How to run the module
 

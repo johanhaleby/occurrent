@@ -166,6 +166,11 @@ public final class PositionBackfill {
      * live writes after deploy collide with positions this backfill has not assigned yet. A no-op if the counter is
      * already at or above that value, so it is safe to call before every {@link #run()}.
      *
+     * <p>The seed only keeps live writes from colliding with the backfill. It does not put them below it, since
+     * {@link #run()} reserves each batch of positions from the same counter as it goes, so a live write made while
+     * it runs can take a position above events that are positioned later. Nothing that reads by position may run
+     * until the backfill is verified, see {@code doc/runbooks/position-backfill.md}.
+     *
      * @return the counter value after this call.
      */
     public long seedCounter() {

@@ -16,12 +16,17 @@
 
 package org.occurrent.eventstore.mongodb.spring.reactor;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.mongodb.ConnectionString;
 import com.mongodb.reactivestreams.client.MongoClient;
 import com.mongodb.reactivestreams.client.MongoClients;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
 import org.bson.Document;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
@@ -31,11 +36,13 @@ import org.occurrent.cloudevents.OccurrentCloudEventExtension;
 import org.occurrent.eventstore.api.EventStoreCapability;
 import org.occurrent.eventstore.api.WriteCondition;
 import org.occurrent.eventstore.api.dcb.DcbCloudEvents;
+import org.occurrent.eventstore.api.dcb.DcbCriteria;
 import org.occurrent.eventstore.api.dcb.Tag;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 import org.occurrent.testing.mongodb.OccurrentMongoFlush;
 import org.occurrent.testsupport.mongodb.MongoTestDatabase;
 import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
+import org.slf4j.LoggerFactory;
 import org.springframework.data.mongodb.ReactiveMongoTransactionManager;
 import org.springframework.data.mongodb.core.ReactiveMongoTemplate;
 import org.springframework.data.mongodb.core.SimpleReactiveMongoDatabaseFactory;
@@ -77,18 +84,35 @@ class ReactorMongoEventStorePositionTest {
 
     private ReactiveMongoTemplate mongoTemplate;
     private ReactiveMongoTransactionManager transactionManager;
+    private ListAppender<ILoggingEvent> logAppender;
+    private Logger storeLogger;
 
     @BeforeEach
-    void create_reactive_mongo_template() {
+    void create_reactive_mongo_template_and_capture_the_store_log() {
         ConnectionString connectionString = new ConnectionString(mongoDBContainer.getReplicaSetUrl() + ".positionreactor");
         MongoClient mongoClient = MongoClients.create(connectionString);
         mongoTemplate = new ReactiveMongoTemplate(mongoClient, requireNonNull(connectionString.getDatabase()));
         transactionManager = new ReactiveMongoTransactionManager(new SimpleReactiveMongoDatabaseFactory(mongoClient, requireNonNull(connectionString.getDatabase())));
+
+        logAppender = new ListAppender<>();
+        logAppender.start();
+        storeLogger = (Logger) LoggerFactory.getLogger(ReactorMongoEventStore.class);
+        storeLogger.addAppender(logAppender);
+    }
+
+    @AfterEach
+    void release_the_log() {
+        storeLogger.detachAppender(logAppender);
+        logAppender.stop();
     }
 
     private ReactorMongoEventStore storeWith(EventStoreConfig.Builder builder) {
+        return storeWith("events", builder);
+    }
+
+    private ReactorMongoEventStore storeWith(String collectionName, EventStoreConfig.Builder builder) {
         EventStoreConfig config = builder
-                .eventStoreCollectionName("events")
+                .eventStoreCollectionName(collectionName)
                 .transactionConfig(transactionManager)
                 .timeRepresentation(TimeRepresentation.RFC_3339_STRING)
                 .build();
@@ -256,16 +280,77 @@ class ReactorMongoEventStorePositionTest {
     }
 
     @Test
-    void startup_only_warns_by_default_when_unpositioned_events_exist() {
+    void startup_only_warns_when_unpositioned_events_exist_and_backfill_is_not_required() {
         ReactorMongoEventStore withoutPosition = storeWith(new EventStoreConfig.Builder()
                 .eventStoreCapabilities(STREAM)
                 .withoutStreamPosition());
         withoutPosition.write("stream-1", WriteCondition.anyStreamVersion(), Flux.just(event("SomethingHappened"))).block();
 
-        // Default requireBackfilledPosition is false, so start-up must succeed (WARN only), not throw.
-        ReactorMongoEventStore withPosition = storeWith(STREAM, DCB);
+        // requireBackfilledPosition(false) is explicit, so start-up must succeed (WARN only), not throw.
+        ReactorMongoEventStore withPosition = storeWith(new EventStoreConfig.Builder()
+                .eventStoreCapabilities(STREAM, DCB)
+                .requireBackfilledPosition(false));
 
         assertThat(withPosition).isNotNull();
+    }
+
+    @Test
+    void startup_warns_and_starts_a_stream_only_store_with_stream_position_over_an_unpositioned_event() {
+        seedUnpositionedEvent("events");
+
+        ReactorMongoEventStore eventStore = storeWith(new EventStoreConfig.Builder().eventStoreCapabilities(STREAM).withStreamPosition());
+
+        assertThat(eventStore.writesPosition()).isTrue();
+        assertThat(warnings()).anySatisfy(message -> assertThat(message).contains("position-ordered reads and position-based catch-up skip"));
+    }
+
+    @Test
+    void startup_refuses_to_start_a_dcb_store_over_an_unpositioned_event_by_default() {
+        seedUnpositionedEvent("events");
+
+        assertThat(org.assertj.core.api.Assertions.catchThrowable(() -> storeWith(STREAM, DCB)))
+                .isExactlyInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("configured to require backfilled positions")
+                .hasMessageContaining("requireBackfilledPosition(false)");
+    }
+
+    @Test
+    void startup_warns_and_starts_a_dcb_store_over_an_unpositioned_event_when_require_backfilled_position_is_turned_off() {
+        seedUnpositionedEvent("events");
+
+        ReactorMongoEventStore eventStore = storeWith(new EventStoreConfig.Builder()
+                .eventStoreCapabilities(STREAM, DCB)
+                .requireBackfilledPosition(false));
+
+        assertThat(eventStore.writesPosition()).isTrue();
+        assertThat(warnings()).anySatisfy(message -> assertThat(message).contains("position-ordered reads and position-based catch-up skip"));
+    }
+
+    @Test
+    void a_dcb_store_and_a_stream_only_store_on_separate_collections_both_start_when_only_the_stream_collection_holds_an_unpositioned_event() {
+        seedUnpositionedEvent("stream_events");
+
+        ReactorMongoEventStore streamStore = storeWith("stream_events", new EventStoreConfig.Builder().eventStoreCapabilities(STREAM).withStreamPosition());
+        ReactorMongoEventStore dcbStore = storeWith("dcb_events", new EventStoreConfig.Builder().eventStoreCapabilities(STREAM, DCB));
+
+        CloudEvent appended = taggedEvent("DcbEvent", "name:1");
+        dcbStore.append(List.of(appended)).block();
+
+        assertThat(streamStore.writesPosition()).isTrue();
+        assertThat(warnings()).anySatisfy(message -> assertThat(message).contains("'stream_events'"));
+        assertThat(requireNonNull(dcbStore.read(DcbCriteria.all()).block()).events().stream().map(CloudEvent::getId)).containsExactly(appended.getId());
+    }
+
+    private void seedUnpositionedEvent(String collectionName) {
+        storeWith(collectionName, new EventStoreConfig.Builder().eventStoreCapabilities(STREAM).withoutStreamPosition())
+                .write("stream-1", WriteCondition.anyStreamVersion(), Flux.just(event("SomethingHappened"))).block();
+    }
+
+    private List<String> warnings() {
+        return logAppender.list.stream()
+                .filter(event -> event.getLevel() == Level.WARN)
+                .map(ILoggingEvent::getFormattedMessage)
+                .toList();
     }
 
     @Test
