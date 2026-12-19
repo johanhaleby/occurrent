@@ -821,10 +821,11 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
     // replay a stop missed or gave up on still runs on a stopped child, since that replay parks once it finds the child
     // stopped. Decided from the children's own state first, so a resume of running children asks the wrapped model
     // nothing. The isPaused(id) calls count as a wait for one subscription, so a shutdown() shuts the live delegate down
-    // while they wait
+    // while they wait. A resume from inside the live start of a start that found the children stopped starts nothing,
+    // see stoppedForAResume
     private boolean startsTheChildren(String subscriptionId, boolean mayStart, boolean started) {
-        return mayStart && !started && (presentCatchupModels().anyMatch(model -> model.stopped) && anyCatchupModel().whileWaitingForOneSubscription(() -> isPaused(subscriptionId))
-                || presentCatchupModels().anyMatch(model -> model.stopped && model.runsAReplayOfItsOwn(subscriptionId)));
+        return mayStart && !started && (presentCatchupModels().anyMatch(AbstractCatchupSubscriptionModel::stoppedForAResume) && anyCatchupModel().whileWaitingForOneSubscription(() -> isPaused(subscriptionId))
+                || presentCatchupModels().anyMatch(model -> model.stoppedForAResume() && model.runsAReplayOfItsOwn(subscriptionId)));
     }
 
     // Run once a resume that hasn't started the children gives up waiting for the claim, with the claim not held. Starts
@@ -836,7 +837,7 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
     // resumeAlone. The wait for that lock and the isPaused(id) calls count as waits for one subscription, since the call
     // that kept the claim can hold either up, so a shutdown() goes on past them
     private boolean startsAsTheResumeGivesUp(String subscriptionId, boolean mayStart, long shutdownsBegunBefore) {
-        if (!mayStart || presentCatchupModels().noneMatch(model -> model.stopped) || !anyCatchupModel().holdsTheModelLock()
+        if (!mayStart || presentCatchupModels().noneMatch(AbstractCatchupSubscriptionModel::stoppedForAResume) || !anyCatchupModel().holdsTheModelLock()
             || anyCatchupModel().shutDownSince(this, shutdownsBegunBefore)) {
             return false;
         }

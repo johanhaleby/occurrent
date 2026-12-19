@@ -171,7 +171,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // Whether stopped was set by a start whose live delegate failed, rather than by a stop
     private boolean stoppedByFailedStart = false;
     // The start that found this model stopped and whose live start hasn't returned or thrown yet. A start made from inside
-    // it with no stop asked since finds the model started, as it would have once that start took effect
+    // it with no stop asked since finds the model started, as it would have once that start took effect, and so does a
+    // resume made on its thread
     private @Nullable StartAttempt awaitedLiveStart;
     // Replays subscribed while this model was stopped, and replays a stop() cut short. The live delegate knows none of
     // them until start(true) or a resume runs the replay again.
@@ -2057,9 +2058,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // Whether a resume that hasn't started this model yet starts it, which it does once per resume. Also when a replay a
     // stop missed or gave up on still runs, since that replay parks once it finds the model stopped. Decided from this
     // model's own state first, so a resume of a running model asks the wrapped model nothing. The wrapped model's
-    // isPaused(id) counts as a wait for one subscription, so a shutdown() shuts the live delegate down while it waits
+    // isPaused(id) counts as a wait for one subscription, so a shutdown() shuts the live delegate down while it waits. A
+    // resume from inside the live start of a start that found the model stopped starts nothing, see stoppedForAResume
     private boolean startsTheModel(String subscriptionId, boolean mayStart, boolean started) {
-        return mayStart && !started && stopped && whileWaitingForOneSubscription(() -> isPaused(subscriptionId) || runsAReplayOfItsOwn(subscriptionId));
+        return mayStart && !started && stoppedForAResume() && whileWaitingForOneSubscription(() -> isPaused(subscriptionId) || runsAReplayOfItsOwn(subscriptionId));
     }
 
     // Run once a resume that hasn't started this model gives up waiting for the claim, with the claim not held. Starts a
@@ -2071,7 +2073,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // the wrapped model's isPaused(id) count as waits for one subscription, since the call that kept the claim can hold
     // either up, so a shutdown() goes on past them
     private boolean startsAsTheResumeGivesUp(String subscriptionId, boolean mayStart, long shutdownsBegunBefore) {
-        if (!mayStart || !stopped || !holdsTheModelLock() || shutDownSince(this, shutdownsBegunBefore)) {
+        if (!mayStart || !stoppedForAResume() || !holdsTheModelLock() || shutDownSince(this, shutdownsBegunBefore)) {
             return false;
         }
         boolean starts;
@@ -7481,10 +7483,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     }
 
     /**
-     * The call of a start, whether it found this model stopped, and where the lifecycle, the resumes of the live
-     * delegate and the stops asked stood as it began.
+     * The call of a start, whether it found this model stopped, where the lifecycle, the resumes of the live delegate
+     * and the stops asked stood as it began, and the thread that runs it.
      */
-    record StartAttempt(LifecycleCall call, boolean wasStopped, long generation, long liveDelegateResumes, long stopsAsked) {
+    record StartAttempt(LifecycleCall call, boolean wasStopped, long generation, long liveDelegateResumes, long stopsAsked, Thread thread) {
     }
 
     /**
@@ -7497,11 +7499,27 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     StartAttempt beginStart(LifecycleCall call) {
         synchronized (lifecycleLock) {
             boolean awaitsAnOuterLiveStart = awaitedLiveStart != null && awaitedLiveStart.stopsAsked() == stopsAsked;
-            StartAttempt attempt = new StartAttempt(call, stopped && !awaitsAnOuterLiveStart, ++lifecycleGeneration, liveDelegateResumes, stopsAsked);
+            StartAttempt attempt = new StartAttempt(call, stopped && !awaitsAnOuterLiveStart, ++lifecycleGeneration, liveDelegateResumes, stopsAsked,
+                    Thread.currentThread());
             if (attempt.wasStopped()) {
                 awaitedLiveStart = attempt;
             }
             return attempt;
+        }
+    }
+
+    /**
+     * Whether a resume on this thread finds this model stopped. A resume made on the thread of a start whose live
+     * delegate hasn't returned yet, with no stop asked since that start began, finds it started, so it doesn't start the
+     * live delegate a second time. Other threads find it stopped until that start returns.
+     */
+    boolean stoppedForAResume() {
+        if (!stopped) {
+            return false;
+        }
+        synchronized (lifecycleLock) {
+            StartAttempt awaited = awaitedLiveStart;
+            return stopped && !(awaited != null && awaited.thread() == Thread.currentThread() && awaited.stopsAsked() == stopsAsked);
         }
     }
 

@@ -12,6 +12,9 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -126,6 +129,51 @@ class CatchupLifecyclePauseAgainstStopExamplesTest {
         } finally {
             releaseLiveStart.countDown();
             start.get(10, TimeUnit.SECONDS);
+            releaseAndClose(run);
+        }
+    }
+
+    @Example
+    void a_resume_of_a_paused_subscription_made_from_inside_the_live_start_of_a_stopped_model_does_not_start_the_live_model_a_second_time() throws Exception {
+        assertAResumeFromInsideTheLiveStartDoesNotStartTheLiveModelAgain(false);
+    }
+
+    @Example
+    void a_resume_of_a_paused_subscription_made_from_inside_the_live_start_of_a_stopped_composite_model_does_not_start_the_live_model_a_second_time() throws Exception {
+        assertAResumeFromInsideTheLiveStartDoesNotStartTheLiveModelAgain(true);
+    }
+
+    private static void assertAResumeFromInsideTheLiveStartDoesNotStartTheLiveModelAgain(boolean composite) throws Exception {
+        Run run = new Run(new Scenario(composite, 0, 0, List.of(List.of())));
+        AtomicInteger liveStarts = new AtomicInteger();
+        AtomicBoolean resumed = new AtomicBoolean();
+        AtomicReference<Throwable> resumeThrew = new AtomicReference<>();
+        try {
+            // Given a paused subscription on a stopped model, and a live start that resumes it once, from inside the start
+            assertThat(execute(run, Kind.SUBSCRIBE, "a")).isEqualTo(OK);
+            InterleavingRunner.quiesce(run);
+            assertThat(execute(run, Kind.PAUSE, "a")).isEqualTo(OK);
+            assertThat(execute(run, Kind.STOP, null)).isEqualTo(OK);
+            run.live.beforeStart = () -> {
+                liveStarts.incrementAndGet();
+                if (resumed.compareAndSet(false, true)) {
+                    try {
+                        run.model.resumeSubscription("a");
+                    } catch (Throwable e) {
+                        resumeThrew.set(e);
+                    }
+                }
+            };
+
+            // When the model is started
+            run.model.start(false);
+            InterleavingRunner.quiesce(run);
+
+            // Then the live model got exactly one start
+            assertThat(resumed).as("whether the live start resumed the subscription").isTrue();
+            assertThat(resumeThrew.get()).as("what the resume from inside the live start threw").isNull();
+            assertThat(liveStarts.get()).as("the number of times the live model was started").isEqualTo(1);
+        } finally {
             releaseAndClose(run);
         }
     }
