@@ -101,12 +101,9 @@ public final class PositionBackfill {
     private static final String ID = "_id";
     private static final int NAMESPACE_EXISTS = 48;
 
-    private static final String REORDERED_REPAIRS = "repairs";
-    private static final String REORDERED_AT = "reorderedAt";
-    private static final String REORDERED_MOVES = "moves";
-    private static final String REORDERED_STREAM_VERSION = "streamVersion";
-    private static final String REORDERED_FROM = "from";
-    private static final String REORDERED_TO = "to";
+    private static final String FIRST_REORDERED_AT = "firstReorderedAt";
+    private static final String LAST_REORDERED_AT = "lastReorderedAt";
+    private static final String REPAIRS = "repairs";
 
     // Stream events only, since every DCB event has a dcbTags field and a stream write refuses one. A document with no
     // stream id or version has no stream order to keep
@@ -310,12 +307,11 @@ public final class PositionBackfill {
             moved = session.withTransaction(() -> {
                 List<Document> events = eventCollection.find(session, and(eq(STREAM_ID, streamId), STREAM_EVENTS_WITH_POSITION))
                         .sort(Sorts.ascending(STREAM_VERSION))
-                        .projection(Projections.include(STREAM_VERSION, POSITION))
+                        .projection(Projections.include(POSITION))
                         .into(new ArrayList<>());
                 List<Long> sortedPositions = events.stream().map(PositionBackfill::positionOf).sorted().toList();
                 List<WriteModel<Document>> unsets = new ArrayList<>();
                 List<WriteModel<Document>> sets = new ArrayList<>();
-                List<Document> moves = new ArrayList<>();
                 for (int i = 0; i < events.size(); i++) {
                     Document event = events.get(i);
                     long position = sortedPositions.get(i);
@@ -324,17 +320,19 @@ public final class PositionBackfill {
                         PositionDocumentMapper.addPosition(positionHolder, position);
                         unsets.add(new UpdateOneModel<>(eq(ID, event.get(ID)), Updates.unset(POSITION)));
                         sets.add(new UpdateOneModel<>(eq(ID, event.get(ID)), Updates.set(POSITION, positionHolder.get(POSITION))));
-                        moves.add(new Document(REORDERED_STREAM_VERSION, event.get(STREAM_VERSION))
-                                .append(REORDERED_FROM, positionOf(event))
-                                .append(REORDERED_TO, position));
                     }
                 }
                 if (!unsets.isEmpty()) {
                     List<WriteModel<Document>> writes = new ArrayList<>(unsets);
                     writes.addAll(sets);
                     eventCollection.bulkWrite(session, writes);
+                    // A fixed set of fields, so the record of a stream stays the same size however often it's repaired
+                    Date now = new Date();
                     reorderedStreamsCollection.updateOne(session, eq(ID, streamId),
-                            Updates.push(REORDERED_REPAIRS, new Document(REORDERED_AT, new Date()).append(REORDERED_MOVES, moves)),
+                            Updates.combine(
+                                    Updates.setOnInsert(FIRST_REORDERED_AT, now),
+                                    Updates.set(LAST_REORDERED_AT, now),
+                                    Updates.inc(REPAIRS, 1)),
                             new UpdateOptions().upsert(true));
                 }
                 return (long) sets.size();
@@ -516,8 +514,8 @@ public final class PositionBackfill {
     /**
      * The name of the collection where {@link #run()} records every stream it puts back in stream version order, the
      * event collection's name followed by {@code _position_backfill_reordered_streams}. A document's {@code _id} is the
-     * stream id, and its {@code repairs} array has one entry per repair, with {@code reorderedAt} and a {@code moves}
-     * array of {@code streamVersion}, {@code from} and {@code to} for every event whose position changed.
+     * stream id, {@code firstReorderedAt} and {@code lastReorderedAt} are the times of its first and latest repair, and
+     * {@code repairs} is how many times it was repaired, so the document keeps the same size however often that is.
      *
      * @param eventStoreCollectionName the name of the event collection.
      * @return the name of the collection that records the reordered streams.

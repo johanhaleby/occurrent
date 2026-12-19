@@ -160,11 +160,7 @@ class PositionBackfillOrderTest {
 
         List<Document> records = reorderedStreamRecords();
         assertThat(records).hasSize(1);
-        assertThat(records.get(0).get("_id")).isEqualTo(STREAM_ID);
-        List<Document> repairs = repairsOf(records.get(0));
-        assertThat(repairs).hasSize(1);
-        assertThat(repairs.get(0).get("reorderedAt")).isInstanceOf(Date.class);
-        assertThat(movesOf(repairs.get(0))).containsExactly(List.of(1L, 20L, 10L), List.of(2L, 10L, 20L));
+        assertIsBoundedRecord(records.get(0), STREAM_ID, 1);
     }
 
     @Test
@@ -196,7 +192,25 @@ class PositionBackfillOrderTest {
     }
 
     @Test
-    void a_stream_with_all_its_positions_reversed_is_recorded_with_one_move_per_event() {
+    void a_stream_repaired_twice_keeps_one_record_that_counts_both_repairs_and_keeps_its_first_timestamp() {
+        givenABackfilledCollectionWithStreamSReversed();
+        PositionBackfill backfill = new PositionBackfill(mongoClient, databaseName, COLLECTION_NAME, PositionBackfillOptions.defaults());
+        backfill.run();
+        Document afterFirstRepair = reorderedStreamRecords().get(0);
+
+        reverseStreamSInPlace();
+        backfill.run();
+
+        assertThat(streamVersionsInPositionOrder()).containsExactly(1L, 2L);
+        List<Document> records = reorderedStreamRecords();
+        assertThat(records).hasSize(1);
+        assertIsBoundedRecord(records.get(0), STREAM_ID, 2);
+        assertThat(records.get(0).getDate("firstReorderedAt")).isEqualTo(afterFirstRepair.getDate("firstReorderedAt"));
+        assertThat(records.get(0).getDate("lastReorderedAt")).isAfterOrEqualTo(records.get(0).getDate("firstReorderedAt"));
+    }
+
+    @Test
+    void a_stream_with_all_its_positions_reversed_is_put_back_in_order_and_recorded_as_one_repair() {
         eventCollection().createIndex(Indexes.ascending(OccurrentCloudEventExtension.POSITION), new IndexOptions().unique(true).sparse(true));
         eventStoreWithoutPosition.write(STREAM_ID, List.of(event(), event(), event(), event()));
         setPosition(STREAM_ID, 1L, 40L);
@@ -211,9 +225,7 @@ class PositionBackfillOrderTest {
         assertThat(List.of(positionOf(STREAM_ID, 1L), positionOf(STREAM_ID, 2L), positionOf(STREAM_ID, 3L), positionOf(STREAM_ID, 4L))).containsExactly(10L, 20L, 30L, 40L);
         List<Document> records = reorderedStreamRecords();
         assertThat(records).hasSize(1);
-        List<Document> repairs = repairsOf(records.get(0));
-        assertThat(repairs).hasSize(1);
-        assertThat(movesOf(repairs.get(0))).containsExactly(List.of(1L, 40L, 10L), List.of(2L, 30L, 20L), List.of(3L, 20L, 30L), List.of(4L, 10L, 40L));
+        assertIsBoundedRecord(records.get(0), STREAM_ID, 1);
     }
 
     @Test
@@ -325,14 +337,21 @@ class PositionBackfillOrderTest {
         return database.getCollection(PositionBackfill.reorderedStreamsCollectionName(COLLECTION_NAME)).find().sort(new Document("_id", 1)).into(new java.util.ArrayList<>());
     }
 
-    private static List<Document> repairsOf(Document record) {
-        return record.getList("repairs", Document.class);
+    private static void assertIsBoundedRecord(Document record, String streamId, int repairs) {
+        assertThat(record.keySet()).containsExactlyInAnyOrder("_id", "firstReorderedAt", "lastReorderedAt", "repairs");
+        assertThat(record.get("_id")).isEqualTo(streamId);
+        assertThat(record.get("repairs")).isEqualTo(repairs);
+        assertThat(record.get("firstReorderedAt")).isInstanceOf(Date.class);
+        assertThat(record.get("lastReorderedAt")).isInstanceOf(Date.class);
     }
 
-    private static List<List<Long>> movesOf(Document repair) {
-        return repair.getList("moves", Document.class).stream()
-                .map(move -> List.of(((Number) move.get("streamVersion")).longValue(), ((Number) move.get("from")).longValue(), ((Number) move.get("to")).longValue()))
-                .toList();
+    private void reverseStreamSInPlace() {
+        long position1 = positionOf(STREAM_ID, 1L);
+        long position2 = positionOf(STREAM_ID, 2L);
+        eventCollection().updateOne(new Document(STREAM_ID_FIELD, STREAM_ID).append(STREAM_VERSION_FIELD, 1L),
+                new Document("$unset", new Document(OccurrentCloudEventExtension.POSITION, "")));
+        setPosition(STREAM_ID, 2L, position1);
+        setPosition(STREAM_ID, 1L, position2);
     }
 
     private List<Document> allEvents() {

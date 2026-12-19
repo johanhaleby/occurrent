@@ -37,8 +37,8 @@ The tool does three things. All of them connect straight to MongoDB and all of t
   reaches later. So `run()` ends by giving every stream whose positions don't ascend by stream version its own
   positions back, sorted, in version order, in one transaction per stream. The counter and the set of positions in
   use stay the same. The same transaction records the stream in the `<events>_position_backfill_reordered_streams`
-  collection, with the time and the positions that moved, so the record survives a run that dies right after a
-  repair. Events with DCB tags are never reordered, because DCB orders them by position.
+  collection, one document per stream with the times of its first and latest repair and a repair count, so the
+  record survives a run that dies right after a repair. Events with DCB tags are never reordered, because DCB orders them by position.
 - **Check stream order** (`checkStreamOrder()`). Logs a WARN for every stream whose positions don't ascend by stream
   version, without changing anything. It returns a `StreamOrderCheck` with how many streams are out of order and how
   many the record of reordered streams holds.
@@ -109,9 +109,15 @@ start while events are unpositioned. The
 the details.
 
 A collection backfilled by Occurrent 0.34.0 or earlier can already have streams out of order. Run `checkStreamOrder()`
-to find out, and if `streamsOutOfOrder()` is more than `0`, follow
-[the runbook's repair steps](../../../doc/runbooks/position-backfill.md#a-collection-backfilled-before-0350). A
-consumer that read a stream in the record of reordered streams by position has to be rebuilt.
+to find out. Its two numbers are separate checks, so act on each one:
+
+- `streamsOutOfOrder()` more than `0` means positions need repairing, so stop the application and run `run()`.
+- `streamsReordered()` more than `0` means a consumer that read a stream in the record of reordered streams by
+  position has to be rebuilt before the application starts again, also when `streamsOutOfOrder()` is `0`. That is
+  the case after a `run()` that committed its last repair and then stopped.
+
+[The runbook's repair steps](../../../doc/runbooks/position-backfill.md#a-collection-backfilled-before-0350) have the
+whole sequence, and
 [The record of reordered streams](../../../doc/runbooks/position-backfill.md#the-record-of-reordered-streams) says how
 to read the collection and when to drop it.
 

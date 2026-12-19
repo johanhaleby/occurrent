@@ -155,12 +155,13 @@ StreamOrderCheck check = backfill.checkStreamOrder();
 ```
 
 `check.streamsOutOfOrder()` should be `0` as well. It only reads, and it logs a WARN with the stream id of every stream
-whose positions don't ascend by stream version. `check.streamsReordered()` is the number of streams in the record of
-reordered streams.
+whose positions don't ascend by stream version.
 
+`check.streamsReordered()` is the number of streams in the record of reordered streams, and it is a separate check.
 On a fresh upgrade nothing has read by position yet, so no consumer needs a rebuild for a stream in the record. If
-something did read by position before this step passed, rebuild it as
-[A collection backfilled before 0.35.0](#a-collection-backfilled-before-0350) describes.
+something did read by position before this step passed, rebuild every such consumer that read a stream in the record,
+as [A collection backfilled before 0.35.0](#a-collection-backfilled-before-0350) describes, also when
+`streamsOutOfOrder()` is `0`.
 
 ### 5. Deploy the new version and start it
 
@@ -179,18 +180,30 @@ kept writing. Either can have left a stream whose positions don't ascend by stre
 delivers that stream's events out of order.
 
 To find out, run `checkStreamOrder()` from the 0.35.0 tool against the collection. It only reads, so the application
-can keep running while it does. A `streamsOutOfOrder()` of `0` means nothing needs repairing.
+can keep running while it does. It answers two separate questions, and each one decides a step of its own:
 
-Otherwise, repair the collection:
+- `streamsOutOfOrder()` says whether positions need repairing. More than `0` means a stream is still out of order.
+- `streamsReordered()` says whether consumers need rebuilding. More than `0` means the record of reordered streams
+  holds a stream that a run repaired, and every consumer that read it by position has to be rebuilt before the
+  application starts again. That holds whatever `streamsOutOfOrder()` says.
+
+If both are `0`, nothing needs doing. Otherwise:
 
 1. Stop the application, as in step 2.
-2. Run `run()` from the 0.35.0 tool, built with a `MongoClient` as in step 3. It positions nothing new, puts every
-   out-of-order stream back in order and records each one in the record of reordered streams. If it stops partway,
-   run it again. A stream it repaired before it stopped stays in the record.
+2. If `streamsOutOfOrder()` is more than `0`, run `run()` from the 0.35.0 tool, built with a `MongoClient` as in
+   step 3. It positions nothing new, puts every out-of-order stream back in order and records each one in the record
+   of reordered streams. If it stops partway, run it again. A stream it repaired before it stopped stays in the
+   record.
 3. Run `checkStreamOrder()` again and confirm `streamsOutOfOrder()` is `0`.
-4. Rebuild every consumer that read a stream in the record by position. Delete its checkpoint and its read model, then
-   start it so it replays the whole history from position 0.
+4. If `streamsReordered()` is more than `0`, rebuild every consumer that read a stream in the record by position.
+   Delete its checkpoint and its read model, then start it so it replays the whole history from position 0. Then drop
+   the record, as [The record of reordered streams](#the-record-of-reordered-streams) describes.
 5. Start the application.
+
+A `run()` that commits the repair of the last stream and then stops, because the process died or the operator ended
+it, leaves no stream out of order. A later `checkStreamOrder()` then reports `streamsOutOfOrder()` as `0` and
+`streamsReordered()` as more than `0`. That is not all-clear. Skip step 2 and do step 4, since the consumers that read
+those streams have not been rebuilt.
 
 The consumers to rebuild in point 4 are the catch-up subscriptions on `CatchupSubscriptionModel`,
 `ReactorCatchupSubscriptionModel`, `StreamCatchupSubscriptionModel` or `ReactorStreamCatchupSubscriptionModel` whose
@@ -212,9 +225,10 @@ List the stream ids with:
 db.events_position_backfill_reordered_streams.find({}, { _id: 1 })
 ```
 
-Each document has the stream id as `_id` and a `repairs` array with one entry per repair. An entry has `reorderedAt`,
-the time of the repair, and `moves`, with the `streamVersion`, the `from` position and the `to` position of every
-event whose position changed. A later run that finds the stream in order leaves its document as it is.
+Each document has the stream id as `_id`, `firstReorderedAt` and `lastReorderedAt`, the times of the first and the
+latest repair, and `repairs`, the number of repairs. A stream repaired twice keeps one document with `repairs` at `2`.
+The positions each event ended up at are on the events themselves. A later run that finds the stream in order leaves
+its document as it is.
 
 Keep the collection until every consumer that read a stream in it by position has been rebuilt, then drop it:
 
