@@ -42,9 +42,26 @@ abstract class RabbitMqDomainHeldHeadTestSupport extends RabbitMqHeldHeadTestSup
      * A feed with one live projection named {@code proj} over {@code view}.
      */
     protected static DomainEventFeed<Placed> liveFeed(MaterializedView<Placed> view) {
-        DomainEventFeed<Placed> feed = new DomainEventFeed<>(new InMemoryEventStore(), new PlacedConverter(), Placed::id);
-        feed.register("proj", view, Filter.type(TYPE));
+        return liveFeed(new InMemoryEventStore(), view);
+    }
+
+    /**
+     * Like {@link #liveFeed(MaterializedView)}, over a store the test can write to, so a later {@code catchUp("proj")}
+     * has something to replay and the feed is not ready for live delivery while it does.
+     */
+    protected static DomainEventFeed<Placed> liveFeed(InMemoryEventStore store, MaterializedView<Placed> view) {
+        DomainEventFeed<Placed> feed = registeredFeed(store, view);
         feed.goLive("proj");
+        return feed;
+    }
+
+    /**
+     * A feed with the projection registered and not live, so a source on it consumes nothing until the test calls
+     * {@code goLive("proj")}.
+     */
+    protected static DomainEventFeed<Placed> registeredFeed(InMemoryEventStore store, MaterializedView<Placed> view) {
+        DomainEventFeed<Placed> feed = new DomainEventFeed<>(store, new PlacedConverter(), Placed::id);
+        feed.register("proj", view, Filter.type(TYPE));
         return feed;
     }
 

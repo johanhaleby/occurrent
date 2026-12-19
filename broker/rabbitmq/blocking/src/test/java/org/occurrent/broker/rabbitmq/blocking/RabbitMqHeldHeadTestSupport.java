@@ -176,6 +176,15 @@ public abstract class RabbitMqHeldHeadTestSupport extends RabbitMqTestSupport {
     }
 
     /**
+     * The highest {@code x-delivery-count} any of {@code attempts} carried, which is how many times the broker returned
+     * the message before the last attempt. 0 when none carried one, as a message the broker never returned.
+     */
+    protected static long highestDeliveryCount(List<RecordingInboundMapper.Attempt> attempts) {
+        return attempts.stream().map(RecordingInboundMapper.Attempt::deliveryCount).filter(java.util.Objects::nonNull)
+                .mapToLong(count -> ((Number) count).longValue()).max().orElse(0);
+    }
+
+    /**
      * Records whduring the attempt hands the inbound mapper on every attempt, and delegates to the default mapper.
      */
     public static final class RecordingInboundMapper implements RabbitMqInboundMapper {
