@@ -26,7 +26,18 @@ import org.jspecify.annotations.NullMarked;
  * @param seededCounterTo  The value the position counter was seeded to (or found already at) before backfilling
  *                          began.
  * @param completed        {@code true} when every un-positioned event in the collection now has a position.
+ * @param streamsReordered The number of streams recorded in
+ *                          {@link PositionBackfill#reorderedStreamsCollectionName(String)} as put back in stream
+ *                          version order, by this call or an earlier one since the collection was last dropped. A
+ *                          re-run reports the same number, also when an earlier run ended right after a repair.
  */
 @NullMarked
-public record PositionBackfillResult(long eventsPositioned, long seededCounterTo, boolean completed) {
+public record PositionBackfillResult(long eventsPositioned, long seededCounterTo, boolean completed, long streamsReordered) {
+
+    /**
+     * The constructor from 0.34.0, for a result with no stream put back in order.
+     */
+    public PositionBackfillResult(long eventsPositioned, long seededCounterTo, boolean completed) {
+        this(eventsPositioned, seededCounterTo, completed, 0);
+    }
 }
