@@ -1,0 +1,702 @@
+/*
+ * Copyright 2026 Johan Haleby
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *        http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.occurrent.subscription.reactor.durable.catchup;
+
+import io.cloudevents.CloudEvent;
+import io.cloudevents.core.builder.CloudEventBuilder;
+import org.jspecify.annotations.Nullable;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.DisplayNameGeneration;
+import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
+import org.junit.jupiter.api.Test;
+import org.occurrent.cloudevents.OccurrentCloudEventExtension;
+import org.occurrent.eventstore.api.PositionRange;
+import org.occurrent.filter.Filter;
+import org.occurrent.subscription.CatchupListener;
+import org.occurrent.subscription.Checkpoint;
+import org.occurrent.subscription.GlobalCheckpoint;
+import org.occurrent.subscription.HistoryLossHandling;
+import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.StreamSubscriptionFilter;
+import org.occurrent.subscription.SubscriptionFilter;
+import org.occurrent.subscription.SubscriptionModelShutdownException;
+import org.occurrent.subscription.api.reactor.Subscription;
+import org.occurrent.subscription.api.reactor.internal.NativeRun;
+import org.occurrent.subscription.api.reactor.internal.NativeRuns;
+import org.occurrent.subscription.api.reactor.internal.RunBoundHistoryLossListener;
+import org.occurrent.subscription.reactor.durable.catchup.ReactorStreamCatchupSubscriptionModelHistoryLossTest.ScriptedReader;
+import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
+import reactor.core.publisher.Sinks;
+import reactor.core.scheduler.Schedulers;
+
+import java.net.URI;
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
+import java.util.function.Predicate;
+
+import static java.util.Objects.requireNonNull;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
+import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.occurrent.subscription.reactor.durable.catchup.ReactorCatchupSubscriptionIdsThrowTest.awaitNoReplayInFlight;
+
+/**
+ * A start(true) holds the pause of a replay that finishes inside the wrapped start, so that replay waits to hand over.
+ * The start, or a pause of that held pause, wakes it, and it hands over on boundedElastic, so the call that woke it
+ * neither runs nor waits for its live subscribe or its action. Another subscription's takeover, committed while the
+ * start was under way, is decided and launched once the wrapped start returned, and the takeover's replay runs on the
+ * thread of the start. Neither of them holds up the other, and a woken handover that runs only after shutdown() hands
+ * over nothing.
+ */
+@DisplayName("ReactorCatchupHandOverWokenByAStart")
+@DisplayNameGeneration(ReplaceUnderscores.class)
+class ReactorCatchupHandOverWokenByAStartTest {
+    private static final String HELD = "held";
+    private static final String LOSING = "losing";
+    private static final String PARKED = "parked";
+    private static final String UNRELATED = "unrelated";
+    private static final String LIVE_EVENT = "live-1";
+    private static final String START_FAILED = "the wrapped model failed to start";
+    private static final String HOOK = ReactorCatchupHandOverWokenByAStartTest.class.getName();
+    private static final Duration DEADLINE = Duration.ofSeconds(10);
+    // Longer than DEADLINE, so a callback that blocks still blocks when an assertion that waited for DEADLINE fails
+    private static final Duration BLOCKED_DEADLINE = DEADLINE.multipliedBy(3);
+
+    @Test
+    void a_takeover_that_waited_for_a_start_is_launched_while_the_action_of_a_handover_that_start_woke_blocks_on_bounded_elastic() throws InterruptedException {
+        // Given a subscription whose live start a run that is still open reports lost, and a paused replay of another
+        // subscription whose action blocks on the live event the wrapped model gives it as its handover subscribes
+        BlockingAction heldAction = new BlockingAction(cloudEvent -> LIVE_EVENT.equals(cloudEvent.getId()));
+        heldAction.armed = true;
+        TwoSubscriptions given = new TwoSubscriptions(cloudEvent -> Mono.empty(), heldAction);
+
+        Thread start = new Thread(() -> run(() -> given.catchup.start(true), given.startFailure), "start");
+        try {
+            // When the model is started, resuming every subscription, and the handover the start woke blocks in the action
+            start.start();
+            awaitLatch(heldAction.blocked, "the action of " + HELD + " never ran on the live event");
+
+            // Then the takeover that waited for the start launched while that action still blocks off the thread of the start
+            assertAll(
+                    () -> await().atMost(DEADLINE).untilAsserted(() -> assertThat(given.losingCatchupsStarted)
+                            .as("catch-ups of " + LOSING + " started once the wrapped start returned, while the action of " + HELD + " blocks")
+                            .hasSize(given.losingCatchupsBeforeTheLoss + 1)),
+                    () -> assertThat(requireNonNull(heldAction.thread.get()).getName()).as("the thread the action of " + HELD + " runs the live event on")
+                            .startsWith("boundedElastic"),
+                    () -> assertThat(heldAction.returned).as("the action of " + HELD + " returned").isFalse()
+            );
+        } finally {
+            heldAction.release.countDown();
+            start.join(BLOCKED_DEADLINE.toMillis());
+            given.catchup.shutdown();
+        }
+        assertAll(
+                () -> assertThat(start.isAlive()).as("start still running once the action was released").isFalse(),
+                () -> assertThat(given.startFailure.get()).as("failure of the start").isNull(),
+                () -> assertThat(given.wrapped.liveFailure.get()).as("failure of the live event").isNull()
+        );
+    }
+
+    @Test
+    void a_handover_a_start_woke_attaches_to_live_delivery_while_a_takeover_the_start_launched_blocks_the_thread_of_the_start_in_its_reader() throws InterruptedException {
+        // Given a subscription whose live start a run that is still open reports lost, and whose takeover replay blocks
+        // in its read, and a paused replay of another subscription that gets a live event as its handover subscribes
+        BlockingAction heldAction = new BlockingAction(cloudEvent -> false);
+        TwoSubscriptions given = new TwoSubscriptions(cloudEvent -> Mono.empty(), heldAction);
+        CountDownLatch takeoverReadBlocked = new CountDownLatch(1);
+        CountDownLatch releaseTakeoverRead = new CountDownLatch(1);
+        AtomicReference<@Nullable Thread> takeoverReadThread = new AtomicReference<>();
+        given.blocksTheTakeoverRead(() -> {
+            takeoverReadThread.set(Thread.currentThread());
+            takeoverReadBlocked.countDown();
+            awaitInside(releaseTakeoverRead, "the read of the takeover was never released");
+        }, () -> {
+        });
+
+        Thread start = new Thread(() -> run(() -> given.catchup.start(true), given.startFailure), "start");
+        try {
+            // When the model is started, resuming every subscription, and the takeover it launched blocks in its read
+            start.start();
+            awaitLatch(takeoverReadBlocked, "the takeover of " + LOSING + " never read");
+
+            // Then the handover the start woke gets the live event while that read still blocks the thread of the start
+            assertAll(
+                    () -> assertThat(takeoverReadThread.get()).as("the thread the takeover of " + LOSING + " reads on").isSameAs(start),
+                    () -> await().atMost(DEADLINE).untilAsserted(() -> assertThat(heldAction.received)
+                            .as("events the action of " + HELD + " got while the takeover of " + LOSING + " blocks in its read").contains(LIVE_EVENT))
+            );
+        } finally {
+            releaseTakeoverRead.countDown();
+            start.join(BLOCKED_DEADLINE.toMillis());
+            given.catchup.shutdown();
+        }
+        assertAll(
+                () -> assertThat(start.isAlive()).as("start still running once the read was released").isFalse(),
+                () -> assertThat(given.startFailure.get()).as("failure of the start").isNull(),
+                () -> assertThat(given.wrapped.liveFailure.get()).as("failure of the live event").isNull()
+        );
+    }
+
+    @Test
+    void a_start_that_threw_lets_go_of_the_pause_it_held_while_a_takeover_it_launched_blocks_the_thread_of_the_start_in_its_reader() throws InterruptedException {
+        // Given a subscription whose live start a run that is still open reports lost, and whose takeover replay blocks
+        // in its read, and a paused replay of another subscription that finishes while the start holds its pause
+        TwoSubscriptions given = new TwoSubscriptions(cloudEvent -> Mono.empty(), new BlockingAction(cloudEvent -> false));
+        CountDownLatch takeoverReadBlocked = new CountDownLatch(1);
+        CountDownLatch releaseTakeoverRead = new CountDownLatch(1);
+        AtomicBoolean pausedWhileTheStartHeldIt = new AtomicBoolean(true);
+        // And a wrapped start that throws, so the start clears none of the pauses it held
+        given.blocksTheTakeoverRead(() -> {
+            takeoverReadBlocked.countDown();
+            awaitInside(releaseTakeoverRead, "the read of the takeover was never released");
+        }, () -> {
+            pausedWhileTheStartHeldIt.set(given.catchup.isPaused(HELD));
+            throw new IllegalStateException(START_FAILED);
+        });
+
+        Thread start = new Thread(() -> run(() -> given.catchup.start(true), given.startFailure), "start");
+        try {
+            // When the model is started, resuming every subscription, and the takeover it launched blocks in its read
+            start.start();
+            awaitLatch(takeoverReadBlocked, "the takeover of " + LOSING + " never read");
+
+            // Then the pause the start held is let go while that read still blocks the thread of the start
+            assertAll(
+                    () -> assertThat(pausedWhileTheStartHeldIt.get()).as("isPaused(" + HELD + ") while the start held the pause").isFalse(),
+                    () -> await().atMost(DEADLINE).untilAsserted(() -> assertThat(given.catchup.isPaused(HELD))
+                            .as("isPaused(" + HELD + ") while the takeover of " + LOSING + " blocks in its read").isTrue())
+            );
+        } finally {
+            releaseTakeoverRead.countDown();
+            start.join(BLOCKED_DEADLINE.toMillis());
+            given.catchup.shutdown();
+        }
+        assertAll(
+                () -> assertThat(start.isAlive()).as("start still running once the read was released").isFalse(),
+                () -> assertThat(given.startFailure.get()).as("failure of the start").hasMessage(START_FAILED)
+        );
+    }
+
+    @Test
+    void a_pause_of_a_held_pause_returns_while_the_handover_it_woke_blocks_in_the_wrapped_subscribe_on_bounded_elastic() throws InterruptedException {
+        // Given a paused replay that finishes inside a wrapped start that waits, so the start holds its pause
+        OneSubscription given = new OneSubscription();
+        CountDownLatch startInside = new CountDownLatch(1);
+        CountDownLatch releaseStart = new CountDownLatch(1);
+        given.wrapped.beforeTheNextStart = () -> {
+            given.reads.tryEmitEmpty();
+            startInside.countDown();
+            awaitInside(releaseStart, "the start was never released");
+        };
+        AtomicReference<@Nullable Throwable> startFailure = new AtomicReference<>();
+        Thread start = new Thread(() -> run(() -> given.catchup.start(true), startFailure), "start");
+
+        // And a wrapped subscribe that blocks
+        CountDownLatch subscribeBlocked = new CountDownLatch(1);
+        CountDownLatch releaseSubscribe = new CountDownLatch(1);
+        AtomicReference<@Nullable Thread> subscribeThread = new AtomicReference<>();
+        AtomicBoolean subscribeReturned = new AtomicBoolean();
+        AtomicReference<@Nullable Throwable> pauseFailure = new AtomicReference<>();
+        Thread pause = new Thread(() -> run(() -> given.catchup.pauseSubscription(HELD), pauseFailure), "pause");
+        try {
+            start.start();
+            awaitLatch(startInside, "the start never reached the wrapped start");
+            given.wrapped.beforeTheNextSubscribe = () -> {
+                subscribeThread.set(Thread.currentThread());
+                subscribeBlocked.countDown();
+                awaitInside(releaseSubscribe, "the wrapped subscribe was never released");
+                subscribeReturned.set(true);
+            };
+
+            // When the caller pauses the subscription again while the start holds its pause
+            pause.start();
+            awaitLatch(subscribeBlocked, "the handover of " + HELD + " never subscribed");
+            pause.join(DEADLINE.toMillis());
+
+            // Then the pause returned while the handover it woke blocks in the wrapped subscribe on boundedElastic
+            assertAll(
+                    () -> assertThat(pause.isAlive()).as("pauseSubscription(" + HELD + ") still running while the wrapped subscribe of its handover blocks").isFalse(),
+                    () -> assertThat(requireNonNull(subscribeThread.get()).getName()).as("the thread the handover of " + HELD + " subscribes on")
+                            .startsWith("boundedElastic"),
+                    () -> assertThat(subscribeReturned.get()).as("the wrapped subscribe returned").isFalse()
+            );
+        } finally {
+            releaseSubscribe.countDown();
+            releaseStart.countDown();
+            pause.join(BLOCKED_DEADLINE.toMillis());
+            start.join(BLOCKED_DEADLINE.toMillis());
+            given.catchup.shutdown();
+        }
+        assertAll(
+                () -> assertThat(start.isAlive()).as("start still running once released").isFalse(),
+                () -> assertThat(startFailure.get()).as("failure of the start").isNull(),
+                () -> assertThat(pauseFailure.get()).as("failure of the pause").isNull()
+        );
+    }
+
+    @Test
+    void a_handover_a_start_woke_that_runs_on_bounded_elastic_only_after_shutdown_hands_over_nothing() throws InterruptedException {
+        // Given a paused replay that finishes inside the wrapped start, so the start holds its pause and wakes its handover
+        OneSubscription given = new OneSubscription();
+        given.wrapped.beforeTheNextStart = () -> given.reads.tryEmitEmpty();
+        given.wrapped.deliversOnTheNextSubscribeOf(HELD, liveEvent(given.reader));
+        AtomicReference<@Nullable Throwable> handoverFailure = new AtomicReference<>();
+        given.subscription.waitUntilStarted().subscribe(null, handoverFailure::set);
+
+        // And boundedElastic runs the woken handover only once the test lets it
+        AtomicBoolean delaysTheNextTask = new AtomicBoolean(true);
+        CountDownLatch taskScheduled = new CountDownLatch(1);
+        CountDownLatch releaseTask = new CountDownLatch(1);
+        CountDownLatch taskRan = new CountDownLatch(1);
+        Schedulers.onScheduleHook(HOOK, task -> {
+            if (!delaysTheNextTask.compareAndSet(true, false)) {
+                return task;
+            }
+            taskScheduled.countDown();
+            return () -> {
+                try {
+                    awaitUninterruptibly(releaseTask);
+                    task.run();
+                } finally {
+                    taskRan.countDown();
+                }
+            };
+        });
+        AtomicReference<@Nullable Throwable> startFailure = new AtomicReference<>();
+        Thread start = new Thread(() -> run(() -> given.catchup.start(true), startFailure), "start");
+        int subscribesBeforeTheStart = given.wrapped.subscribeCalls.get();
+        try {
+            start.start();
+            awaitLatch(taskScheduled, "the start never woke the handover of " + HELD);
+            start.join(DEADLINE.toMillis());
+
+            // When the model is shut down before the woken handover runs
+            given.catchup.shutdown();
+            releaseTask.countDown();
+            awaitLatch(taskRan, "boundedElastic never ran the woken handover of " + HELD);
+
+            // Then that handover hands over nothing
+            assertAll(
+                    () -> assertThat(start.isAlive()).as("start still running").isFalse(),
+                    () -> assertThat(startFailure.get()).as("failure of the start").isNull(),
+                    () -> assertThat(given.wrapped.subscribeCalls.get()).as("wrapped subscribes once the woken handover ran after shutdown")
+                            .isEqualTo(subscribesBeforeTheStart),
+                    () -> assertThat(given.wrapped.resumedAt).as("wrapped resumes once the woken handover ran after shutdown").isEmpty(),
+                    () -> assertThat(given.heldAction.received).as("events the action of " + HELD + " got").doesNotContain(LIVE_EVENT),
+                    () -> assertThat(given.wrapped.liveFailure.get()).as("failure of the live event").isNull(),
+                    () -> assertThat(handoverFailure.get()).as("failure waitUntilStarted() of " + HELD + " reports")
+                            .isInstanceOf(SubscriptionModelShutdownException.class)
+            );
+        } finally {
+            Schedulers.resetOnScheduleHook(HOOK);
+            releaseTask.countDown();
+            start.join(BLOCKED_DEADLINE.toMillis());
+        }
+    }
+
+    @Test
+    void a_start_returns_and_launches_a_parked_replay_while_the_handover_it_woke_blocks_in_the_wrapped_subscribe() throws InterruptedException {
+        // Given a replay of PARKED that a stop() parked while its reads wait
+        ScriptedReader reader = new ScriptedReader();
+        RunReportingModel wrapped = new RunReportingModel();
+        ReactorStreamCatchupSubscriptionModel catchup = new ReactorStreamCatchupSubscriptionModel(wrapped, reader);
+        Sinks.Empty<Void> reads = reader.blockReads();
+        BlockingAction parkedAction = new BlockingAction(cloudEvent -> false);
+        catchup.subscribe(PARKED, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), parkedAction);
+        catchup.stop();
+        catchup.start(false);
+
+        // And a paused replay of HELD that finishes inside the wrapped start, so the start holds its pause and wakes its handover
+        catchup.subscribe(HELD, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), new BlockingAction(cloudEvent -> false));
+        catchup.pauseSubscription(HELD);
+        wrapped.beforeTheNextStart = () -> reads.tryEmitEmpty();
+
+        // And a wrapped subscribe that blocks
+        CountDownLatch subscribeBlocked = new CountDownLatch(1);
+        CountDownLatch releaseSubscribe = new CountDownLatch(1);
+        AtomicBoolean subscribeReturned = new AtomicBoolean();
+        wrapped.beforeTheNextSubscribe = () -> {
+            subscribeBlocked.countDown();
+            awaitInside(releaseSubscribe, "the wrapped subscribe was never released");
+            subscribeReturned.set(true);
+        };
+        AtomicReference<@Nullable Throwable> startFailure = new AtomicReference<>();
+        Thread start = new Thread(() -> run(() -> catchup.start(true), startFailure), "start");
+
+        // And the start goes on from its wake only once the handover it woke blocks in the wrapped subscribe
+        AtomicReference<@Nullable Thread> handover = new AtomicReference<>();
+        Schedulers.onScheduleHook(HOOK, task -> {
+            if (Thread.currentThread() != start || handover.get() != null) {
+                return task;
+            }
+            Thread handsOver = new Thread(task, "handover");
+            handover.set(handsOver);
+            handsOver.start();
+            awaitInside(subscribeBlocked, "the handover of " + HELD + " never subscribed");
+            return () -> {
+            };
+        });
+        try {
+            // When the model is started, resuming every subscription
+            start.start();
+            awaitLatch(subscribeBlocked, "the handover of " + HELD + " never subscribed");
+
+            // Then the start returned and launched the replay of PARKED while the wrapped subscribe of the handover still blocks
+            assertAll(
+                    () -> await().atMost(DEADLINE).untilAsserted(() -> assertThat(start.isAlive())
+                            .as("start(true) still running while the wrapped subscribe of the handover of " + HELD + " blocks").isFalse()),
+                    () -> await().atMost(DEADLINE).untilAsserted(() -> assertThat(parkedAction.received)
+                            .as("events the action of " + PARKED + " got while the wrapped subscribe of the handover of " + HELD + " blocks").contains("e1")),
+                    () -> assertThat(subscribeReturned.get()).as("the wrapped subscribe returned").isFalse()
+            );
+        } finally {
+            Schedulers.resetOnScheduleHook(HOOK);
+            releaseSubscribe.countDown();
+            start.join(BLOCKED_DEADLINE.toMillis());
+            Thread handsOver = handover.get();
+            if (handsOver != null) {
+                handsOver.join(BLOCKED_DEADLINE.toMillis());
+            }
+            catchup.shutdown();
+        }
+        assertAll(
+                () -> assertThat(start.isAlive()).as("start still running once the wrapped subscribe was released").isFalse(),
+                () -> assertThat(startFailure.get()).as("failure of the start").isNull()
+        );
+    }
+
+    @Test
+    void a_start_wakes_the_handover_of_a_held_pause_while_a_replay_it_did_not_hold_blocks_its_own_handover_in_the_wrapped_subscribe() throws InterruptedException {
+        // Given a running model with a paused replay of HELD whose reads wait
+        ScriptedReader reader = new ScriptedReader();
+        RunReportingModel wrapped = new RunReportingModel();
+        ReactorStreamCatchupSubscriptionModel catchup = new ReactorStreamCatchupSubscriptionModel(wrapped, reader);
+        Sinks.Empty<Void> heldReads = reader.blockReads();
+        catchup.subscribe(HELD, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), new BlockingAction(cloudEvent -> false));
+        catchup.pauseSubscription(HELD);
+
+        // And a replay of UNRELATED that is not paused, whose reads wait on their own
+        Sinks.Empty<Void> unrelatedReads = reader.blockReads();
+        catchup.subscribe(UNRELATED, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), new BlockingAction(cloudEvent -> false));
+
+        // And a wrapped start inside which UNRELATED's replay finishes on another thread, whose handover blocks in the
+        // wrapped subscribe holding the monitor of its state, and then HELD's replay finishes, so the start holds its pause
+        CountDownLatch subscribeBlocked = new CountDownLatch(1);
+        CountDownLatch releaseSubscribe = new CountDownLatch(1);
+        AtomicBoolean subscribeReturned = new AtomicBoolean();
+        AtomicReference<@Nullable Throwable> unrelatedFailure = new AtomicReference<>();
+        Thread unrelatedReader = new Thread(() -> run(unrelatedReads::tryEmitEmpty, unrelatedFailure), "unrelated-reads");
+        wrapped.beforeTheNextStart = () -> {
+            wrapped.beforeTheNextSubscribe = () -> {
+                subscribeBlocked.countDown();
+                awaitInside(releaseSubscribe, "the wrapped subscribe was never released");
+                subscribeReturned.set(true);
+            };
+            unrelatedReader.start();
+            awaitInside(subscribeBlocked, "the handover of " + UNRELATED + " never subscribed");
+            heldReads.tryEmitEmpty();
+        };
+        AtomicReference<@Nullable Throwable> startFailure = new AtomicReference<>();
+        Thread start = new Thread(() -> run(() -> catchup.start(true), startFailure), "start");
+        try {
+            // When the running model is started, resuming every subscription
+            start.start();
+            awaitLatch(subscribeBlocked, "the handover of " + UNRELATED + " never subscribed");
+
+            // Then the start returned and the handover it woke subscribed while the handover of UNRELATED still blocks
+            assertAll(
+                    () -> await().atMost(DEADLINE).untilAsserted(() -> assertThat(wrapped.heldIds())
+                            .as("subscriptions the wrapped model holds while the handover of " + UNRELATED + " blocks in the wrapped subscribe")
+                            .contains(HELD).doesNotContain(UNRELATED)),
+                    () -> await().atMost(DEADLINE).untilAsserted(() -> assertThat(start.isAlive())
+                            .as("start(true) still running while the handover of " + UNRELATED + " blocks in the wrapped subscribe").isFalse()),
+                    () -> assertThat(subscribeReturned.get()).as("the wrapped subscribe returned").isFalse()
+            );
+        } finally {
+            releaseSubscribe.countDown();
+            unrelatedReader.join(BLOCKED_DEADLINE.toMillis());
+            start.join(BLOCKED_DEADLINE.toMillis());
+            catchup.shutdown();
+        }
+        assertAll(
+                () -> assertThat(start.isAlive()).as("start still running once released").isFalse(),
+                () -> assertThat(unrelatedReader.isAlive()).as("reads of " + UNRELATED + " still running once released").isFalse(),
+                () -> assertThat(startFailure.get()).as("failure of the start").isNull(),
+                () -> assertThat(unrelatedFailure.get()).as("failure of the handover of " + UNRELATED).isNull()
+        );
+    }
+
+    private static CloudEvent liveEvent(ScriptedReader reader) {
+        return OccurrentCloudEventExtension.withPosition(
+                CloudEventBuilder.v1().withId(LIVE_EVENT).withSource(URI.create("urn:test")).withType("live").build(), reader.head + 1);
+    }
+
+    private static HistoryLossHandling.TakeOver report(RunReportingModel wrapped, String subscriptionId, Checkpoint lostFrom, Run run) {
+        wrapped.latestRuns.put(subscriptionId, run);
+        HistoryLossHandling handling = requireNonNull(wrapped.runBound).handleHistoryLoss(subscriptionId, lostFrom, run);
+        assertThat(handling).as("what the catch-up answers the report of " + subscriptionId).isInstanceOf(HistoryLossHandling.TakeOver.class);
+        return (HistoryLossHandling.TakeOver) handling;
+    }
+
+    private static void run(Runnable call, AtomicReference<@Nullable Throwable> failure) {
+        try {
+            call.run();
+        } catch (Throwable t) {
+            failure.set(t);
+        }
+    }
+
+    private static void awaitLatch(CountDownLatch latch, String failure) throws InterruptedException {
+        if (!latch.await(DEADLINE.toMillis(), TimeUnit.MILLISECONDS)) {
+            throw new AssertionError(failure);
+        }
+    }
+
+    private static void awaitInside(CountDownLatch latch, String failure) {
+        try {
+            if (!latch.await(BLOCKED_DEADLINE.toMillis(), TimeUnit.MILLISECONDS)) {
+                throw new AssertionError(failure);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(e);
+        }
+    }
+
+    // A dispose of the scheduled task interrupts the thread that runs it, and the task still has to run to its end
+    private static void awaitUninterruptibly(CountDownLatch latch) {
+        boolean interrupted = false;
+        long deadline = System.nanoTime() + BLOCKED_DEADLINE.toNanos();
+        try {
+            while (true) {
+                try {
+                    if (!latch.await(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)) {
+                        throw new AssertionError("the task was never released");
+                    }
+                    return;
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    // A paused replay of HELD whose reads wait for reads, and whose live subscribe can be given an event
+    private static final class OneSubscription {
+        final ScriptedReader reader = new ScriptedReader();
+        final RunReportingModel wrapped = new RunReportingModel();
+        final ReactorStreamCatchupSubscriptionModel catchup = new ReactorStreamCatchupSubscriptionModel(wrapped, reader);
+        final BlockingAction heldAction = new BlockingAction(cloudEvent -> false);
+        final Sinks.Empty<Void> reads = reader.blockReads();
+        final Subscription subscription;
+
+        OneSubscription() {
+            subscription = catchup.subscribe(HELD, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), heldAction);
+            catchup.pauseSubscription(HELD);
+        }
+    }
+
+    // LOSING handed over and a run that is still open reports its live start lost. A paused replay of HELD waits for its
+    // reads, and its live subscribe gets the live event. The next wrapped start pauses the reporting run and runs what
+    // it answered after the pause, so the takeover waits for the start, and lets the replay of HELD finish while the
+    // start holds its pause.
+    private static final class TwoSubscriptions {
+        final ScriptedReader reader = new ScriptedReader();
+        final GatedReader gatedReader = new GatedReader(reader);
+        final RunReportingModel wrapped = new RunReportingModel();
+        final ReactorStreamCatchupSubscriptionModel catchup = new ReactorStreamCatchupSubscriptionModel(wrapped, gatedReader);
+        final List<Object> losingCatchupsStarted = new CopyOnWriteArrayList<>();
+        final int losingCatchupsBeforeTheLoss;
+        final AtomicReference<@Nullable Throwable> startFailure = new AtomicReference<>();
+        private final HistoryLossHandling.TakeOver takeOver;
+        private final Sinks.Empty<Void> reads;
+
+        TwoSubscriptions(Function<CloudEvent, Mono<Void>> losingAction, Function<CloudEvent, Mono<Void>> heldAction) {
+            catchup.listenForCatchup(LOSING, new CatchupListener() {
+                @Override
+                public void catchupStarted(Object episode) {
+                    losingCatchupsStarted.add(episode);
+                }
+
+                @Override
+                public void historyRead(Object episode) {
+                }
+            });
+            catchup.subscribe(LOSING, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), losingAction)
+                    .waitUntilStarted().block(DEADLINE);
+            awaitNoReplayInFlight(catchup);
+            losingCatchupsBeforeTheLoss = losingCatchupsStarted.size();
+            takeOver = report(wrapped, LOSING, wrapped.positionOf(LOSING), new Run());
+
+            reads = reader.blockReads();
+            catchup.subscribe(HELD, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), heldAction);
+            catchup.pauseSubscription(HELD);
+            wrapped.deliversOnTheNextSubscribeOf(HELD, liveEvent(reader));
+            startsAndThen(() -> {
+            });
+        }
+
+        // The first read after the replay of HELD finished, which is the read of the takeover the start launches, runs
+        // blocking on the thread of that read first. afterTheReplayFinished runs at the end of the wrapped start.
+        void blocksTheTakeoverRead(Runnable blocking, Runnable afterTheReplayFinished) {
+            startsAndThen(() -> {
+                gatedReader.beforeTheNextRead = blocking;
+                afterTheReplayFinished.run();
+            });
+        }
+
+        private void startsAndThen(Runnable then) {
+            wrapped.beforeTheNextStart = () -> {
+                wrapped.pauseSubscription(LOSING);
+                takeOver.afterPause().run();
+                reads.tryEmitEmpty();
+                then.run();
+            };
+        }
+    }
+
+    // Runs beforeTheNextRead once, on the thread that subscribes to the next read
+    private static final class GatedReader implements UnscopedPositionOrderedReader {
+        private final ScriptedReader reader;
+        volatile Runnable beforeTheNextRead = () -> {
+        };
+
+        GatedReader(ScriptedReader reader) {
+            this.reader = reader;
+        }
+
+        @Override
+        public Flux<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
+            return Flux.defer(() -> {
+                Runnable before = beforeTheNextRead;
+                beforeTheNextRead = () -> {
+                };
+                before.run();
+                return reader.readInPositionOrder(filter, range);
+            });
+        }
+
+        @Override
+        public Mono<Long> currentPosition() {
+            return reader.currentPosition();
+        }
+
+        @Override
+        public boolean writesPosition() {
+            return reader.writesPosition();
+        }
+    }
+
+    // Records the id of every event, and once armed blocks on the first event blocksOn accepts until released
+    private static final class BlockingAction implements Function<CloudEvent, Mono<Void>> {
+        private final Predicate<CloudEvent> blocksOn;
+        volatile boolean armed;
+        volatile boolean returned;
+        final List<String> received = new CopyOnWriteArrayList<>();
+        final CountDownLatch blocked = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final AtomicReference<@Nullable Thread> thread = new AtomicReference<>();
+
+        BlockingAction(Predicate<CloudEvent> blocksOn) {
+            this.blocksOn = blocksOn;
+        }
+
+        @Override
+        public Mono<Void> apply(CloudEvent cloudEvent) {
+            return Mono.fromRunnable(() -> {
+                received.add(cloudEvent.getId());
+                if (armed && blocksOn.test(cloudEvent) && thread.compareAndSet(null, Thread.currentThread())) {
+                    blocked.countDown();
+                    awaitInside(release, "the action was never released");
+                    returned = true;
+                }
+            });
+        }
+    }
+
+    private static final class Run implements NativeRun {
+        @Override
+        public boolean isOpen() {
+            return true;
+        }
+    }
+
+    // Keeps the listener the catch-up adds, so the test reports a loss for a run of its choosing, and gives the action
+    // of one subscription an event on the thread of its next subscribe(..)
+    private static final class RunReportingModel extends IntrospectableLosingLiveStartModel implements NativeRuns {
+        volatile @Nullable RunBoundHistoryLossListener runBound;
+        // The run each subscription was last opened in, which a start that resumes it replaces
+        final Map<String, NativeRun> latestRuns = new ConcurrentHashMap<>();
+        // Run once, on the thread of the next start(..), before it resumes what it holds paused
+        volatile Runnable beforeTheNextStart = () -> {
+        };
+        final AtomicReference<@Nullable Throwable> liveFailure = new AtomicReference<>();
+        private final AtomicReference<@Nullable String> deliversTo = new AtomicReference<>();
+        private volatile @Nullable CloudEvent delivered;
+
+        void deliversOnTheNextSubscribeOf(String subscriptionId, CloudEvent event) {
+            delivered = event;
+            deliversTo.set(subscriptionId);
+        }
+
+        @Override
+        public @Nullable NativeRun latestRun(String subscriptionId) {
+            return latestRuns.get(subscriptionId);
+        }
+
+        @Override
+        public void addHistoryLossListener(HistoryLossListener listener) {
+            super.addHistoryLossListener(listener);
+            if (listener instanceof RunBoundHistoryLossListener runBoundListener) {
+                runBound = runBoundListener;
+            }
+        }
+
+        @Override
+        public Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Function<CloudEvent, Mono<Void>> action) {
+            Subscription subscription = super.subscribe(subscriptionId, filter, startAt, action);
+            if (deliversTo.compareAndSet(subscriptionId, null)) {
+                action.apply(requireNonNull(delivered)).subscribe(null, liveFailure::set);
+            }
+            return subscription;
+        }
+
+        @Override
+        public void start(boolean resumeSubscriptionsAutomatically) {
+            Runnable before = beforeTheNextStart;
+            beforeTheNextStart = () -> {
+            };
+            before.run();
+            List<String> pausedBeforeTheStart = latestRuns.keySet().stream().filter(this::isPaused).toList();
+            super.start(resumeSubscriptionsAutomatically);
+            pausedBeforeTheStart.stream().filter(this::isRunning).forEach(id -> latestRuns.put(id, new Run()));
+        }
+    }
+}

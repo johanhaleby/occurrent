@@ -55,13 +55,14 @@ import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.SignalType;
 import reactor.core.publisher.Sinks;
+import reactor.core.scheduler.Schedulers;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -639,11 +640,20 @@ final class NamedCatchupSupport {
                                 announceCatchupStarted(subscriptionId, state, launched);
                                 return replayThenHandOver(replay, state, launched, null, pipeline.fromOrigin(wrapped, replayStart), counted + 1);
                             }
-                            handOver(replay, state, launched, replayStart, counted);
-                            return Flux.<Void>empty();
+                            return handOverOnceNoStartHoldsThePause(replay, state, launched, replayStart, counted);
                         });
                     }));
         });
+    }
+
+    // In this flux, so a stop or a cancel that disposes the replay disposes a handover that waits too, and a failure of
+    // the handover fails the replay as it would have failed it right away. A woken handover goes on on boundedElastic,
+    // so the start, pause or resume that woke it runs no live action of it and doesn't wait for one.
+    private Flux<Void> handOverOnceNoStartHoldsThePause(Replay replay, CatchupState state, Object launched, PositionCatchupPipeline.ReplayStart replayStart, int replaysAgain) {
+        Mono<Void> startsReturned = handOver(replay, state, launched, replayStart, replaysAgain);
+        return startsReturned == null ? Flux.empty()
+                : startsReturned.publishOn(Schedulers.boundedElastic())
+                .thenMany(Flux.defer(() -> handOverOnceNoStartHoldsThePause(replay, state, launched, replayStart, replaysAgain)));
     }
 
     // Announced inside the map operation that holds this id, which cancelSubscription's own remove also takes, so a
@@ -961,8 +971,9 @@ final class NamedCatchupSupport {
     // models. A stop that truncated the replay parks instead, since handing over to a stopped wrapped model would
     // immediately conflict with its own stop bookkeeping (the pre-fix behavior errored waitUntilStarted with "already
     // paused"). A replay that took over a lost live start resumes the subscription the wrapped model holds paused,
-    // at the new live start, instead of subscribing it.
-    private void handOver(Replay replay, CatchupState state, Object launched, PositionCatchupPipeline.ReplayStart replayStart, int replaysAgain) {
+    // at the new live start, instead of subscribing it. A replay whose pause a start(true) under way holds hands over
+    // nothing, and answers what completes once no start holds it, see holdPause. Null once it handed over or never will.
+    private @Nullable Mono<Void> handOver(Replay replay, CatchupState state, Object launched, PositionCatchupPipeline.ReplayStart replayStart, int replaysAgain) {
         String subscriptionId = replay.subscriptionId();
         SubscriptionModel delegate = replay.delegate();
         // A wrapped model that acknowledges gets every event this line of delivery acknowledged with the live start, as
@@ -979,14 +990,25 @@ final class NamedCatchupSupport {
                 // may have cleared stopped or run a newer launch. Either way the subscription is no longer this launch's,
                 // and handing it over would hand over a replay the stop cut short.
                 if (!isCurrent(state, launched)) {
-                    return;
+                    return null;
                 }
                 if (stopped) {
                     // The takeWhile truncated the replay, so this completion is not a finished replay. start(true) or a
                     // resume runs it again from the original start position.
                     state.replaying.set(null);
                     state.parked.set(true);
-                    return;
+                    return null;
+                }
+                // The start decides the pause only once the wrapped start returned, and the live action would run before
+                // then. A pause asked for a proposed takeover and held by a start holds the takeover that proposal
+                // applied, see releasePauseAsked.
+                Mono<Void> held = state.pendingPause.whileHeld();
+                Owned record = owned.get(subscriptionId);
+                if (held == null && record != null) {
+                    held = record.pauseAsked.whileHeld();
+                }
+                if (held != null) {
+                    return held;
                 }
                 HandedOver takenOver = state.takesOver;
                 // Before the wrapped model opens at the live start, which it can lose as soon as it has it. A takeover's
@@ -1034,6 +1056,7 @@ final class NamedCatchupSupport {
         }
         delegated.waitUntilStarted().subscribe(unused -> {
         }, failure -> failStart(state, subscriptionId, failure), state.started::tryEmitEmpty);
+        return null;
     }
 
     // Resumes the subscription the wrapped model holds paused at liveStartAt. A start(true) of the wrapped model, or of
@@ -1181,6 +1204,9 @@ final class NamedCatchupSupport {
             return null;
         }
         made.takeOverAsked().set(true);
+        // Taken with this proposal unless a start(true) under way holds it, which decides it once it returned, see
+        // releasePauseAsked
+        boolean pauseAsked = record.pauseAsked.getAndSet(false);
         CatchupState inFlight = catchingUp.get(subscriptionId);
         if (inFlight != null && inFlight != made.handingOver()) {
             proposal.launches = inFlight;
@@ -1190,7 +1216,7 @@ final class NamedCatchupSupport {
             return null;
         }
         CatchupState taking = registerTakeOver(subscriptionId, made);
-        if (taking != null && proposal.pauseAsked) {
+        if (taking != null && pauseAsked) {
             synchronized (taking) {
                 taking.pendingPause.set(true);
             }
@@ -1229,23 +1255,24 @@ final class NamedCatchupSupport {
         }
     }
 
-    // A start that resumes every subscription keeps a proposal's takeover but not a pause asked for before the start, and
-    // has the proposal wait for the end of the start, since the wrapped model can pause the run and the start reopen
+    // A start that resumes every subscription keeps a proposal's takeover, and the pause asked for before the start only
+    // if it fails, and has the proposal wait for the end of the start, since the wrapped model can pause the run and the start reopen
     // the subscription before the commit comes. Whether the start replaced the run is known only once it returned, so a
-    // proposal whose run is closed waits too, and the end of the start drops it only if the start replaced its run.
-    private void waitForStart(String subscriptionId) {
-        waitForStart(subscriptionId, true);
-    }
-
-    private void waitForStart(String subscriptionId, boolean dropsPauseAsked) {
+    // proposal whose run is closed waits too, and the end of the start drops it only if the start replaced its run. A
+    // start that holds the pauses it finds adds the one asked for while a takeover was proposed to held, see holdPause.
+    private void waitForStart(String subscriptionId, @Nullable List<HeldPause> held) {
         underIdLock(subscriptionId, () -> {
             Owned record = owned.get(subscriptionId);
-            ProposedTakeOver proposal = record == null ? null : record.proposedTakeOver;
+            if (record == null) {
+                return null;
+            }
+            ProposedTakeOver proposal = record.proposedTakeOver;
             if (proposal != null && !proposal.applied) {
-                if (dropsPauseAsked) {
-                    proposal.pauseAsked = false;
-                }
                 proposal.waitsForReopen = true;
+            }
+            PendingPause.Hold hold = held == null ? null : record.pauseAsked.hold();
+            if (hold != null) {
+                held.add(new HeldPause(subscriptionId, record, null, hold));
             }
             return null;
         });
@@ -1259,16 +1286,11 @@ final class NamedCatchupSupport {
     // Once the last start(true) under way returned, decides the proposal of every id, and still decides the other ids
     // when the decision of one throws. The exception the wrapped start threw stays the one the start throws, with each
     // distinct failure of a decision suppressed on it, and one exception thrown for several ids is attached once, since
-    // an exception cannot suppress itself.
-    private void startEnded(@Nullable Throwable startFailure) {
-        if (!startEnds()) {
-            return;
-        }
-        List<Runnable> launches = new ArrayList<>();
-        Throwable failure = launchAll(launches, decideAfterStart(startFailure, launches));
-        if (startFailure == null) {
-            rethrow(failure);
-        }
+    // an exception cannot suppress itself. Adds the replays the decisions launch to launches, which the start runs once
+    // it released the pauses it held, and answers the failure as decideAfterStart does, or null when a start is still
+    // under way.
+    private @Nullable Throwable startEnded(@Nullable Throwable startFailure, List<Runnable> launches) {
+        return startEnds() ? decideAfterStart(startFailure, launches) : null;
     }
 
     // A start of a model that runs several routes over one wrapped model, each with a support of its own. Every route's
@@ -1282,7 +1304,7 @@ final class NamedCatchupSupport {
     // After startBegins, so a proposal of an id put in after the ids were read waits for that start too. A pause asked
     // for is kept, since this start may fail before the start of this route clears it
     void waitForStart() {
-        owned.keySet().forEach(subscriptionId -> waitForStart(subscriptionId, false));
+        owned.keySet().forEach(subscriptionId -> waitForStart(subscriptionId, null));
     }
 
     // Ends a start counted by startBegins or by start(true). True once the last start under way ended, and then
@@ -1427,7 +1449,7 @@ final class NamedCatchupSupport {
     }
 
     // A pause that the wrapped model refused because it paused the subscription for a proposed takeover marks the
-    // proposal, so the takeover it commits is held paused
+    // record, so the takeover the proposal commits is held paused
     private boolean pauseTakeOverProposedSince(String subscriptionId) {
         return underIdLock(subscriptionId, () -> {
             Owned record = owned.get(subscriptionId);
@@ -1435,7 +1457,7 @@ final class NamedCatchupSupport {
             if (proposal == null || proposal.applied) {
                 return false;
             }
-            proposal.pauseAsked = true;
+            record.pauseAsked.set(true);
             return true;
         });
     }
@@ -1524,74 +1546,88 @@ final class NamedCatchupSupport {
     // False when this model was shut down, which starts nothing
     private boolean startUnlessShutdown(boolean resumeSubscriptionsAutomatically) {
         SubscriptionModel delegate = requireNamed();
-        // Each pause this start cleared, with the change that cleared it
-        Map<CatchupState, Long> unpaused = new IdentityHashMap<>();
+        // Each pause asked for before this start, which it clears only once the wrapped start returned
+        List<HeldPause> held = new ArrayList<>();
+        // The replays whose pause this start cleared
+        Set<CatchupState> unpaused = Collections.newSetFromMap(new IdentityHashMap<>());
+        // The handovers to wake once no start holds their pause
+        List<Sinks.Empty<Void>> woken = new ArrayList<>();
+        // The takeover replays the decisions after this start launch, then the parked replays this start unparks, run once
+        // this start released every pause it held
+        List<Runnable> launches = new ArrayList<>();
         Throwable startFailure = null;
+        Throwable decisionFailure = null;
         if (resumeSubscriptionsAutomatically) {
             // Before the ids are read, so a proposal of an id put in after they were read waits for this start too
             startsUnderWay.incrementAndGet();
         }
         try {
-            if (resumeSubscriptionsAutomatically) {
-                // Before the pending pauses are cleared, so a takeover committed meanwhile has its pause cleared with them
-                owned.keySet().forEach(this::waitForStart);
-                // Before the wrapped model starts, since a replay can hand over while it starts and would apply the pause
-                catchingUp.values().forEach(state -> {
-                    synchronized (state) {
-                        long cleared = state.pendingPause.clear();
-                        if (cleared != PendingPause.NOT_PENDING) {
-                            unpaused.put(state, cleared);
-                        }
-                    }
-                });
-            }
-            // Cleared only once the wrapped model has started, so a start that throws keeps this model stopped and a
-            // parked replay, or one a pause held before its first launch, waits for the next start or resume.
             try {
-                synchronized (startLock) {
-                    if (shutdown) {
-                        return false;
+                try {
+                    if (resumeSubscriptionsAutomatically) {
+                        // Before the pending pauses are read, so a takeover committed meanwhile is held with its pause
+                        owned.keySet().forEach(subscriptionId -> waitForStart(subscriptionId, held));
+                        // Before the wrapped model starts, since a replay can hand over while it starts
+                        catchingUp.forEach((subscriptionId, state) -> holdPause(subscriptionId, state, held));
                     }
-                    delegate.start(resumeSubscriptionsAutomatically);
-                    stopped = false;
-                }
-            } catch (RuntimeException | Error e) {
-                // Sets the pauses this start cleared again, so the next start finds them and launches what they held,
-                // unless a pause or a resume changed one since
-                unpaused.forEach((state, cleared) -> {
-                    synchronized (state) {
-                        if (!state.handedOver.get() && !state.cancelled.get()) {
-                            state.pendingPause.restore(cleared);
+                    // Cleared only once the wrapped model has started, so a start that throws keeps this model stopped and a
+                    // parked replay, or one a pause held before its first launch, waits for the next start or resume.
+                    synchronized (startLock) {
+                        if (shutdown) {
+                            return false;
                         }
+                        delegate.start(resumeSubscriptionsAutomatically);
+                        stopped = false;
+                    }
+                    // Before the proposals are decided and before a replay this start held hands over
+                    clearHeldPauses(held, unpaused, woken);
+                } catch (RuntimeException | Error e) {
+                    startFailure = e;
+                    throw e;
+                } finally {
+                    if (resumeSubscriptionsAutomatically) {
+                        decisionFailure = startEnded(startFailure, launches);
+                    }
+                }
+            } finally {
+                // Also when the start threw, which clears none of the pauses it held
+                releaseHeldPauses(held, woken);
+            }
+            // Each parked replay, and each takeover this start unpaused before its first launch, is claimed before the
+            // wakes below, since a woken handover holds the monitor of its state across the wrapped subscribe or resume,
+            // and taking that monitor here would wait for that call to return. Picked without the monitor, so a replay in
+            // flight, which can be handing over on its own thread, is never waited for. Neither kind can be handing
+            // over, since a handover runs only for a replay that is launched and not parked. A resume or another start
+            // can launch a parked replay between the pick and the monitor, and its handover then holds this start up,
+            // as every start(true) of 0.34.0 waits on any handover. A decision that threw launches none.
+            if (resumeSubscriptionsAutomatically && decisionFailure == null) {
+                catchingUp.values().forEach(state -> {
+                    if (!state.parked.get() && !(state.launchPending && unpaused.contains(state))) {
+                        return;
+                    }
+                    Object launched;
+                    synchronized (state) {
+                        Object unparked = launch(state, true);
+                        // A takeover a pause held before its first launch, which the wrapped model then never launches
+                        // since that pause reached it first, launches here as a resume would launch it
+                        launched = unparked == null && unpaused.contains(state) ? launch(state, false) : unparked;
+                    }
+                    if (launched != null) {
+                        launches.add(() -> state.launcher.accept(launched));
                     }
                 });
-                throw e;
             }
-        } catch (RuntimeException | Error e) {
-            startFailure = e;
-            throw e;
         } finally {
-            if (resumeSubscriptionsAutomatically) {
-                startEnded(startFailure);
+            // Once every pause and proposal is decided and every launch claimed. A woken handover goes on on
+            // boundedElastic, so it doesn't wait for a replay launched below, and no launch waits for it. The launches
+            // run on this thread, one after the other, as in 0.34.0, so a replay whose reader or action blocks this
+            // thread holds the launch of the next one.
+            woken.forEach(Sinks.Empty::tryEmitEmpty);
+            Throwable failure = launchAll(launches, decisionFailure);
+            if (startFailure == null) {
+                rethrow(failure);
             }
         }
-        if (!resumeSubscriptionsAutomatically) {
-            return true;
-        }
-        catchingUp.values().forEach(state -> {
-            Object launched;
-            synchronized (state) {
-                launched = launch(state, true);
-                // A takeover a pause held before its first launch, which the wrapped model then never launches since
-                // that pause reached it first, launches here as a resume would launch it
-                if (launched == null && unpaused.containsKey(state)) {
-                    launched = launch(state, false);
-                }
-            }
-            if (launched != null) {
-                state.launcher.accept(launched);
-            }
-        });
         return true;
     }
 
@@ -1639,6 +1675,92 @@ final class NamedCatchupSupport {
         return managesNamedSubscriptions() && named.isPaused(subscriptionId);
     }
 
+    // A pause asked for before a start(true) that the start holds. Either the pending pause of a replay in flight, or
+    // the pause asked for while the wrapped model held the subscription of record paused for a proposed takeover. hold is
+    // this start's own hold, so the start clears only the pause it held.
+    private record HeldPause(String subscriptionId, @Nullable Owned record, @Nullable CatchupState state, PendingPause.Hold hold) {
+    }
+
+    // A start(true) holds the pending pause of a replay in flight from before the wrapped start until the start returned,
+    // so the replay hands over only then, see handOver. A replay that handed over or was cancelled since it was read
+    // isn't held.
+    private static void holdPause(String subscriptionId, CatchupState state, List<HeldPause> held) {
+        synchronized (state) {
+            PendingPause.Hold hold = state.handedOver.get() || state.cancelled.get() ? null : state.pendingPause.hold();
+            if (hold != null) {
+                held.add(new HeldPause(subscriptionId, null, state, hold));
+            }
+        }
+    }
+
+    // Once the wrapped start returned, clears each pause the start held that no pause or resume changed since, and adds
+    // each replay it unpaused to unpaused. A handover that waited on a pause this start cleared is added to woken, even
+    // while another start still holds a pause it found before a pause or a resume changed it.
+    private void clearHeldPauses(List<HeldPause> held, Set<CatchupState> unpaused, List<Sinks.Empty<Void>> woken) {
+        for (HeldPause pause : held) {
+            CatchupState state = pause.state();
+            if (state != null) {
+                synchronized (state) {
+                    if (state.pendingPause.clearIfHeld(pause.hold())) {
+                        unpaused.add(state);
+                    }
+                    addWake(woken, state.pendingPause);
+                }
+            } else {
+                PendingPause asked = requireNonNull(pause.record()).pauseAsked;
+                underIdLock(pause.subscriptionId(), () -> {
+                    asked.clearIfHeld(pause.hold());
+                    addWake(woken, asked);
+                    return null;
+                });
+            }
+        }
+    }
+
+    // Adds to woken, once no start holds the pause set now, the handovers that waited on it
+    private void releaseHeldPauses(List<HeldPause> held, List<Sinks.Empty<Void>> woken) {
+        for (HeldPause pause : held) {
+            CatchupState state = pause.state();
+            Owned record = pause.record();
+            if (state != null) {
+                synchronized (state) {
+                    state.pendingPause.release(pause.hold());
+                    addWake(woken, state.pendingPause);
+                }
+            } else {
+                underIdLock(pause.subscriptionId(), () -> {
+                    releasePauseAsked(pause.subscriptionId(), requireNonNull(record), pause.hold(), woken);
+                    return null;
+                });
+            }
+        }
+    }
+
+    private static void addWake(List<Sinks.Empty<Void>> woken, PendingPause pause) {
+        Sinks.Empty<Void> wake = pause.takeWake();
+        if (wake != null) {
+            woken.add(wake);
+        }
+    }
+
+    // Called under the lock of the id. A takeover applied while a start held the pause asked for its proposal runs
+    // unpaused, as the start resumes it, and waits to hand over, see handOver. Once no start holds that pause and none
+    // that returned cleared it, the pause moves onto the takeover before the takeover is woken, so it hands over paused.
+    private void releasePauseAsked(String subscriptionId, Owned record, PendingPause.Hold hold, List<Sinks.Empty<Void>> woken) {
+        record.pauseAsked.release(hold);
+        CatchupState taking = catchingUp.get(subscriptionId);
+        if (taking != null && owned.get(subscriptionId) == record && record.pauseAsked.get()) {
+            synchronized (taking) {
+                if (!taking.handedOver.get() && !taking.cancelled.get()) {
+                    record.pauseAsked.set(false);
+                    taking.pendingPause.set(true);
+                    addWake(woken, taking.pendingPause);
+                }
+            }
+        }
+        addWake(woken, record.pauseAsked);
+    }
+
     void pauseSubscription(String subscriptionId) {
         // A cold-only composition knows no subscription by id, whether it is shut down or not
         if (!managesNamedSubscriptions()) {
@@ -1652,48 +1774,70 @@ final class NamedCatchupSupport {
         }
         CatchupState state = catchingUp.get(subscriptionId);
         if (state != null) {
+            boolean marked;
             synchronized (state) {
                 requireNotShutdown(() -> shutDownRefusal("pause", subscriptionId));
-                if (!state.handedOver.get()) {
-                    if (state.parked.get() || state.pendingPause.getAndSet(true)) {
-                        throw new SubscriptionNotRunningException(subscriptionId, "Subscription " + subscriptionId + " is already paused.");
-                    }
-                    return;
+                marked = !state.handedOver.get();
+                if (marked && (state.parked.get() || state.pendingPause.getAndSet(true))) {
+                    throw new SubscriptionNotRunningException(subscriptionId, "Subscription " + subscriptionId + " is already paused.");
                 }
             }
-        }
-        try {
-            named.pauseSubscription(subscriptionId);
-        } catch (SubscriptionNotRunningException e) {
-            // The wrapped model paused the subscription for a takeover registered since the read above, or for one a
-            // report proposed that nothing committed yet
-            if (!pauseTakeOverRegisteredSince(subscriptionId) && !pauseTakeOverProposedSince(subscriptionId)) {
-                throw e;
+            if (marked) {
+                // A pause of a held pause sets it again, so a handover that waited on the held one hands over paused
+                wake(state.pendingPause);
+                return;
             }
-            return;
         }
-        // Marks a takeover registered since the read above paused, as the branch above marks a replay in flight.
-        // ReactorMongoSubscriptionModel never runs a takeover when this pause reached it before its own pause for that
-        // takeover, so that takeover runs once the subscription is resumed. A proposed one stays until a resume that replaced its run drops it,
-        // since the pause may have closed the run that reported the loss, or reached a model that paused that run already.
-        // It is marked paused all the same, since the end of a reopen can commit it, see decideAfterReopens.
-        pauseTakeOverRegisteredSince(subscriptionId);
-        pauseTakeOverProposedSince(subscriptionId);
+        // Woken once both takeovers are marked
+        List<Sinks.Empty<Void>> woken = new ArrayList<>();
+        try {
+            // With no lock held, since the wrapped pause cancels the Mono of the action it runs, which runs the caller's code
+            try {
+                named.pauseSubscription(subscriptionId);
+            } catch (SubscriptionNotRunningException e) {
+                // The wrapped model paused the subscription for a takeover registered since the read above, or for one a
+                // report proposed that nothing committed yet
+                if (!pauseTakeOverRegisteredSince(subscriptionId, woken) && !pauseTakeOverProposedSince(subscriptionId)) {
+                    throw e;
+                }
+                return;
+            }
+            // Marks a takeover registered since the read above paused, as the branch above marks a replay in flight.
+            // ReactorMongoSubscriptionModel never runs a takeover when this pause reached it before its own pause for that
+            // takeover, so that takeover runs once the subscription is resumed. A proposed one stays until a resume that replaced its run drops it,
+            // since the pause may have closed the run that reported the loss, or reached a model that paused that run already.
+            // It is marked paused all the same, since the end of a reopen can commit it, see decideAfterReopens.
+            pauseTakeOverRegisteredSince(subscriptionId, woken);
+            pauseTakeOverProposedSince(subscriptionId);
+        } finally {
+            woken.forEach(Sinks.Empty::tryEmitEmpty);
+        }
     }
 
     // Marks the takeover in flight for the id paused, unless it handed over, is paused or parked already, or was
     // cancelled. Under the lock of the id, so a report of the loss that pauses the subscription either registered its
     // takeover before this or finds the wrapped model holding the subscription paused and registers none.
-    private boolean pauseTakeOverRegisteredSince(String subscriptionId) {
+    // The handover a pause of a held pause wakes is added to woken.
+    private boolean pauseTakeOverRegisteredSince(String subscriptionId, List<Sinks.Empty<Void>> woken) {
         return underIdLock(subscriptionId, () -> {
             CatchupState state = catchingUp.get(subscriptionId);
             if (state == null) {
                 return false;
             }
             synchronized (state) {
-                return !state.handedOver.get() && !state.cancelled.get() && !state.parked.get() && !state.pendingPause.getAndSet(true);
+                boolean paused = !state.handedOver.get() && !state.cancelled.get() && !state.parked.get() && !state.pendingPause.getAndSet(true);
+                addWake(woken, state.pendingPause);
+                return paused;
             }
         });
+    }
+
+    // A handover woken here goes on on boundedElastic, see handOverOnceNoStartHoldsThePause
+    private static void wake(PendingPause pause) {
+        Sinks.Empty<Void> wake = pause.takeWake();
+        if (wake != null) {
+            wake.tryEmitEmpty();
+        }
     }
 
     Subscription resumeSubscription(String subscriptionId) {
@@ -1722,6 +1866,7 @@ final class NamedCatchupSupport {
             } catch (RuntimeException | Error resumeFailure) {
                 // The resume's own failure stays the one it throws, with a failure of the decision suppressed on it
                 try {
+                    resumed.restorePauseAsked(subscriptionId, this);
                     resumeEnded(subscriptionId);
                 } catch (RuntimeException | Error decisionFailure) {
                     if (decisionFailure != resumeFailure) {
@@ -1731,6 +1876,11 @@ final class NamedCatchupSupport {
                 throw resumeFailure;
             }
             resumeEnded(subscriptionId);
+            // Only once the wrapped resume returned, since one that throws puts the pause it cleared back
+            Owned asked = resumed.record();
+            if (asked != null) {
+                wake(asked.pauseAsked);
+            }
             return resumedInWrappedModel;
         }
         // Read before the launch, since a replay it holds and a resume after it give the state a sink of its own
@@ -1750,9 +1900,24 @@ final class NamedCatchupSupport {
     }
 
     // The replay a resume runs, with the launch it runs once the lock of the id is released. A resume that goes to the
-    // wrapped model runs no replay, and is counted in resumesUnderWay until it returned.
-    private record Resumed(@Nullable CatchupState state, @Nullable Object launched) {
-        static final Resumed IN_WRAPPED_MODEL = new Resumed(null, null);
+    // wrapped model runs no replay, and is counted in resumesUnderWay until it returned. It cleared the pause asked for
+    // while a takeover of record was proposed, with the change cleared, or NOT_PENDING when none was asked for.
+    private record Resumed(@Nullable CatchupState state, @Nullable Object launched, @Nullable Owned record, long pauseAskedCleared) {
+        Resumed(@Nullable CatchupState state, @Nullable Object launched) {
+            this(state, launched, null, PendingPause.NOT_PENDING);
+        }
+
+        // A resume the wrapped model threw on asked for nothing, so the pause it cleared holds again unless a pause or
+        // a resume changed it since
+        void restorePauseAsked(String subscriptionId, NamedCatchupSupport support) {
+            Owned asked = record;
+            if (asked != null && pauseAskedCleared != PendingPause.NOT_PENDING) {
+                support.underIdLock(subscriptionId, () -> {
+                    asked.pauseAsked.restore(pauseAskedCleared);
+                    return null;
+                });
+            }
+        }
     }
 
     // Called under the lock of the id. The replay a resume runs, or none when the resume goes to the wrapped model. A
@@ -1772,8 +1937,8 @@ final class NamedCatchupSupport {
             synchronized (state) {
                 requireNotShutdown(() -> shutDownRefusal("resume", subscriptionId));
                 if (!state.handedOver.get()) {
-                    // Refused before the pause is touched, so a refused resume changes nothing, and a start that
-                    // threw still finds the pause it cleared unchanged. An accepted resume is recorded and supersedes it.
+                    // Refused before the pause is touched, so a refused resume changes nothing, and a start under way
+                    // still finds the pause it holds unchanged. An accepted resume changes it, and that start then doesn't clear it.
                     if (!state.parked.get() && !state.pendingPause.get()) {
                         throw new SubscriptionAlreadyRunningException(subscriptionId);
                     }
@@ -1805,7 +1970,10 @@ final class NamedCatchupSupport {
         // record put in after this resume read none
         resumesUnderWay.merge(subscriptionId, 1, Integer::sum);
         waitForResume(subscriptionId);
-        return Resumed.IN_WRAPPED_MODEL;
+        // Before the wrapped model reopens the run, whose report of the loss applies its takeover at once when the
+        // model names no run
+        Owned record = owned.get(subscriptionId);
+        return new Resumed(null, null, record, record == null ? PendingPause.NOT_PENDING : record.pauseAsked.clear());
     }
 
     Mono<Void> cancelSubscription(String subscriptionId) {
@@ -2044,8 +2212,9 @@ final class NamedCatchupSupport {
         // state is published. Run only with a launch that launch(..) named, once the state monitor is released.
         volatile Consumer<Object> launcher = launched -> {
         };
-        // Read and written under the state monitor. Set until nextLaunch names the first launch.
-        boolean launchPending = true;
+        // Written under the state monitor. Set until nextLaunch names the first launch. Volatile, since start(true)
+        // reads it without the monitor to pick the states it claims before its wakes.
+        volatile boolean launchPending = true;
 
         CatchupState(@Nullable HandedOver takesOver) {
             this.takesOver = takesOver;
@@ -2179,31 +2348,129 @@ final class NamedCatchupSupport {
         // The takeover a report of a lost live start proposed and nothing has committed or dropped yet, changed under
         // the per-id lock
         @Nullable ProposedTakeOver proposedTakeOver;
+        // A pause the wrapped model refused because it held the subscription paused for a proposed takeover, which holds
+        // the takeover replay paused once a proposal is applied. Kept on the record rather than on the proposal, since a
+        // start(true) that reopened the run and then threw resumed nothing, and the proposal the new run reports holds
+        // it then. Cleared by a resume and by a start(true) that returned, changed under the per-id lock.
+        final PendingPause pauseAsked = new PendingPause();
     }
 
-    // Whether a pause holds a replay, with a count of the changes to it, so a start(true) that cleared it and then threw
-    // sets it again only if no pause or resume changed it since
-    private static final class PendingPause {
+    // Whether a pause is asked for, with a count of the changes to it. A start(true) under way holds the pause it found
+    // until the wrapped start returned, see holdPause. A held pause reads as resumed by that start, as it did when the
+    // start cleared it up front, but stays set, so a start that throws doesn't clear it. A pause or a resume during
+    // the start changes it, and then that start no longer holds it. Each start holds the pause at the change it found,
+    // so a start clears only the pause it held, never one set after it, which another start may hold. A handover waits
+    // while a start holds the pause set now, and is woken once none does, see takeWake.
+    static final class PendingPause {
         static final long NOT_PENDING = -1;
         private boolean pending;
         private long changes;
+        private final List<Hold> holds = new ArrayList<>();
+        // What the handovers waiting while the pause set now is held wait for, null when none waits
+        private Sinks.@Nullable Empty<Void> waiters;
+        // No start holds the pause set now any more, and the waiters are still to be woken
+        private boolean wakeDue;
 
+        // One start's hold, at the change of the pause it found, moved to the change a restore made of the pause it held
+        static final class Hold {
+            private long at;
+
+            private Hold(long at) {
+                this.at = at;
+            }
+        }
+
+        // As a caller reads it, so false while a start holds it
         synchronized boolean get() {
-            return pending;
+            return pending && !held();
         }
 
         synchronized void set(boolean pending) {
+            boolean wasHeld = held();
             this.pending = pending;
             changes++;
+            noteHeldEnded(wasHeld);
         }
 
+        // A pause of a held pause sets it again, so it holds once the start returned
         synchronized boolean getAndSet(boolean pending) {
-            boolean was = this.pending;
-            set(pending);
+            boolean was = get();
+            if (was != pending) {
+                set(pending);
+            }
             return was;
         }
 
-        // Answers the change that cleared the pause, or NOT_PENDING when none was pending
+        // Set whether a start holds it or not
+        synchronized boolean isSet() {
+            return pending;
+        }
+
+        private boolean held() {
+            return pending && holds.stream().anyMatch(hold -> hold.at == changes);
+        }
+
+        private boolean heldBy(Hold hold) {
+            return pending && hold.at == changes && holds.contains(hold);
+        }
+
+        private void noteHeldEnded(boolean wasHeld) {
+            if (wasHeld && !held() && waiters != null) {
+                wakeDue = true;
+            }
+        }
+
+        // Null when no pause is set, so there is nothing to hold
+        synchronized @Nullable Hold hold() {
+            if (!pending) {
+                return null;
+            }
+            Hold hold = new Hold(changes);
+            holds.add(hold);
+            return hold;
+        }
+
+        // What completes once no start holds the pause set now, or null when none holds it. A handover that waited on
+        // it asks again once it completed.
+        synchronized @Nullable Mono<Void> whileHeld() {
+            if (!held()) {
+                return null;
+            }
+            if (waiters == null) {
+                waiters = Sinks.empty();
+            }
+            return waiters.asMono();
+        }
+
+        // What to complete, with no lock held, once no start holds the pause the waiters waited on, null when nothing
+        // is to be woken. A handover runs on the thread that completes it. A wait after this gets a new sink.
+        synchronized Sinks.@Nullable Empty<Void> takeWake() {
+            if (!wakeDue) {
+                return null;
+            }
+            wakeDue = false;
+            Sinks.Empty<Void> woken = waiters;
+            waiters = null;
+            return woken;
+        }
+
+        // Once a wrapped start returned, clears the pause it held unless a pause or a resume changed it since
+        synchronized boolean clearIfHeld(Hold hold) {
+            if (!heldBy(hold)) {
+                return false;
+            }
+            set(false);
+            return true;
+        }
+
+        // Once a start returned, whether it cleared the pause or not
+        synchronized void release(Hold hold) {
+            boolean wasHeld = held();
+            holds.remove(hold);
+            noteHeldEnded(wasHeld);
+        }
+
+        // Answers the change that cleared the pause, or NOT_PENDING when none was set
         synchronized long clear() {
             if (!pending) {
                 return NOT_PENDING;
@@ -2212,24 +2479,29 @@ final class NamedCatchupSupport {
             return changes;
         }
 
+        // Sets the pause cleared again unless it changed since, held again by the starts that held it as it was cleared
         synchronized void restore(long cleared) {
             if (changes == cleared) {
                 set(true);
+                for (Hold hold : holds) {
+                    if (hold.at == cleared - 1) {
+                        hold.at = changes;
+                    }
+                }
             }
         }
     }
 
     // A takeover of the live start made lost, proposed by a report from run. heldPaused is whether the wrapped model
     // held the subscription paused when the loss was reported. Changed under the per-id lock: applied once it marked
-    // the takeover asked for and registered what launches, pauseAsked once a pause came while it waited, waitsForReopen
-    // while a reopen that can replace run is under way, and commitWaits once what the wrapped model runs once it paused
-    // run came meanwhile.
+    // the takeover asked for and registered what launches, waitsForReopen while a reopen that can replace run is under
+    // way, and commitWaits once what the wrapped model runs once it paused run came meanwhile. A pause asked for while
+    // it waited is kept on the record, see Owned.pauseAsked.
     private static final class ProposedTakeOver {
         final HandedOver made;
         final NativeRun run;
         final boolean heldPaused;
         boolean applied;
-        boolean pauseAsked;
         boolean waitsForReopen;
         boolean commitWaits;
         @Nullable CatchupState launches;
