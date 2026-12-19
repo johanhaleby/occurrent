@@ -289,7 +289,8 @@ class ProjectionAnnotationRecordAppliedAppendsResetMongoTest {
     }
 
     static class RecordingCounterProjection {
-        @Projection(id = "recording-counter", recordAppliedAppends = true, storeName = "counterStore", startAt = StartPosition.BEGINNING)
+        // DEFAULT starts a replaying projection in the background, so an early write would be replayed and a replay records nothing
+        @Projection(id = "recording-counter", recordAppliedAppends = true, storeName = "counterStore", startAt = StartPosition.BEGINNING, startupMode = StartupMode.WAIT_UNTIL_STARTED)
         org.occurrent.dsl.projection.Projection<Counter, TestEvent, String> counter() {
             return org.occurrent.dsl.projection.Projection.<Counter, TestEvent, String>builder(new Counter(0))
                     .id(event -> "counter")
