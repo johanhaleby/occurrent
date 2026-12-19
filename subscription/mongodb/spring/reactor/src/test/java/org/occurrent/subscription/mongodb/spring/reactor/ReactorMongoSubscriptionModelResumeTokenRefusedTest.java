@@ -151,6 +151,7 @@ class ReactorMongoSubscriptionModelResumeTokenRefusedTest {
                 writerStarted.countDown();
             }
         });
+        writer.setDaemon(true);
         writer.start();
 
         // When
@@ -169,6 +170,28 @@ class ReactorMongoSubscriptionModelResumeTokenRefusedTest {
 
         // Then
         assertThat(thrown).as("reading the model log while another thread logs to it").isNull();
+    }
+
+    @Test
+    void the_model_log_snapshot_waits_for_the_monitor_that_the_appender_holds_while_it_appends() throws InterruptedException {
+        // Given
+        CountDownLatch snapshotReturned = new CountDownLatch(1);
+        Thread reader = new Thread(() -> {
+            modelLogSnapshot();
+            snapshotReturned.countDown();
+        });
+        reader.setDaemon(true);
+
+        // When
+        boolean returnedWhileTheAppenderWasLocked;
+        synchronized (modelLog) {
+            reader.start();
+            returnedWhileTheAppenderWasLocked = snapshotReturned.await(500, TimeUnit.MILLISECONDS);
+        }
+
+        // Then
+        assertThat(returnedWhileTheAppenderWasLocked).as("the snapshot returned while the appender's monitor was held").isFalse();
+        assertThat(snapshotReturned.await(10, TimeUnit.SECONDS)).as("the snapshot returned once the monitor was released").isTrue();
     }
 
     @Test
