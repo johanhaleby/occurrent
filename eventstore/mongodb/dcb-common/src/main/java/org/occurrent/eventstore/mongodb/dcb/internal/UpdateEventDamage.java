@@ -262,6 +262,20 @@ public final class UpdateEventDamage {
     }
 
     /**
+     * Whether the counter document holds a number below zero, which {@link #counterValue(Object)} rejects. The next
+     * append reserves a position at or below zero, which a replay from position 0 never returns. Unlike
+     * {@link #wrongCounter(Document, Document)} this is cheap, needs neither a scan nor the highest position, and
+     * every store asks it at startup whether or not {@code requireRepairedEvents} is set.
+     *
+     * @param counter the position counter document, or {@code null} if there is none
+     * @return {@code true} if the counter document exists and its value is a number below zero
+     */
+    public static boolean negativeCounter(@Nullable Document counter) {
+        return counter != null && counter.get(DcbMarkerModel.COUNTER_POSITION) instanceof Number stored
+                && counterValue(stored) == null && stored.doubleValue() < 0;
+    }
+
+    /**
      * The position {@code stored} holds if it passes {@link #validPosition()}, a positive integer that fits in a
      * {@code long}, so the repair tool and the stores agree on which stored values are positions.
      *

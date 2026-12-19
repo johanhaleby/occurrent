@@ -1422,6 +1422,11 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     // positive integer, every event whose tag fields are not what an append writes, a counter no writer would
     // store and a position above the counter, a missing one counting as zero, at the cost of a collection scan.
     private static void warnOrFailOnEventsDamagedByUpdateEvent(MongoCollection<Document> eventCollection, MongoCollection<Document> positionCollection, boolean requireRepairedEvents) {
+        // A negative counter is refused whatever requireRepairedEvents says, the next append would lose its event.
+        // With it set, wrongCounter below refuses it with the repair message.
+        if (!requireRepairedEvents && UpdateEventDamage.negativeCounter(positionCollection.find(eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID)).first())) {
+            throw UpdateEventRepairValidator.negativeCounter(eventCollection.getNamespace().getCollectionName());
+        }
         Bson damaged = requireRepairedEvents ? UpdateEventDamage.wrongPositionOrTagIndex() : UpdateEventDamage.positionStoredAsString();
         // Whether one exists, not what is in it. Without the projection this pulls a whole stored event, payload and
         // all, into the startup path of an affected store.
