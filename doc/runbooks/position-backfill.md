@@ -83,8 +83,11 @@ collection on an unplanned upgrade. Enabling it explicitly is how you say the up
 - Catch-up subscriptions stay on the legacy time/`$natural` path until the backfill (step 4) completes and full
   coverage is verified (step 5), because position-based catch-up would otherwise miss any un-positioned historical
   event.
-- The startup guard logs a WARN (or fails hard, if `requireBackfilledPosition` is enabled) pointing at this runbook
-  for as long as un-positioned events remain in the collection.
+- The startup guard points at this runbook for as long as un-positioned events remain in the collection. A
+  STREAM-only store logs a WARN, or fails if `requireBackfilledPosition(true)` is set. A store with the DCB capability
+  fails by default, because a position-ordered read and a replay from position 0 skip those events. Setting
+  `requireBackfilledPosition(false)` on it starts the store with a WARN, and it then skips those events on every
+  replay until the backfill has run.
 
 If you can take a short write freeze instead, backfill first (step 4) with writes stopped, then deploy with stream
 position left on its default. Once every event has a `position` the default store keeps position on by itself, so
