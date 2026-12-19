@@ -34,8 +34,11 @@ import org.occurrent.eventstore.mongodb.spring.blocking.EventStoreConfig;
 import org.occurrent.eventstore.mongodb.spring.blocking.SpringMongoEventStore;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 import org.occurrent.retry.RetryStrategy;
+import org.occurrent.subscription.CatchupCannotResumeException;
+import org.occurrent.subscription.CheckpointWriteConditionNotFulfilledException;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.UnsupportedStartAtException;
+import org.occurrent.subscription.api.blocking.StartRefusalReportingSubscriptions.StartRefusalListener;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.mongodb.MongoOperationTimeCheckpoint;
 import org.occurrent.subscription.mongodb.internal.MongoCommons;
@@ -55,6 +58,7 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -256,6 +260,83 @@ class SpringMongoSubscriptionModelStartAtNowWhileStoppedTest {
         assertThat(delivered).as("events delivered to the action").isEmpty();
         assertThat(thrown).as("thrown by subscribe").hasCauseReference(pingFailure);
         assertThat(model.subscriptionIds()).as("known subscriptions").doesNotContain(subscriptionId);
+    }
+
+    @Test
+    void a_resume_interrupted_while_subscribe_asks_for_the_present_leaves_the_subscription_paused_without_refusing_it_and_a_later_resume_delivers() throws Exception {
+        // Given: the subscribe's ping held until the resumed run was interrupted while it waited for the attempt at the present
+        model = modelWith(RetryStrategy.fixed(Duration.ofMillis(10)));
+        executor.release();
+        List<String> toldTheListener = new CopyOnWriteArrayList<>();
+        model.addStartRefusalListener(listenerThatRecordsEachCallIn(toldTheListener));
+        CountDownLatch pinging = new CountDownLatch(1);
+        CountDownLatch pingAnswers = new CountDownLatch(1);
+        onPing = ping -> {
+            pinging.countDown();
+            awaitUninterruptibly(pingAnswers);
+        };
+        String subscriptionId = UUID.randomUUID().toString();
+        FutureTask<Subscription> subscribing = new FutureTask<>(() -> model.subscribe(subscriptionId, StartAt.now(), delivered::add));
+        Thread.ofPlatform().start(subscribing);
+
+        // When
+        Subscription resumed;
+        try {
+            assertThat(awaitUninterruptibly(pinging)).as("the subscribe pinged").isTrue();
+            int tasksBefore = executor.tasks.size();
+            resumed = model.resumeSubscription(subscriptionId);
+            interruptWhileItWaits(executor.taskStartedAfter(tasksBefore));
+        } finally {
+            pingAnswers.countDown();
+        }
+        subscribing.get(30, TimeUnit.SECONDS);
+        Throwable thrown = catchThrowable(() -> resumed.waitUntilStarted(Duration.ofSeconds(5)));
+
+        // Then
+        assertThat(model.isRunning(subscriptionId)).as("running").isFalse();
+        assertThat(model.isPaused(subscriptionId)).as("paused").isTrue();
+        assertThat(thrown).as("thrown by waiting for the interrupted resume to start").isInstanceOf(UnsupportedStartAtException.class);
+        assertThat(toldTheListener).as("calls to the start refusal listener").isEmpty();
+        assertThat(model.resumeSubscription(subscriptionId).waitUntilStarted(Duration.ofSeconds(15))).as("a later resume started").isTrue();
+        CloudEvent event = anEvent();
+        eventStore().write(UUID.randomUUID().toString(), 0, List.of(event));
+        await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> assertThat(delivered).extracting(CloudEvent::getId).containsExactly(event.getId()));
+    }
+
+    @Test
+    void start_throws_an_UnsupportedStartAtException_when_its_run_is_interrupted_while_subscribe_asks_for_the_present() throws Exception {
+        // Given: the subscribe's ping held until the started run was interrupted while it waited for the attempt at the present
+        model = modelWith(RetryStrategy.fixed(Duration.ofMillis(10)));
+        executor.release();
+        CountDownLatch pinging = new CountDownLatch(1);
+        CountDownLatch pingAnswers = new CountDownLatch(1);
+        onPing = ping -> {
+            pinging.countDown();
+            awaitUninterruptibly(pingAnswers);
+        };
+        String subscriptionId = UUID.randomUUID().toString();
+        FutureTask<Subscription> subscribing = new FutureTask<>(() -> model.subscribe(subscriptionId, StartAt.now(), delivered::add));
+        Thread.ofPlatform().start(subscribing);
+        FutureTask<Void> starting = new FutureTask<>(() -> {
+            model.start(true);
+            return null;
+        });
+
+        // When
+        try {
+            assertThat(awaitUninterruptibly(pinging)).as("the subscribe pinged").isTrue();
+            int tasksBefore = executor.tasks.size();
+            Thread.ofPlatform().start(starting);
+            interruptWhileItWaits(executor.taskStartedAfter(tasksBefore));
+        } finally {
+            pingAnswers.countDown();
+        }
+        subscribing.get(30, TimeUnit.SECONDS);
+        Throwable thrown = catchThrowable(() -> starting.get(10, TimeUnit.SECONDS));
+
+        // Then
+        assertThat(thrown).as("thrown by start").isInstanceOf(ExecutionException.class).cause().isInstanceOf(UnsupportedStartAtException.class);
+        assertThat(model.isPaused(subscriptionId)).as("paused").isTrue();
     }
 
     @Test
@@ -491,11 +572,50 @@ class SpringMongoSubscriptionModelStartAtNowWhileStoppedTest {
     }
 
     /**
+     * Interrupts the thread of {@code task} once it waits, which is where its run waits for the subscribe's attempt at
+     * the present, and returns once the run has ended.
+     */
+    private static void interruptWhileItWaits(Task task) throws InterruptedException {
+        await().atMost(Duration.ofSeconds(10)).until(() -> task.thread().getState() == Thread.State.TIMED_WAITING);
+        task.thread().interrupt();
+        assertThat(task.ended().await(10, TimeUnit.SECONDS)).as("the interrupted run ended").isTrue();
+    }
+
+    private static StartRefusalListener listenerThatRecordsEachCallIn(List<String> calls) {
+        return new StartRefusalListener() {
+            @Override
+            public void handleStartRefusal(String subscriptionId, UnsupportedStartAtException refusal) {
+                calls.add("start refusal of " + subscriptionId);
+            }
+
+            @Override
+            public void handleHeldPaused(String subscriptionId, UnsupportedStartAtException refusal) {
+                calls.add("held paused " + subscriptionId);
+            }
+
+            @Override
+            public void handleHeldPaused(String subscriptionId, CatchupCannotResumeException refusal) {
+                calls.add("held paused " + subscriptionId + " for a catch-up");
+            }
+
+            @Override
+            public void handleStoredPositionMovedEarlier(String subscriptionId, CheckpointWriteConditionNotFulfilledException refusal) {
+                calls.add("stored position moved earlier for " + subscriptionId);
+            }
+        };
+    }
+
+    private record Task(Thread thread, CountDownLatch ended) {
+    }
+
+    /**
      * Holds every task it is given until {@link #release()}, then runs the held ones and every later one on a thread
-     * of its own, so the model works as it would on a plain cached pool once the test lets it.
+     * of its own, so the model works as it would on a plain cached pool once the test lets it. Each task records the
+     * thread it runs on and when it ends.
      */
     private static final class HeldExecutor extends ThreadPoolExecutor {
         private final List<Runnable> held = new ArrayList<>();
+        private final List<Task> tasks = new CopyOnWriteArrayList<>();
         private boolean holding = true;
 
         HeldExecutor() {
@@ -503,7 +623,16 @@ class SpringMongoSubscriptionModelStartAtNowWhileStoppedTest {
         }
 
         @Override
-        public void execute(Runnable task) {
+        public void execute(Runnable command) {
+            Runnable task = () -> {
+                Task started = new Task(Thread.currentThread(), new CountDownLatch(1));
+                tasks.add(started);
+                try {
+                    command.run();
+                } finally {
+                    started.ended().countDown();
+                }
+            };
             synchronized (this) {
                 if (holding) {
                     held.add(task);
@@ -511,6 +640,11 @@ class SpringMongoSubscriptionModelStartAtNowWhileStoppedTest {
                 }
             }
             super.execute(task);
+        }
+
+        Task taskStartedAfter(int tasksBefore) {
+            await().atMost(Duration.ofSeconds(10)).until(() -> tasks.size() > tasksBefore);
+            return tasks.get(tasksBefore);
         }
 
         void release() {

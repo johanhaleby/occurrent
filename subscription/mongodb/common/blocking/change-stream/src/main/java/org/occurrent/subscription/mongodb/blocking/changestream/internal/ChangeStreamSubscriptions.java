@@ -500,6 +500,9 @@ public final class ChangeStreamSubscriptions {
             // Every run of a subscription held paused waits for the subscribe's attempt at the present, whatever its
             // position, so no run opens its change stream or calls the action for a subscribe that then throws
             if (!internalSubscription.presentAtSubscribe.subscribeSucceededFor(internalSubscription)) {
+                if (Thread.currentThread().isInterrupted() && !internalSubscription.presentAtSubscribe.isCancelled()) {
+                    heldPausedAfterAnInterrupt(subscriptionId, internalSubscription);
+                }
                 return;
             }
             // Even when the run is already closed, so a pause doesn't end the question. Outside the retry below, so a
@@ -772,6 +775,21 @@ public final class ChangeStreamSubscriptions {
     // also when an earlier wait counted this run as started, and so does the handle subscribe returned, until a later
     // run starts. The refusal is recorded before the run is changed to paused, as refuseStart records it before it
     // removes the run, so a start(true) that finds the run no longer running reads the refusal
+    // For a run whose thread was interrupted while it waited for the subscribe's attempt at the present. Paused rather
+    // than left running with no change stream, and its handles throw, so a start(true) and a waitUntilStarted(..) don't
+    // count it as started. A resume opens it again. The start refusal listeners aren't told, since the position wasn't
+    // refused
+    private void heldPausedAfterAnInterrupt(String subscriptionId, InternalSubscription internalSubscription) {
+        UnsupportedStartAtException failure = new UnsupportedStartAtException(internalSubscription.currentStartAt.get(), "The thread opening the change stream of subscription \""
+                + subscriptionId + "\" was interrupted while it waited for the subscribe's attempt at the present. It is paused, and resuming it opens the change stream again.");
+        if (pausedOnThisRun(subscriptionId, internalSubscription, () -> internalSubscription.recordHeld(failure))) {
+            internalSubscription.releaseWaitersOfAFailedStart();
+            log.error("Subscription {} was interrupted before its change stream opened. It is paused, and resuming it opens the change stream again.", subscriptionId, failure);
+        } else {
+            log.debug("Subscription {} was interrupted before its change stream opened, but it was paused, resumed, cancelled or shut down meanwhile.", subscriptionId);
+        }
+    }
+
     private void heldPausedWithoutAPosition(String subscriptionId, InternalSubscription internalSubscription, NoPositionAtThePresent noPosition) {
         UnsupportedStartAtException refusal = noPosition.heldRefusalOf(subscriptionId, internalSubscription.currentStartAt.get());
         if (pausedOnThisRun(subscriptionId, internalSubscription, () -> internalSubscription.recordHeld(refusal))) {
@@ -1682,9 +1700,16 @@ public final class ChangeStreamSubscriptions {
         }
 
         // False when the run was closed or the thread interrupted before the subscribe's attempt ended, or when the
-        // question was cancelled, as a subscribe that throws cancels it before the attempt ends
+        // question was cancelled, as a subscribe that throws cancels it before the attempt ends. An attempt that has
+        // ended, or that was never made, isn't waited for, so a run whose thread is interrupted goes on as it would
+        // without the attempt
         boolean subscribeSucceededFor(InternalSubscription run) {
-            return attemptOfTheSubscribeEnded(run) && !cancelled;
+            boolean ended = attemptOfTheSubscribe.getCount() == 0 || attemptOfTheSubscribeEnded(run);
+            return ended && !cancelled;
+        }
+
+        boolean isCancelled() {
+            return cancelled;
         }
 
         // False when the run was closed, the question cancelled or the thread interrupted before the attempt ended
