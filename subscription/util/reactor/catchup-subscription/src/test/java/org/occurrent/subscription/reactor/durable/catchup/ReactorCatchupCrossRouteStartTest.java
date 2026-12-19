@@ -425,6 +425,69 @@ class ReactorCatchupCrossRouteStartTest {
         assertPausedUntilTheResume(startFailure, seen);
     }
 
+    @Test
+    void a_subscription_subscribed_under_the_id_of_a_paused_replay_cancelled_during_a_start_that_fails_keeps_running() {
+        // Given
+        Sinks.Empty<Void> reads = reader.blockReads();
+        catchup.subscribe(STREAM, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), __ -> Mono.empty());
+        catchup.pauseSubscription(STREAM);
+        AtomicBoolean firstHandedOverUnpaused = new AtomicBoolean();
+        AtomicBoolean secondHandedOverRunning = new AtomicBoolean();
+        wrapped.beforeTheNextStart = () -> {
+            reads.tryEmitEmpty();
+            firstHandedOverUnpaused.set(!catchup.isCatchingUp(STREAM) && wrapped.isRunning(STREAM));
+            catchup.cancelSubscription(STREAM).block(Duration.ofSeconds(10));
+            Subscription second = catchup.subscribe(STREAM, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), __ -> Mono.empty());
+            second.waitUntilStarted().block(Duration.ofSeconds(10));
+            secondHandedOverRunning.set(!catchup.isCatchingUp(STREAM) && wrapped.isRunning(STREAM));
+            throw new IllegalStateException("start failed");
+        };
+
+        // When
+        Throwable startFailure = catchThrowable(() -> catchup.start(true));
+
+        // Then
+        assertAll(
+                () -> assertThat(firstHandedOverUnpaused).as("whether the first replay handed over unpaused during the start").isTrue(),
+                () -> assertThat(secondHandedOverRunning).as("whether the second subscription handed over running during the start").isTrue(),
+                () -> assertThat(startFailure).as("what the start threw").hasMessage("start failed"),
+                () -> assertThat(catchup.isPaused(STREAM)).as("whether the second subscription is paused after the start failed").isFalse(),
+                () -> assertThat(catchup.isRunning(STREAM)).as("whether the second subscription runs after the start failed").isTrue());
+    }
+
+    @Test
+    void a_subscription_resumed_after_a_pause_its_replay_applied_on_handing_over_during_a_start_that_fails_keeps_running() {
+        // Given
+        Sinks.Empty<Void> reads = reader.blockReads();
+        catchup.subscribe(STREAM, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), __ -> Mono.empty());
+        catchup.pauseSubscription(STREAM);
+        AtomicReference<@Nullable Throwable> pauseDuringTheStart = new AtomicReference<>();
+        AtomicBoolean handedOverPaused = new AtomicBoolean();
+        AtomicReference<@Nullable Throwable> resumeDuringTheStart = new AtomicReference<>();
+        AtomicBoolean runningAfterTheResume = new AtomicBoolean();
+        wrapped.beforeTheNextStart = () -> {
+            pauseDuringTheStart.set(catchThrowable(() -> catchup.pauseSubscription(STREAM)));
+            reads.tryEmitEmpty();
+            handedOverPaused.set(!catchup.isCatchingUp(STREAM) && wrapped.isPaused(STREAM));
+            resumeDuringTheStart.set(catchThrowable(() -> catchup.resumeSubscription(STREAM)));
+            runningAfterTheResume.set(wrapped.isRunning(STREAM));
+            throw new IllegalStateException("start failed");
+        };
+
+        // When
+        Throwable startFailure = catchThrowable(() -> catchup.start(true));
+
+        // Then
+        assertAll(
+                () -> assertThat(pauseDuringTheStart.get()).as("what the pause during the start threw").isNull(),
+                () -> assertThat(handedOverPaused).as("whether the replay handed over paused during the start").isTrue(),
+                () -> assertThat(resumeDuringTheStart.get()).as("what the resume during the start threw").isNull(),
+                () -> assertThat(runningAfterTheResume).as("whether the subscription ran after the resume during the start").isTrue(),
+                () -> assertThat(startFailure).as("what the start threw").hasMessage("start failed"),
+                () -> assertThat(catchup.isPaused(STREAM)).as("whether the subscription is paused after the start failed").isFalse(),
+                () -> assertThat(catchup.isRunning(STREAM)).as("whether the subscription runs after the start failed").isTrue());
+    }
+
     private void subscribeHandedOver(String id, SubscriptionFilter filter) {
         Subscription subscription = catchup.subscribe(id, filter, StartAt.checkpoint(GlobalCheckpoint.of(0)), __ -> Mono.empty());
         StepVerifier.create(subscription.waitUntilStarted()).expectComplete().verify(Duration.ofSeconds(10));
