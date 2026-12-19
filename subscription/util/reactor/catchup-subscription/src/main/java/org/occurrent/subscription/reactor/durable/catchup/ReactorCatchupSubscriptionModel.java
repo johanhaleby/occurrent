@@ -37,6 +37,7 @@ import org.occurrent.subscription.internal.GoverningCheckpoint;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
@@ -362,7 +363,30 @@ public class ReactorCatchupSubscriptionModel implements CheckpointAwareSubscript
 
     @Override
     public void start(boolean resumeSubscriptionsAutomatically) {
-        innerModels().forEach(inner -> inner.start(resumeSubscriptionsAutomatically));
+        if (!resumeSubscriptionsAutomatically) {
+            innerModels().forEach(inner -> inner.start(false));
+            return;
+        }
+        // Each route's wrapped start(true) reopens the ids of every route, so every route counts each of them as a start
+        // under way, and the end of the last one decides what waited in every route
+        List<NamedCatchupSupport> supports = namedSupports().toList();
+        supports.forEach(NamedCatchupSupport::startBegins);
+        Throwable startFailure = null;
+        try {
+            supports.forEach(NamedCatchupSupport::waitForStart);
+            innerModels().forEach(inner -> inner.start(true));
+        } catch (RuntimeException | Error e) {
+            startFailure = e;
+            throw e;
+        } finally {
+            Throwable failure = startFailure;
+            for (NamedCatchupSupport support : supports) {
+                failure = support.startEnds(failure);
+            }
+            if (startFailure == null) {
+                NamedCatchupSupport.rethrow(failure);
+            }
+        }
     }
 
     // Not running while any inner model is stopped, since a subscription routed to it would be paused

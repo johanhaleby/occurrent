@@ -1254,10 +1254,32 @@ final class NamedCatchupSupport {
     // distinct failure of a decision suppressed on it, and one exception thrown for several ids is attached once, since
     // an exception cannot suppress itself.
     private void startEnded(@Nullable Throwable startFailure) {
-        if (startsUnderWay.decrementAndGet() > 0) {
-            return;
+        Throwable failure = startEnds(startFailure);
+        if (startFailure == null) {
+            rethrow(failure);
         }
-        Throwable failure = startFailure;
+    }
+
+    // A start of a model that runs several routes over one wrapped model, each with a support of its own. Every route's
+    // wrapped start(true) reopens every id the wrapped model holds, the ids of the other routes included, so that model
+    // counts its start in the support of every route, and then has every proposal wait for it, before the first route
+    // starts. Ended by startEnds, also when waitForStart throws.
+    void startBegins() {
+        startsUnderWay.incrementAndGet();
+    }
+
+    // After startBegins, so a proposal of an id put in after the ids were read waits for that start too
+    void waitForStart() {
+        owned.keySet().forEach(this::waitForStart);
+    }
+
+    // Ends a start counted by startBegins or by start(true). Once the last start under way ended, decides the proposal
+    // of every id, and still decides the other ids when the decision of one throws. Answers failure, the first failure
+    // of a decision when failure is null, with each other distinct failure of a decision suppressed on it.
+    @Nullable Throwable startEnds(@Nullable Throwable failure) {
+        if (startsUnderWay.decrementAndGet() > 0) {
+            return failure;
+        }
         for (String subscriptionId : owned.keySet()) {
             try {
                 decideAfterReopens(subscriptionId);
@@ -1269,9 +1291,10 @@ final class NamedCatchupSupport {
                 }
             }
         }
-        if (startFailure != null) {
-            return;
-        }
+        return failure;
+    }
+
+    static void rethrow(@Nullable Throwable failure) {
         if (failure instanceof Error error) {
             throw error;
         }
