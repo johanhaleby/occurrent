@@ -525,6 +525,7 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
                 }
                 throw e;
             }
+            attempts.forEach(AbstractCatchupSubscriptionModel::liveStartReturned);
             resumeOnceTheLiveDelegateStarted(resumeSubscriptionsAutomatically, replaysOnResume, startResumes, call, shutdownsBegunBefore);
         });
         return true;

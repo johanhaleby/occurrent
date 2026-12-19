@@ -6,8 +6,10 @@ import org.occurrent.subscription.UnknownSubscriptionException;
 import org.occurrent.subscription.blocking.durable.catchup.lifecycle.InterleavingRunner.Run;
 import org.occurrent.subscription.blocking.durable.catchup.lifecycle.LifecycleCall.Kind;
 import org.occurrent.subscription.blocking.durable.catchup.lifecycle.LifecycleCall.Scenario;
+import org.occurrent.subscription.blocking.durable.catchup.lifecycle.LifecycleCall.StartFailure;
 
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -18,6 +20,7 @@ class CatchupLifecyclePauseAgainstStopExamplesTest {
     private static final String OK = "ok";
     private static final String NOT_RUNNING = SubscriptionNotRunningException.class.getSimpleName();
     private static final String UNKNOWN = UnknownSubscriptionException.class.getSimpleName();
+    private static final String INJECTED = CatchupLifecycleSpec.INJECTED;
 
     private static Run plainRun() {
         return new Run(new Scenario(false, 0, 0, List.of(List.of())));
@@ -79,6 +82,59 @@ class CatchupLifecyclePauseAgainstStopExamplesTest {
             assertThat(run.model.isRunning("b")).isFalse();
         } finally {
             releaseAndClose(run);
+        }
+    }
+
+    @Example
+    void a_pause_of_a_subscription_subscribed_on_a_stopped_model_while_a_start_false_that_fails_before_it_took_effect_runs_is_refused() throws Exception {
+        assertAPauseWhileAFailingStartRunsIsRefused(false);
+    }
+
+    @Example
+    void a_pause_of_a_subscription_subscribed_on_a_stopped_composite_model_while_a_start_false_that_fails_before_it_took_effect_runs_is_refused() throws Exception {
+        assertAPauseWhileAFailingStartRunsIsRefused(true);
+    }
+
+    // A start whose live start fails before it took effect leaves the model stopped as if it never happened (ADR 177), so
+    // the subscribe parks the replay as on a stopped model and the pause finds it parked
+    private static void assertAPauseWhileAFailingStartRunsIsRefused(boolean composite) throws Exception {
+        Run run = new Run(new Scenario(composite, 0, 0, List.of(List.of())));
+        CountDownLatch liveStartReached = new CountDownLatch(1);
+        CountDownLatch releaseLiveStart = new CountDownLatch(1);
+        CompletableFuture<String> start = new CompletableFuture<>();
+        try {
+            // Given a stopped model and a start(false) held inside the live start, which then fails before it took effect
+            assertThat(execute(run, Kind.STOP, null)).isEqualTo(OK);
+            run.live.beforeStart = () -> {
+                liveStartReached.countDown();
+                awaitQuietly(releaseLiveStart);
+            };
+            Thread.ofPlatform().start(() -> start.complete(InterleavingRunner.execute(run, new LifecycleCall(Kind.START_FALSE, null, StartFailure.BEFORE_EFFECT))));
+            assertThat(liveStartReached.await(5, TimeUnit.SECONDS)).as("the start reached the live start").isTrue();
+            assertThat(execute(run, Kind.SUBSCRIBE, "a")).isEqualTo(OK);
+
+            // When a is paused while the start is still held, and the start then fails
+            String pause = execute(run, Kind.PAUSE, "a");
+            releaseLiveStart.countDown();
+
+            // Then the start failed and the pause is refused, as for a subscription subscribed on a stopped model
+            assertThat(start.get(10, TimeUnit.SECONDS)).as("what the start gave").isEqualTo(INJECTED);
+            assertThat(pause).as("what the pause of a gave while the failing start ran").isEqualTo(NOT_RUNNING);
+            InterleavingRunner.quiesce(run);
+            assertThat(run.model.isRunning()).as("whether the model runs").isFalse();
+            assertThat(run.model.isPaused("a")).as("whether a reads paused").isTrue();
+        } finally {
+            releaseLiveStart.countDown();
+            start.get(10, TimeUnit.SECONDS);
+            releaseAndClose(run);
+        }
+    }
+
+    private static void awaitQuietly(CountDownLatch latch) {
+        try {
+            latch.await(10, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 

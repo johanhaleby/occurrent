@@ -170,6 +170,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     private long liveDelegateResumes = 0;
     // Whether stopped was set by a start whose live delegate failed, rather than by a stop
     private boolean stoppedByFailedStart = false;
+    // The start that found this model stopped and whose live start hasn't returned or thrown yet. A start made from inside
+    // it with no stop asked since finds the model started, as it would have once that start took effect
+    private @Nullable StartAttempt awaitedLiveStart;
     // Replays subscribed while this model was stopped, and replays a stop() cut short. The live delegate knows none of
     // them until start(true) or a resume runs the replay again.
     private final ConcurrentMap<String, ParkedReplay> parkedReplays = new ConcurrentHashMap<>();
@@ -1288,6 +1291,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 }
                 throw e;
             }
+            liveStartReturned(attempt);
             resumeOnceTheLiveDelegateStarted(resumeSubscriptionsAutomatically, resumeEachHere, startResumes, call, shutdownsBegunBefore);
         });
         return true;
@@ -7477,23 +7481,55 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     }
 
     /**
-     * The call of a start, whether it found this model stopped, and where the lifecycle and the resumes of the live
-     * delegate stood once it allowed replays to run again.
+     * The call of a start, whether it found this model stopped, and where the lifecycle, the resumes of the live
+     * delegate and the stops asked stood as it began.
      */
-    record StartAttempt(LifecycleCall call, boolean wasStopped, long generation, long liveDelegateResumes) {
+    record StartAttempt(LifecycleCall call, boolean wasStopped, long generation, long liveDelegateResumes, long stopsAsked) {
     }
 
     /**
-     * Allows the next replay on this model to run, as {@link #resumeReplay()} does, before the live delegate is
-     * started for {@code call}, which {@link #startBegins()} returned. Hand the result to
+     * Records where the lifecycle stood as the live delegate is about to be started for {@code call}, which
+     * {@link #startBegins()} returned. A stopped model stays stopped until {@link #liveStartReturned(StartAttempt)}, so a
+     * call made while the live delegate starts acts as on a stopped model. A start made from inside that one, with no
+     * stop since it began, finds the model started, as it would once the outer start took effect. Hand the result to
      * {@link #undoStart(StartAttempt, boolean, Throwable)} when that start throws.
      */
     StartAttempt beginStart(LifecycleCall call) {
         synchronized (lifecycleLock) {
-            StartAttempt attempt = new StartAttempt(call, stopped, ++lifecycleGeneration, liveDelegateResumes);
+            boolean awaitsAnOuterLiveStart = awaitedLiveStart != null && awaitedLiveStart.stopsAsked() == stopsAsked;
+            StartAttempt attempt = new StartAttempt(call, stopped && !awaitsAnOuterLiveStart, ++lifecycleGeneration, liveDelegateResumes, stopsAsked);
+            if (attempt.wasStopped()) {
+                awaitedLiveStart = attempt;
+            }
+            return attempt;
+        }
+    }
+
+    /**
+     * Allows the next replay on this model to run, as {@link #resumeReplay()} does, once the live delegate's start for
+     * {@code attempt} has returned, or has thrown with the delegate running. A {@link #stop()} or {@link #stopReplay()}
+     * since {@code attempt} began keeps the model stopped. A start since then that failed doesn't, since it changed
+     * nothing.
+     */
+    void liveStartReturned(StartAttempt attempt) {
+        synchronized (lifecycleLock) {
+            stopsAwaitingTheLiveStart(attempt);
+            startedUnlessStoppedSince(attempt);
+        }
+    }
+
+    // Under the lifecycle lock, once the live start of attempt has returned or thrown
+    private void stopsAwaitingTheLiveStart(StartAttempt attempt) {
+        if (awaitedLiveStart == attempt) {
+            awaitedLiveStart = null;
+        }
+    }
+
+    // Under the lifecycle lock
+    private void startedUnlessStoppedSince(StartAttempt attempt) {
+        if (stopsAsked == attempt.stopsAsked()) {
             stopped = false;
             stoppedByFailedStart = false;
-            return attempt;
         }
     }
 
@@ -7511,9 +7547,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     }
 
     /**
-     * Stops this model again after starting the live delegate threw, when the model was stopped before, the delegate
-     * is not running, and no other start or stop of this model and no resume of the delegate came since. A delegate
-     * that runs after all keeps this model started, so a later subscription replays and hands over to it.
+     * Keeps this model stopped after starting the live delegate threw, when the model was stopped before, the delegate
+     * is not running, and no other start or stop of this model and no resume of the delegate came since, and counts that
+     * as a stop. A delegate that runs after all starts this model as {@link #liveStartReturned(StartAttempt)} does, so a
+     * later subscription replays and hands over to it, and so does a resume of the delegate that came since.
      * <p>
      * It parks the replays in flight as {@link #stopReplay()} does, and tells each call to the subscriber's action that
      * one of them let through that its event is no longer wanted, without waiting for the action to return.
@@ -7523,13 +7560,23 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * @param startFailure     What the start threw, which a failure to park a replay is added to as suppressed
      */
     void undoStart(StartAttempt attempt, boolean liveDelegateRuns, Throwable startFailure) {
-        if (!attempt.wasStopped() || liveDelegateRuns) {
+        if (liveDelegateRuns) {
+            liveStartReturned(attempt);
+            return;
+        }
+        if (!attempt.wasStopped()) {
             return;
         }
         synchronized (lifecycleLock) {
-            // A resume of the delegate that returned after it was asked has moved liveDelegateResumes by now, and one
-            // still under way clears this stop in liveDelegateResumed() once it returns
-            if (attempt.generation() != lifecycleGeneration || attempt.liveDelegateResumes() != liveDelegateResumes) {
+            stopsAwaitingTheLiveStart(attempt);
+            if (attempt.generation() != lifecycleGeneration) {
+                return;
+            }
+            // A resume of the delegate that returned after it was asked has moved liveDelegateResumes by now and starts
+            // the model as resuming a subscription does, and one still under way clears this stop in
+            // liveDelegateResumed() once it returns
+            if (attempt.liveDelegateResumes() != liveDelegateResumes) {
+                startedUnlessStoppedSince(attempt);
                 return;
             }
             stopped = true;

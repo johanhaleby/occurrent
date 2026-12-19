@@ -593,60 +593,61 @@ class StreamCatchupStopsRetryTest {
     }
 
     @Test
-    void a_canResumeFrom_that_answers_false_once_a_failed_start_stopped_the_model_again_during_it_and_another_start_waits_for_that_start_does_not_hold_the_subscription_as_unable_to_resume_and_the_replay_runs_again_to_go_live() {
+    void a_subscribe_made_while_the_live_delegate_of_a_stopped_model_starts_parks_its_replay_without_asking_canResumeFrom_and_a_failed_start_leaves_it_parked_until_the_next_start_runs_it_to_go_live() {
         Site site = Site.CAN_RESUME_FROM_AT_THE_START_OF_A_POSITION_REPLAY;
-        // Given a wrapped model whose first canResumeFrom begins while the replay is wanted, waits, and then answers false
+        // Given a wrapped model that records when a replay asks canResumeFrom
         CompletableFuture<Void> began = new CompletableFuture<>();
-        CompletableFuture<Void> mayAnswer = new CompletableFuture<>();
-        AtomicBoolean firstCall = new AtomicBoolean(true);
         createModelsFor(site, false);
-        // A replay origin after the beginning, so a false that is read as lost history holds the subscription as unable to resume
         StartAt startAt = StartAt.checkpoint(new StringBasedCheckpoint(CatchupCheckpoints.format(2, 1, 3, LIVE_START)));
         live.doesNotRetry();
-        live.answersFalseOnceAfterReadingStillWanted(stillWanted -> {
-            if (Thread.currentThread().isVirtual() && firstCall.getAndSet(false)) {
+        live.readsStillWantedInsteadOfRetrying(stillWanted -> {
+            if (Thread.currentThread().isVirtual()) {
                 began.complete(null);
-                mayAnswer.join();
             }
         });
-        // And a model that was stopped, whose next start has its live delegate throw while the delegate does not run
+        // And a model that was stopped, whose next start has its live delegate throw before it took effect
         catchup.stop();
         CompletableFuture<Void> inTheLiveStart = new CompletableFuture<>();
         CompletableFuture<Void> mayFailTheLiveStart = new CompletableFuture<>();
         live.failsTheNextStartOnceAllowed(inTheLiveStart, mayFailTheLiveStart);
-        CompletableFuture<Void> failingStart = CompletableFuture.runAsync(() -> catchup.start(true));
-        assertThat(inTheLiveStart).as("the start reached the live delegate, after it allowed replays to run").succeedsWithin(WAIT);
-        assertThat(catchup.stopped).as("the model is stopped while the live delegate starts").isFalse();
+        try {
+            CompletableFuture<Void> failingStart = CompletableFuture.runAsync(() -> catchup.start(true));
+            assertThat(inTheLiveStart).as("the start reached the live delegate").succeedsWithin(WAIT);
 
-        // And a replay whose canResumeFrom began while the start was under way
-        Subscription subscription = catchup.subscribe(ID, startAt, toDomainEvents(received));
-        assertThat(began).as("canResumeFrom began").succeedsWithin(WAIT);
-        CompletableFuture<Void> secondStart;
-        try (AbstractCatchupSubscriptionModel.Claim ignored = catchup.claim(ID)) {
-            // And the failed start stopping the model again, held at its claim before it parks the replay, and another start on another thread that waits for it
+            // When a subscribe is made while the live delegate starts
+            Subscription subscription = catchup.subscribe(ID, startAt, toDomainEvents(received));
+
+            // Then it returns, the model reads stopped, and the replay is parked without canResumeFrom being asked
+            assertAll(
+                    () -> assertThat(catchup.stopped).as("the model is stopped while the live delegate starts").isTrue(),
+                    () -> assertThat(catchup.hasParkedReplay(ID)).as("replay parked while the live delegate starts").isTrue(),
+                    () -> assertThat(began).as("canResumeFrom asked while the live delegate starts").isNotDone()
+            );
+
+            // And once the failed start throws, the model is still stopped and the replay still parked
             mayFailTheLiveStart.complete(null);
-            await().atMost(WAIT).untilAsserted(() -> assertThat(catchup.stopped).as("the model is stopped again by the failed start").isTrue());
-            secondStart = callOnAnotherThread(() -> catchup.start(true));
-            assertThat(secondStart).as("the second start while the failed start is held").isNotDone();
+            assertThat(failingStart).as("the failed start").failsWithin(WAIT).withThrowableThat().withMessageContaining("the live delegate failed to start");
+            assertAll(
+                    () -> assertThat(catchup.stopped).as("the model is stopped after the failed start").isTrue(),
+                    () -> assertThat(catchup.hasParkedReplay(ID)).as("replay parked after the failed start").isTrue(),
+                    () -> assertThat(began).as("canResumeFrom asked after the failed start").isNotDone()
+            );
 
-            // When canResumeFrom answers false
-            mayAnswer.complete(null);
+            // When another start runs
+            assertThatCode(() -> catchup.start(true)).as("the second start").doesNotThrowAnyException();
 
-            // Then the false is not read as lost history, so the replay parks itself while the failed start is held
-            await().atMost(WAIT).untilAsserted(() -> assertThat(catchup.hasParkedReplay(ID)).as("replay parked by the replay while the failed start is held").isTrue());
-            assertThat(secondStart).as("the second start while the failed start is held").isNotDone();
+            // Then the replay runs again, which goes live
+            AtomicBoolean started = new AtomicBoolean(false);
+            assertThatCode(() -> started.set(subscription.waitUntilStarted(WAIT))).as("waiting until the subscription started").doesNotThrowAnyException();
+            assertThat(started).as("the subscription started").isTrue();
+            assertThatTheSubscriptionGoesLive();
+            assertAll(
+                    () -> assertThat(catchup.isPaused(ID)).as("paused").isFalse(),
+                    () -> assertThat(errorsLogged()).as("errors logged").isEmpty()
+            );
+        } finally {
+            mayFailTheLiveStart.complete(null);
         }
-        // And the second start, which waited for the failed start, runs the replay again, which goes live
-        assertThat(failingStart).as("the failed start").failsWithin(WAIT).withThrowableThat().withMessageContaining("the live delegate failed to start");
-        assertThat(secondStart).as("the second start").succeedsWithin(WAIT);
-        AtomicBoolean started = new AtomicBoolean(false);
-        assertThatCode(() -> started.set(subscription.waitUntilStarted(WAIT))).as("waiting until the subscription started").doesNotThrowAnyException();
-        assertThat(started).as("the subscription started").isTrue();
-        assertThatTheSubscriptionGoesLive();
-        assertAll(
-                () -> assertThat(catchup.isPaused(ID)).as("paused").isFalse(),
-                () -> assertThat(errorsLogged()).as("errors logged").isEmpty()
-        );
     }
 
     // Runs the call on another thread and returns once it has returned or waits, so a test can tell the call is held back
