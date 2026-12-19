@@ -221,16 +221,7 @@ class DomainEventFeedStartHandoffKeepsEntryVisibleToCloseTest {
 
     @Test
     void close_before_a_catching_up_start_publishes_its_registration_stops_it_as_it_is_published() {
-        closeBeforeTheFeedPublishesTheRegistrationOfAStart(BackgroundProjection.class, true);
-    }
-
-    @Test
-    void close_before_a_live_only_start_publishes_its_registration_stops_it_as_it_is_published() {
-        closeBeforeTheFeedPublishesTheRegistrationOfAStart(LiveOnlyProjection.class, false);
-    }
-
-    private void closeBeforeTheFeedPublishesTheRegistrationOfAStart(Class<?> projectionType, boolean heldAfterPublication) {
-        run(projectionType, fixture -> {
+        run(BackgroundProjection.class, fixture -> {
             // Given the start thread held right before the feed publishes its registration
             Pause beforePublication = new Pause(Handoff.BEFORE_PUBLICATION, START_THREAD);
             Pause feedRegistered = new Pause(Handoff.FEED_REGISTERED, START_THREAD);
@@ -245,13 +236,11 @@ class DomainEventFeedStartHandoffKeepsEntryVisibleToCloseTest {
                 await("the start thread to return or to be held after it published the registration").atMost(BOUND_SECONDS, SECONDS)
                         .until(() -> start.result().isDone() || feedRegistered.hasReached());
 
-                // Then a delivery returns while the start thread is still held after the publication, if it is held there
+                // Then a delivery returns while the start thread is still held after the publication
                 Running delivery = fixture.deliver();
-                assertRefusedAsStopped(delivery, "while the start thread was held after the publication, or once the start returned");
-                assertThat(feedRegistered.hasReached()).as("the start thread was held after the publication").isEqualTo(heldAfterPublication);
-                if (heldAfterPublication) {
-                    assertStillHeld(start, "the start thread");
-                }
+                assertRefusedAsStopped(delivery, "while the start thread was held after the publication");
+                assertThat(feedRegistered.hasReached()).as("the start thread was held after the publication").isTrue();
+                assertStillHeld(start, "the start thread");
                 feedRegistered.release();
                 start.result().get(BOUND_SECONDS, SECONDS);
 
@@ -261,6 +250,57 @@ class DomainEventFeedStartHandoffKeepsEntryVisibleToCloseTest {
                     fixture.projectionFeed().liveFeedReady();
                     fixture.projectionFeed().catchUpAll();
                 }).as("the application going on with the feed").doesNotThrowAnyException();
+                assertNoReads(fixture);
+            } finally {
+                pauses.releaseAll();
+            }
+        });
+    }
+
+    @Test
+    void close_that_has_set_closing_but_not_withdrawn_yet_does_not_let_a_published_catching_up_registration_replay() {
+        closeHasSetClosingBeforeTheFeedPublishesItsRegistration(BackgroundProjection.class);
+    }
+
+    @Test
+    void close_that_has_set_closing_but_not_withdrawn_yet_does_not_let_a_published_live_only_registration_replay() {
+        closeHasSetClosingBeforeTheFeedPublishesItsRegistration(LiveOnlyProjection.class);
+    }
+
+    private void closeHasSetClosingBeforeTheFeedPublishesItsRegistration(Class<?> projectionType) {
+        run(projectionType, fixture -> {
+            // Given the start thread held right before the feed publishes its registration
+            Pause beforePublication = new Pause(Handoff.BEFORE_PUBLICATION, START_THREAD);
+            Pause beforeWithdrawal = new Pause(Handoff.CLOSE_BEFORE_WITHDRAWAL, CLOSE_THREAD);
+            Pause feedRegistered = new Pause(Handoff.FEED_REGISTERED, START_THREAD);
+            Pauses pauses = fixture.install(beforePublication, beforeWithdrawal, feedRegistered);
+            try {
+                Running start = fixture.startFromTestThread();
+                beforePublication.awaitReached();
+
+                // And close() held after it set closing and before it withdraws the registrations
+                Running closing = fixture.closeOnVirtualThread();
+                beforeWithdrawal.awaitReached();
+
+                // When the start thread is released and the feed has published its registration
+                beforePublication.release();
+                await("the start thread to return or to be held after it published the registration").atMost(BOUND_SECONDS, SECONDS)
+                        .until(() -> start.result().isDone() || feedRegistered.hasReached());
+
+                // Then the application going on with the feed replays nothing while close() is still held
+                Running goingOn = runOnVirtualThread("handoff-application", () -> {
+                    fixture.projectionFeed().liveFeedReady();
+                    fixture.projectionFeed().catchUpAll();
+                });
+                goingOn.result().get(BOUND_SECONDS, SECONDS);
+                assertNoReads(fixture);
+                assertStillHeld(closing, "close()");
+
+                // And close() and the start thread return once they are released
+                beforeWithdrawal.release();
+                closing.result().get(BOUND_SECONDS, SECONDS);
+                feedRegistered.release();
+                start.result().get(BOUND_SECONDS, SECONDS);
                 assertNoReads(fixture);
             } finally {
                 pauses.releaseAll();

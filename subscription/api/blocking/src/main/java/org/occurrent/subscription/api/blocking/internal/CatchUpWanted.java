@@ -84,28 +84,30 @@ public final class CatchUpWanted {
 
     /**
      * A key that publishes the registration it names in the same step as it checks whether the context is closing. A
-     * feed ignores a stop made while it has no registration, so a stop that closing made before the registration was
-     * published would be lost. A {@code register(..)} whose key is one runs its publication through
-     * {@link #publish(Object, Runnable, Runnable)}, and the key stops the registration in that step if closing has
-     * begun, so closing either finds the registration or the registration is stopped as it is published.
+     * feed ignores a stop made while it has no registration, and a catch-up that is already running keeps going after
+     * a withdrawal, so a registration that closing finds only after it is visible can start one first. A
+     * {@code register(..)} whose key is one runs its publication through {@link #publish(Object, Runnable, Runnable)}.
+     * If closing has begun, the key has the registration stopped and withdrawn before it is visible, so nobody sees one
+     * that is not.
      */
     public interface PublicationGuard {
         /**
-         * @param publish       Installs the registration. It may throw, and then nothing is stopped.
-         * @param stopIfClosing Stops the registration {@code publish} installed. Run after {@code publish} if closing has begun.
+         * @param publish Installs the registration. It may throw, and then nothing was refused.
+         * @param refuse  Stops and withdraws the registration {@code publish} is about to install. Run before
+         *                {@code publish} if closing has begun.
          */
-        void publish(Runnable publish, Runnable stopIfClosing);
+        void publish(Runnable publish, Runnable refuse);
     }
 
     /**
      * Runs {@code publish} through {@code key} when it is a {@link PublicationGuard}, otherwise directly.
      */
-    public static void publish(Object key, Runnable publish, Runnable stopIfClosing) {
+    public static void publish(Object key, Runnable publish, Runnable refuse) {
         requireNonNull(key, "key cannot be null");
         requireNonNull(publish, "publish cannot be null");
-        requireNonNull(stopIfClosing, "stopIfClosing cannot be null");
+        requireNonNull(refuse, "refuse cannot be null");
         if (key instanceof PublicationGuard guard) {
-            guard.publish(publish, stopIfClosing);
+            guard.publish(publish, refuse);
         } else {
             publish.run();
         }

@@ -48,11 +48,11 @@ public final class LiveOnlyFeedActivation implements CatchUpWanted.PublicationGu
     }
 
     @Override
-    public void publish(Runnable publish, Runnable stopIfClosing) {
+    public void publish(Runnable publish, Runnable refuse) {
         if (publicationGuard == null) {
             publish.run();
         } else {
-            publicationGuard.publish(publish, stopIfClosing);
+            publicationGuard.publish(publish, refuse);
         }
     }
 
