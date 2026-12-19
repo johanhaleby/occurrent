@@ -1846,18 +1846,23 @@ public class NativeMongoSubscriptionModelResilienceTest {
         }
 
         @Test
-        void subscribe_returns_without_waiting_for_mongodb_to_answer_the_request_for_its_operation_time() {
+        void subscribe_waits_for_mongodb_to_answer_the_request_for_its_operation_time_and_returns_when_it_has() {
             // Given
             FirstReplyHeld operationTimeAtSubscribe = firstReplyHeld();
             subscriptionModel = stoppedModelOver(operationTimeAtSubscribe.wrap(database));
             String subscriptionId = UUID.randomUUID().toString();
 
             // When
-            Throwable thrown = catchThrowable(() -> Assertions.assertTimeoutPreemptively(Duration.ofSeconds(1), () -> subscriptionModel.subscribe(subscriptionId, __ -> {
-            })));
+            CompletableFuture<Subscription> subscribing = CompletableFuture.supplyAsync(() -> subscriptionModel.subscribe(subscriptionId, __ -> {
+            }));
+            operationTimeAtSubscribe.awaitAnswered();
+            await().pollDelay(Duration.ofMillis(500)).atMost(FIVE_SECONDS).until(() -> true);
+            boolean returnedWhileHeld = subscribing.isDone();
+            operationTimeAtSubscribe.release();
 
             // Then
-            assertThat(thrown).isNull();
+            assertThat(returnedWhileHeld).as("subscribe returned while the answer was held").isFalse();
+            assertThat(subscribing).succeedsWithin(Duration.ofSeconds(5));
             assertThat(subscriptionModel.isPaused(subscriptionId)).isTrue();
         }
 
@@ -1867,7 +1872,7 @@ public class NativeMongoSubscriptionModelResilienceTest {
             FirstReplyHeld operationTimeAtSubscribe = firstReplyHeld();
             subscriptionModel = stoppedModelOver(operationTimeAtSubscribe.wrap(database));
             CopyOnWriteArrayList<CloudEvent> handled = new CopyOnWriteArrayList<>();
-            subscriptionModel.subscribe(UUID.randomUUID().toString(), handled::add);
+            CompletableFuture<Subscription> subscribing = CompletableFuture.supplyAsync(() -> subscriptionModel.subscribe(UUID.randomUUID().toString(), handled::add));
             operationTimeAtSubscribe.awaitAnswered();
             NameDefined writtenBeforeStart = new NameDefined(UUID.randomUUID().toString(), LocalDateTime.now(), "name", "name1");
             mongoEventStore.write("1", 0, serialize(writtenBeforeStart));
@@ -1878,6 +1883,7 @@ public class NativeMongoSubscriptionModelResilienceTest {
             operationTimeAtSubscribe.release();
 
             // Then
+            assertThat(subscribing).succeedsWithin(Duration.ofSeconds(5));
             assertThat(starting).succeedsWithin(Duration.ofSeconds(5));
             await().atMost(FIVE_SECONDS).untilAsserted(() -> assertThat(handled).extracting(CloudEvent::getId).containsExactly(writtenBeforeStart.eventId()));
         }
@@ -1897,7 +1903,7 @@ public class NativeMongoSubscriptionModelResilienceTest {
                     NativeMongoSubscriptionModelConfig.withConfig().retryStrategy(RetryStrategy.fixed(Duration.ofMillis(100))));
             subscriptionModel.stop();
             CopyOnWriteArrayList<CloudEvent> handled = new CopyOnWriteArrayList<>();
-            subscriptionModel.subscribe(UUID.randomUUID().toString(), StartAt.dynamic(StartAt::now), handled::add);
+            CompletableFuture<Subscription> subscribing = CompletableFuture.supplyAsync(() -> subscriptionModel.subscribe(UUID.randomUUID().toString(), StartAt.dynamic(StartAt::now), handled::add));
             operationTimeAtSubscribe.awaitAnswered();
             NameDefined writtenBeforeStart = new NameDefined(UUID.randomUUID().toString(), LocalDateTime.now(), "name", "name1");
             mongoEventStore.write("1", 0, serialize(writtenBeforeStart));
@@ -1910,6 +1916,7 @@ public class NativeMongoSubscriptionModelResilienceTest {
             // Then
             await().atMost(FIVE_SECONDS).untilAsserted(() -> assertThat(handled).extracting(CloudEvent::getId).containsExactly(writtenBeforeStart.eventId()));
             assertThat(uncaught).describedAs("errors thrown on the dispatcher thread").isEmpty();
+            assertThat(subscribing).succeedsWithin(Duration.ofSeconds(5));
             assertThat(starting).succeedsWithin(Duration.ofSeconds(5));
         }
 
@@ -1920,7 +1927,7 @@ public class NativeMongoSubscriptionModelResilienceTest {
             subscriptionModel = stoppedModelOver(operationTimeAtSubscribe.wrap(database));
             CopyOnWriteArrayList<CloudEvent> handled = new CopyOnWriteArrayList<>();
             String subscriptionId = UUID.randomUUID().toString();
-            subscriptionModel.subscribe(subscriptionId, handled::add);
+            CompletableFuture<Subscription> subscribing = CompletableFuture.supplyAsync(() -> subscriptionModel.subscribe(subscriptionId, handled::add));
             operationTimeAtSubscribe.awaitAnswered();
             NameDefined writtenBeforeStart = new NameDefined(UUID.randomUUID().toString(), LocalDateTime.now(), "name", "name1");
             mongoEventStore.write("1", 0, serialize(writtenBeforeStart));
@@ -1933,6 +1940,7 @@ public class NativeMongoSubscriptionModelResilienceTest {
             subscriptionModel.resumeSubscription(subscriptionId);
 
             // Then
+            assertThat(subscribing).succeedsWithin(Duration.ofSeconds(5));
             assertThat(starting).succeedsWithin(Duration.ofSeconds(5));
             await().atMost(FIVE_SECONDS).untilAsserted(() -> assertThat(handled).extracting(CloudEvent::getId).containsExactly(writtenBeforeStart.eventId()));
         }
@@ -1946,8 +1954,8 @@ public class NativeMongoSubscriptionModelResilienceTest {
                     NativeMongoSubscriptionModelConfig.withConfig().retryStrategy(RetryStrategy.fixed(Duration.ofMillis(100))));
             subscriptionModel.stop();
             String subscriptionId = UUID.randomUUID().toString();
-            subscriptionModel.subscribe(subscriptionId, __ -> {
-            });
+            CompletableFuture<Subscription> subscribing = CompletableFuture.supplyAsync(() -> subscriptionModel.subscribe(subscriptionId, __ -> {
+            }));
             operationTimeAtSubscribe.awaitAnswered();
             CompletableFuture.runAsync(subscriptionModel::start);
             await().atMost(FIVE_SECONDS).until(() -> subscriptionModel.isRunning(subscriptionId));
@@ -1957,8 +1965,8 @@ public class NativeMongoSubscriptionModelResilienceTest {
             subscriptionModel.resumeSubscription(subscriptionId);
             subscriptionModel.pauseSubscription(subscriptionId);
 
-            // Then only the thread the request is outstanding on stays busy
-            await().atMost(Duration.ofSeconds(2)).untilAsserted(() -> assertThat(dispatcher.getActiveCount()).isOne());
+            // Then no dispatcher thread stays busy, since the request is outstanding on the thread that subscribed
+            await().atMost(Duration.ofSeconds(2)).untilAsserted(() -> assertThat(dispatcher.getActiveCount()).isZero());
         }
 
         @Test
