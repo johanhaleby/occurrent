@@ -18,6 +18,7 @@ package org.occurrent.broker.rabbitmq.blocking;
 
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqConfirmPublisher;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFailureAction;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqHeldWindow;
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
@@ -82,12 +83,12 @@ class RabbitMqDeliveryFailureActionTest {
     }
 
     /**
-     * A failed parking publish, for any reason the shared {@link RabbitMqConfirmPublisher} reports as a
-     * {@link RuntimeException}, redelivers the original instead of losing it or letting the exception escape
-     * {@code apply}.
+     * A parking publish that failed with no copy parked returns FAILED instead of letting the exception escape
+     * {@code apply}, and sends neither a negative nor a positive acknowledgement, leaving the delivery for the source
+     * to hold.
      */
     @Test
-    void apply_redelivers_when_the_parking_publisher_throws() throws Exception {
+    void apply_returns_FAILED_without_nacking_when_the_parking_publish_fails_with_no_copy_parked() throws Exception {
         Channel consumeChannel = mock(Channel.class);
         RabbitMqConfirmPublisher parkingPublisher = mock(RabbitMqConfirmPublisher.class);
         RabbitMqDestination parkingDestination = RabbitMqDestination.of("exchange", "routingKey");
@@ -96,9 +97,31 @@ class RabbitMqDeliveryFailureActionTest {
         RabbitMqDeliveryFailureAction action = new RabbitMqDeliveryFailureAction(consumeChannel, DeliveryFailurePolicy.PARK,
                 parkingPublisher, parkingDestination, LoggerFactory.getLogger(getClass()));
 
-        action.apply(42L, new BasicProperties(), new byte[0]);
+        RabbitMqHeldWindow.Outcome outcome = action.apply(42L, new BasicProperties(), new byte[0]);
 
-        verify(consumeChannel).basicNack(42L, false, true);
+        assertThat(outcome).isEqualTo(RabbitMqHeldWindow.Outcome.FAILED);
+        verify(consumeChannel, never()).basicNack(anyLong(), anyBoolean(), anyBoolean());
+        verify(consumeChannel, never()).basicAck(anyLong(), anyBoolean());
+    }
+
+    /**
+     * A park that may have written its copy before failing cannot be told apart from one that did not, so it returns
+     * UNCERTAIN and acknowledges nothing.
+     */
+    @Test
+    void apply_returns_UNCERTAIN_without_acknowledging_when_the_parking_publish_fails_with_a_shutdown() throws Exception {
+        Channel consumeChannel = mock(Channel.class);
+        RabbitMqConfirmPublisher parkingPublisher = mock(RabbitMqConfirmPublisher.class);
+        RabbitMqDestination parkingDestination = RabbitMqDestination.of("exchange", "routingKey");
+        doThrow(new ShutdownSignalException(false, false, null, null))
+                .when(parkingPublisher).publish("exchange", "routingKey", new BasicProperties(), new byte[0]);
+        RabbitMqDeliveryFailureAction action = new RabbitMqDeliveryFailureAction(consumeChannel, DeliveryFailurePolicy.PARK,
+                parkingPublisher, parkingDestination, LoggerFactory.getLogger(getClass()));
+
+        RabbitMqHeldWindow.Outcome outcome = action.apply(42L, new BasicProperties(), new byte[0]);
+
+        assertThat(outcome).isEqualTo(RabbitMqHeldWindow.Outcome.UNCERTAIN);
+        verify(consumeChannel, never()).basicNack(anyLong(), anyBoolean(), anyBoolean());
         verify(consumeChannel, never()).basicAck(anyLong(), anyBoolean());
     }
 

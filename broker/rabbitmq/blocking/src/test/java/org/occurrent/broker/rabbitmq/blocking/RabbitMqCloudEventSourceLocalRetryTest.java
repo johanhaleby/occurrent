@@ -18,33 +18,37 @@ package org.occurrent.broker.rabbitmq.blocking;
 
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFailureAction;
 import com.rabbitmq.client.AMQP.BasicProperties;
-import com.rabbitmq.client.CancelCallback;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Consumer;
-import com.rabbitmq.client.DeliverCallback;
-import com.rabbitmq.client.Delivery;
 import com.rabbitmq.client.Envelope;
 import io.cloudevents.core.builder.CloudEventBuilder;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.InOrder;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
 import org.occurrent.filtermatching.DataFieldReader;
 import org.occurrent.subscription.push.blocking.PushSubscriptionModel;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
 import java.lang.reflect.Method;
 import java.net.URI;
 import java.time.Duration;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.timeout;
@@ -59,21 +63,23 @@ class RabbitMqCloudEventSourceLocalRetryTest {
     private final AtomicInteger failures = new AtomicInteger();
     private final CountDownLatch handlerEntered = new CountDownLatch(1);
     private final CountDownLatch allowHandlerToFinish = new CountDownLatch(1);
-    private DeliverCallback deliver;
-    private CancelCallback cancel;
+    private final Set<String> cancelledByBroker = ConcurrentHashMap.newKeySet();
+    private Consumer consumer;
     private RabbitMqCloudEventSource source;
     private boolean cancelInsideFirstRegistration;
 
     @BeforeEach
     void createSource() throws Exception {
         when(channel.isOpen()).thenReturn(true);
-        when(channel.basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class)))
-                .thenAnswer(call -> register(call.getArgument(2), call.getArgument(3)));
-        when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class))).thenAnswer(call -> {
-            Consumer consumer = call.getArgument(2);
-            return register((tag, delivery) -> consumer.handleDelivery(tag, delivery.getEnvelope(),
-                    delivery.getProperties(), delivery.getBody()), consumer::handleCancel);
-        });
+        // ChannelN removes a consumer on the broker's cancel, so cancelling its tag again fails
+        doAnswer(call -> {
+            if (cancelledByBroker.contains(call.<String>getArgument(0))) {
+                throw new IOException("Unknown consumerTag");
+            }
+            return null;
+        }).when(channel).basicCancel(anyString());
+        when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class)))
+                .thenAnswer(call -> register(call.getArgument(2)));
         var failureAction = new RabbitMqDeliveryFailureAction(channel, DeliveryFailurePolicy.REDELIVER, null, null,
                 LoggerFactory.getLogger(getClass()));
         PushSubscriptionModel model = new PushSubscriptionModel(DataFieldReader.refusing());
@@ -82,14 +88,21 @@ class RabbitMqCloudEventSourceLocalRetryTest {
                 failureAction, id -> true, Duration.ofSeconds(1));
     }
 
-    private String register(DeliverCallback callback, CancelCallback cancellation) throws Exception {
-        boolean first = deliver == null;
-        deliver = callback;
-        cancel = cancellation;
+    private String register(Consumer registered) throws Exception {
+        boolean first = consumer == null;
+        consumer = registered;
+        String tag = first ? TAG : "consumer-2";
+        // The client dispatches ConsumeOk before basicConsume returns, and a cancel can only follow it
+        consumer.handleConsumeOk(tag);
         if (first && cancelInsideFirstRegistration) {
-            cancel.handle(TAG);
+            brokerCancels(TAG);
         }
-        return first ? TAG : "consumer-2";
+        return tag;
+    }
+
+    private void brokerCancels(String tag) throws IOException {
+        cancelledByBroker.add(tag);
+        consumer.handleCancel(tag);
     }
 
     @AfterEach
@@ -105,30 +118,38 @@ class RabbitMqCloudEventSourceLocalRetryTest {
         poll();
 
         verify(channel).basicCancel(TAG);
-        verify(channel, times(1)).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
+        verify(channel, times(1)).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
 
         poll();
 
-        verify(channel, times(2)).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
+        verify(channel, times(2)).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
         verify(channel, never()).close();
     }
 
     @Test
-    void the_broker_cancel_returns_only_failed_work_while_healthy_deliveries_are_acknowledged() throws Exception {
+    void the_broker_cancel_returns_the_failed_delivery_and_those_behind_it_in_tag_order_unhandled() throws Exception {
         poll();
         deliver("fails", 1);
         for (int tag = 2; tag <= 1001; tag++) {
             deliver("ok-" + tag, tag);
         }
-        verify(channel, timeout(5000)).basicAck(1001L, false);
-        assertThat(handled.get()).isEqualTo(1000);
-        assertThat(failures.get()).isOne();
+        await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> assertThat(failures.get()).isPositive());
+        verify(channel, never()).basicAck(anyLong(), anyBoolean());
         verify(channel, never()).basicNack(anyLong(), anyBoolean(), anyBoolean());
+        assertThat(handled.get()).isZero();
 
-        cancel.handle(TAG);
-        poll();
+        brokerCancels(TAG);
+        await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
+            poll();
+            verify(channel, times(2)).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
+        });
 
-        verify(channel).basicNack(1L, false, true);
+        InOrder inOrder = inOrder(channel);
+        for (long tag = 1; tag <= 1001; tag++) {
+            inOrder.verify(channel).basicNack(tag, false, true);
+        }
+        verify(channel, never()).basicAck(anyLong(), anyBoolean());
+        assertThat(handled.get()).isZero();
         verify(channel, never()).close();
     }
 
@@ -138,7 +159,7 @@ class RabbitMqCloudEventSourceLocalRetryTest {
         deliver("in-flight", 1);
         assertThat(handlerEntered.await(5, TimeUnit.SECONDS)).isTrue();
 
-        cancel.handle(TAG);
+        brokerCancels(TAG);
         deliver("late", 2);
         allowHandlerToFinish.countDown();
 
@@ -169,7 +190,7 @@ class RabbitMqCloudEventSourceLocalRetryTest {
     private void deliver(String id, long tag) throws Exception {
         var event = CloudEventBuilder.v1().withId(id).withType("test").withSource(URI.create("urn:test")).build();
         BasicProperties properties = RabbitMqCloudEventMapper.toBasicProperties(event, java.util.Map.of());
-        deliver.handle(TAG, new Delivery(new Envelope(tag, false, "", ""), properties, RabbitMqCloudEventMapper.toBody(event)));
+        consumer.handleDelivery(TAG, new Envelope(tag, false, "", ""), properties, RabbitMqCloudEventMapper.toBody(event));
     }
 
     private void poll() throws ReflectiveOperationException {

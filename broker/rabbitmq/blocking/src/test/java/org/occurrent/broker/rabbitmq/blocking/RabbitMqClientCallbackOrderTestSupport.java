@@ -33,6 +33,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -97,8 +98,18 @@ public abstract class RabbitMqClientCallbackOrderTestSupport {
      * Declares {@link #queue} as a quorum queue bound to {@link #exchange}, also after a test deleted it.
      */
     protected void declareQueue() throws Exception {
+        declareQueue(Map.of());
+    }
+
+    /**
+     * Like {@link #declareQueue()}, with {@code arguments} added to the quorum queue's, such as
+     * {@code x-delivery-limit}. Delete the queue first if the test already declared it.
+     */
+    protected void declareQueue(Map<String, Object> arguments) throws Exception {
+        Map<String, Object> queueArguments = new HashMap<>(arguments);
+        queueArguments.put("x-queue-type", "quorum");
         try (Connection admin = plainConnectionFactory().newConnection(); Channel channel = admin.createChannel()) {
-            channel.queueDeclare(queue, true, false, false, Map.of("x-queue-type", "quorum"));
+            channel.queueDeclare(queue, true, false, false, queueArguments);
             channel.queueBind(queue, exchange, TYPE);
         }
     }

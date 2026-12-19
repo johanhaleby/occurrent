@@ -39,6 +39,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -123,6 +124,99 @@ class RabbitMqCloudEventSourceConsumerTimeoutTest {
             assertThat(rabbitMQContainer.getLogs().substring(brokerLogBefore)).as("broker log since the test started").doesNotContain("delivery acknowledgement");
             assertThat(source.status()).isEqualTo(RabbitMqSourceStatus.OPEN);
         }
+    }
+
+    @Test
+    void a_window_held_past_the_local_retry_window_at_prefetch_three_goes_back_whole_and_is_applied_in_order_with_the_channel_open() throws Exception {
+        int brokerLogBefore = rabbitMQContainer.getLogs().length();
+        AtomicLong firstE1Attempt = new AtomicLong();
+        List<String> applied = new CopyOnWriteArrayList<>();
+        PushSubscriptionModel model = new PushSubscriptionModel(DataFieldReader.refusing());
+        model.subscribe("sub", cloudEvent -> {
+            if (cloudEvent.getId().equals("e1")) {
+                firstE1Attempt.compareAndSet(0, System.nanoTime());
+                if (System.nanoTime() - firstE1Attempt.get() < Duration.ofSeconds(7).toNanos()) {
+                    throw new IllegalStateException("fails for longer than the broker's consumer timeout");
+                }
+            }
+            applied.add(cloudEvent.getId());
+        });
+        List<Attempt> attempts = new CopyOnWriteArrayList<>();
+        RabbitMqInboundMapper recordingMapper = (properties, body) -> {
+            CloudEvent cloudEvent = RabbitMqInboundMapper.cloudEventHeaders().toCloudEvent(properties, body);
+            attempts.add(new Attempt(cloudEvent.getId(), properties.getHeaders() == null ? null : properties.getHeaders().get("x-delivery-count")));
+            return cloudEvent;
+        };
+        for (String id : List.of("e1", "e2", "e3", "e4")) {
+            publish(id);
+        }
+
+        try (Connection sourceConnection = connection();
+             RabbitMqCloudEventSource source = RabbitMqCloudEventSource.builder(sourceConnection, model, queue)
+                     .declareTopology(false)
+                     .pollInterval(Duration.ofMillis(100))
+                     .prefetchCount(3)
+                     .localRetryWindow(Duration.ofSeconds(1))
+                     .inboundMapper(recordingMapper)
+                     .build()) {
+            await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertThat(applied).hasSize(4));
+
+            assertThat(applied).as("applied").containsExactly("e1", "e2", "e3", "e4");
+            assertThat(attempts.stream().filter(attempt -> attempt.id().equals("e2")).toList()).as("attempts at e2")
+                    .singleElement().extracting(Attempt::deliveryCount).as("x-delivery-count of e2, which went back with e1")
+                    .isInstanceOfSatisfying(Number.class, count -> assertThat(count.longValue()).isGreaterThanOrEqualTo(1));
+            assertThat(rabbitMQContainer.getLogs().substring(brokerLogBefore)).as("broker log since the test started").doesNotContain("delivery acknowledgement");
+            assertThat(source.status()).isEqualTo(RabbitMqSourceStatus.OPEN);
+        }
+    }
+
+    @Test
+    void with_the_local_retry_window_off_and_a_queue_consumer_timeout_above_the_failures_a_delivery_is_never_returned_and_the_channel_stays_open() throws Exception {
+        String longTimeoutQueue = "test-queue-" + UUID.randomUUID();
+        try (Connection admin = connection(); Channel channel = admin.createChannel()) {
+            channel.queueDeclare(longTimeoutQueue, true, false, false, Map.of("x-queue-type", "quorum", "x-consumer-timeout", 60_000));
+            channel.queueBind(longTimeoutQueue, exchange, TYPE);
+        }
+        int brokerLogBefore = rabbitMQContainer.getLogs().length();
+        AtomicLong firstE1Attempt = new AtomicLong();
+        List<String> applied = new CopyOnWriteArrayList<>();
+        PushSubscriptionModel model = new PushSubscriptionModel(DataFieldReader.refusing());
+        model.subscribe("sub", cloudEvent -> {
+            firstE1Attempt.compareAndSet(0, System.nanoTime());
+            if (System.nanoTime() - firstE1Attempt.get() < Duration.ofSeconds(10).toNanos()) {
+                throw new IllegalStateException("fails for longer than the broker's global consumer timeout");
+            }
+            applied.add(cloudEvent.getId());
+        });
+        List<Attempt> attempts = new CopyOnWriteArrayList<>();
+        RabbitMqInboundMapper recordingMapper = (properties, body) -> {
+            CloudEvent cloudEvent = RabbitMqInboundMapper.cloudEventHeaders().toCloudEvent(properties, body);
+            attempts.add(new Attempt(cloudEvent.getId(), properties.getHeaders() == null ? null : properties.getHeaders().get("x-delivery-count")));
+            return cloudEvent;
+        };
+        publish("e1");
+
+        try (Connection sourceConnection = connection();
+             RabbitMqCloudEventSource source = RabbitMqCloudEventSource.builder(sourceConnection, model, longTimeoutQueue)
+                     .declareTopology(false)
+                     .pollInterval(Duration.ofMillis(100))
+                     .localRetryWindow(Duration.ZERO)
+                     .inboundMapper(recordingMapper)
+                     .build()) {
+            await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertThat(applied).containsExactly("e1"));
+
+            assertThat(attempts).as("attempts at e1").hasSizeGreaterThan(1).extracting(Attempt::deliveryCount)
+                    .as("x-delivery-count of every attempt at e1, the broker never got it back").containsOnlyNulls();
+            assertThat(rabbitMQContainer.getLogs().substring(brokerLogBefore)).as("broker log since the test started").doesNotContain("delivery acknowledgement");
+            assertThat(source.status()).isEqualTo(RabbitMqSourceStatus.OPEN);
+        } finally {
+            try (Connection admin = connection(); Channel channel = admin.createChannel()) {
+                channel.queueDelete(longTimeoutQueue);
+            }
+        }
+    }
+
+    private record Attempt(String id, Object deliveryCount) {
     }
 
     private void publish(String id) throws Exception {

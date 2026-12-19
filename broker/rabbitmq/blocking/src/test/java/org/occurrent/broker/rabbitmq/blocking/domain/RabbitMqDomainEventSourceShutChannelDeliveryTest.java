@@ -18,6 +18,7 @@ package org.occurrent.broker.rabbitmq.blocking.domain;
 
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
+import com.rabbitmq.client.Consumer;
 import com.rabbitmq.client.Delivery;
 import com.rabbitmq.client.Envelope;
 import com.rabbitmq.client.ShutdownListener;
@@ -36,13 +37,13 @@ import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventMapper;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFailureAction;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryWorker;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqHeldWindow;
 import org.occurrent.dsl.projection.blocking.DomainEventFeed;
 import org.occurrent.subscription.RoutingOutcome;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.lang.reflect.Field;
-import java.lang.reflect.Method;
 import java.net.URI;
 import java.time.Duration;
 import java.util.List;
@@ -80,6 +81,7 @@ class RabbitMqDomainEventSourceShutChannelDeliveryTest {
     private final CountDownLatch firstAttemptStarted = new CountDownLatch(1);
     private final CountDownLatch firstAttemptMayFinish = new CountDownLatch(1);
     private RabbitMqDomainEventSource<Object> source;
+    private Consumer consumer;
 
     @BeforeEach
     void registerAProjectionThatRecordsEveryAttempt() {
@@ -171,10 +173,15 @@ class RabbitMqDomainEventSourceShutChannelDeliveryTest {
     }
 
     // What the client's consumer callback hands the source
-    private void deliver(long deliveryTag) throws ReflectiveOperationException {
-        Method submitDelivery = RabbitMqDomainEventSource.class.getDeclaredMethod("submitDelivery", String.class, Delivery.class);
-        submitDelivery.setAccessible(true);
-        submitDelivery.invoke(source, CONSUMER_TAG, delivery(deliveryTag));
+    private void deliver(long deliveryTag) throws Exception {
+        if (consumer == null) {
+            Field heldWindow = RabbitMqDomainEventSource.class.getDeclaredField("heldWindow");
+            heldWindow.setAccessible(true);
+            consumer = ((RabbitMqHeldWindow) heldWindow.get(source)).consumer(tag -> {
+            });
+        }
+        Delivery delivery = delivery(deliveryTag);
+        consumer.handleDelivery(CONSUMER_TAG, delivery.getEnvelope(), delivery.getProperties(), delivery.getBody());
     }
 
     private RabbitMqDeliveryWorker worker() throws ReflectiveOperationException {

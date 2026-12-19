@@ -21,6 +21,7 @@ import com.rabbitmq.client.AMQP.BasicProperties;
 import com.rabbitmq.client.Channel;
 import org.junit.jupiter.api.Test;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqHeldWindow;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqSourceListenerCalls;
 import org.slf4j.LoggerFactory;
 
@@ -28,8 +29,12 @@ import java.io.IOException;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 
 /**
  * What {@link RabbitMqDeliveryFailureAction} tells its listener, against a mocked {@link Channel} and a mocked
@@ -46,12 +51,14 @@ class RabbitMqDeliveryFailureActionListenerTest {
     private final RecordingRabbitMqSourceListener listener = new RecordingRabbitMqSourceListener();
 
     @Test
-    void a_park_whose_publish_fails_tells_the_listener_redelivered_and_not_parked() throws Exception {
+    void a_park_whose_publish_fails_with_no_copy_parked_tells_the_listener_nothing_and_leaves_the_delivery_for_the_source_to_hold() throws Exception {
         doThrow(new RabbitMqPublishException("publish failed")).when(parkingPublisher).publish("exchange", "routingKey", new BasicProperties(), new byte[0]);
 
-        parking().apply(42L, new BasicProperties(), new byte[0]);
+        RabbitMqHeldWindow.Outcome outcome = parking().apply(42L, new BasicProperties(), new byte[0]);
 
-        assertThat(listener.calls()).containsExactly(new RecordingRabbitMqSourceListener.Call("redelivered", QUEUE, null));
+        assertThat(outcome).isEqualTo(RabbitMqHeldWindow.Outcome.FAILED);
+        assertThat(listener.calls()).isEmpty();
+        verify(channel, never()).basicNack(anyLong(), anyBoolean(), anyBoolean());
     }
 
     @Test

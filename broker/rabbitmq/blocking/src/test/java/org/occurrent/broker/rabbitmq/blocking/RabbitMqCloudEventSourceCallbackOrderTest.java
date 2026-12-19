@@ -17,19 +17,54 @@
 package org.occurrent.broker.rabbitmq.blocking;
 
 import com.rabbitmq.client.Connection;
+import io.cloudevents.CloudEvent;
+import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
 import org.occurrent.filtermatching.DataFieldReader;
+import org.occurrent.subscription.RoutingOutcome;
 import org.occurrent.subscription.push.blocking.PushSubscriptionModel;
 
 class RabbitMqCloudEventSourceCallbackOrderTest extends AbstractRabbitMqSourceCallbackOrderContract {
+    private PushSubscriptionModel model;
 
     @Override
-    protected AutoCloseable startSource(Connection connection, int prefetchCount) {
-        PushSubscriptionModel model = new PushSubscriptionModel(DataFieldReader.refusing());
+    protected StartedSource startSource(Connection connection, SourceOptions options) {
+        model = new PushSubscriptionModel(DataFieldReader.refusing()) {
+            @Override
+            public RoutingOutcome acceptOrDefer(CloudEvent cloudEvent) {
+                return probe.defers(cloudEvent.getId()) ? RoutingOutcome.DEFERRED : super.acceptOrDefer(cloudEvent);
+            }
+        };
         model.subscribe("sub", cloudEvent -> probe.handle(cloudEvent.getId()));
-        return RabbitMqCloudEventSource.builder(connection, model, queue)
+        RabbitMqCloudEventSource.Builder builder = RabbitMqCloudEventSource.builder(connection, model, queue)
                 .declareTopology(false)
                 .pollInterval(POLL_INTERVAL)
-                .prefetchCount(prefetchCount)
-                .build();
+                .prefetchCount(options.prefetchCount())
+                .inboundMapper(options.inboundMapper());
+        if (options.localRetryWindow() != null) {
+            builder.localRetryWindow(options.localRetryWindow());
+        }
+        if (options.stopAtDeliveryCount() != null) {
+            builder.stopAtDeliveryCount(options.stopAtDeliveryCount());
+        }
+        if (options.parkingDestination() != null) {
+            builder.onDeliveryFailure(DeliveryFailurePolicy.PARK).parkingDestination(options.parkingDestination());
+        }
+        RabbitMqCloudEventSource source = builder.build();
+        return new StartedSource(source, source::status);
+    }
+
+    @Override
+    protected Class<?> sourceClass() {
+        return RabbitMqCloudEventSource.class;
+    }
+
+    @Override
+    protected void pause() {
+        model.pauseSubscription("sub");
+    }
+
+    @Override
+    protected void resume() {
+        model.resumeSubscription("sub");
     }
 }

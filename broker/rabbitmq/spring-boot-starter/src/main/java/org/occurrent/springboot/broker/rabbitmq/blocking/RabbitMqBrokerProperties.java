@@ -126,8 +126,16 @@ public class RabbitMqBrokerProperties {
          * {@code RabbitMqCloudEventSource.Builder#localRetryWindow(Duration)} and
          * {@code RabbitMqDomainEventSource.Builder#localRetryWindow(Duration)}. Fifteen minutes by default, matching
          * those builders' own default. Keep it below the {@code consumer_timeout} your broker is configured with.
+         * {@code 0} switches the window off, which needs the queue's consumer timeout raised to match.
          */
         private Duration localRetryWindow = Duration.ofMinutes(15);
+
+        /**
+         * {@code RabbitMqCloudEventSource.Builder#stopAtDeliveryCount(int)} and
+         * {@code RabbitMqDomainEventSource.Builder#stopAtDeliveryCount(int)}. Fifteen by default, matching those
+         * builders' own default. Keep it below the delivery limit of a quorum queue.
+         */
+        private int stopAtDeliveryCount = 15;
 
         /**
          * {@code RabbitMqCloudEventSource.Builder#declareTopology(boolean)} and
@@ -177,6 +185,14 @@ public class RabbitMqBrokerProperties {
 
         public void setLocalRetryWindow(Duration localRetryWindow) {
             this.localRetryWindow = localRetryWindow;
+        }
+
+        public int getStopAtDeliveryCount() {
+            return stopAtDeliveryCount;
+        }
+
+        public void setStopAtDeliveryCount(int stopAtDeliveryCount) {
+            this.stopAtDeliveryCount = stopAtDeliveryCount;
         }
 
         public boolean isDeclareTopology() {

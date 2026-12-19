@@ -17,10 +17,9 @@
 package org.occurrent.broker.rabbitmq.blocking;
 
 import com.rabbitmq.client.AMQP.BasicProperties;
-import com.rabbitmq.client.CancelCallback;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.ChannelContinuationTimeoutException;
-import com.rabbitmq.client.DeliverCallback;
+import com.rabbitmq.client.Consumer;
 import com.rabbitmq.client.Delivery;
 import com.rabbitmq.client.Envelope;
 import com.rabbitmq.client.ShutdownListener;
@@ -31,6 +30,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFailureAction;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFence;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryWorker;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqHeldWindow;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqSourceListenerCalls;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -43,6 +43,7 @@ import org.occurrent.subscription.push.blocking.PushSubscriptionModel;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.net.URI;
 import java.time.Duration;
@@ -55,6 +56,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -108,7 +110,7 @@ class RabbitMqCloudEventSourceSettleBeforeReadinessTest {
     }
 
     @Test
-    void a_delivery_held_after_its_handler_failed_is_returned_by_the_next_poll_while_readiness_keeps_throwing() throws Exception {
+    void a_delivery_held_after_its_handler_failed_is_not_returned_by_a_poll_inside_the_window_while_readiness_keeps_throwing() throws Exception {
         model.subscribe("sub", cloudEvent -> {
             throw new IllegalStateException("handler failed");
         });
@@ -122,19 +124,20 @@ class RabbitMqCloudEventSourceSettleBeforeReadinessTest {
 
         poll();
 
-        verify(channel).basicNack(1L, false, true);
+        verify(channel, never()).basicNack(anyLong(), anyBoolean(), anyBoolean());
+        verify(channel, never()).basicAck(anyLong(), anyBoolean());
         assertThat(readinessReads).hasValue(1);
     }
 
     @Test
-    void a_deferred_delivery_is_returned_by_the_next_poll_while_readiness_keeps_throwing() throws Exception {
+    void a_not_deliverable_delivery_is_returned_by_the_next_poll_while_readiness_keeps_throwing() throws Exception {
         model.subscribe("sub", cloudEvent -> { });
         AtomicInteger readinessReads = new AtomicInteger();
         source = sourceWith(subscriptionId -> {
             readinessReads.incrementAndGet();
             throw new IllegalStateException("readiness failed");
         });
-        source.route(RoutingOutcome.DEFERRED, 1L, new BasicProperties(), new byte[0]);
+        source.route(RoutingOutcome.NOT_DELIVERABLE, 1L, new BasicProperties(), new byte[0]);
 
         poll();
 
@@ -160,7 +163,7 @@ class RabbitMqCloudEventSourceSettleBeforeReadinessTest {
         poll.join(FIVE_SECONDS.toMillis());
 
         assertThat(poll.isAlive()).isFalse();
-        verify(channel, never()).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
+        verify(channel, never()).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
     }
 
     /**
@@ -186,11 +189,11 @@ class RabbitMqCloudEventSourceSettleBeforeReadinessTest {
         poll.join(FIVE_SECONDS.toMillis());
 
         assertThat(poll.isAlive()).isFalse();
-        verify(channel, never()).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
+        verify(channel, never()).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
     }
 
     @Test
-    void a_delivery_held_while_the_poll_reads_readiness_is_returned_before_a_consumer_starts() throws Exception {
+    void a_delivery_held_while_the_poll_reads_readiness_is_not_returned_and_starts_no_consumer() throws Exception {
         CountDownLatch handlerMayFinish = new CountDownLatch(1);
         model.subscribe("sub", cloudEvent -> {
             awaitOrFail(handlerMayFinish);
@@ -205,9 +208,8 @@ class RabbitMqCloudEventSourceSettleBeforeReadinessTest {
 
         poll();
 
-        InOrder inOrder = inOrder(channel);
-        inOrder.verify(channel).basicNack(1L, false, true);
-        inOrder.verify(channel).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
+        verify(channel, never()).basicNack(anyLong(), anyBoolean(), anyBoolean());
+        verify(channel, never()).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
     }
 
     /**
@@ -222,7 +224,7 @@ class RabbitMqCloudEventSourceSettleBeforeReadinessTest {
         AtomicBoolean held = new AtomicBoolean();
         doAnswer(invocation -> {
             if (held.compareAndSet(false, true)) {
-                source.route(RoutingOutcome.DEFERRED, 1L, new BasicProperties(), new byte[0]);
+                source.route(RoutingOutcome.NOT_DELIVERABLE, 1L, new BasicProperties(), new byte[0]);
             }
             return invocation.callRealMethod();
         }).when(spiedWorker).isIdle();
@@ -232,7 +234,7 @@ class RabbitMqCloudEventSourceSettleBeforeReadinessTest {
 
         InOrder inOrder = inOrder(channel);
         inOrder.verify(channel).basicNack(1L, false, true);
-        inOrder.verify(channel).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
+        inOrder.verify(channel).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
     }
 
     /**
@@ -243,7 +245,11 @@ class RabbitMqCloudEventSourceSettleBeforeReadinessTest {
     @Test
     void a_poll_that_cancelled_a_consumer_starts_none_and_the_next_poll_does() throws Exception {
         model.subscribe("sub", cloudEvent -> { });
-        when(channel.basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class))).thenReturn(CONSUMER_TAG);
+        AtomicReference<Consumer> consumer = new AtomicReference<>();
+        when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class))).thenAnswer(invocation -> {
+            consumer.set(invocation.getArgument(2));
+            return CONSUMER_TAG;
+        });
         doThrow(new ChannelContinuationTimeoutException(new TimeoutException("no reply"), channel, 1, null))
                 .doNothing().when(channel).basicCancel(CONSUMER_TAG);
         source = sourceWith(subscriptionId -> true);
@@ -255,11 +261,13 @@ class RabbitMqCloudEventSourceSettleBeforeReadinessTest {
         poll();
 
         verify(channel, times(2)).basicCancel(CONSUMER_TAG);
-        verify(channel, times(1)).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
+        verify(channel, times(1)).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
 
+        consumer.get().handleCancelOk(CONSUMER_TAG);
+        await().atMost(FIVE_SECONDS).until(worker::isIdle);
         poll();
 
-        verify(channel, times(2)).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
+        verify(channel, times(2)).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
     }
 
     /**
@@ -276,7 +284,7 @@ class RabbitMqCloudEventSourceSettleBeforeReadinessTest {
             readinessReads.incrementAndGet();
             return true;
         }, worker);
-        source.route(RoutingOutcome.DEFERRED, 1L, new BasicProperties(), new byte[0]);
+        source.route(RoutingOutcome.NOT_DELIVERABLE, 1L, new BasicProperties(), new byte[0]);
         clearInvocations(spiedModel);
 
         poll();
@@ -288,26 +296,20 @@ class RabbitMqCloudEventSourceSettleBeforeReadinessTest {
         inOrder.verify(channel, atLeastOnce()).basicNack(1L, false, true);
         inOrder.verify(channel).close();
         assertThat(channelCallsAfterClose()).isEmpty();
-        verify(channel, never()).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
+        verify(channel, never()).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
         verify(channel, never()).basicCancel(anyString());
         assertThat(readinessReads).hasValue(0);
     }
 
     @Test
     void a_second_release_whose_nack_fails_with_a_channel_error_ends_the_poll_before_a_consumer_starts() throws Exception {
-        CountDownLatch handlerMayFinish = new CountDownLatch(1);
-        model.subscribe("sub", cloudEvent -> {
-            awaitOrFail(handlerMayFinish);
-            throw new IllegalStateException("handler failed");
-        });
+        model.subscribe("sub", cloudEvent -> { });
         doThrow(channelError()).when(channel).basicNack(eq(2L), anyBoolean(), anyBoolean());
         source = sourceWith(subscriptionId -> {
-            handlerMayFinish.countDown();
-            await().atMost(FIVE_SECONDS).until(worker::isIdle);
+            source.route(RoutingOutcome.NOT_DELIVERABLE, 2L, new BasicProperties(), new byte[0]);
             return true;
         });
-        source.route(RoutingOutcome.DEFERRED, 1L, new BasicProperties(), new byte[0]);
-        deliver(2L);
+        source.route(RoutingOutcome.NOT_DELIVERABLE, 1L, new BasicProperties(), new byte[0]);
 
         poll();
 
@@ -316,7 +318,7 @@ class RabbitMqCloudEventSourceSettleBeforeReadinessTest {
         inOrder.verify(channel, atLeastOnce()).basicNack(2L, false, true);
         inOrder.verify(channel).close();
         assertThat(channelCallsAfterClose()).isEmpty();
-        verify(channel, never()).basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class));
+        verify(channel, never()).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
         verify(channel, never()).basicCancel(anyString());
     }
 
@@ -327,16 +329,16 @@ class RabbitMqCloudEventSourceSettleBeforeReadinessTest {
     @Test
     void a_delivery_that_comes_back_while_the_cancel_keeps_failing_is_not_returned_again_in_the_same_poll() throws Exception {
         model.subscribe("sub", cloudEvent -> { });
-        when(channel.basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class))).thenReturn(CONSUMER_TAG);
+        when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class))).thenReturn(CONSUMER_TAG);
         AtomicBoolean ready = new AtomicBoolean(true);
         source = sourceWith(subscriptionId -> ready.get());
         poll();
         doThrow(new IllegalStateException("thrown by a TrafficListener")).when(channel).basicCancel(CONSUMER_TAG);
         doAnswer(invocation -> {
-            source.route(RoutingOutcome.DEFERRED, 2L, new BasicProperties(), new byte[0]);
+            source.route(RoutingOutcome.NOT_DELIVERABLE, 2L, new BasicProperties(), new byte[0]);
             return null;
         }).when(channel).basicNack(1L, false, true);
-        source.route(RoutingOutcome.DEFERRED, 1L, new BasicProperties(), new byte[0]);
+        source.route(RoutingOutcome.NOT_DELIVERABLE, 1L, new BasicProperties(), new byte[0]);
         ready.set(false);
 
         poll();
@@ -357,18 +359,18 @@ class RabbitMqCloudEventSourceSettleBeforeReadinessTest {
     @Test
     void a_delivery_that_comes_straight_back_to_a_live_consumer_is_returned_once_per_poll() throws Exception {
         model.subscribe("sub", cloudEvent -> { });
-        when(channel.basicConsume(anyString(), anyBoolean(), any(DeliverCallback.class), any(CancelCallback.class))).thenReturn(CONSUMER_TAG);
+        when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class))).thenReturn(CONSUMER_TAG);
         AtomicLong lastTag = new AtomicLong(1);
         doAnswer(invocation -> {
             if (brokerRedelivers.get()) {
-                source.route(RoutingOutcome.DEFERRED, lastTag.incrementAndGet(), new BasicProperties(), new byte[0]);
+                source.route(RoutingOutcome.NOT_DELIVERABLE, lastTag.incrementAndGet(), new BasicProperties(), new byte[0]);
             }
             return null;
         }).when(channel).basicNack(anyLong(), anyBoolean(), anyBoolean());
         source = sourceWith(subscriptionId -> true);
         poll();
         brokerRedelivers.set(true);
-        source.route(RoutingOutcome.DEFERRED, lastTag.get(), new BasicProperties(), new byte[0]);
+        source.route(RoutingOutcome.NOT_DELIVERABLE, lastTag.get(), new BasicProperties(), new byte[0]);
 
         poll();
 
@@ -407,11 +409,13 @@ class RabbitMqCloudEventSourceSettleBeforeReadinessTest {
         return poll;
     }
 
-    // What the consumer callback of a consumer since cancelled hands the source
-    private void deliver(long deliveryTag) throws ReflectiveOperationException {
-        Method submitDelivery = RabbitMqCloudEventSource.class.getDeclaredMethod("submitDelivery", String.class, Delivery.class);
-        submitDelivery.setAccessible(true);
-        submitDelivery.invoke(source, CONSUMER_TAG, delivery(deliveryTag));
+    // A delivery through the source's own consumer, which the poll would have registered
+    private void deliver(long deliveryTag) throws Exception {
+        Field heldWindow = RabbitMqCloudEventSource.class.getDeclaredField("heldWindow");
+        heldWindow.setAccessible(true);
+        Consumer consumer = ((RabbitMqHeldWindow) heldWindow.get(source)).consumer(cancelledTag -> { });
+        Delivery delivery = delivery(deliveryTag);
+        consumer.handleDelivery(CONSUMER_TAG, delivery.getEnvelope(), delivery.getProperties(), delivery.getBody());
     }
 
     private ShutdownListener shutdownListener() {

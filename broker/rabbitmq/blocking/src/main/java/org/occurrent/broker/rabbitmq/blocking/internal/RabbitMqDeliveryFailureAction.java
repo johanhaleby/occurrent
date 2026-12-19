@@ -20,7 +20,10 @@ import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventMapper;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventSink;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventSource;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqDestination;
+import org.occurrent.broker.rabbitmq.blocking.RabbitMqPublishException;
+import org.occurrent.broker.rabbitmq.blocking.RabbitMqPublishTimeoutException;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqSourceException;
+import org.occurrent.broker.rabbitmq.blocking.RabbitMqUnroutableEventException;
 import com.rabbitmq.client.AMQP.BasicProperties;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
@@ -172,34 +175,56 @@ public final class RabbitMqDeliveryFailureAction implements AutoCloseable {
      * {@link DeliveryFailurePolicy#PARK} is configured, whether or not the source managed to rebuild a CloudEvent
      * from them. {@link DeliveryFailurePolicy#PARK} acknowledges {@code deliveryTag} only once that publish has
      * been confirmed and not returned as unroutable, and then tells the listener it was parked. Never acknowledges
-     * {@code deliveryTag} directly. A park that fails puts the delivery back on the queue instead, and tells the
-     * listener it was redelivered.
+     * {@code deliveryTag} directly. A park that fails leaves the delivery unacknowledged for the source to hold.
+     * {@link DeliveryFailurePolicy#REDELIVER} puts the delivery back on the queue.
+     *
+     * @return {@link RabbitMqHeldWindow.Outcome#TERMINAL} when the delivery was parked and acknowledged, or put back on
+     * the queue. {@link RabbitMqHeldWindow.Outcome#FAILED} when the broker refused the park, so no copy was parked.
+     * {@link RabbitMqHeldWindow.Outcome#UNCERTAIN} when a copy may or may not have been parked.
      */
-    public void apply(long deliveryTag, BasicProperties properties, byte[] body) {
+    public RabbitMqHeldWindow.Outcome apply(long deliveryTag, BasicProperties properties, byte[] body) {
         requireNonNull(properties, "properties cannot be null");
         requireNonNull(body, "body cannot be null");
         if (policy == DeliveryFailurePolicy.REDELIVER) {
             redeliverFailure(deliveryTag);
-            return;
+            return RabbitMqHeldWindow.Outcome.TERMINAL;
         }
-        park(deliveryTag, properties, body);
+        return park(deliveryTag, properties, body);
     }
 
-    private void park(long deliveryTag, BasicProperties properties, byte[] body) {
+    private RabbitMqHeldWindow.Outcome park(long deliveryTag, BasicProperties properties, byte[] body) {
         RabbitMqDestination destination = requireNonNull(parkingDestination);
         BasicProperties parkedProperties = withDestinationHeaders(properties, destination);
         try {
             requireNonNull(parkingPublisher).publish(destination.exchange(), destination.routingKey(), parkedProperties, body);
         } catch (RuntimeException e) {
-            log.warn("Failed to park a delivery nothing consumed. Redelivering it instead of losing it.", e);
-            redeliver(deliveryTag);
-            listener.redelivered();
-            return;
+            if (noCopyParked(e)) {
+                log.warn("Failed to park delivery tag {}, and no copy was parked. Holding it unacknowledged to try " +
+                        "again on the next poll.", deliveryTag, e);
+                return RabbitMqHeldWindow.Outcome.FAILED;
+            }
+            log.error("Parking delivery tag {} failed after the copy may have reached the broker, so it may or may not " +
+                    "be parked.", deliveryTag, e);
+            return RabbitMqHeldWindow.Outcome.UNCERTAIN;
         }
         ack(deliveryTag);
         log.warn("Parked a copy of delivery tag {} to exchange \"{}\" routing key \"{}\" and sent the acknowledgement " +
                 "for the original.", deliveryTag, destination.exchange(), destination.routingKey());
         listener.parked();
+        return RabbitMqHeldWindow.Outcome.TERMINAL;
+    }
+
+    // A park whose copy the broker returned as unroutable or refused with a nack, or that failed before anything was
+    // sent: the publisher was closed, or the message didn't encode, which the publisher rethrows unwrapped. A timeout,
+    // a shutdown, an interrupt or an IOException may come after the copy was written.
+    static boolean noCopyParked(RuntimeException failure) {
+        if (failure instanceof RabbitMqUnroutableEventException) {
+            return true;
+        }
+        if (failure instanceof RabbitMqPublishException) {
+            return !(failure instanceof RabbitMqPublishTimeoutException) && failure.getCause() == null;
+        }
+        return !(failure instanceof ShutdownSignalException);
     }
 
     /**

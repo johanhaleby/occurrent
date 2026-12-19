@@ -42,6 +42,10 @@ import org.occurrent.subscription.UnknownSubscriptionException;
 import org.occurrent.subscription.UnsupportedStartAtException;
 import org.occurrent.subscription.api.reactor.*;
 import org.occurrent.subscription.api.reactor.internal.CancellableRegistration;
+import org.occurrent.subscription.api.reactor.internal.NativeRun;
+import org.occurrent.subscription.api.reactor.internal.NativeRuns;
+import org.occurrent.subscription.api.reactor.internal.ReadGates;
+import org.occurrent.subscription.api.reactor.internal.RunBoundHistoryLossListener;
 import org.occurrent.subscription.internal.AcknowledgedCheckpoint;
 import org.occurrent.subscription.internal.AcknowledgedEvents;
 import org.occurrent.subscription.internal.AcknowledgedEvidence;
@@ -177,7 +181,7 @@ import static org.occurrent.subscription.mongodb.internal.MongoCommons.cannotFin
  */
 @NullMarked
 public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptionModel, SubscriptionModel, IntrospectableSubscriptions, QuietPositionReportingSubscriptions,
-        HistoryLossReportingSubscriptions, RepositionableSubscriptions, CancellableRegistration, AcknowledgingSubscriptions {
+        HistoryLossReportingSubscriptions, RepositionableSubscriptions, CancellableRegistration, AcknowledgingSubscriptions, ReadGates, NativeRuns {
     private static final Logger log = LoggerFactory.getLogger(ReactorMongoSubscriptionModel.class);
     // Above the 10 seconds between the no-op writes an idle replica set makes, so a client that is idle but has heard
     // from the server since the last one still starts from the cluster time it knows
@@ -199,6 +203,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
     private final ConcurrentMap<String, Mono<Void>> runsEnded = new ConcurrentHashMap<>();
     private final List<QuietPositionListener> quietPositionListeners = new CopyOnWriteArrayList<>();
     private final List<HistoryLossListener> historyLossListeners = new CopyOnWriteArrayList<>();
+    private final List<ReadGate> readGates = new CopyOnWriteArrayList<>();
     private final AtomicBoolean readsQuietPositions;
 
     private volatile boolean shutdown = false;
@@ -458,6 +463,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         String subscriptionId = internalSubscription.subscriptionId;
         Run run = new Run();
         internalSubscription.run = run;
+        internalSubscription.latestRun = run;
         runningSubscriptions.put(subscriptionId, internalSubscription);
         // Covers every earlier run, and not only the last one, since a cancel can end a run that is still waiting for
         // the one before it
@@ -475,14 +481,60 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
     private Subscription launch(RunStart runStart) {
         InternalSubscription internalSubscription = runStart.internalSubscription();
         Run run = runStart.run();
-        // The run reads nothing until every earlier run for the id has ended, so its steps never overlap one of theirs
+        // The run reads nothing until every earlier run for the id has ended, so its steps never overlap one of theirs,
+        // and until every read gate lets it, such as a catch-up's call of the action that a pause interrupted
         Disposable reads = runStart.earlierRunsEnded()
+                .then(Mono.defer(() -> readGatesOpen(internalSubscription.subscriptionId)))
                 .thenMany(Flux.defer(() -> reads(internalSubscription, run)))
                 .subscribe(__ -> {
                         }, throwable -> runEnded(internalSubscription, run, throwable),
                         () -> runEnded(internalSubscription, run, new IllegalStateException("The change stream of subscription " + internalSubscription.subscriptionId + " completed")));
         run.readWith(reads);
         return new ReactorMongoSubscription(internalSubscription.subscriptionId, run.started());
+    }
+
+    // A gate that waited opens on the thread that ended what it waited for, such as a call of the caller's action, so
+    // the run then reads on another thread, as it does after an earlier run ended. Gates that are open at once leave the
+    // run on the thread that started it.
+    private Mono<Void> readGatesOpen(String subscriptionId) {
+        if (readGates.isEmpty()) {
+            return Mono.empty();
+        }
+        Mono<Void> gates = Flux.fromIterable(readGates)
+                .concatMap(gate -> requireNonNull(gate.beforeReading(subscriptionId), "A read gate returned null instead of a Mono"))
+                .then();
+        return Mono.create(sink -> {
+            Thread subscribing = Thread.currentThread();
+            AtomicBoolean inSubscribe = new AtomicBoolean(true);
+            Consumer<Runnable> onTheRightThread = signal -> {
+                if (inSubscribe.get() && Thread.currentThread() == subscribing) {
+                    signal.run();
+                } else {
+                    Schedulers.boundedElastic().schedule(signal);
+                }
+            };
+            Disposable.Swap waiting = Disposables.swap();
+            sink.onCancel(waiting);
+            waiting.update(gates.subscribe(null, throwable -> onTheRightThread.accept(() -> sink.error(throwable)),
+                    () -> onTheRightThread.accept(sink::success)));
+            inSubscribe.set(false);
+        });
+    }
+
+    /**
+     * Internal, not part of the public API, see {@link ReadGates}.
+     */
+    @Override
+    public void addReadGate(ReadGate gate) {
+        readGates.add(requireNonNull(gate, ReadGate.class.getSimpleName() + " cannot be null"));
+    }
+
+    /**
+     * Internal, not part of the public API, see {@link ReadGates}.
+     */
+    @Override
+    public void removeReadGate(ReadGate gate) {
+        readGates.remove(gate);
     }
 
     private void runEnded(InternalSubscription internalSubscription, Run run, Throwable throwable) {
@@ -594,7 +646,9 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         run.move(internalSubscription.currentStartAt, StartAt.checkpoint(new MongoResumeTokenCheckpoint(token)));
         return Flux.fromIterable(quietPositionHandlers)
                 .concatMap(quietPositionHandler -> quietPositionHandler.apply(quietPosition))
-                .then();
+                .then()
+                // So a save of the quiet position is reserved only while the run that confirmed it is open
+                .contextWrite(context -> context.put(NativeRun.CONTEXT_KEY, run));
     }
 
     // Runs inside a step. The action gets each event, and the position moves past an event once the action's Mono for
@@ -639,9 +693,12 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         // The action's own error is retried here, with the same backoff the change stream restarts with, mirroring the
         // blocking models' RetryStrategy around the handler (no attempt cap by default). Mono.defer, because a retry must
         // call the action again the way the blocking RetryStrategy calls the handler again: subscribing again to whatever
-        // Mono the first call returned would replay that attempt's failure forever. A pause cancels a pending retry.
-        return Mono.defer(() -> candidate == null ? internalSubscription.action.apply(cloudEvent)
-                        : internalSubscription.action.apply(cloudEvent).contextWrite(context -> context.put(CheckpointCandidate.CONTEXT_KEY, candidate)))
+        // Mono the first call returned would replay that attempt's failure forever. A pause cancels a pending retry. The
+        // run goes with the call, so a catch-up that holds the call back once the run closed runs no action for it, see
+        // NativeRun.
+        return Mono.defer(() -> internalSubscription.action.apply(cloudEvent)
+                        .contextWrite(context -> candidate == null ? context.put(NativeRun.CONTEXT_KEY, run)
+                                : context.put(NativeRun.CONTEXT_KEY, run).put(CheckpointCandidate.CONTEXT_KEY, candidate)))
                 .retryWhen(unboundedBackoff()
                         .doBeforeRetry(retrySignal -> log.warn("Action for subscription {} failed, will retry (attempt {})", subscriptionId, retrySignal.totalRetries() + 1, retrySignal.failure())))
                 .then(Mono.fromRunnable(() -> run.move(internalSubscription.currentStartAt, afterEvent)));
@@ -820,7 +877,10 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         HistoryLossHandling.TakeOver takeOver = null;
         try {
             for (HistoryLossListener listener : historyLossListeners) {
-                if (listener.handleHistoryLoss(subscriptionId, lostFrom) instanceof HistoryLossHandling.TakeOver taken) {
+                // A catch-up is told the run, so it can tell a late report from one of the run that reads now
+                HistoryLossHandling handling = listener instanceof RunBoundHistoryLossListener runBound ? runBound.handleHistoryLoss(subscriptionId, lostFrom, run)
+                        : listener.handleHistoryLoss(subscriptionId, lostFrom);
+                if (handling instanceof HistoryLossHandling.TakeOver taken) {
                     takeOver = taken;
                     break;
                 }
@@ -1095,6 +1155,9 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         pausedSubscriptions.put(subscriptionId, internalSubscription);
         Run run = internalSubscription.run;
         internalSubscription.run = null;
+        if (run != null) {
+            run.detach();
+        }
         return run;
     }
 
@@ -1239,6 +1302,9 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
             if (internalSubscription != null) {
                 run = internalSubscription.run;
                 internalSubscription.run = null;
+                if (run != null) {
+                    run.detach();
+                }
             }
             pausedSubscriptions.remove(subscriptionId);
         }
@@ -1265,6 +1331,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
             runningSubscriptions.values().forEach(internalSubscription -> {
                 if (internalSubscription.run != null) {
                     runs.add(internalSubscription.run);
+                    internalSubscription.run.detach();
                     internalSubscription.run = null;
                 }
             });
@@ -1331,6 +1398,19 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         return !shutdown && pausedSubscriptions.containsKey(subscriptionId);
     }
 
+    /**
+     * Internal, not part of the public API, see {@link NativeRuns#latestRun(String)}. Synchronized for the same reason
+     * as {@link #subscriptionIds()}, since a pause moves the subscription between the two maps.
+     */
+    @Override
+    public synchronized @Nullable NativeRun latestRun(String subscriptionId) {
+        InternalSubscription internalSubscription = runningSubscriptions.get(subscriptionId);
+        if (internalSubscription == null) {
+            internalSubscription = pausedSubscriptions.get(subscriptionId);
+        }
+        return shutdown || internalSubscription == null ? null : internalSubscription.latestRun;
+    }
+
     private boolean isKnown(String subscriptionId) {
         return runningSubscriptions.containsKey(subscriptionId) || pausedSubscriptions.containsKey(subscriptionId);
     }
@@ -1374,6 +1454,8 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         // The run that reads for the subscription while it's running. Written only while holding the model's monitor.
         // A run that ends compares itself to it without the monitor.
         volatile @Nullable Run run;
+        // The run started last for the subscription, which a pause keeps. Written only while holding the model's monitor.
+        volatile @Nullable Run latestRun;
 
         private InternalSubscription(String subscriptionId, @Nullable SubscriptionFilter filter, AtomicReference<StartAt> currentStartAt, AtomicReference<Present> presentAt, AtomicBoolean opened,
                                      RefusedResumeTokens refusedResumeTokens, Function<CloudEvent, Mono<Void>> action) {
@@ -1392,7 +1474,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         // with the dynamic position still in place
         void changeStreamOpened(Run run) {
             synchronized (run) {
-                if (run.isOpen()) {
+                if (run.notClosed()) {
                     OpenedAt openedAt = run.openedAt();
                     if (openedAt != null) {
                         MongoCommons.recordWhereItOpened(openedAt, (expected, next) -> run.compareAndMove(currentStartAt, expected, next));
@@ -1456,11 +1538,12 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
      * the caller runs while it's held, apart from the {@code asString()} of a {@code Checkpoint} class of its own that
      * a dynamic position answered, which recording where the run opened reads.
      */
-    static final class Run {
+    static final class Run implements NativeRun {
         private final Sinks.Empty<Void> started = Sinks.empty();
         private final Sinks.Empty<Void> ended = Sinks.empty();
         private final Disposable.Swap reads = Disposables.swap();
         private boolean open = true;
+        private boolean detached;
         private int stepsUnderWay;
         private boolean hasEnded;
         private volatile @Nullable OpenedAt openedAt;
@@ -1473,7 +1556,18 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
             return ended.asMono();
         }
 
-        synchronized boolean isOpen() {
+        // False once the model detached the run from its subscription, under the model's monitor, which a pause, a
+        // cancel and a shutdown do before they close the run outside it
+        @Override
+        public synchronized boolean isOpen() {
+            return open && !detached;
+        }
+
+        synchronized void detach() {
+            detached = true;
+        }
+
+        private synchronized boolean notClosed() {
             return open;
         }
 
@@ -1490,7 +1584,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         // Not for a run a pause or a cancel closed before its change stream was subscribed to, since that subscription
         // has to be resumed or subscribed again before it reads
         void opened() {
-            if (isOpen()) {
+            if (notClosed()) {
                 started.tryEmitEmpty();
             }
         }
