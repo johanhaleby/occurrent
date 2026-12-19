@@ -721,11 +721,13 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
                 .allSatisfy(reopen -> assertThat(CommandLog.changeStreamField(reopen, "startAtOperationTime")).isNotNull()));
         subscriptionModel.pauseSubscription(subscriptionId);
         // The history is lost at the next reopen, which is the one of the resume
-        FailPoint.failNext(mongoClient, SUBSCRIBER_APPLICATION_NAME, "aggregate", new Document("errorCode", 286));
+        // Not failNext, since an aggregate the paused run already sent can reach the server after this and use up the one failure
+        FailPoint.failing(mongoClient, SUBSCRIBER_APPLICATION_NAME, "aggregate", "alwaysOn", new Document("errorCode", 286));
         subscriptionModel.resumeSubscription(subscriptionId, StartAt.dynamic(ctx -> StartAt.checkpoint(GlobalCheckpoint.of(7))));
 
         // Then the listener is asked with the resume token the subscription opened at, and takes the subscription over
         await().atMost(10, SECONDS).untilAsserted(() -> assertThat(asked).containsExactly(subscriptionId + "@" + ofAnotherCollection.asString()));
+        FailPoint.off(mongoClient);
         await().atMost(10, SECONDS).untilAsserted(() -> assertThat(subscriptionModel.isPaused(subscriptionId)).isTrue());
     }
 
@@ -755,11 +757,13 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
                 .allSatisfy(reopen -> assertThat(CommandLog.changeStreamField(reopen, "startAtOperationTime")).isNotNull()));
         subscriptionModel.pauseSubscription(subscriptionId);
         // The history is lost at the next reopen, which is the one of the resume
-        FailPoint.failNext(mongoClient, SUBSCRIBER_APPLICATION_NAME, "aggregate", new Document("errorCode", 286));
+        // Not failNext, since an aggregate the paused run already sent can reach the server after this and use up the one failure
+        FailPoint.failing(mongoClient, SUBSCRIBER_APPLICATION_NAME, "aggregate", "alwaysOn", new Document("errorCode", 286));
         subscriptionModel.resumeSubscription(subscriptionId, StartAt.checkpoint(timeAsString));
 
         // Then the listener is asked with the checkpoint the resume opened at, not the token, since a resume at a position of its own opens at that position
         await().atMost(10, SECONDS).untilAsserted(() -> assertThat(asked).containsExactly(subscriptionId + "@" + timeAsString.asString()));
+        FailPoint.off(mongoClient);
         await().atMost(10, SECONDS).untilAsserted(() -> assertThat(subscriptionModel.isPaused(subscriptionId)).isTrue());
     }
 
