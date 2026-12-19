@@ -234,8 +234,9 @@ final class NamedCatchupSupport {
     // began. Raised and lowered under the lock of the id, see resumeEnded.
     private final ConcurrentMap<String, Integer> resumesUnderWay = new ConcurrentHashMap<>();
     // The pauses a start(true) that threw left to the resumes of each id under way, which the last of them to end
-    // restores unless a pause or resume took effect since or a later start(true) returned, see resumeEnded. Changed
-    // under the lock of the id.
+    // restores unless a pause or resume took effect since or a later start(true) returned, see resumeEnded. While a
+    // start(true) is under way the last start to end restores them instead, see decideAfterStart. Changed under the
+    // lock of the id.
     private final ConcurrentMap<String, List<ClearedPause>> pausesLeftToResumes = new ConcurrentHashMap<>();
     // What each id's cancelled subscribes can still leave in the wrapped model, see Leftovers
     private final ConcurrentMap<String, Leftovers> leftovers = new ConcurrentHashMap<>();
@@ -1304,11 +1305,22 @@ final class NamedCatchupSupport {
         return startsUnderWay.decrementAndGet() == 0;
     }
 
-    // Decides the proposal of every id, and still decides the other ids when the decision of one throws. Adds the
+    // Restores the pauses left to resumes that ended while a start(true) was under way, see pauseLeftToResumes, then
+    // decides the proposal of every id, and still decides the other ids when the decision of one throws. Adds the
     // replays the decisions launch to launches instead of launching them, since a replay can run its reader on this
     // thread and block it, and every route decides before launchAll runs the first. Answers failure, the first failure
     // of a decision when failure is null, with each other distinct failure of a decision suppressed on it.
     @Nullable Throwable decideAfterStart(@Nullable Throwable failure, List<Runnable> launches) {
+        for (String subscriptionId : pausesLeftToResumes.keySet()) {
+            try {
+                Throwable pauseFailure = underIdLock(subscriptionId, () -> resumesUnderWay.containsKey(subscriptionId) ? null : pauseLeftToResumes(subscriptionId));
+                if (pauseFailure != null) {
+                    failure = withFailure(failure, pauseFailure);
+                }
+            } catch (RuntimeException | Error e) {
+                failure = withFailure(failure, e);
+            }
+        }
         for (String subscriptionId : owned.keySet()) {
             try {
                 CatchupState launched = decideAfterReopensWithoutLaunch(subscriptionId, null);
@@ -1379,8 +1391,13 @@ final class NamedCatchupSupport {
     // Called under the lock of the id once no resume of it that went to the wrapped model is under way. Pauses the id
     // again for a start(true) that threw and left its pause to those resumes, as pauseAgain would have, unless a pause
     // or resume of it took effect since or a later start(true) returned. A resume that the wrapped model refused took
-    // none, so the subscription is paused again. Answers the failure of the pause.
+    // none, so the subscription is paused again. Keeps the pauses while a start(true) is under way, since it can have
+    // reopened the id and not yet counted its return, and decideAfterStart restores them once the last one ended.
+    // Answers the failure of the pause.
     private @Nullable Throwable pauseLeftToResumes(String subscriptionId) {
+        if (startsUnderWay.get() > 0) {
+            return null;
+        }
         List<ClearedPause> left = pausesLeftToResumes.remove(subscriptionId);
         if (left == null || shutdown || cancelledUnderWay(subscriptionId) || left.stream().noneMatch(pause -> pause.stillAsked(owned, startsSucceeded))) {
             return null;
