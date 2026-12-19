@@ -337,18 +337,8 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
 
         rejectDcbTaggedEvents(events);
 
-        // Reserve the position block outside the transaction, like DCB does (see reservePositions), so the shared
-        // counter does not become a transaction write-write conflict. The block is reused across retries, and a write
-        // that never commits abandons it, so positions may have gaps. Reserve only when the store writes position and
-        // there is at least one event.
-        final long firstReservedPosition;
-        if (streamPositionEnabled && !events.isEmpty()) {
-            firstReservedPosition = reservePositions(events.size());
-        } else {
-            firstReservedPosition = 0;
-        }
-        // Minted once, outside the retry, and reused across attempts like the reserved position block. Absent when
-        // there is nothing to stamp it on, so a call that persists no events reports no append id (ADR 132, decision 4).
+        // Minted once, outside the retry, and reused across attempts. Absent when there is nothing to stamp it on, so a
+        // call that persists no events reports no append id (ADR 132, decision 4).
         final Optional<AppendId> appendId = events.isEmpty() ? Optional.empty() : Optional.of(AppendId.mint());
 
         ClientSession ambientSession = ClientSessionHolder.get();
@@ -356,13 +346,13 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
             // Join the transaction an external executor opened on this thread. The executor owns the session and its
             // commit/abort, so run the write body once directly on the ambient session, without opening a session,
             // starting a transaction, or retrying here.
-            StreamVersionDiff streamVersionDiff = writeInSession(ambientSession, streamId, writeCondition, events, firstReservedPosition, appendId);
+            StreamVersionDiff streamVersionDiff = writeInSession(ambientSession, streamId, writeCondition, events, appendId);
             return new WriteResult(streamId, streamVersionDiff.oldStreamVersion, streamVersionDiff.newStreamVersion, appendId);
         }
 
         // A bound session with no transaction gets one of its own, so a failed batch stores none of its events
         Function<ClientSession, WriteResult> writeInTransaction = clientSession -> {
-            StreamVersionDiff streamVersionDiff = clientSession.withTransaction(() -> writeInSession(clientSession, streamId, writeCondition, events, firstReservedPosition, appendId), transactionOptions);
+            StreamVersionDiff streamVersionDiff = clientSession.withTransaction(() -> writeInSession(clientSession, streamId, writeCondition, events, appendId), transactionOptions);
             return new WriteResult(streamId, streamVersionDiff.oldStreamVersion, streamVersionDiff.newStreamVersion, appendId);
         };
         Supplier<WriteResult> writeEvents = () -> {
@@ -377,13 +367,16 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         return RetryStrategy.retry().retryIf(e -> e instanceof WriteConditionNotFulfilledException && writeCondition.isAnyStreamVersion()).execute(writeEvents);
     }
 
-    private StreamVersionDiff writeInSession(ClientSession clientSession, String streamId, WriteCondition writeCondition, List<CloudEvent> events, long firstReservedPosition, Optional<AppendId> appendId) {
+    private StreamVersionDiff writeInSession(ClientSession clientSession, String streamId, WriteCondition writeCondition, List<CloudEvent> events, Optional<AppendId> appendId) {
         long currentStreamVersion = currentStreamVersion(streamId, clientSession);
 
         if (!isFulfilled(currentStreamVersion, writeCondition)) {
             throw new WriteConditionNotFulfilledException(streamId, currentStreamVersion, writeCondition);
         }
 
+        // Reserved on every attempt, after the stream version read, so the positions are above every event of the
+        // stream this attempt has read. An attempt that never commits leaves a gap in the positions.
+        long firstReservedPosition = streamPositionEnabled && !events.isEmpty() ? reservePositions(events.size()) : 0;
         List<Document> cloudEventDocuments = convertCloudEventsToDocuments(streamId, events.stream(), currentStreamVersion, firstReservedPosition, appendId);
 
         if (cloudEventDocuments.isEmpty()) {
@@ -402,8 +395,8 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     private List<Document> convertCloudEventsToDocuments(String streamId, Stream<CloudEvent> cloudEvents, long currentStreamVersion, long firstReservedPosition, Optional<AppendId> appendId) {
         List<Document> documents = mapWithIndex(cloudEvents, currentStreamVersion, pair -> convertToDocument(timeRepresentation, streamId, pair.t1, pair.t2)).toList();
         if (streamPositionEnabled && !documents.isEmpty()) {
-            // Stamp the positions reserved outside the transaction (see write(...)). They may have gaps, like the DCB
-            // write path.
+            // Stamp the positions reserved outside the transaction (see writeInSession). They may have gaps, like the
+            // DCB write path.
             long position = firstReservedPosition;
             for (Document document : documents) {
                 PositionDocumentMapper.addPosition(document, position);

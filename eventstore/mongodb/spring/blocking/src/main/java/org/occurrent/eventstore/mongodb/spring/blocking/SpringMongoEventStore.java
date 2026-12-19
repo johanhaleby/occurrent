@@ -253,18 +253,8 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
 
         rejectDcbTaggedEvents(events);
 
-        // Reserve the position block outside the transaction, like DCB does (see reservePositions), so the shared
-        // counter does not become a transaction write-write conflict. The block is reused across retries, and a write
-        // that never commits abandons it, so positions may have gaps. Reserve only when the store writes position and
-        // there is at least one event.
-        final long firstReservedPosition;
-        if (writesPosition() && !events.isEmpty()) {
-            firstReservedPosition = reservePositions(events.size());
-        } else {
-            firstReservedPosition = 0;
-        }
-        // Minted once, outside the retry, and reused across attempts like the reserved position block. Absent when
-        // there is nothing to stamp it on, so a call that persists no events reports no append id (ADR 132, decision 4).
+        // Minted once, outside the retry, and reused across attempts. Absent when there is nothing to stamp it on, so a
+        // call that persists no events reports no append id (ADR 132, decision 4).
         final Optional<AppendId> appendId = events.isEmpty() ? Optional.empty() : Optional.of(AppendId.mint());
 
         TransactionCallback<StreamVersionDiff> writeLogic = transactionStatus -> {
@@ -279,9 +269,9 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
             final long newStreamVersion;
             if (!cloudEventDocuments.isEmpty()) {
                 if (writesPosition()) {
-                    // Stamp the positions reserved outside the transaction (above), the same way DCB does, so stream
-                    // and DCB events share one sequence.
-                    long position = firstReservedPosition;
+                    // Reserved on every attempt, after the stream version read, so the positions are above every
+                    // event of the stream this attempt has read. An attempt that never commits leaves a gap.
+                    long position = reservePositions(cloudEventDocuments.size());
                     for (Document document : cloudEventDocuments) {
                         PositionDocumentMapper.addPosition(document, position);
                         position++;

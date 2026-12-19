@@ -272,48 +272,44 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
             throw new IllegalArgumentException(WriteCondition.class.getSimpleName() + " cannot be null");
         }
 
-        // Collect the events first so the count is known before the transaction, then reserve the position block
-        // outside the transaction, like DCB does (see reservePositions), so the shared counter does not become a
-        // transaction write-write conflict. The block is reused if the transaction retries, and a write that never
-        // commits abandons it, so positions may have gaps. Reserve only when the store writes position and there is
-        // at least one event.
+        // Collect the events first so the count is known before the position block is reserved
         return events.collectList().flatMap(cachedEvents -> {
             if (cachedEvents.stream().anyMatch(DcbCloudEvents::isDcbEvent)) {
                 return Mono.error(dcbTaggedEventOnStreamWriteError());
             }
-            Mono<Long> firstReservedPosition = writesPosition() && !cachedEvents.isEmpty()
-                    ? reservePositions(cachedEvents.size())
-                    : Mono.just(0L);
-            // A pure local computation, not a store round trip like the position reservation above, so it is minted
-            // directly rather than wrapped in a Mono. Absent when there is nothing to stamp it on, so a call that
-            // persists no events reports no append id (ADR 132, decision 4).
+            // A pure local computation, not a store round trip like the position reservation, so it is minted directly
+            // rather than wrapped in a Mono. Absent when there is nothing to stamp it on, so a call that persists no
+            // events reports no append id (ADR 132, decision 4).
             Optional<AppendId> appendId = cachedEvents.isEmpty() ? Optional.empty() : Optional.of(AppendId.mint());
-            return firstReservedPosition.flatMap(reservedPosition -> {
-                Mono<StreamVersionDiff> operation = currentStreamVersion(streamId)
-                        .flatMap(currentStreamVersion -> validateWriteCondition(streamId, writeCondition, currentStreamVersion))
-                        .flatMap(currentStreamVersion -> {
-                            Flux<Document> documentFlux = convertEventsToMongoDocuments(streamId, Flux.fromIterable(cachedEvents), currentStreamVersion);
-                            Mono<StreamVersionDiff> streamVersionDiffFlux = documentFlux.collectList().flatMap(documents -> {
-                                List<Document> stampedDocuments = stampAppendId(stampStreamPositions(documents, reservedPosition), appendId);
-                                final long newStreamVersion;
-                                if (stampedDocuments.isEmpty()) {
-                                    newStreamVersion = currentStreamVersion;
-                                } else {
-                                    newStreamVersion = stampedDocuments.getLast().getLong(STREAM_VERSION);
-                                }
-                                return insertAll(streamId, currentStreamVersion, writeCondition, stampedDocuments)
-                                        .then(Mono.just(StreamVersionDiff.of(currentStreamVersion, newStreamVersion)));
-                            });
-                            return streamVersionDiffFlux.switchIfEmpty(Mono.just(StreamVersionDiff.of(currentStreamVersion, currentStreamVersion)));
-                        });
+            Mono<StreamVersionDiff> operation = currentStreamVersion(streamId)
+                    .flatMap(currentStreamVersion -> validateWriteCondition(streamId, writeCondition, currentStreamVersion))
+                    .flatMap(currentStreamVersion -> {
+                        // Reserved on every attempt, after the stream version read, so the positions are above every
+                        // event of the stream this attempt has read. An attempt that never commits leaves a gap.
+                        Mono<Long> firstReservedPosition = writesPosition() && !cachedEvents.isEmpty()
+                                ? reservePositions(cachedEvents.size())
+                                : Mono.just(0L);
+                        Flux<Document> documentFlux = convertEventsToMongoDocuments(streamId, Flux.fromIterable(cachedEvents), currentStreamVersion);
+                        Mono<StreamVersionDiff> streamVersionDiffFlux = firstReservedPosition.flatMap(reservedPosition -> documentFlux.collectList().flatMap(documents -> {
+                            List<Document> stampedDocuments = stampAppendId(stampStreamPositions(documents, reservedPosition), appendId);
+                            final long newStreamVersion;
+                            if (stampedDocuments.isEmpty()) {
+                                newStreamVersion = currentStreamVersion;
+                            } else {
+                                newStreamVersion = stampedDocuments.getLast().getLong(STREAM_VERSION);
+                            }
+                            return insertAll(streamId, currentStreamVersion, writeCondition, stampedDocuments)
+                                    .then(Mono.just(StreamVersionDiff.of(currentStreamVersion, newStreamVersion)));
+                        }));
+                        return streamVersionDiffFlux.switchIfEmpty(Mono.just(StreamVersionDiff.of(currentStreamVersion, currentStreamVersion)));
+                    });
 
-                Mono<StreamVersionDiff> transaction = transactionalOperator.transactional(operation);
-                if (writeCondition.isAnyStreamVersion()) {
-                    transaction = retryOnlyWhenThisStoreOwnsTheTransaction(transaction, ANY_STREAM_VERSION_CONFLICT_RETRY);
-                }
-                return transaction
-                        .map(streamVersionDiff -> new WriteResult(streamId, streamVersionDiff.oldStreamVersion, streamVersionDiff.newStreamVersion, appendId));
-            });
+            Mono<StreamVersionDiff> transaction = transactionalOperator.transactional(operation);
+            if (writeCondition.isAnyStreamVersion()) {
+                transaction = retryOnlyWhenThisStoreOwnsTheTransaction(transaction, ANY_STREAM_VERSION_CONFLICT_RETRY);
+            }
+            return transaction
+                    .map(streamVersionDiff -> new WriteResult(streamId, streamVersionDiff.oldStreamVersion, streamVersionDiff.newStreamVersion, appendId));
         });
     }
 
