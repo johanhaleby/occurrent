@@ -337,8 +337,9 @@ public class EventStoreConfig {
          * Passing {@code false} to a DCB store lets it start over unpositioned events. Do that only if nothing that
          * reads by position runs until the backfill is verified, which means no catch-up subscription, no DCB
          * projection and no DCB command handler. Otherwise each of them skips those events, a command decides on
-         * history without them, and a consumer can checkpoint above events the backfill positions later, so it has to
-         * be rebuilt from position 0.
+         * history without them, and a consumer can checkpoint above events the backfill positions later. Which
+         * consumers then have to be rebuilt is in the section "When a consumer has to be rebuilt" of
+         * {@code doc/runbooks/position-backfill.md}.
          *
          * @param requireBackfilledPosition {@code true} to fail construction, {@code false} to only log a warning
          * @return A same {@code Builder instance}

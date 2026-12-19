@@ -19,7 +19,8 @@ package org.occurrent.eventstore.mongodb.migration.positionbackfill;
 import org.jspecify.annotations.NullMarked;
 
 /**
- * The outcome of a {@link PositionBackfill#checkStreamOrder()} call.
+ * The outcome of a {@link PositionBackfill#checkStreamOrder()} call. Neither count decides which consumers have to be
+ * rebuilt, the section "When a consumer has to be rebuilt" of {@code doc/runbooks/position-backfill.md} does.
  *
  * @param streamsOutOfOrder The number of streams whose positions don't ascend by stream version. {@code 0} after a
  *                          completed {@link PositionBackfill#run()}.

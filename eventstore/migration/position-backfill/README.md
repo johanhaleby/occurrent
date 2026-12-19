@@ -94,12 +94,14 @@ mandatory. Steps marked **[tool]** are calls into the Java program described abo
    StreamOrderCheck check = backfill.checkStreamOrder();
    ```
 
-   The count and `check.streamsOutOfOrder()` should both be `0`. `check.streamsReordered()` is a separate check. If
-   something read by position before this step passed, rebuild every such consumer that read a stream in the record
-   of reordered streams, also when no stream is out of order any more.
+   The count and `check.streamsOutOfOrder()` should both be `0`. `check.streamsReordered()` is the number of streams
+   in the record of reordered streams.
 
 5. **[you] Deploy the new version and start it.** Every event has a position now, so the store keeps stream position
-   on by itself and you don't need `EventStoreConfig.Builder.withStreamPosition()`.
+   on by itself and you don't need `EventStoreConfig.Builder.withStreamPosition()`. Before you start it, rebuild every
+   consumer that
+   [When a consumer has to be rebuilt](../../../doc/runbooks/position-backfill.md#when-a-consumer-has-to-be-rebuilt)
+   in the runbook lists. The counts in step 4 don't decide that.
 
 **The rule is that the application stays stopped until step 4 passes.** A consumer that reads by position while
 events are unpositioned can checkpoint above events the backfill has not written yet, and never read them. That covers
@@ -111,15 +113,13 @@ start while events are unpositioned. The
 the details.
 
 A collection backfilled by Occurrent 0.34.0 or earlier can already have streams out of order. Run `checkStreamOrder()`
-to find out. Its two numbers are separate checks, so act on each one:
-
-- `streamsOutOfOrder()` more than `0` means positions need repairing, so stop the application and run `run()`.
-- `streamsReordered()` more than `0` means a consumer that read a stream in the record of reordered streams by
-  position has to be rebuilt before the application starts again, also when `streamsOutOfOrder()` is `0`. That is
-  the case after a `run()` that committed its last repair and then stopped.
-
+to find out. `streamsOutOfOrder()` is the number of streams whose positions still don't ascend by stream version, and
+more than `0` means stopping the application and running `run()`. `streamsReordered()` is the number of streams in the
+record of reordered streams.
 [The runbook's repair steps](../../../doc/runbooks/position-backfill.md#a-collection-backfilled-before-0350) have the
-whole sequence, and
+whole sequence,
+[When a consumer has to be rebuilt](../../../doc/runbooks/position-backfill.md#when-a-consumer-has-to-be-rebuilt) says
+which consumers to rebuild whatever the counts are, and
 [The record of reordered streams](../../../doc/runbooks/position-backfill.md#the-record-of-reordered-streams) says how
 to read the collection and when to drop it.
 

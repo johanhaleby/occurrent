@@ -72,8 +72,9 @@ import static org.occurrent.cloudevents.OccurrentCloudEventExtension.STREAM_VERS
  * above events positioned later, so {@link #run()} ends by putting every stream back in order. A stream whose
  * positions don't ascend by stream version gets its own positions back, sorted, in version order, in one transaction
  * per stream, so the counter and the set of positions in use don't change. The same transaction records the stream
- * in {@link #reorderedStreamsCollectionName(String)}, so the record survives a run that ends right after the commit,
- * and a consumer that read a recorded stream by position has to be rebuilt. {@link #checkStreamOrder()} reports streams
+ * in {@link #reorderedStreamsCollectionName(String)}, so the record survives a run that ends right after the commit.
+ * Which consumers have to be rebuilt is in the section "When a consumer has to be rebuilt" of
+ * {@code doc/runbooks/position-backfill.md}. {@link #checkStreamOrder()} reports streams
  * out of order without changing them. Events with DCB tags are left out of both, because DCB orders them by position and its
  * markers store those positions.
  * <p>
@@ -232,9 +233,8 @@ public final class PositionBackfill {
      * Reports every stream whose positions don't ascend by stream version, without changing anything, and how many
      * streams {@link #run()} has recorded as put back in order. Each stream out of order is logged at WARN with its
      * stream id. Events with DCB tags are left out. Run it after {@link #run()} to verify the order,
-     * {@link StreamOrderCheck#streamsOutOfOrder()} should be {@code 0}. That says nothing about consumers. When
-     * {@link StreamOrderCheck#streamsReordered()} is above {@code 0}, a consumer that read a recorded stream by position
-     * has to be rebuilt, also when no stream is out of order any more.
+     * {@link StreamOrderCheck#streamsOutOfOrder()} should be {@code 0}. Neither count decides which consumers have to
+     * be rebuilt, the section "When a consumer has to be rebuilt" of {@code doc/runbooks/position-backfill.md} does.
      *
      * @return the number of streams out of stream version order, and the number recorded in
      * {@link #reorderedStreamsCollectionName(String)}.

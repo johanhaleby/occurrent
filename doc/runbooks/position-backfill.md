@@ -73,8 +73,8 @@ A store with the DCB capability enforces part of this at startup. It refuses to 
 
 `requireBackfilledPosition(false)` starts a DCB store over unpositioned events anyway. Use it only if you have checked
 that nothing in the list above runs until step 4 passes. If something does run, it skips those events, a DCB command
-decides on history that lacks them, and a consumer that ran has to be rebuilt. Delete its checkpoint and its read
-model, then start it so it replays the whole history from position 0.
+decides on history that lacks them, and a consumer that ran has to be rebuilt, see
+[When a consumer has to be rebuilt](#when-a-consumer-has-to-be-rebuilt).
 
 ## The safe upgrade sequence
 
@@ -155,13 +155,9 @@ StreamOrderCheck check = backfill.checkStreamOrder();
 ```
 
 `check.streamsOutOfOrder()` should be `0` as well. It only reads, and it logs a WARN with the stream id of every stream
-whose positions don't ascend by stream version.
-
-`check.streamsReordered()` is the number of streams in the record of reordered streams, and it is a separate check.
-On a fresh upgrade nothing has read by position yet, so no consumer needs a rebuild for a stream in the record. If
-something did read by position before this step passed, rebuild every such consumer that read a stream in the record,
-as [A collection backfilled before 0.35.0](#a-collection-backfilled-before-0350) describes, also when
-`streamsOutOfOrder()` is `0`.
+whose positions don't ascend by stream version. `check.streamsReordered()` is the number of streams in the record of
+reordered streams. Whether a consumer has to be rebuilt is decided by
+[When a consumer has to be rebuilt](#when-a-consumer-has-to-be-rebuilt), not by these counts.
 
 ### 5. Deploy the new version and start it
 
@@ -170,7 +166,8 @@ default keeps stream position on by itself, and `EventStoreConfig.Builder.withSt
 Everything the [rule](#the-rule-the-application-stays-stopped-until-step-4-passes) lists can run. If you set
 `requireBackfilledPosition(false)`, remove it, so the store checks the collection again at startup.
 
-A consumer that ran before step 4 passed has to be rebuilt as the rule describes.
+Before you start it, rebuild every consumer that
+[When a consumer has to be rebuilt](#when-a-consumer-has-to-be-rebuilt) lists.
 
 ## A collection backfilled before 0.35.0
 
@@ -180,14 +177,8 @@ kept writing. Either can have left a stream whose positions don't ascend by stre
 delivers that stream's events out of order.
 
 To find out, run `checkStreamOrder()` from the 0.35.0 tool against the collection. It only reads, so the application
-can keep running while it does. It answers two separate questions, and each one decides a step of its own:
-
-- `streamsOutOfOrder()` says whether positions need repairing. More than `0` means a stream is still out of order.
-- `streamsReordered()` says whether consumers need rebuilding. More than `0` means the record of reordered streams
-  holds a stream that a run repaired, and every consumer that read it by position has to be rebuilt before the
-  application starts again. That holds whatever `streamsOutOfOrder()` says.
-
-If both are `0`, nothing needs doing. Otherwise:
+can keep running while it does. `streamsOutOfOrder()` is the number of streams whose positions still don't ascend by
+stream version, and `streamsReordered()` is the number of streams in the record of reordered streams.
 
 1. Stop the application, as in step 2.
 2. If `streamsOutOfOrder()` is more than `0`, run `run()` from the 0.35.0 tool, built with a `MongoClient` as in
@@ -195,21 +186,12 @@ If both are `0`, nothing needs doing. Otherwise:
    of reordered streams. If it stops partway, run it again. A stream it repaired before it stopped stays in the
    record.
 3. Run `checkStreamOrder()` again and confirm `streamsOutOfOrder()` is `0`.
-4. If `streamsReordered()` is more than `0`, rebuild every consumer that read a stream in the record by position.
-   Delete its checkpoint and its read model, then start it so it replays the whole history from position 0. Then drop
-   the record, as [The record of reordered streams](#the-record-of-reordered-streams) describes.
+4. Rebuild every consumer that [When a consumer has to be rebuilt](#when-a-consumer-has-to-be-rebuilt) lists, then
+   drop the record, as [The record of reordered streams](#the-record-of-reordered-streams) describes.
 5. Start the application.
 
-A `run()` that commits the repair of the last stream and then stops, because the process died or the operator ended
-it, leaves no stream out of order. A later `checkStreamOrder()` then reports `streamsOutOfOrder()` as `0` and
-`streamsReordered()` as more than `0`. That is not all-clear. Skip step 2 and do step 4, since the consumers that read
-those streams have not been rebuilt.
-
-The consumers to rebuild in point 4 are the catch-up subscriptions on `CatchupSubscriptionModel`,
-`ReactorCatchupSubscriptionModel`, `StreamCatchupSubscriptionModel` or `ReactorStreamCatchupSubscriptionModel` whose
-filter matches events of a stream in the record, and any read model of your own that you built from a query sorted by
-position over one. DCB projections and DCB command handlers read only events with DCB tags, which the repair never
-moves, so they need no rebuild.
+Step 4 applies whatever the counts say. A consumer that read by position while the earlier backfill ran can need a
+rebuild with both counts at `0`.
 
 ## The record of reordered streams
 
@@ -230,13 +212,53 @@ latest repair, and `repairs`, the number of repairs. A stream repaired twice kee
 The positions each event ended up at are on the events themselves. A later run that finds the stream in order leaves
 its document as it is.
 
-Keep the collection until every consumer that read a stream in it by position has been rebuilt, then drop it:
+Keep the collection until every consumer that case 2 of
+[When a consumer has to be rebuilt](#when-a-consumer-has-to-be-rebuilt) lists has been rebuilt, then drop it:
 
 ```javascript
 db.events_position_backfill_reordered_streams.drop()
 ```
 
 Nothing in Occurrent reads it, so dropping it changes nothing but what `streamsReordered()` reports.
+
+## When a consumer has to be rebuilt
+
+A consumer here is anything in the list under
+[the rule](#the-rule-the-application-stays-stopped-until-step-4-passes). The counts from `checkStreamOrder()` don't
+decide it on their own. `streamsOutOfOrder()` says whether positions still need repairing, and `streamsReordered()`
+says how many streams the record of reordered streams holds.
+
+Rebuild a consumer in each of these cases:
+
+1. It read by position before the collection's backfill was verified, whatever the counts say. That includes a
+   consumer that ran while a backfill of Occurrent 0.30.0 to 0.34.0 ran, since those runbooks deployed the
+   position-writing version first. It can have checkpointed above a block of positions the backfill wrote later. The
+   stream of such a block need not be out of order, so it can be missing from the record, and both counts can be `0`.
+2. It read by position, before the repair, a stream that the record of reordered streams lists. It got that stream's
+   events in the wrong order, or it checkpointed above an event that the repair moved below its checkpoint. This
+   holds also when `streamsOutOfOrder()` is `0`, which is what a `run()` that committed its last repair and then
+   stopped leaves.
+
+Checked against each recovery case:
+
+- A fresh upgrade that followed the safe upgrade sequence. Nothing read by position before step 4 passed, so no
+  consumer is rebuilt, even when the record lists streams.
+- A consumer that read early, with an empty record. Case 1.
+- A repair that stopped right after its last commit, so `streamsOutOfOrder()` is `0` and the record lists streams.
+  Case 2, for the consumers that ran before the repair and read a listed stream.
+- A completed repair. Case 2, for the same consumers.
+- A consumer that both read early and read a listed stream. Both cases apply, and one rebuild covers them.
+
+The consumers that read stream events by position are the catch-up subscriptions on `CatchupSubscriptionModel`,
+`ReactorCatchupSubscriptionModel`, `StreamCatchupSubscriptionModel` or `ReactorStreamCatchupSubscriptionModel`, and any
+read model of your own that you built from a query sorted by position. Case 2 covers those whose filter or query
+matches events of a listed stream. DCB projections and DCB command handlers read only events with DCB tags, which the
+repair never moves, so case 2 never applies to them. Case 1 applies to a DCB projection like any other consumer. A DCB
+command handler keeps no checkpoint and so has nothing to rebuild, but a decision it made in that time was made on
+history without the unpositioned events.
+
+To rebuild a consumer, delete its checkpoint and its read model, then start it so it replays the whole history from
+position 0.
 
 ## Resume-token transition for live subscriptions
 
