@@ -145,6 +145,8 @@ class ProjectionAnnotationRegistrar {
     enum Handoff {
         // close(), after it set closing and before it drains backgroundCatchUps.
         CLOSE_BEFORE_DRAIN,
+        // registeredForCatchUp, after the feed is registered and able to buffer, before the caller starts anything.
+        FEED_REGISTERED,
         // A start that queued its entry, before it reads closing or hands the entry over.
         START_QUEUED,
         // A start that did not defer, after its placeholder would have left the queue and before the work that
@@ -172,7 +174,9 @@ class ProjectionAnnotationRegistrar {
     private @Nullable ScheduledExecutorService recordingPollScheduler;
     private @Nullable ExecutorService recordingTickExecutor;
 
-    private record DomainFeedCatchUp(String id, DomainEventFeed<?> feed, boolean waitUntilStarted) {
+    // registration is the entry registeredForCatchUp queued when it registered the feed, handed to the start that
+    // follows, see startDomainFeedCatchUp.
+    private record DomainFeedCatchUp(String id, DomainEventFeed<?> feed, boolean waitUntilStarted, BackgroundCatchUp registration) {
     }
 
     private record BackgroundCatchUp(Future<?> task, Runnable stop, @Nullable Thread skipJoinOnClose) {
@@ -292,13 +296,23 @@ class ProjectionAnnotationRegistrar {
     // for after the withdrawal returns at once too. One the application started before it is the application's to stop.
     // close() waits only for the catch-ups it runs itself, and stops another only by stopping one of its own on the
     // same feed.
-    private <E> boolean registeredForCatchUp(DomainEventFeed<E> feed, String id, MaterializedView<E> view, Filter replayFilter) {
+    // Registering puts the feed into buffering mode, so a delivery can wait in acceptAndWait from then on, and only a
+    // stop of the feed releases it. The entry close() stops it with is therefore queued before register() runs, under
+    // the same lock as the closing check, and the caller hands it to the start that follows, see
+    // startDomainFeedCatchUp. A stop that close() made before register() published has nothing to stop, because a
+    // feed with no registration ignores it, so the feed is stopped here too when closing is set once it is registered.
+    // Answers the queued entry, or null when the registration was refused.
+    private <E> @Nullable BackgroundCatchUp registeredForCatchUp(DomainEventFeed<E> feed, String id, MaterializedView<E> view, Filter replayFilter) {
         Object key = new Object();
+        FutureTask<Void> notRun = new FutureTask<>(() -> null);
+        notRun.cancel(false);
+        BackgroundCatchUp registration = new BackgroundCatchUp(notRun, feed::stopCatchUp);
         synchronized (recordingLock) {
             if (closing) {
-                return false;
+                return null;
             }
             domainFeedRegistrations.add(key);
+            backgroundCatchUps.add(registration);
         }
         boolean registered = false;
         try {
@@ -307,9 +321,14 @@ class ProjectionAnnotationRegistrar {
         } finally {
             if (!registered) {
                 domainFeedRegistrations.remove(key);
+                backgroundCatchUps.remove(registration);
             }
         }
-        return true;
+        handoffTestHook.accept(Handoff.FEED_REGISTERED);
+        if (closing) {
+            feed.stopCatchUp();
+        }
+        return registration;
     }
 
     // Stop one entry of a queue close() drains, then take it out. Stopping happens whether or not close() already took
@@ -407,11 +426,12 @@ class ProjectionAnnotationRegistrar {
         DomainFeedCatchUp polled;
         // Poll until empty, never iterate then clear, since an entry added between those two is dropped.
         while ((polled = domainFeedsToCatchUp.poll()) != null) {
-            startDomainFeedCatchUp(polled.feed(), polled.id(), polled.waitUntilStarted(), polled.feed()::catchUpAll);
+            startDomainFeedCatchUp(polled.feed(), polled.id(), polled.waitUntilStarted(), polled.feed()::catchUpAll, polled.registration());
         }
     }
 
-    private boolean startDomainFeedCatchUp(DomainEventFeed<?> feed, String id, boolean waitUntilStarted, Runnable catchUp) {
+    // registration is the entry registeredForCatchUp queued, taken out once this start's own entry is queued.
+    private boolean startDomainFeedCatchUp(DomainEventFeed<?> feed, String id, boolean waitUntilStarted, Runnable catchUp, BackgroundCatchUp registration) {
         Runnable backgroundReplay = recordingProgress(id, retryingAfterInterruptedFailure(id, feed, catchUp));
         // Tracked from the moment the start is queued, not when it runs. A start requested from inside another
         // handler waits for that handler to return, which can be after close(), and a delivery waiting on this feed
@@ -429,6 +449,7 @@ class ProjectionAnnotationRegistrar {
             }
         });
         backgroundCatchUps.add(queued);
+        backgroundCatchUps.remove(registration);
         boolean deferred;
         try {
             deferred = deferDomainFeedActivation(feed, id, () -> {
@@ -1083,8 +1104,9 @@ class ProjectionAnnotationRegistrar {
         if (SubscriptionAnnotations.subscriptionsStartOnTheirOwn(applicationContext)) {
             if (catchesUp) {
                 // Refused once close() has begun, as a manual start is, see registeredForCatchUp
-                if (registeredForCatchUp(feed, id, materializedView, eventFilter)) {
-                    domainFeedsToCatchUp.add(new DomainFeedCatchUp(id, feed, waitUntilStarted));
+                BackgroundCatchUp registration = registeredForCatchUp(feed, id, materializedView, eventFilter);
+                if (registration != null) {
+                    domainFeedsToCatchUp.add(new DomainFeedCatchUp(id, feed, waitUntilStarted, registration));
                 }
             } else {
                 LiveOnlyFeedActivation activation = registerLiveOnly(feed, id, materializedView, eventFilter);
@@ -1111,10 +1133,11 @@ class ProjectionAnnotationRegistrar {
                     return activation != null && goLive(feed, id, activation);
                 }
                 // Checked again before the registration, see registeredForCatchUp
-                if (!registeredForCatchUp(feed, id, materializedView, eventFilter)) {
+                BackgroundCatchUp registration = registeredForCatchUp(feed, id, materializedView, eventFilter);
+                if (registration == null) {
                     return false;
                 }
-                return startDomainFeedCatchUp(feed, id, waitUntilStarted, () -> feed.catchUp(id));
+                return startDomainFeedCatchUp(feed, id, waitUntilStarted, () -> feed.catchUp(id), registration);
             });
         }
     }

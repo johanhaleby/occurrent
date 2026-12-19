@@ -179,6 +179,35 @@ class DomainEventFeedStartHandoffKeepsEntryVisibleToCloseTest {
     }
 
     @Test
+    void close_stops_the_feed_of_a_start_held_after_it_registered_the_feed_and_before_it_started_anything() {
+        run(BackgroundProjection.class, fixture -> {
+            // Given the start thread held right after the feed was registered, so the feed buffers
+            Pause feedRegistered = new Pause(Handoff.FEED_REGISTERED, START_THREAD);
+            Pauses pauses = fixture.install(feedRegistered);
+            try {
+                Running start = fixture.startFromTestThread();
+                feedRegistered.awaitReached();
+                Running delivery = fixture.deliverWaitingOnProjection();
+
+                // When close() runs to completion while the start thread is held
+                Running closing = fixture.closeOnVirtualThread();
+
+                // Then the delivery is released and close() returns while the start thread is still held
+                assertReleased(delivery, "while the start thread was held after registering the feed");
+                closing.result().get(BOUND_SECONDS, SECONDS);
+                assertStillHeld(start, "the start thread");
+
+                // And the start thread returns without a replay once it is released
+                feedRegistered.release();
+                start.result().get(BOUND_SECONDS, SECONDS);
+                assertNoReads(fixture);
+            } finally {
+                pauses.releaseAll();
+            }
+        });
+    }
+
+    @Test
     void close_stops_the_background_entry_of_a_start_that_sees_closing_and_is_about_to_stop_it_itself() {
         closeStopsTheReplacementEntryOfAStartThatSeesClosing(BackgroundProjection.class);
     }
