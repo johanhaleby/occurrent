@@ -47,6 +47,7 @@ import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
 import org.springframework.data.mongodb.ReactiveMongoTransactionManager;
 import org.springframework.data.mongodb.core.ReactiveMongoTemplate;
 import org.springframework.data.mongodb.core.SimpleReactiveMongoDatabaseFactory;
+import org.springframework.data.mongodb.core.query.Meta;
 import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.transaction.reactive.TransactionalOperator;
 import org.testcontainers.junit.jupiter.Container;
@@ -230,6 +231,28 @@ class ReactorMongoEventStoreCatchupReadScopeTest {
         } finally {
             scope.close().block(TIMEOUT);
         }
+    }
+
+    @Test
+    void a_read_in_a_scope_leaves_the_meta_the_query_options_install_unchanged() {
+        Meta shared = new Meta();
+        shared.addFlag(Meta.CursorOption.PARTIAL);
+        openStore(query -> {
+            query.setMeta(shared);
+            return query;
+        });
+        eventStore.write("stream", event("first", "Happened")).block(TIMEOUT);
+
+        CatchupReadScope scope = eventStore.openCatchupReadScope(null).block(TIMEOUT);
+        try {
+            List<String> replayed = idsInPositionOrder(scope);
+
+            assertThat(replayed).containsExactly("first");
+        } finally {
+            scope.close().block(TIMEOUT);
+        }
+
+        assertThat(shared.getFlags()).as("flags of the meta the query options install").contains(Meta.CursorOption.PARTIAL);
     }
 
     private void assertNoFindOfEventsAllowsPartialResults() {

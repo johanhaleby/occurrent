@@ -48,6 +48,7 @@ import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
 import org.springframework.data.mongodb.MongoTransactionManager;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.SimpleMongoClientDatabaseFactory;
+import org.springframework.data.mongodb.core.query.Meta;
 import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.junit.jupiter.Container;
@@ -221,6 +222,34 @@ class SpringMongoEventStoreCatchupReadScopeTest {
             assertThat(queried).containsExactly("first");
             assertNoFindOfEventsAllowsPartialResults();
         }
+    }
+
+    @Test
+    void a_read_in_a_scope_leaves_the_meta_the_query_options_install_unchanged_so_reads_outside_the_scope_still_allow_partial_results() {
+        Meta shared = new Meta();
+        shared.addFlag(Meta.CursorOption.PARTIAL);
+        openStore(query -> {
+            query.setMeta(shared);
+            return query;
+        });
+        eventStore.write("stream", List.of(event("first", "Happened")));
+        commands.clear();
+
+        try (CatchupReadScope scope = eventStore.openCatchupReadScope(null)) {
+            List<String> replayed = idsInPositionOrder(scope);
+
+            assertThat(replayed).containsExactly("first");
+            assertNoFindOfEventsAllowsPartialResults();
+        }
+
+        assertThat(shared.getFlags()).as("flags of the meta the query options install").contains(Meta.CursorOption.PARTIAL);
+        commands.clear();
+        try (Stream<CloudEvent> events = eventStore.query(Filter.all())) {
+            assertThat(idsOf(events)).containsExactly("first");
+        }
+        assertThat(commands.commands("find", COLLECTION)).as("finds of %s outside the scope", COLLECTION).isNotEmpty()
+                .allSatisfy(find -> assertThat(find.document().getBoolean("allowPartialResults", BsonBoolean.FALSE).getValue())
+                        .as("allowPartialResults of %s", find).isTrue());
     }
 
     private void assertNoFindOfEventsAllowsPartialResults() {

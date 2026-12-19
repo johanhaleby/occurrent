@@ -474,6 +474,30 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         return configured.withReadPreference(ReadPreference.primary());
     }
 
+    // A partial cursor can omit an entire shard, and a catch-up replay would then move past events it never read.
+    // The query gets a copy of its meta without the flag, since the query options may have set a meta that other
+    // queries share.
+    private static Query withoutPartialResults(Query query) {
+        Meta meta = query.getMeta();
+        if (!meta.getFlags().contains(Meta.CursorOption.PARTIAL)) {
+            return query;
+        }
+        Meta copy = new Meta();
+        if (meta.hasMaxTime()) {
+            copy.setMaxTimeMsec(meta.getRequiredMaxTimeMsec());
+        }
+        if (meta.hasComment()) {
+            copy.setComment(meta.getRequiredComment());
+        }
+        if (meta.getCursorBatchSize() != null) {
+            copy.setCursorBatchSize(meta.getCursorBatchSize());
+        }
+        copy.setAllowDiskUse(meta.getAllowDiskUse());
+        meta.getFlags().stream().filter(flag -> flag != Meta.CursorOption.PARTIAL).forEach(copy::addFlag);
+        query.setMeta(copy);
+        return query;
+    }
+
     private DcbEventStream readWithoutMarkerVersions(DcbCriteria criteria, DcbReadOptions options, Supplier<DcbConsistencyToken> consistencyToken,
                                                      LongSupplier currentPosition, MongoTemplate template, Function<Query, Query> readQueryOptions,
                                                      boolean inCallerTransaction) {
@@ -791,11 +815,8 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
             return template.findOne(counter, Document.class, dcbPositionCollectionName);
         }
 
-        // A partial cursor can omit an entire shard, and the replay would then move past events it never read
         private Query majority(Query query) {
-            Query configured = queryOptions.apply(query);
-            configured.getMeta().getFlags().remove(Meta.CursorOption.PARTIAL);
-            return configured.withReadConcern(ReadConcern.MAJORITY);
+            return withoutPartialResults(queryOptions.apply(query)).withReadConcern(ReadConcern.MAJORITY);
         }
 
         @Override
