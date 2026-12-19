@@ -1267,8 +1267,9 @@ final class NamedCatchupSupport {
             if (proposal != null && !proposal.applied) {
                 proposal.waitsForReopen = true;
             }
-            if (held != null && record.pauseAsked.hold()) {
-                held.add(new HeldPause(subscriptionId, record, null));
+            PendingPause.Hold hold = held == null ? null : record.pauseAsked.hold();
+            if (hold != null) {
+                held.add(new HeldPause(subscriptionId, record, null, hold));
             }
             return null;
         });
@@ -1652,8 +1653,9 @@ final class NamedCatchupSupport {
     }
 
     // A pause asked for before a start(true) that the start holds. Either the pending pause of a replay in flight, or
-    // the pause asked for while the wrapped model held the subscription of record paused for a proposed takeover.
-    private record HeldPause(String subscriptionId, @Nullable Owned record, @Nullable CatchupState state) {
+    // the pause asked for while the wrapped model held the subscription of record paused for a proposed takeover. hold is
+    // this start's own hold, so the start clears only the pause it held.
+    private record HeldPause(String subscriptionId, @Nullable Owned record, @Nullable CatchupState state, PendingPause.Hold hold) {
     }
 
     // A start(true) holds the pending pause of a replay in flight from before the wrapped start until the start returned,
@@ -1661,8 +1663,9 @@ final class NamedCatchupSupport {
     // isn't held.
     private static void holdPause(String subscriptionId, CatchupState state, List<HeldPause> held) {
         synchronized (state) {
-            if (!state.handedOver.get() && !state.cancelled.get() && state.pendingPause.hold()) {
-                held.add(new HeldPause(subscriptionId, null, state));
+            PendingPause.Hold hold = state.handedOver.get() || state.cancelled.get() ? null : state.pendingPause.hold();
+            if (hold != null) {
+                held.add(new HeldPause(subscriptionId, null, state, hold));
             }
         }
     }
@@ -1674,12 +1677,12 @@ final class NamedCatchupSupport {
             CatchupState state = pause.state();
             if (state != null) {
                 synchronized (state) {
-                    if (state.pendingPause.clearIfHeld()) {
+                    if (state.pendingPause.clearIfHeld(pause.hold())) {
                         unpaused.add(state);
                     }
                 }
             } else {
-                underIdLock(pause.subscriptionId(), requireNonNull(pause.record()).pauseAsked::clearIfHeld);
+                underIdLock(pause.subscriptionId(), () -> requireNonNull(pause.record()).pauseAsked.clearIfHeld(pause.hold()));
             }
         }
     }
@@ -1694,10 +1697,10 @@ final class NamedCatchupSupport {
             Sinks.Empty<Void> releasing;
             if (state != null) {
                 synchronized (state) {
-                    releasing = state.pendingPause.release();
+                    releasing = state.pendingPause.release(pause.hold());
                 }
             } else {
-                releasing = underIdLock(pause.subscriptionId(), () -> releasePauseAsked(pause.subscriptionId(), requireNonNull(record)));
+                releasing = underIdLock(pause.subscriptionId(), () -> releasePauseAsked(pause.subscriptionId(), requireNonNull(record), pause.hold()));
             }
             if (releasing != null) {
                 released.add(releasing);
@@ -1709,8 +1712,8 @@ final class NamedCatchupSupport {
     // Called under the lock of the id. A takeover applied while a start held the pause asked for its proposal runs
     // unpaused, as the start resumes it, and waits to hand over, see handOver. Once no start that returned cleared
     // that pause, the takeover hands over paused.
-    private Sinks.@Nullable Empty<Void> releasePauseAsked(String subscriptionId, Owned record) {
-        Sinks.Empty<Void> releasing = record.pauseAsked.release();
+    private Sinks.@Nullable Empty<Void> releasePauseAsked(String subscriptionId, Owned record, PendingPause.Hold hold) {
+        Sinks.Empty<Void> releasing = record.pauseAsked.release(hold);
         CatchupState taking = catchingUp.get(subscriptionId);
         if (releasing != null && taking != null && owned.get(subscriptionId) == record && record.pauseAsked.isSet()) {
             synchronized (taking) {
@@ -2293,14 +2296,23 @@ final class NamedCatchupSupport {
     // Whether a pause is asked for, with a count of the changes to it. A start(true) under way holds the pause it found
     // until the wrapped start returned, see holdPause. A held pause reads as resumed by that start, as it did when the
     // start cleared it up front, but stays set, so a start that throws doesn't clear it. A pause or a resume during
-    // the start changes it, and then no start holds it.
-    private static final class PendingPause {
+    // the start changes it, and then that start no longer holds it. Each start holds the pause at the change it found,
+    // so a start clears only the pause it held, never one set after it, which another start may hold.
+    static final class PendingPause {
         static final long NOT_PENDING = -1;
         private boolean pending;
         private long changes;
-        private int holders;
-        private long heldAt = NOT_PENDING;
+        private final List<Hold> holds = new ArrayList<>();
         private Sinks.@Nullable Empty<Void> released;
+
+        // One start's hold, at the change of the pause it found, moved to the change a restore made of the pause it held
+        static final class Hold {
+            private long at;
+
+            private Hold(long at) {
+                this.at = at;
+            }
+        }
 
         // As a caller reads it, so false while a start holds it
         synchronized boolean get() {
@@ -2327,41 +2339,45 @@ final class NamedCatchupSupport {
         }
 
         private boolean held() {
-            return holders > 0 && pending && heldAt == changes;
+            return pending && holds.stream().anyMatch(hold -> hold.at == changes);
         }
 
-        // False when no pause is set, so there is nothing to hold
-        synchronized boolean hold() {
+        private boolean heldBy(Hold hold) {
+            return pending && hold.at == changes && holds.contains(hold);
+        }
+
+        // Null when no pause is set, so there is nothing to hold
+        synchronized @Nullable Hold hold() {
             if (!pending) {
-                return false;
+                return null;
             }
-            if (holders++ == 0) {
+            if (holds.isEmpty()) {
                 released = Sinks.empty();
             }
-            heldAt = changes;
-            return true;
+            Hold hold = new Hold(changes);
+            holds.add(hold);
+            return hold;
         }
 
-        // What completes once no start holds the pause, or null when none holds it
+        // What completes once no start holds a pause, or null when no start holds the pause set now
         synchronized @Nullable Mono<Void> whileHeld() {
             return held() ? requireNonNull(released).asMono() : null;
         }
 
-        // Once a wrapped start returned, clears the pause unless a pause or a resume changed it since a start held it
-        synchronized boolean clearIfHeld() {
-            if (!held()) {
+        // Once a wrapped start returned, clears the pause it held unless a pause or a resume changed it since
+        synchronized boolean clearIfHeld(Hold hold) {
+            if (!heldBy(hold)) {
                 return false;
             }
             set(false);
             return true;
         }
 
-        // What to complete once the last start holding the pause let it go, null while another start holds it
-        synchronized Sinks.@Nullable Empty<Void> release() {
-            if (--holders > 0) {
+        // What to complete once the last start holding a pause let it go, null while another start holds one
+        synchronized Sinks.@Nullable Empty<Void> release(Hold hold) {
+            if (!holds.remove(hold) || !holds.isEmpty()) {
                 return null;
             }
-            heldAt = NOT_PENDING;
             Sinks.Empty<Void> releasing = released;
             released = null;
             return releasing;
@@ -2376,13 +2392,14 @@ final class NamedCatchupSupport {
             return changes;
         }
 
-        // Sets the pause cleared again unless it changed since, held again when a start held it as it was cleared
+        // Sets the pause cleared again unless it changed since, held again by the starts that held it as it was cleared
         synchronized void restore(long cleared) {
             if (changes == cleared) {
-                boolean wasHeld = holders > 0 && heldAt == cleared - 1;
                 set(true);
-                if (wasHeld) {
-                    heldAt = changes;
+                for (Hold hold : holds) {
+                    if (hold.at == cleared - 1) {
+                        hold.at = changes;
+                    }
                 }
             }
         }
