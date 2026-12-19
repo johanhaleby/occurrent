@@ -94,7 +94,9 @@ mandatory. Steps marked **[tool]** are calls into the Java program described abo
    StreamOrderCheck check = backfill.checkStreamOrder();
    ```
 
-   The count and `check.streamsOutOfOrder()` should both be `0`.
+   The count and `check.streamsOutOfOrder()` should both be `0`. `check.streamsReordered()` is a separate check. If
+   something read by position before this step passed, rebuild every such consumer that read a stream in the record
+   of reordered streams, also when no stream is out of order any more.
 
 5. **[you] Deploy the new version and start it.** Every event has a position now, so the store keeps stream position
    on by itself and you don't need `EventStoreConfig.Builder.withStreamPosition()`.

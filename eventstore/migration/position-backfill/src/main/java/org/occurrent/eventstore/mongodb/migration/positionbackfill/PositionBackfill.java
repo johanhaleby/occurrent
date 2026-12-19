@@ -232,7 +232,9 @@ public final class PositionBackfill {
      * Reports every stream whose positions don't ascend by stream version, without changing anything, and how many
      * streams {@link #run()} has recorded as put back in order. Each stream out of order is logged at WARN with its
      * stream id. Events with DCB tags are left out. Run it after {@link #run()} to verify the order,
-     * {@link StreamOrderCheck#streamsOutOfOrder()} should be {@code 0}.
+     * {@link StreamOrderCheck#streamsOutOfOrder()} should be {@code 0}. That says nothing about consumers. When
+     * {@link StreamOrderCheck#streamsReordered()} is above {@code 0}, a consumer that read a recorded stream by position
+     * has to be rebuilt, also when no stream is out of order any more.
      *
      * @return the number of streams out of stream version order, and the number recorded in
      * {@link #reorderedStreamsCollectionName(String)}.
