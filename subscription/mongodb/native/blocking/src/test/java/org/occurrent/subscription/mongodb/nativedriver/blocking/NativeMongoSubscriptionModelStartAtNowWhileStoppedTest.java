@@ -17,6 +17,7 @@
 package org.occurrent.subscription.mongodb.nativedriver.blocking;
 
 import com.mongodb.ConnectionString;
+import com.mongodb.MongoCommandException;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoCollection;
@@ -35,6 +36,8 @@ import org.occurrent.eventstore.mongodb.nativedriver.MongoEventStore;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 import org.occurrent.retry.RetryStrategy;
 import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.UnsupportedStartAtException;
+import org.occurrent.subscription.api.blocking.Subscription;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.mongodb.MongoDBContainer;
@@ -53,6 +56,7 @@ import java.util.concurrent.TimeUnit;
 
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.awaitility.Awaitility.await;
 
 /**
@@ -65,6 +69,8 @@ import static org.awaitility.Awaitility.await;
 @Timeout(120)
 @DisplayNameGeneration(ReplaceUnderscores.class)
 class NativeMongoSubscriptionModelStartAtNowWhileStoppedTest {
+
+    private static final int BAD_VALUE = 2;
 
     @Container
     private static final MongoDBContainer mongoDBContainer = FailPoint.container();
@@ -123,6 +129,35 @@ class NativeMongoSubscriptionModelStartAtNowWhileStoppedTest {
 
         // Then
         await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> assertThat(delivered).extracting(CloudEvent::getId).containsExactly(event.getId()));
+    }
+
+    @Test
+    void start_throws_an_UnsupportedStartAtException_when_the_retry_strategy_gave_up_asking_for_the_present_even_after_mongodb_can_be_reached_again() {
+        // Given: MongoDB fails the subscribe's ping and answers every later one
+        NativeMongoSubscriptionModel givesUpAtOnce = new NativeMongoSubscriptionModel(database(), eventCollection, TimeRepresentation.RFC_3339_STRING, executor,
+                NativeMongoSubscriptionModelConfig.withConfig().retryStrategy(RetryStrategy.none()));
+        try {
+            givesUpAtOnce.stop();
+            executor.release();
+            FailPoint.failing(mongoClient, "ping", FailPoint.times(1), BAD_VALUE);
+            String subscriptionId = UUID.randomUUID().toString();
+            Subscription subscription = givesUpAtOnce.subscribe(subscriptionId, StartAt.now(), delivered::add);
+
+            // When
+            Throwable thrown = catchThrowable(() -> givesUpAtOnce.start(true));
+
+            // Then
+            assertThat(thrown).as("thrown by start").isInstanceOf(UnsupportedStartAtException.class).rootCause().isInstanceOf(MongoCommandException.class);
+            assertThat(catchThrowable(() -> subscription.waitUntilStarted(Duration.ofSeconds(10)))).as("thrown by waiting for the subscription to start").isInstanceOf(UnsupportedStartAtException.class);
+            assertThat(givesUpAtOnce.subscriptionIds()).as("known subscriptions").doesNotContain(subscriptionId);
+        } finally {
+            FailPoint.off(mongoClient);
+            givesUpAtOnce.shutdown();
+        }
+    }
+
+    private MongoDatabase database() {
+        return mongoClient.getDatabase(requireNonNull(new ConnectionString(mongoDBContainer.getReplicaSetUrl()).getDatabase()));
     }
 
     private MongoEventStore eventStore() {

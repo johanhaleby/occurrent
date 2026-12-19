@@ -284,8 +284,10 @@ public class SpringMongoSubscriptionModel implements CheckpointAwareSubscription
      * waits for that attempt for as long as the driver's timeouts allow.
      * <p>
      * A failed attempt is the first attempt of the {@code RetryStrategy}, and the rest are made on the executor. An
-     * event written after this call returns and before one of them answers is not delivered. When the executor refuses
-     * them, or the attempt throws an {@code Error}, this call throws it, and the subscription id is free again.
+     * event written after this call returns and before one of them answers is not delivered. When the strategy gives up,
+     * MongoDB isn't asked again. {@code start(true)}, and {@code waitUntilStarted(..)} on the subscription this call or
+     * a resume returns, then throw an {@code UnsupportedStartAtException}, and the subscription id is free again. When the executor refuses the rest of the
+     * attempts, or the attempt throws an {@code Error}, this call throws it, and the subscription id is free again.
      */
     // Takes the monitor itself while it registers the subscription, and asks MongoDB for the present without it
     @Override
@@ -428,8 +430,10 @@ public class SpringMongoSubscriptionModel implements CheckpointAwareSubscription
      * <p>
      * A subscription whose {@code RetryStrategy} gave up opening its change stream, or delivering an event, still
      * counts as running, and pausing it and then resuming it starts it again. The give-up is logged as an error. When
-     * the strategy gives up asking MongoDB for the position at the present, the give-up is logged, and it can keep a
-     * change stream from opening the same way. Pausing and resuming the subscription after that starts it again. A
+     * the strategy gives up asking MongoDB where the present is for a subscription started at the present, its change
+     * stream doesn't open and its start is refused, as when MongoDB gives no position. {@code waitUntilStarted(..)} and
+     * {@code start(true)} then throw an {@code UnsupportedStartAtException} whose cause is the last error, and the id
+     * can be subscribed again. A
      * subscription whose change stream history was lost with {@code restartSubscriptionsOnChangeStreamHistoryLost}
      * turned off is removed from this model, so its id can be subscribed again.
      * <p>
