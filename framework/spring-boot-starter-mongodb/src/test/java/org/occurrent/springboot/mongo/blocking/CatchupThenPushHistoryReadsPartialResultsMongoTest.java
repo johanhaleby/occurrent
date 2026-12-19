@@ -42,18 +42,22 @@ import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
 import org.springframework.data.mongodb.MongoTransactionManager;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.SimpleMongoClientDatabaseFactory;
+import org.springframework.data.mongodb.core.query.Meta;
 import org.springframework.data.mongodb.core.query.Query;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.mongodb.MongoDBContainer;
 
 import java.net.URI;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Function;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 
 @DisplayNameGeneration(ReplaceUnderscores.class)
@@ -72,18 +76,72 @@ class CatchupThenPushHistoryReadsPartialResultsMongoTest {
 
     @BeforeEach
     void open_a_store_that_allows_partial_results() {
+        eventStore = openStore(Query::partialResults);
+    }
+
+    private SpringMongoEventStore openStore(Function<Query, Query> queryOptions) {
         String databaseName = "catchup-partial-" + UUID.randomUUID();
         mongoClient = MongoClients.create(MongoClientSettings.builder()
                 .applyConnectionString(new ConnectionString(mongoDBContainer.getReplicaSetUrl()))
                 .addCommandListener(commands)
                 .build());
         SimpleMongoClientDatabaseFactory databaseFactory = new SimpleMongoClientDatabaseFactory(mongoClient, databaseName);
-        eventStore = new SpringMongoEventStore(new MongoTemplate(databaseFactory), new EventStoreConfig.Builder()
+        return new SpringMongoEventStore(new MongoTemplate(databaseFactory), new EventStoreConfig.Builder()
                 .eventStoreCollectionName(COLLECTION)
                 .transactionConfig(new MongoTransactionManager(databaseFactory))
                 .timeRepresentation(TimeRepresentation.RFC_3339_STRING)
-                .queryOptions(Query::partialResults)
+                .queryOptions(queryOptions)
                 .build());
+    }
+
+    @Test
+    void a_complete_read_refuses_a_query_whose_own_meta_still_allows_partial_results() {
+        mongoClient.close();
+        eventStore = openStore(query -> new QueryWithOwnPartialMeta());
+        write("first");
+        commands.clear();
+
+        assertThatThrownBy(() -> {
+            try (var events = eventStore.readCompleteInPositionOrder(Filter.all(), PositionRange.fromBeginning())) {
+                events.forEach(event -> {
+                });
+            }
+        }).isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void a_complete_read_keeps_the_configured_comment_and_max_time_but_not_partial_results() {
+        mongoClient.close();
+        eventStore = openStore(query -> query.partialResults().comment("history-read").maxTime(Duration.ofSeconds(30)));
+        write("first");
+        commands.clear();
+
+        List<String> read;
+        try (var events = eventStore.readCompleteInPositionOrder(Filter.all(), PositionRange.fromBeginning())) {
+            read = events.map(CloudEvent::getId).toList();
+        }
+
+        assertThat(read).containsExactly("first");
+        List<Command> finds = commands.commands("find", COLLECTION);
+        assertThat(finds).as("finds of %s", COLLECTION).isNotEmpty()
+                .allSatisfy(find -> {
+                    assertThat(allowsPartialResults(find)).as("allowPartialResults of %s", find).isFalse();
+                    assertThat(find.document().getString("comment").getValue()).as("comment of %s", find).isEqualTo("history-read");
+                    assertThat(find.document().getNumber("maxTimeMS").longValue()).as("maxTimeMS of %s", find).isEqualTo(30_000L);
+                });
+    }
+
+    private static final class QueryWithOwnPartialMeta extends Query {
+        private final Meta meta = new Meta();
+
+        QueryWithOwnPartialMeta() {
+            meta.addFlag(Meta.CursorOption.PARTIAL);
+        }
+
+        @Override
+        public Meta getMeta() {
+            return meta;
+        }
     }
 
     @AfterEach

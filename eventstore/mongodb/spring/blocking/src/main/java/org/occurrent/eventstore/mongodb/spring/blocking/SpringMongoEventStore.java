@@ -496,6 +496,10 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         copy.setAllowDiskUse(meta.getAllowDiskUse());
         meta.getFlags().stream().filter(flag -> flag != Meta.CursorOption.PARTIAL).forEach(copy::addFlag);
         query.setMeta(copy);
+        // A query that returns its own meta from getMeta() ignores the copy, and the read would still allow partial results
+        if (query.getMeta().getFlags().contains(Meta.CursorOption.PARTIAL)) {
+            throw new IllegalStateException("A catch-up history read cannot allow partial results, but the query options return a Query whose meta still does");
+        }
         return query;
     }
 
