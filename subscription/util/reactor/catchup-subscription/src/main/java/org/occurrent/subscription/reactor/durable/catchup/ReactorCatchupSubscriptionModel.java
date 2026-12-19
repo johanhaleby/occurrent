@@ -37,6 +37,8 @@ import org.occurrent.subscription.internal.GoverningCheckpoint;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
@@ -362,7 +364,40 @@ public class ReactorCatchupSubscriptionModel implements CheckpointAwareSubscript
 
     @Override
     public void start(boolean resumeSubscriptionsAutomatically) {
-        innerModels().forEach(inner -> inner.start(resumeSubscriptionsAutomatically));
+        if (!resumeSubscriptionsAutomatically) {
+            innerModels().forEach(inner -> inner.start(false));
+            return;
+        }
+        // Each route's wrapped start(true) reopens the ids of every route, so every route counts each of them as a start
+        // under way, and the end of the last one decides what waited in every route
+        List<NamedCatchupSupport> supports = namedSupports().toList();
+        supports.forEach(NamedCatchupSupport::startBegins);
+        Throwable startFailure = null;
+        try {
+            supports.forEach(NamedCatchupSupport::waitForStart);
+            innerModels().forEach(inner -> inner.start(true));
+        } catch (RuntimeException | Error e) {
+            startFailure = e;
+            throw e;
+        } finally {
+            // Every count is lowered before any route decides, and every route decides before the first replay a decision
+            // launches, since a replay can run its reader on this thread and block it
+            List<NamedCatchupSupport> ended = new ArrayList<>();
+            for (NamedCatchupSupport support : supports) {
+                if (support.startEnds()) {
+                    ended.add(support);
+                }
+            }
+            Throwable failure = startFailure;
+            List<Runnable> launches = new ArrayList<>();
+            for (NamedCatchupSupport support : ended) {
+                failure = support.decideAfterStart(failure, launches);
+            }
+            failure = NamedCatchupSupport.launchAll(launches, failure);
+            if (startFailure == null) {
+                NamedCatchupSupport.rethrow(failure);
+            }
+        }
     }
 
     // Not running while any inner model is stopped, since a subscription routed to it would be paused

@@ -60,6 +60,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -1233,11 +1234,17 @@ final class NamedCatchupSupport {
     // the subscription before the commit comes. Whether the start replaced the run is known only once it returned, so a
     // proposal whose run is closed waits too, and the end of the start drops it only if the start replaced its run.
     private void waitForStart(String subscriptionId) {
+        waitForStart(subscriptionId, true);
+    }
+
+    private void waitForStart(String subscriptionId, boolean dropsPauseAsked) {
         underIdLock(subscriptionId, () -> {
             Owned record = owned.get(subscriptionId);
             ProposedTakeOver proposal = record == null ? null : record.proposedTakeOver;
             if (proposal != null && !proposal.applied) {
-                proposal.pauseAsked = false;
+                if (dropsPauseAsked) {
+                    proposal.pauseAsked = false;
+                }
                 proposal.waitsForReopen = true;
             }
             return null;
@@ -1254,24 +1261,77 @@ final class NamedCatchupSupport {
     // distinct failure of a decision suppressed on it, and one exception thrown for several ids is attached once, since
     // an exception cannot suppress itself.
     private void startEnded(@Nullable Throwable startFailure) {
-        if (startsUnderWay.decrementAndGet() > 0) {
+        if (!startEnds()) {
             return;
         }
-        Throwable failure = startFailure;
+        List<Runnable> launches = new ArrayList<>();
+        Throwable failure = launchAll(launches, decideAfterStart(startFailure, launches));
+        if (startFailure == null) {
+            rethrow(failure);
+        }
+    }
+
+    // A start of a model that runs several routes over one wrapped model, each with a support of its own. Every route's
+    // wrapped start(true) reopens every id the wrapped model holds, the ids of the other routes included, so that model
+    // counts its start in the support of every route, and then has every proposal wait for it, before the first route
+    // starts. Ended by startEnds, also when waitForStart throws.
+    void startBegins() {
+        startsUnderWay.incrementAndGet();
+    }
+
+    // After startBegins, so a proposal of an id put in after the ids were read waits for that start too. A pause asked
+    // for is kept, since this start may fail before the start of this route clears it
+    void waitForStart() {
+        owned.keySet().forEach(subscriptionId -> waitForStart(subscriptionId, false));
+    }
+
+    // Ends a start counted by startBegins or by start(true). True once the last start under way ended, and then
+    // decideAfterStart decides what waited for it.
+    boolean startEnds() {
+        return startsUnderWay.decrementAndGet() == 0;
+    }
+
+    // Decides the proposal of every id, and still decides the other ids when the decision of one throws. Adds the
+    // replays the decisions launch to launches instead of launching them, since a replay can run its reader on this
+    // thread and block it, and every route decides before launchAll runs the first. Answers failure, the first failure
+    // of a decision when failure is null, with each other distinct failure of a decision suppressed on it.
+    @Nullable Throwable decideAfterStart(@Nullable Throwable failure, List<Runnable> launches) {
         for (String subscriptionId : owned.keySet()) {
             try {
-                decideAfterReopens(subscriptionId);
-            } catch (RuntimeException | Error e) {
-                if (failure == null) {
-                    failure = e;
-                } else if (failure != e && !isSuppressedOn(failure, e)) {
-                    failure.addSuppressed(e);
+                CatchupState launched = decideAfterReopensWithoutLaunch(subscriptionId, null);
+                if (launched != null) {
+                    launches.add(() -> launchIfPending(launched));
                 }
+            } catch (RuntimeException | Error e) {
+                failure = withFailure(failure, e);
             }
         }
-        if (startFailure != null) {
-            return;
+        return failure;
+    }
+
+    // Runs every launch, and still runs the others when one throws. Answers failure as decideAfterStart does.
+    static @Nullable Throwable launchAll(List<Runnable> launches, @Nullable Throwable failure) {
+        for (Runnable launch : launches) {
+            try {
+                launch.run();
+            } catch (RuntimeException | Error e) {
+                failure = withFailure(failure, e);
+            }
         }
+        return failure;
+    }
+
+    private static Throwable withFailure(@Nullable Throwable failure, Throwable e) {
+        if (failure == null) {
+            return e;
+        }
+        if (failure != e && !isSuppressedOn(failure, e)) {
+            failure.addSuppressed(e);
+        }
+        return failure;
+    }
+
+    static void rethrow(@Nullable Throwable failure) {
         if (failure instanceof Error error) {
             throw error;
         }
@@ -1306,7 +1366,15 @@ final class NamedCatchupSupport {
     // no reopen is under way, since a reopen under way decides it once it ends. A lookup that throws has the decision
     // retried, so a takeover whose commit came already doesn't wait for a reopen that may never come.
     private void decideAfterReopens(String subscriptionId, @Nullable ProposedTakeOver retried) {
-        CatchupState launches = underIdLock(subscriptionId, () -> {
+        CatchupState launches = decideAfterReopensWithoutLaunch(subscriptionId, retried);
+        if (launches != null) {
+            launchIfPending(launches);
+        }
+    }
+
+    // Answers the replay the decision launches, or null for none
+    private @Nullable CatchupState decideAfterReopensWithoutLaunch(String subscriptionId, @Nullable ProposedTakeOver retried) {
+        return underIdLock(subscriptionId, () -> {
             if (reopensUnderWay(subscriptionId) || (retried != null && shutdown)) {
                 return null;
             }
@@ -1336,9 +1404,6 @@ final class NamedCatchupSupport {
             owner.proposedTakeOver = null;
             return applyTakeOver(subscriptionId, owner, proposal);
         });
-        if (launches != null) {
-            launchIfPending(launches);
-        }
     }
 
     // Off the calling thread, after a delay, so a lookup that keeps throwing retries without spinning. A retry that
