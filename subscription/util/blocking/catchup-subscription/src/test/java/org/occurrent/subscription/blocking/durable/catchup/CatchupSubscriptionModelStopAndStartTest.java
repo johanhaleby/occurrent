@@ -208,7 +208,7 @@ class CatchupSubscriptionModelStopAndStartTest {
 
     @ParameterizedTest
     @MethodSource("models")
-    void a_start_that_throws_after_resuming_one_subscription_keeps_the_model_started(BiFunction<FakeLiveModel, EventStoreQueries, SubscriptionModel> modelOver) {
+    void a_start_that_throws_after_the_wrapped_model_resumed_one_subscription_keeps_the_model_started_and_resumes_the_others(BiFunction<FakeLiveModel, EventStoreQueries, SubscriptionModel> modelOver) {
         FakeLiveModel live = new FakeLiveModel();
         SubscriptionModel model = modelOver.apply(live, history());
         List<String> receivedByC = new CopyOnWriteArrayList<>();
@@ -225,9 +225,8 @@ class CatchupSubscriptionModelStopAndStartTest {
         assertThat(b.waitUntilStarted(STARTED_WITHIN)).as("b started on a model whose live model runs").isTrue();
         live.publish(cloudEvent("3"));
         assertThat(receivedByB).containsExactly("1", "2", "3");
-        assertThat(model.isPaused("c")).as("c, which the failing start did not resume, paused").isTrue();
-        assertThat(model.resumeSubscription("c").waitUntilStarted(STARTED_WITHIN)).as("c resumed").isTrue();
-        assertThat(receivedByC).containsExactly("1", "2", "3");
+        await().atMost(STARTED_WITHIN).untilAsserted(() -> assertThat(receivedByC).as("c, which the failing start resumed").containsExactly("1", "2", "3"));
+        assertThat(model.isPaused("c")).as("c paused").isFalse();
     }
 
     @ParameterizedTest

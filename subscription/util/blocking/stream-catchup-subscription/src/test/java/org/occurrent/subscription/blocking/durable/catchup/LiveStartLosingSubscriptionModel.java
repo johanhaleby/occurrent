@@ -69,7 +69,8 @@ import java.util.function.Supplier;
  * Counts the resumes it is asked for, and can hold the first open and the first pause until the test lets them go. It
  * can also hold the first takeover between its pause and what it runs after the pause, and resume a subscription
  * without a position where it lost the history, as a MongoDB subscription model does. When asked to, start(true)
- * resumes each subscription it holds paused where it lost the history too, and that subscription then runs until the
+ * resumes each subscription it holds paused where it lost the history too, and so does the next resume of one it holds
+ * paused, at the position that resume gives if any, and that subscription then runs until the
  * test reports the loss of that position, as a MongoDB subscription model whose change stream is still opening does.
  * <p>
  * A stop while an open is in flight, or while a loss of the history is being reported, throws
@@ -116,6 +117,8 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
     private volatile Function<String, @Nullable Boolean> answersIsPaused = subscriptionId -> null;
     private volatile @Nullable Runnable resumesWhereItWasHeldOnceThisReturns;
     private volatile @Nullable Runnable startResumesWhereItWasHeldOnceThisReturns;
+    private final AtomicBoolean nextResumeResumesAsAStart = new AtomicBoolean();
+    private volatile boolean resumeReportsTheLossInside;
     private final AtomicInteger liveStartsRead = new AtomicInteger();
     private final Set<Checkpoint> lost = ConcurrentHashMap.newKeySet();
     private final Set<Checkpoint> opensElsewhere = ConcurrentHashMap.newKeySet();
@@ -139,6 +142,8 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
     final List<Checkpoint> lostLiveStarts = new CopyOnWriteArrayList<>();
     final List<Checkpoint> restartedFromThePresent = new CopyOnWriteArrayList<>();
     final List<Checkpoint> resumeProbes = new CopyOnWriteArrayList<>();
+    // Where each resume that nextResumeResumingWhereItWasHeldAsAStartDoes asked for resumed a subscription
+    final List<Checkpoint> resumedAsAStartAt = new CopyOnWriteArrayList<>();
     final AtomicInteger resumeCalls = new AtomicInteger();
     final List<String> resumedInTheDelegate = new CopyOnWriteArrayList<>();
     final AtomicInteger takeOversAsked = new AtomicInteger();
@@ -258,12 +263,23 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
         return this;
     }
 
+    // The next resume of a subscription held here resumes it as start(true) does when asked to, where it was held or at
+    // the position the resume gives, so that subscription runs until the loss of that position is reported. With
+    // reportsTheLossInside the resume reports it before it returns, otherwise the test does
+    LiveStartLosingSubscriptionModel nextResumeResumingWhereItWasHeldAsAStartDoes(boolean reportsTheLossInside) {
+        this.resumeReportsTheLossInside = reportsTheLossInside;
+        this.nextResumeResumesAsAStart.set(true);
+        return this;
+    }
+
     // Each subscription a start resumed at the lost position loses it, as a MongoDB subscription model reports it once
     // the change stream it opens there fails. The open stays current while the listeners are asked, so a pause or a cancel
     // meanwhile takes its place and the loss changes nothing, as for any other open
     void losesWhatAStartResumedAt(Checkpoint lostFrom) {
         List<Map.Entry<String, Opening>> resumedThere;
         synchronized (opening) {
+            // Gone for every open there, so a takeover that probes it finds it lost and reads a live start again
+            lost.add(lostFrom);
             resumedThere = opening.entrySet().stream()
                     .filter(entry -> entry.getValue().resumedByAStart && entry.getValue().from.heldAt() instanceof StartAtCheckpoint at && at.checkpoint.equals(lostFrom))
                     .map(entry -> Map.entry(entry.getKey(), entry.getValue()))
@@ -422,8 +438,52 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
         beforeTheNextResumeAt = () -> {
         };
         beforeThisResume.run();
+        Subscription resumedAsAStart = resumedAsAStartDoes(subscriptionId, held -> startAt);
+        if (resumedAsAStart != null) {
+            return resumedAsAStart;
+        }
         return resume(subscriptionId, held -> startAt, () -> {
         }, false);
+    }
+
+    // The resume nextResumeResumingWhereItWasHeldAsAStartDoes asked for, at the position startAt gives, or null when none
+    // was asked for or the subscription isn't held here
+    private @Nullable Subscription resumedAsAStartDoes(String subscriptionId, Function<Held, StartAt> startAt) {
+        if (!nextResumeResumesAsAStart.get()) {
+            return null;
+        }
+        Held heldWhenAsked;
+        synchronized (opening) {
+            heldWhenAsked = paused.get(subscriptionId);
+        }
+        if (heldWhenAsked == null) {
+            return null;
+        }
+        // Resolved outside the lock, as an open resolves it, so the position the open stands at is the one the loss names
+        StartAt asked = startAt.apply(heldWhenAsked);
+        StartAt resolved = asked.get(new SubscriptionModelContext(InMemorySubscriptionModel.class));
+        StartAt resumedAt = resolved instanceof StartAtCheckpoint ? resolved : asked;
+        Opening resumed;
+        synchronized (opening) {
+            Held held = paused.get(subscriptionId);
+            if (held != heldWhenAsked || !nextResumeResumesAsAStart.compareAndSet(true, false)) {
+                return null;
+            }
+            paused.remove(subscriptionId);
+            resumeCalls.incrementAndGet();
+            resumed = new Opening(new Held(held.filter(), held.action(), resumedAt), new OpenHandle(subscriptionId), held.heldBack(), true);
+            opening.put(subscriptionId, resumed);
+            if (delegate.isPaused(subscriptionId)) {
+                delegate.resumeSubscription(subscriptionId);
+            }
+        }
+        if (resumed.from.heldAt() instanceof StartAtCheckpoint at) {
+            resumedAsAStartAt.add(at.checkpoint);
+            if (resumeReportsTheLossInside) {
+                losesWhatAStartResumedAt(at.checkpoint);
+            }
+        }
+        return resumed.handle;
     }
 
     // A resume without a position resumes in the delegate a subscription the delegate holds paused
@@ -809,6 +869,10 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
 
     @Override
     public Subscription resumeSubscription(String subscriptionId) {
+        Subscription resumedAsAStart = resumedAsAStartDoes(subscriptionId, Held::heldAt);
+        if (resumedAsAStart != null) {
+            return resumedAsAStart;
+        }
         Runnable beforeTheResumedOpen = resumesWhereItWasHeldOnceThisReturns;
         return beforeTheResumedOpen == null ? resume(subscriptionId, held -> StartAt.now(), () -> {
         }, true) : resume(subscriptionId, Held::heldAt, beforeTheResumedOpen, true);

@@ -217,6 +217,9 @@ other sections compile fine and behave differently, so read them first.
 - [A blocking catch-up's pause holds a replay at once](#a-blocking-catch-ups-pause-holds-a-replay-at-once).
   The action gets no event of the replay once `pauseSubscription(id)` has returned, and a resume replays again from the
   last stored position. Compiles unchanged.
+- [A blocking catch-up's `start(true)` starts the wrapped model with `start(false)`](#a-blocking-catch-ups-starttrue-starts-the-wrapped-model-with-startfalse).
+  The catch-up resumes the subscriptions the wrapped model holds paused itself, and leaves paused one that was paused
+  while the wrapped model started. A wrapped model of your own no longer gets `start(true)`. Compiles unchanged.
 - [A blocking catch-up's start, stop and resume from inside an action take effect once the action has returned](#a-blocking-catch-ups-start-stop-and-resume-from-inside-an-action-take-effect-once-the-action-has-returned).
   A `start(..)`, `stop()` or `resumeSubscription(id)` from a replay's or a live call's action returns at once and takes
   effect once the action has returned. Compiles unchanged.
@@ -4948,6 +4951,40 @@ which pauses the subscription when this node loses the lease.
 Nothing, unless the action can't take the events after the last stored position twice. Then store positions more
 often during the replay with `PersistCheckpointDuringCatchupPhase`, or make the action skip an event it has already
 handled.
+
+## A blocking catch-up's `start(true)` starts the wrapped model with `start(false)`
+
+In 0.34.0 `start(true)` on the blocking `StreamCatchupSubscriptionModel`, `DcbCatchupSubscriptionModel` and
+`CatchupSubscriptionModel` usually called `start(true)` on the subscription model it wraps, which then resumed every
+subscription it held paused. Now the catch-up model always calls `start(false)` on the wrapped model, and once that
+call has returned the catch-up model itself resumes each subscription the wrapped model holds paused, as
+`resumeSubscription(id)` does. See [#1820](https://github.com/johanhaleby/occurrent/issues/1820).
+
+### Who is affected
+
+* Code that pauses a subscription, or calls `stop()` or `stopReplay()`, while the wrapped model's `start(..)` runs,
+  for example from a listener or a `StartAt.dynamic(..)` function that the start calls.
+* A wrapped subscription model of your own whose `start(true)` does more than resume the subscriptions it holds
+  paused.
+
+### What changes
+
+* A subscription paused while the wrapped model's `start(..)` ran stays paused once the start has returned, and its
+  action gets no event after the pause has returned. In 0.34.0 the wrapped model's `start(true)` resumed it again.
+* After a `stop()` or a `stopReplay()` made while the wrapped model's `start(..)` ran, the start resumes no
+  subscription and runs no parked replay. A later `start(true)` or `resumeSubscription(id)` does.
+* When the wrapped model's `start(false)` throws and the wrapped model runs afterwards, the catch-up model resumes the
+  subscriptions the wrapped model holds paused, also when the wrapped model threw before it took effect, or after
+  resuming only some of them. In 0.34.0 such a start left the rest paused.
+* The wrapped model's `start(..)` always gets `false`, so anything your wrapped model does only in `start(true)` no
+  longer runs when the catch-up model starts. Once that `start(false)` has returned, the catch-up model calls
+  `resumeSubscription(id)` on it instead, for each subscription it holds paused that the cases above don't leave paused.
+
+### What to do
+
+Nothing, unless you wrote the wrapped subscription model yourself and its `start(true)` does work beyond resuming its
+paused subscriptions. Move that work into `start(false)`, or into `resumeSubscription(id)` when it belongs to one
+subscription.
 
 ## A blocking catch-up's start, stop and resume from inside an action take effect once the action has returned
 

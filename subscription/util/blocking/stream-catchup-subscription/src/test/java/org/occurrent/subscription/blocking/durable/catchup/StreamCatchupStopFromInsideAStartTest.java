@@ -286,12 +286,12 @@ class StreamCatchupStopFromInsideAStartTest {
 
     @Test
     @Timeout(40)
-    void a_stop_replay_called_from_inside_the_wrapped_start_leaves_the_model_started_and_resumes_the_subscription_the_wrapped_model_holds_paused_when_the_start_resumes_it_one_at_a_time() throws Exception {
+    void a_stop_replay_called_from_inside_the_wrapped_start_leaves_the_model_stopped_for_replays_and_the_wrapped_model_running_and_resumes_no_subscription_the_wrapped_model_holds_paused() throws Exception {
         // Given
         InMemoryCheckpointStorage storage = new InMemoryCheckpointStorage();
         model = new StreamCatchupSubscriptionModel(wrapped, new InMemoryEventStore(inMemory), new CatchupSubscriptionModelConfig(100, useCheckpointStorage(storage).andPersistCheckpointDuringCatchupPhaseForEveryNEvents(1)));
         AtomicBoolean armed = new AtomicBoolean();
-        // A non-null position and a stored one make the start resume this subscription itself, one at a time, after the wrapped start
+        // A non-null position and a stored one make a resume of this subscription replay from the stored position
         model.subscribe("subscription", null, StartAt.dynamic(() -> armed.get() && wrapped.starts.get() == 0 ? StartAtTime.beginningOfTime() : null), event -> {
         });
         model.pauseSubscription("subscription");
@@ -311,9 +311,10 @@ class StreamCatchupStopFromInsideAStartTest {
         // Then
         assertThat(acted).as("whether the wrapped start ran the stopReplay of the catch-up model").isTrue();
         assertThat(actionThrew.get()).as("what the stopReplay called from inside the wrapped start threw").isNull();
-        assertThat(model.stopped).as("whether the model is stopped once the start returned, the stopReplay having come before the start in the serial order").isFalse();
-        assertThat(wrapped.isRunning()).as("whether the wrapped model runs once the start returned").isTrue();
-        assertThat(wrapped.resumed).as("the subscriptions the start resumed after the stopReplay").contains("subscription");
+        assertThat(model.stopped).as("whether the model is stopped for replays once the start returned, the stopReplay having come after the start in the serial order").isTrue();
+        assertThat(wrapped.isRunning()).as("whether the wrapped model runs once the start returned, a stopReplay not stopping it").isTrue();
+        assertThat(wrapped.resumed).as("the subscriptions the start resumed after the stopReplay").doesNotContain("subscription");
+        assertThat(model.isPaused("subscription")).as("whether the subscription the wrapped model holds paused is still paused once the start returned").isTrue();
         assertThat(wrapped.stops.get()).as("the stops the wrapped model got during the start").isEqualTo(stopsBeforeTheStart);
     }
 
