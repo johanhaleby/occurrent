@@ -899,6 +899,11 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
             if (closeDeadlinePassed()) {
                 return Outcome.UNCERTAIN;
             }
+            // A delivery the current channel can no longer acknowledge gets no parking copy, since the client would
+            // drop the acknowledgement and RabbitMQ would deliver it again to be parked a second time.
+            if (!onDeliveringChannel(received, deliveryTag)) {
+                return Outcome.TERMINAL;
+            }
             parked = failureAction.apply(deliveryTag, properties, body, () -> onDeliveringChannel(received, deliveryTag));
         } finally {
             consumeLock.unlock();

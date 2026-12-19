@@ -380,10 +380,10 @@ class RabbitMqDomainEventSourceConnectionRecoveryTest {
             releaseFirstAttempt.countDown();
         }
         // Closing the source puts an unacknowledged delivery back on the queue, so an empty queue shows the
-        // redelivery's acknowledgement was sent. Two parked copies show the first park was confirmed and reached its
-        // dropped acknowledgement, rather than never having happened.
+        // redelivery's acknowledgement was sent. One parked copy shows the first attempt, already stale when its handler
+        // failed, parked nothing, and only the redelivery was parked.
         await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(adminChannel.queueDeclarePassive(queue).getMessageCount()).isZero());
-        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(adminChannel.queueDeclarePassive(parkingQueue).getMessageCount()).isEqualTo(2));
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(adminChannel.queueDeclarePassive(parkingQueue).getMessageCount()).isEqualTo(1));
         assertThat(listener.callbacks().stream().filter("parked"::equals).count()).isEqualTo(1L);
     }
 

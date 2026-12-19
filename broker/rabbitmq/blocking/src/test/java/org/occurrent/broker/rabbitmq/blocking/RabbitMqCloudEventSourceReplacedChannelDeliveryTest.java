@@ -39,10 +39,14 @@ import java.lang.reflect.Field;
 import java.net.URI;
 import java.time.Duration;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -63,6 +67,7 @@ class RabbitMqCloudEventSourceReplacedChannelDeliveryTest {
     private static final long REPLACEMENT_TAG_OFFSET = 5L;
 
     private final RecordingRabbitMqSourceListener listener = new RecordingRabbitMqSourceListener();
+    private final AtomicInteger parkingPublishes = new AtomicInteger();
     private final AutorecoveringChannel channel = mock(AutorecoveringChannel.class);
     private RabbitMqCloudEventSource source;
 
@@ -94,13 +99,14 @@ class RabbitMqCloudEventSourceReplacedChannelDeliveryTest {
     }
 
     @Test
-    void a_parked_delivery_at_or_below_the_replacement_channels_tag_offset_is_not_reported_parked_since_the_client_dropped_its_acknowledgement() throws Exception {
+    void a_failing_delivery_at_or_below_the_replacement_channels_tag_offset_is_neither_published_to_parking_nor_acknowledged_nor_reported_parked() throws Exception {
         source = sourceOnReplacedChannel(DeliveryFailurePolicy.PARK, true);
 
         deliver(REPLACEMENT_TAG_OFFSET - 2);
 
-        verify(channel, timeout(FIVE_SECONDS.toMillis())).basicAck(REPLACEMENT_TAG_OFFSET - 2, false);
         await().atMost(FIVE_SECONDS).until(() -> worker().isIdle());
+        assertThat(parkingPublishes).as("parking copies published").hasValue(0);
+        verify(channel, never()).basicAck(eq(REPLACEMENT_TAG_OFFSET - 2), anyBoolean());
         assertThat(listener.callbacks()).doesNotContain("parked");
     }
 
@@ -128,7 +134,7 @@ class RabbitMqCloudEventSourceReplacedChannelDeliveryTest {
         });
         RabbitMqSourceListenerCalls calls = new RabbitMqSourceListenerCalls(listener, QUEUE, log);
         RabbitMqDeliveryFailureAction failureAction = policy == DeliveryFailurePolicy.PARK
-                ? ParkingFailureActionWithMockedPublisher.over(channel, calls)
+                ? ParkingFailureActionWithMockedPublisher.over(channel, calls, parkingPublishes)
                 : new RabbitMqDeliveryFailureAction(channel, policy, null, null, log, calls);
         return new RabbitMqCloudEventSource(model, channel, QUEUE, 5, Duration.ofMinutes(1), failureAction, subscriptionId -> true,
                 Duration.ofSeconds(1), RabbitMqInboundMapper.cloudEventHeaders(), calls);
