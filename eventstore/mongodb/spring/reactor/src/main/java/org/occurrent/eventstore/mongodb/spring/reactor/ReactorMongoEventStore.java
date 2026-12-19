@@ -510,6 +510,30 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         }
     }
 
+    // A partial cursor can omit an entire shard, and a catch-up replay would then move past events it never read.
+    // The query gets a copy of its meta without the flag, since the query options may have set a meta that other
+    // queries share.
+    private static Query withoutPartialResults(Query query) {
+        Meta meta = query.getMeta();
+        if (!meta.getFlags().contains(Meta.CursorOption.PARTIAL)) {
+            return query;
+        }
+        Meta copy = new Meta();
+        if (meta.hasMaxTime()) {
+            copy.setMaxTimeMsec(meta.getRequiredMaxTimeMsec());
+        }
+        if (meta.hasComment()) {
+            copy.setComment(meta.getRequiredComment());
+        }
+        if (meta.getCursorBatchSize() != null) {
+            copy.setCursorBatchSize(meta.getCursorBatchSize());
+        }
+        copy.setAllowDiskUse(meta.getAllowDiskUse());
+        meta.getFlags().stream().filter(flag -> flag != Meta.CursorOption.PARTIAL).forEach(copy::addFlag);
+        query.setMeta(copy);
+        return query;
+    }
+
     // Markers, the counter and the events run in order on one session. Only a caller's own writes can be above
     // the snapshot's counter. An explicit upper bound still applies to those writes.
     private Mono<DcbEventStream> readWithoutMarkerVersions(DcbCriteria criteria, DcbReadOptions options, Mono<DcbConsistencyToken> consistencyToken,
@@ -1114,7 +1138,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         }
 
         private Query majority(Query query) {
-            return queryOptions.apply(query).withReadConcern(ReadConcern.MAJORITY);
+            return withoutPartialResults(queryOptions.apply(query)).withReadConcern(ReadConcern.MAJORITY);
         }
 
         @Override

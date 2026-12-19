@@ -821,7 +821,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         }
 
         private Query majority(Query query) {
-            return queryOptions.apply(query).withReadConcern(ReadConcern.MAJORITY);
+            return withoutPartialResults(queryOptions.apply(query)).withReadConcern(ReadConcern.MAJORITY);
         }
 
         @Override

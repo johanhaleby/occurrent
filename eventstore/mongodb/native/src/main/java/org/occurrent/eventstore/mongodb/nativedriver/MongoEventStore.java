@@ -294,11 +294,12 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     }
 
     private Stream<Document> readCloudEvents(Bson query, int skip, int limit, SortBy sortBy) {
-        return readCloudEvents(query, skip, limit, sortBy, this::findEvents);
+        return readCloudEvents(query, skip, limit, sortBy, this::findEvents, queryOptions);
     }
 
-    // The find is passed in so a catch-up read scope can read the same way through its own session
-    private Stream<Document> readCloudEvents(Bson query, int skip, int limit, SortBy sortBy, Function<Bson, FindIterable<Document>> find) {
+    // The find and the query options are passed in so a catch-up read scope can read the same way through its own session
+    private Stream<Document> readCloudEvents(Bson query, int skip, int limit, SortBy sortBy, Function<Bson, FindIterable<Document>> find,
+                                             Function<FindIterable<Document>, FindIterable<Document>> readQueryOptions) {
         final FindIterable<Document> documentsWithoutSkipAndLimit = find.apply(query);
 
         final FindIterable<Document> documentsWithSkipAndLimit;
@@ -318,7 +319,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
 
         // Built from the FindIterable's own cursor, with onClose wired to it, so closing the returned Stream (a
         // Kotlin `.use { }` included) releases the MongoCursor instead of leaving it open server-side.
-        MongoCursor<Document> cursor = queryOptions.apply(documentsWithSkipAndLimitAndSort).iterator();
+        MongoCursor<Document> cursor = readQueryOptions.apply(documentsWithSkipAndLimitAndSort).iterator();
         return StreamSupport.stream(Spliterators.spliteratorUnknownSize(cursor, Spliterator.ORDERED | Spliterator.NONNULL), false)
                 .onClose(cursor::close);
     }
@@ -479,10 +480,10 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         if (options.upToPosition().isPresent()) {
             if (deployment == MongoDeployment.MONGOS) {
                 try (ClientSession session = mongoClient.startSession(ClientSessionOptions.builder().causallyConsistent(true).build())) {
-                    return readPositionWindow(criteria, options, session, () -> currentPosition(session), filter -> eventCollection.find(session, filter));
+                    return readPositionWindow(criteria, options, session, () -> currentPosition(session), filter -> eventCollection.find(session, filter), queryOptions);
                 }
             }
-            return readPositionWindow(criteria, options, null, this::currentPosition, eventCollection::find);
+            return readPositionWindow(criteria, options, null, this::currentPosition, eventCollection::find, queryOptions);
         }
         try (ClientSession session = startDecisionReadSession()) {
             session.startTransaction(markerVersionsTransactionOptions);
@@ -493,15 +494,17 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     }
 
     private DcbEventStream readPositionWindow(DcbCriteria criteria, DcbReadOptions options, @Nullable ClientSession session,
-                                              LongSupplier currentPosition, Function<Bson, FindIterable<Document>> find) {
+                                              LongSupplier currentPosition, Function<Bson, FindIterable<Document>> find,
+                                              Function<FindIterable<Document>, FindIterable<Document>> readQueryOptions) {
         DcbConsistencyToken token = consistencyToken(session, criteria);
         long head = currentPosition.getAsLong();
         long upperBound = Math.min(head, options.upToPosition().orElse(head));
         Bson query = toDcbBsonQuery(criteria, options.afterPosition().orElse(0), upperBound);
-        return DcbTokenProvenance.replayOnly(new DcbEventStream(readDcbEvents(options, query, find, true), head, token));
+        return DcbTokenProvenance.replayOnly(new DcbEventStream(readDcbEvents(options, query, find, readQueryOptions, true), head, token));
     }
 
-    private List<CloudEvent> readDcbEvents(DcbReadOptions options, Bson query, Function<Bson, FindIterable<Document>> find, boolean replay) {
+    private List<CloudEvent> readDcbEvents(DcbReadOptions options, Bson query, Function<Bson, FindIterable<Document>> find,
+                                           Function<FindIterable<Document>, FindIterable<Document>> readQueryOptions, boolean replay) {
         boolean fetchDescending = options.direction() == DcbReadOptions.Direction.BACKWARD;
         FindIterable<Document> documents = find.apply(query)
                 .sort(fetchDescending ? descending(OccurrentCloudEventExtension.POSITION) : ascending(OccurrentCloudEventExtension.POSITION));
@@ -511,7 +514,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         if (options.limit().isPresent()) {
             documents = documents.limit(options.limit().getAsInt());
         }
-        FindIterable<Document> configured = queryOptions.apply(documents);
+        FindIterable<Document> configured = readQueryOptions.apply(documents);
         if (!replay) {
             if (configured != documents) {
                 throw new IllegalStateException("DCB query options must return the supplied cursor so it reads in the snapshot transaction");
@@ -610,7 +613,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         Bson query = afterVersions
                 .map(saved -> toDcbBsonQuery(criteria, 0, upperBound, item -> DcbMarkerVersionsDocuments.afterVersionsFilter(item, markers, saved)))
                 .orElseGet(() -> toDcbBsonQuery(criteria, options.afterPosition().orElse(0), upperBound));
-        List<CloudEvent> events = readDcbEvents(options, query, filter -> eventCollection.withReadPreference(ReadPreference.primary()).find(session, filter), false);
+        List<CloudEvent> events = readDcbEvents(options, query, filter -> eventCollection.withReadPreference(ReadPreference.primary()).find(session, filter), queryOptions, false);
         Optional<DcbMarkerVersions> versions = reportVersions && DcbMarkerVersionsSupport.mayReportVersions(options)
                 ? DcbMarkerVersionsSupport.versionsOf(criteria, markerKeys, observed)
                 : Optional.empty();
@@ -678,7 +681,12 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     @Override
     public Stream<CloudEvent> readCompleteInPositionOrder(Filter filter, PositionRange range) {
         requirePosition();
-        return readInPositionOrder(filter, range, this::currentPosition, this::findEvents, documents -> queryOptions.apply(documents).partial(false));
+        return readInPositionOrder(filter, range, this::currentPosition, this::findEvents, this::withoutPartialResults);
+    }
+
+    // A partial cursor can omit an entire shard, and a catch-up replay would then move past events it never read
+    private FindIterable<Document> withoutPartialResults(FindIterable<Document> documents) {
+        return queryOptions.apply(documents).partial(false);
     }
 
     // The head, the find and the query options are passed in so a catch-up read scope can read through its own session
@@ -1213,7 +1221,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         @Override
         public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
             requirePosition();
-            return MongoEventStore.this.readInPositionOrder(filter, range, this::currentPosition, this::findEvents, queryOptions);
+            return MongoEventStore.this.readInPositionOrder(filter, range, this::currentPosition, this::findEvents, this::complete);
         }
 
         @Override
@@ -1221,7 +1229,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
             requireStreamCapability();
             requireNonNull(filter, "Filter cannot be null");
             Bson query = FilterToBsonFilterConverter.convertFilterToBsonFilter(timeRepresentation, filter);
-            return readCloudEvents(query, skip, limit, sortBy, this::findEvents)
+            return readCloudEvents(query, skip, limit, sortBy, this::findEvents, this::complete)
                     .map(document -> DcbDocumentMapper.toCloudEvent(timeRepresentation, document));
         }
 
@@ -1230,11 +1238,15 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
             requireDcbCapability();
             requireNonNull(criteria, "Criteria cannot be null");
             DcbCatchupReadScope.requirePositionRange(options);
-            return readPositionWindow(criteria, options, session, this::currentPosition, this::findEvents);
+            return readPositionWindow(criteria, options, session, this::currentPosition, this::findEvents, this::complete);
         }
 
         private FindIterable<Document> findEvents(Bson query) {
             return events.find(session, query);
+        }
+
+        private FindIterable<Document> complete(FindIterable<Document> documents) {
+            return withoutPartialResults(documents);
         }
 
         @Override
