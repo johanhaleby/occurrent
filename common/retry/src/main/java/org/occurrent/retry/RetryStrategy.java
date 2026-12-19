@@ -405,7 +405,9 @@ public interface RetryStrategy {
 
         /**
          * Specify a listener that accepts retry information ({@link AfterRetryInfo}) as well the exception that caused the {@code RetryStrategy} to retry.
-         * The listener will be invoked <i>after</i> each retry attempt.
+         * The listener will be invoked <i>after</i> each retry attempt. When the shutdown predicate passed to {@code execute}
+         * answers {@code false} after {@code onBeforeRetry} ran, the attempt is not made. The listener is then invoked once
+         * for it without running the attempt, with a failed result that holds the failure of the attempt before it.
          *
          * @param onAfterRetryListener The bi-consumer to invoke
          * @return A new instance of {@link Retry} with the given onAfterRetryListener

@@ -17,6 +17,7 @@
 package org.occurrent.retry.internal;
 
 import org.junit.jupiter.api.Test;
+import org.occurrent.retry.AfterRetryInfo;
 import org.occurrent.retry.AttemptNotMade;
 import org.occurrent.retry.RetryStrategy;
 
@@ -232,5 +233,133 @@ class RetryExecutionTest {
         assertThatThrownBy(retrying::run).isInstanceOf(AttemptNotMade.class).hasMessage("not made");
         assertThat(calls).as("calls of the function").hasValue(2);
         assertThat(told).as("what the retry strategy was told").containsExactly("retryIf failed", "onError failed", "onRetryableError failed", "onBeforeRetry failed");
+    }
+
+    @Test
+    void shutdown_requested_in_the_before_retry_listener_with_zero_backoff_starts_no_further_attempt() {
+        AtomicInteger attempts = new AtomicInteger();
+        AtomicBoolean shutdownRequested = new AtomicBoolean(false);
+        List<IllegalStateException> failures = new ArrayList<>();
+        RetryStrategy retryStrategy = RetryStrategy.retry().maxAttempts(5)
+                .onBeforeRetry((info, e) -> shutdownRequested.set(true));
+
+        Runnable retrying = RetryExecution.executeWithRetry(failingAction(attempts, failures), __ -> !shutdownRequested.get(), retryStrategy, noSleep());
+
+        assertThatThrownBy(retrying::run).isSameAs(failures.get(0));
+        assertThat(attempts).as("attempts made").hasValue(1);
+        assertThat(failures).as("failures raised").hasSize(1);
+    }
+
+    @Test
+    void shutdown_requested_in_the_error_listener_with_zero_backoff_starts_no_further_attempt() {
+        AtomicInteger attempts = new AtomicInteger();
+        AtomicBoolean shutdownRequested = new AtomicBoolean(false);
+        List<IllegalStateException> failures = new ArrayList<>();
+        RetryStrategy retryStrategy = RetryStrategy.retry().maxAttempts(5)
+                .onError((info, e) -> shutdownRequested.set(true));
+
+        Runnable retrying = RetryExecution.executeWithRetry(failingAction(attempts, failures), __ -> !shutdownRequested.get(), retryStrategy, noSleep());
+
+        assertThatThrownBy(retrying::run).isSameAs(failures.get(0));
+        assertThat(attempts).as("attempts made").hasValue(1);
+    }
+
+    @Test
+    void shutdown_requested_in_the_after_retry_listener_with_zero_backoff_starts_no_further_attempt_and_throws_the_previous_failure() {
+        AtomicInteger attempts = new AtomicInteger();
+        AtomicBoolean shutdownRequested = new AtomicBoolean(false);
+        List<IllegalStateException> failures = new ArrayList<>();
+        RetryStrategy retryStrategy = RetryStrategy.retry().maxAttempts(5)
+                .onAfterRetry((info, e) -> shutdownRequested.set(true));
+
+        Runnable retrying = RetryExecution.executeWithRetry(failingAction(attempts, failures), __ -> !shutdownRequested.get(), retryStrategy, noSleep());
+
+        // The first failure is a plain failure, the second is the first failure of a retry attempt, which is
+        // where the after-retry listener runs and requests shutdown.
+        assertThatThrownBy(retrying::run).isSameAs(failures.get(1));
+        assertThat(attempts).as("attempts made").hasValue(2);
+    }
+
+    @Test
+    void shutdown_requested_in_the_before_retry_listener_after_a_backoff_has_been_slept_starts_no_further_attempt() {
+        AtomicInteger attempts = new AtomicInteger();
+        AtomicInteger sleptChunks = new AtomicInteger();
+        AtomicBoolean shutdownRequested = new AtomicBoolean(false);
+        List<IllegalStateException> failures = new ArrayList<>();
+        RetryStrategy retryStrategy = RetryStrategy.fixed(2 * POLL_INTERVAL_MILLIS).maxAttempts(5)
+                .onBeforeRetry((info, e) -> shutdownRequested.set(true));
+
+        Runnable retrying = RetryExecution.executeWithRetry(failingAction(attempts, failures), __ -> !shutdownRequested.get(), retryStrategy, millis -> sleptChunks.incrementAndGet());
+
+        assertThatThrownBy(retrying::run).isSameAs(failures.get(0));
+        assertThat(sleptChunks).as("backoff chunks slept, the full backoff ran before shutdown was requested").hasValue(2);
+        assertThat(attempts).as("attempts made").hasValue(1);
+    }
+
+    @Test
+    void the_error_mapper_is_applied_to_the_previous_failure_when_shutdown_stops_the_loop_before_a_further_attempt() {
+        AtomicInteger attempts = new AtomicInteger();
+        AtomicBoolean shutdownRequested = new AtomicBoolean(false);
+        List<IllegalStateException> failures = new ArrayList<>();
+        RetryStrategy retryStrategy = RetryStrategy.retry().maxAttempts(5)
+                .mapError(e -> new IllegalArgumentException("mapped", e))
+                .onBeforeRetry((info, e) -> shutdownRequested.set(true));
+
+        Runnable retrying = RetryExecution.executeWithRetry(failingAction(attempts, failures), __ -> !shutdownRequested.get(), retryStrategy, noSleep());
+
+        assertThatThrownBy(retrying::run)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("mapped")
+                .hasCauseReference(failures.get(0));
+        assertThat(attempts).as("attempts made").hasValue(1);
+    }
+
+    @Test
+    void the_after_retry_listener_reports_the_previous_failure_once_and_the_error_listener_is_not_called_again_when_shutdown_stops_the_loop_before_a_further_attempt() {
+        AtomicInteger attempts = new AtomicInteger();
+        AtomicBoolean shutdownRequested = new AtomicBoolean(false);
+        List<IllegalStateException> failures = new ArrayList<>();
+        List<AfterRetryInfo> afterRetry = new ArrayList<>();
+        List<Throwable> errors = new ArrayList<>();
+        RetryStrategy retryStrategy = RetryStrategy.retry().maxAttempts(5)
+                .onError((info, e) -> errors.add(e))
+                .onBeforeRetry((info, e) -> shutdownRequested.set(true))
+                .onAfterRetry((info, e) -> afterRetry.add(info));
+
+        Runnable retrying = RetryExecution.executeWithRetry(failingAction(attempts, failures), __ -> !shutdownRequested.get(), retryStrategy, noSleep());
+
+        assertThatThrownBy(retrying::run).isSameAs(failures.get(0));
+        assertThat(errors).as("errors reported to the error listener").hasSize(1).containsExactly(failures.get(0));
+        assertThat(afterRetry).as("after-retry notifications").hasSize(1);
+        assertThat(afterRetry.get(0).getResultOfRetryAttempt())
+                .isInstanceOfSatisfying(AfterRetryInfo.ResultOfRetryAttempt.Failed.class, failed -> assertThat(failed.error()).isSameAs(failures.get(0)));
+    }
+
+    @Test
+    void a_further_attempt_is_made_when_shutdown_is_never_requested_and_the_before_retry_listener_runs() {
+        AtomicInteger attempts = new AtomicInteger();
+        AtomicInteger beforeRetryInvocations = new AtomicInteger();
+        List<IllegalStateException> failures = new ArrayList<>();
+        RetryStrategy retryStrategy = RetryStrategy.retry().maxAttempts(2)
+                .onBeforeRetry((info, e) -> beforeRetryInvocations.incrementAndGet());
+
+        Runnable retrying = RetryExecution.executeWithRetry(failingAction(attempts, failures), __ -> true, retryStrategy, noSleep());
+
+        assertThatThrownBy(retrying::run).isSameAs(failures.get(1));
+        assertThat(attempts).as("attempts made").hasValue(2);
+        assertThat(beforeRetryInvocations).hasValue(1);
+    }
+
+    private static Runnable failingAction(AtomicInteger attempts, List<IllegalStateException> failures) {
+        return () -> {
+            IllegalStateException failure = new IllegalStateException("failure " + attempts.incrementAndGet());
+            failures.add(failure);
+            throw failure;
+        };
+    }
+
+    private static RetryExecution.Sleeper noSleep() {
+        return millis -> {
+        };
     }
 }

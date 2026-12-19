@@ -178,6 +178,15 @@ public class RetryExecution {
 
                 if (isRetryAttempt) {
                     retry.onBeforeRetryListener.accept(new BeforeRetryInfoImpl(retryInfoWithPrevBackoff), lastErr);
+
+                    // Shutdown can come after the test that let this retry through, in a listener or when there is
+                    // no backoff to poll it in. Tested again so that no attempt starts after it answered stop. Only
+                    // the caller's shutdown predicate is tested, so the retry predicate is still asked once per
+                    // attempt. The attempt that never runs is reported as failed with the previous failure.
+                    if (!shutdownPredicate.test(lastErr)) {
+                        retry.onAfterRetryListener.accept(new AfterRetryInfoImpl(retryInfoWithPrevBackoff, new ResultOfRetryAttempt.Failed(lastErr), null), lastErr);
+                        return SafeExceptionRethrower.safeRethrow(retry.errorMapper.apply(lastErr));
+                    }
                 }
 
                 try {
