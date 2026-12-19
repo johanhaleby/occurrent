@@ -155,42 +155,63 @@ class SpringMongoEventStoreConformanceFixture implements EventStoreFixture {
     }
 
     /**
-     * The store reserves the position block before the append transaction starts, so an append can be held between the
-     * two. The hold is a {@link TransactionTemplate} that parks the first {@code execute}, which the store calls after it
-     * has reserved its position and before it begins the transaction.
+     * A stream write reserves its positions inside its transaction, after it reads the stream version, so it is held
+     * after its transaction callback has run and before the transaction commits, with its positions assigned and its
+     * events invisible. A DCB append reserves before its transaction starts, and holding it after its callback has run
+     * would keep the marker writes of its transaction, which the append that has to overtake it on the same marker
+     * waits for. So it is held before its transaction begins. Both stores share one {@link AppendHold}, so only the
+     * first append through either of them is held. The hold is a {@link TransactionTemplate} that parks the first
+     * {@code execute}.
      */
     @Override
     public LateCommits lateCommits() {
         return LateCommits.holding(() -> {
             AppendHold hold = new AppendHold();
-            EventStoreConfig eventStoreConfig = new EventStoreConfig.Builder()
-                    .eventStoreCollectionName(collection)
-                    .transactionConfig(new HoldingTransactionTemplate(transactionManager, hold))
-                    .timeRepresentation(timeRepresentation)
-                    .eventStoreCapabilities(EventStoreCapability.STREAM, EventStoreCapability.DCB)
-                    .spreadTypeMarkerWrites(spreadTypeMarkerWrites)
-                    .build();
-            SpringMongoEventStore holding = new SpringMongoEventStore(mongoTemplate, eventStoreConfig);
-            return HeldAppend.of(hold, holding, () -> {
+            SpringMongoEventStore holdingStreamWrites = new SpringMongoEventStore(mongoTemplate, holdingConfig(new HoldingTransactionTemplate(transactionManager, hold, true)));
+            SpringMongoEventStore holdingDcbAppends = new SpringMongoEventStore(mongoTemplate, holdingConfig(new HoldingTransactionTemplate(transactionManager, hold, false)));
+            return HeldAppend.of(hold, holdingDcbAppends, holdingStreamWrites, () -> {
             });
         });
+    }
+
+    private EventStoreConfig holdingConfig(TransactionTemplate transactionTemplate) {
+        return new EventStoreConfig.Builder()
+                .eventStoreCollectionName(collection)
+                .transactionConfig(transactionTemplate)
+                .timeRepresentation(timeRepresentation)
+                .eventStoreCapabilities(EventStoreCapability.STREAM, EventStoreCapability.DCB)
+                .spreadTypeMarkerWrites(spreadTypeMarkerWrites)
+                .build();
     }
 
     private static final class HoldingTransactionTemplate extends TransactionTemplate {
 
         private final transient AppendHold hold;
+        private final boolean beforeCommit;
 
-        HoldingTransactionTemplate(MongoTransactionManager transactionManager, AppendHold hold) {
+        HoldingTransactionTemplate(MongoTransactionManager transactionManager, AppendHold hold, boolean beforeCommit) {
             super(transactionManager);
             this.hold = hold;
+            this.beforeCommit = beforeCommit;
         }
 
         @Override
         public <T> T execute(TransactionCallback<T> action) {
+            if (beforeCommit) {
+                return super.execute(status -> {
+                    T result = action.doInTransaction(status);
+                    holdFirstAppend();
+                    return result;
+                });
+            }
+            holdFirstAppend();
+            return super.execute(action);
+        }
+
+        private void holdFirstAppend() {
             if (hold.engage()) {
                 hold.awaitRelease();
             }
-            return super.execute(action);
         }
     }
 

@@ -307,7 +307,7 @@ class StreamCatchupMarkedCheckpointPreviousReleaseMongoTest {
     private LateCommit storeMarkedCheckpointWhileALateCommitIsHeld(MongoEventStore eventStore, CheckpointStorage checkpoints, StartAt startAt) {
         CountDownLatch aReserved = new CountDownLatch(1);
         AtomicBoolean held = new AtomicBoolean();
-        MongoClient holdingClient = HoldingMongoClient.beforeEachSession(mongoClient, () -> {
+        MongoClient holdingClient = HoldingMongoClient.beforeEachCommit(mongoClient, () -> {
             if (held.compareAndSet(false, true)) {
                 aReserved.countDown();
                 awaitLatch(releaseLateCommit);

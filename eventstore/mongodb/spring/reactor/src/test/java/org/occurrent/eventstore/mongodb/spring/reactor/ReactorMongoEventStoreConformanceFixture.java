@@ -43,6 +43,7 @@ import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Supplier;
 
 import static java.util.Objects.requireNonNull;
 import static org.occurrent.mongodb.timerepresentation.TimeRepresentation.DATE;
@@ -157,27 +158,38 @@ class ReactorMongoEventStoreConformanceFixture implements EventStoreFixture {
     }
 
     /**
-     * The store reserves the position block before the append transaction starts, so an append can be held between the
-     * two. The hold is a {@link TransactionalOperator} that parks the first transaction it is asked to wrap, without
-     * blocking a thread, which the store does after it has reserved its position and before it begins the transaction.
+     * A stream write reserves its positions inside its transaction, after it reads the stream version, so it is held
+     * after the work in its transaction has completed and before the transaction commits, with its positions assigned
+     * and its events invisible. A DCB append reserves before its transaction starts, and holding it after its work has
+     * completed would keep the marker writes of its transaction, which the append that has to overtake it on the same
+     * marker waits for. So it is held before its transaction begins. Both stores share one {@link AppendHold}, so only
+     * the first append through either of them is held. The hold is a {@link TransactionalOperator} that parks the
+     * first transaction it wraps, without blocking a thread.
      */
     @Override
     public LateCommits lateCommits() {
         return LateCommits.holding(() -> {
             AppendHold hold = new AppendHold();
-            EventStoreConfig eventStoreConfig = new EventStoreConfig.Builder()
-                    .eventStoreCollectionName(collection)
-                    .transactionConfig(new HoldingTransactionalOperator(TransactionalOperator.create(transactionManager), () -> hold.engage()
-                            ? Mono.fromFuture(hold.released()).timeout(AppendHold.RELEASE_TIMEOUT)
-                            : Mono.empty()))
-                    .timeRepresentation(timeRepresentation)
-                    .eventStoreCapabilities(EventStoreCapability.STREAM, EventStoreCapability.DCB)
-                    .spreadTypeMarkerWrites(spreadTypeMarkerWrites)
-                    .build();
-            BlockingEventStoreOverReactive holding = BlockingEventStoreOverReactive.of(new ReactorMongoEventStore(mongoTemplate, eventStoreConfig));
-            return HeldAppend.of(hold, holding, () -> {
+            Supplier<Mono<Void>> holdFirstAppend = () -> hold.engage()
+                    ? Mono.fromFuture(hold.released()).timeout(AppendHold.RELEASE_TIMEOUT)
+                    : Mono.empty();
+            TransactionalOperator operator = TransactionalOperator.create(transactionManager);
+            BlockingEventStoreOverReactive holdingStreamWrites = holdingStore(HoldingTransactionalOperator.beforeCommit(operator, holdFirstAppend));
+            BlockingEventStoreOverReactive holdingDcbAppends = holdingStore(new HoldingTransactionalOperator(operator, holdFirstAppend));
+            return HeldAppend.of(hold, holdingDcbAppends, holdingStreamWrites, () -> {
             });
         });
+    }
+
+    private BlockingEventStoreOverReactive holdingStore(TransactionalOperator transactionalOperator) {
+        EventStoreConfig eventStoreConfig = new EventStoreConfig.Builder()
+                .eventStoreCollectionName(collection)
+                .transactionConfig(transactionalOperator)
+                .timeRepresentation(timeRepresentation)
+                .eventStoreCapabilities(EventStoreCapability.STREAM, EventStoreCapability.DCB)
+                .spreadTypeMarkerWrites(spreadTypeMarkerWrites)
+                .build();
+        return BlockingEventStoreOverReactive.of(new ReactorMongoEventStore(mongoTemplate, eventStoreConfig));
     }
 
     @Override
