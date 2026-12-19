@@ -102,12 +102,14 @@ I rejected four other designs.
   one under its `CompetingConsumerSubscriptionModel`. Over a bare `NativeMongoSubscriptionModel` or
   `SpringMongoSubscriptionModel` the event is withdrawn, but the node resumes from its own position in memory, so it
   delivers again what the node that held the lease delivered meanwhile.
-- **A catch-up replay that loses the lease while it reads history can still run an event on two nodes.** A pause
-  during a replay that a subscribe started takes effect only at the handover
-  ([#1256](https://github.com/johanhaleby/occurrent/issues/1256)), so the replay hands the next event
-  to the action after the pause has returned. Nothing withdraws that event, it waits for the lease, and it runs once
-  this node gets the lease back, also when another node delivered it meanwhile. The duplicate is older than this
-  decision. That is [#1528](https://github.com/johanhaleby/occurrent/issues/1528).
+- **A catch-up replay that loses the lease while it reads history is held until this node gets the lease back.** The
+  pause that the lease loss makes holds the replay at once
+  ([#1256](https://github.com/johanhaleby/occurrent/issues/1256)), so the replay hands no further event to the action
+  once the pause has returned. An action that already waits for the lease for an event the replay let through is told
+  that the event is no longer wanted, as a stop tells it, and withdraws it. When this node gets the lease back, the
+  replay runs again from the last position it stored, so it delivers again the events after that position, also those
+  another node delivered meanwhile. Until #1256 the replay went on until the handover and handed the next event to the
+  action after the pause had returned ([#1528](https://github.com/johanhaleby/occurrent/issues/1528)).
 - **A catch-up replay that runs again starts from this node's own last stored position, not the stored checkpoint.**
   After a failover it delivers again what another node delivered meanwhile. Nothing is lost. That is #1514. Without a
   failover, this node also delivers again the events it replayed since it last stored a position, up to 999 with the

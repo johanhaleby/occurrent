@@ -1248,24 +1248,22 @@ class CatchupResumeReplayStreamModeMongoTest {
         Subscription subscription = catchupB.subscribe(subscriptionId, null, StartAt.checkpoint(GlobalCheckpoint.of(0)), recording("h2", inH2, releaseH2));
         assertThat(inH2.await(10, SECONDS)).as("B's replay reaches h2").isTrue();
 
-        // When the subscription is paused during the replay
-        Throwable pauseFailure = catchThrowable(() -> catchupB.pauseSubscription(subscriptionId));
+        // When the subscription is paused during the replay, which holds the replay and returns once the action of h2 has
+        CompletableFuture<Void> paused = CompletableFuture.runAsync(() -> catchupB.pauseSubscription(subscriptionId));
+        await("the pause holds B's replay").atMost(10, SECONDS).until(() -> catchupB.isPaused(subscriptionId));
         releaseH2.countDown();
 
         // Then the pause returned without failing
-        assertThat(pauseFailure).as("the pause during the replay").isNull();
-        // And the replay delivers the history, and the subscription is paused in the live delegate once the replay has handed over
-        ((CatchupSubscription) subscription).delegatedSubscription().get(10, SECONDS);
-        await("the live delegate holds the subscription paused").atMost(10, SECONDS)
-                .untilAsserted(() -> assertThat(liveOfB.isPaused(subscriptionId)).isTrue());
-        assertThat(receivedByB).as("the history the replay delivered").contains("h1", "h2", "h3");
-        assertThat(catchupB.isPaused(subscriptionId)).as("the subscription is paused after the replay handed over").isTrue();
-        // And what is written after that is not delivered while it is paused
+        assertThat(catchThrowable(() -> paused.get(10, SECONDS))).as("the pause during the replay").isNull();
+        // And neither the rest of the history nor what is written after the pause is delivered while it is paused
         append("afterPause", 3);
-        await("nothing written after the pause reaches B while it is paused").during(2, SECONDS).atMost(6, SECONDS)
-                .untilAsserted(() -> assertThat(receivedByB).doesNotContain("afterPause"));
+        await("nothing after h2 reaches B while it is paused").during(2, SECONDS).atMost(6, SECONDS)
+                .untilAsserted(() -> assertThat(receivedByB).doesNotContain("h3", "afterPause"));
+        assertThat(catchupB.isPaused(subscriptionId)).as("the subscription is paused while the pause holds the replay").isTrue();
+        assertThat(((CatchupSubscription) subscription).delegatedSubscription().isDone()).as("whether the held replay handed over").isFalse();
         // And a resume delivers it, with the history
         catchupB.resumeSubscription(subscriptionId);
+        ((CatchupSubscription) subscription).delegatedSubscription().get(10, SECONDS);
         await("B delivers the history and what was written after the pause").atMost(10, SECONDS)
                 .untilAsserted(() -> assertThat(receivedByB).contains("h1", "h2", "h3", "afterPause"));
         assertThat(catchupB.isPaused(subscriptionId)).as("the subscription is not paused after the resume").isFalse();
@@ -1663,9 +1661,9 @@ class CatchupResumeReplayStreamModeMongoTest {
     }
 
     @Test
-    void a_pause_during_a_replay_a_subscribe_started_does_not_outlive_a_handover_that_fails_so_the_subscription_does_not_read_as_paused() throws Exception {
-        // Given a pause came during a replay a subscribe started, and the live delegate then failed the handover
-        givenAPauseDuringASubscribeReplayWhoseHandoverFailed();
+    void a_pause_during_a_replay_a_subscribe_started_does_not_come_back_when_the_handover_after_the_resume_fails_so_the_subscription_does_not_read_as_paused() throws Exception {
+        // Given a pause held a replay a subscribe started, and the live delegate failed the handover of the replay the resume ran again
+        givenAPauseHeldASubscribeReplayWhoseHandoverFailedOnceResumed();
 
         // When the subscription is asked about
         boolean paused = catchupB.isPaused(subscriptionId);
@@ -1675,9 +1673,9 @@ class CatchupResumeReplayStreamModeMongoTest {
     }
 
     @Test
-    void a_subscribe_for_the_id_after_a_replay_a_subscribe_started_failed_to_hand_over_is_not_held_paused_by_a_pause_asked_during_that_replay() throws Exception {
-        // Given a pause came during a replay a subscribe started, and the live delegate then failed the handover
-        givenAPauseDuringASubscribeReplayWhoseHandoverFailed();
+    void a_subscribe_for_the_id_after_the_replay_a_pause_held_failed_to_hand_over_once_resumed_is_not_held_paused_by_that_pause() throws Exception {
+        // Given a pause held a replay a subscribe started, and the live delegate failed the handover of the replay the resume ran again
+        givenAPauseHeldASubscribeReplayWhoseHandoverFailedOnceResumed();
 
         // When the id is subscribed again, and an event is written
         CopyOnWriteArrayList<String> received2 = new CopyOnWriteArrayList<>();
@@ -1690,9 +1688,9 @@ class CatchupResumeReplayStreamModeMongoTest {
         assertThat(catchupB.isPaused(subscriptionId)).as("the new subscription is not paused").isFalse();
     }
 
-    // The replay a subscribe started is in the action on h1 when the pause comes, and goes on to hand over to a live
-    // delegate whose first subscribe throws
-    private void givenAPauseDuringASubscribeReplayWhoseHandoverFailed() throws Exception {
+    // The replay a subscribe started is in the action on h1 when the pause holds it. The resume runs it again, and it
+    // hands over to a live delegate whose first subscribe throws
+    private void givenAPauseHeldASubscribeReplayWhoseHandoverFailedOnceResumed() throws Exception {
         givenTwoNodes(SubscribeFailingModel::new);
         append("h1", 0);
         append("h2", 1);
@@ -1700,8 +1698,12 @@ class CatchupResumeReplayStreamModeMongoTest {
         CountDownLatch releaseH1 = new CountDownLatch(1);
         catchupB.subscribe(subscriptionId, StartAt.checkpoint(GlobalCheckpoint.of(0)), recording("h1", inH1, releaseH1));
         assertThat(inH1.await(10, SECONDS)).as("B's replay reaches h1").isTrue();
-        catchupB.pauseSubscription(subscriptionId);
+        CompletableFuture<Void> paused = CompletableFuture.runAsync(() -> catchupB.pauseSubscription(subscriptionId));
+        await("the pause holds B's replay").atMost(10, SECONDS).until(() -> catchupB.isPaused(subscriptionId));
         releaseH1.countDown();
+        paused.get(10, SECONDS);
+        assertThat(errorLog.messagesAbout(subscriptionId)).as("window: what was logged at ERROR before the resume, so the held replay did not hand over").isEmpty();
+        catchupB.resumeSubscription(subscriptionId);
         await("the handover is logged as one that did not go live").atMost(10, SECONDS)
                 .untilAsserted(() -> assertThat(errorLog.messagesAbout(subscriptionId)).as("what was logged at ERROR").anyMatch(message -> message.contains("did not go live")));
     }
