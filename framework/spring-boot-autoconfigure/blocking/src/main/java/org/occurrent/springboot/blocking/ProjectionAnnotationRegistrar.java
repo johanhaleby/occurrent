@@ -380,8 +380,65 @@ class ProjectionAnnotationRegistrar {
 
     private boolean startDomainFeedCatchUp(DomainEventFeed<?> feed, String id, boolean waitUntilStarted, Runnable catchUp) {
         Runnable backgroundReplay = recordingProgress(id, retryingAfterInterruptedFailure(id, feed, catchUp));
-        if (deferDomainFeedActivation(feed, id, () -> runTrackedOnThisThread(backgroundReplay, feed::stopCatchUp))) {
+        // Tracked from the moment the start is queued, not when it runs. A start requested from inside another
+        // handler waits for that handler to return, which can be after close(), and a delivery waiting on this feed
+        // is released only by the stop close() sends. See https://github.com/johanhaleby/occurrent/issues/1685.
+        AtomicBoolean claimed = new AtomicBoolean();
+        FutureTask<Void> queuedTask = new FutureTask<>(() -> {
+            backgroundReplay.run();
+            return null;
+        });
+        BackgroundCatchUp queued = new BackgroundCatchUp(queuedTask, () -> {
+            feed.stopCatchUp();
+            // A start that has not run never will, and a close() waiting on it need not sit out its budget.
+            if (claimed.compareAndSet(false, true)) {
+                queuedTask.cancel(false);
+            }
+        });
+        backgroundCatchUps.add(queued);
+        boolean deferred;
+        try {
+            deferred = deferDomainFeedActivation(feed, id, () -> {
+                try {
+                    if (!closing && claimed.compareAndSet(false, true)) {
+                        queuedTask.run();
+                        try {
+                            queuedTask.get();
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new IllegalStateException(e);
+                        } catch (ExecutionException e) {
+                            switch (e.getCause()) {
+                                case RuntimeException runtime -> throw runtime;
+                                case Error error -> throw error;
+                                case null, default -> throw new IllegalStateException(e.getCause());
+                            }
+                        }
+                    }
+                } finally {
+                    // An activation that does not run leaves its entry for close() to stop. If close() has not
+                    // drained yet it will miss the entry once it is removed here, so stop the feed first.
+                    if (queuedTask.isCancelled() || !queuedTask.isDone()) {
+                        queued.stop().run();
+                    }
+                    backgroundCatchUps.remove(queued);
+                }
+            });
+        } catch (RuntimeException | Error e) {
+            backgroundCatchUps.remove(queued);
+            throw e;
+        }
+        if (deferred) {
+            if (closing) {
+                // close() may have drained before the add above, so stop what it could not see.
+                removeThenStop(backgroundCatchUps, queued, entry -> entry.stop().run());
+            }
             return true;
+        }
+        backgroundCatchUps.remove(queued);
+        if (closing) {
+            // close() may have drained between the add and this removal, and the replacements below refuse on closing.
+            feed.stopCatchUp();
         }
         if (waitUntilStarted && BackgroundStartup.waitsForCatchUp("@Projection", id, feed.isLiveFeedReady())) {
             return runTrackedOnThisThread(recordingProgress(id, catchUp), feed::stopCatchUp);
