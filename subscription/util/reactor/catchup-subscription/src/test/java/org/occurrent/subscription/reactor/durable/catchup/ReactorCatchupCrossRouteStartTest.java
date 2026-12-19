@@ -906,6 +906,98 @@ class ReactorCatchupCrossRouteStartTest {
                 () -> assertThat(catchup.isPaused(AGNOSTIC)).as("whether the subscription is paused after the later start returned").isFalse());
     }
 
+    @Test
+    void a_replay_that_a_later_start_resumed_hands_over_running_when_the_start_before_it_failed_while_the_later_start_waited_for_the_wrapped_start() throws InterruptedException {
+        // Given
+        Sinks.Empty<Void> reads = reader.blockReads();
+        catchup.subscribe(STREAM, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), __ -> Mono.empty());
+        catchup.pauseSubscription(STREAM);
+        HeldThread laterStartInTheWrappedModel = HeldThread.notEntered();
+        AtomicReference<@Nullable Throwable> laterStartFailure = new AtomicReference<>();
+        Thread laterStarting = new Thread(() -> laterStartFailure.set(catchThrowable(() -> catchup.start(true))));
+        // The later start scans the ids and waits for the wrapped start of the stream route, which then fails
+        wrapped.beforeTheNextStart = () -> {
+            Thread failing = Thread.currentThread();
+            wrapped.beforeTheNextStart = laterStartInTheWrappedModel::hold;
+            laterStarting.start();
+            try {
+                awaitEndOrWaitOnALockOf(laterStarting, failing);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            throw new IllegalStateException("start failed");
+        };
+        Throwable failedStart = catchThrowable(() -> catchup.start(true));
+        boolean laterStartHeldInTheWrappedModel = laterStartInTheWrappedModel.entered().await(10, TimeUnit.SECONDS);
+
+        // When
+        laterStartInTheWrappedModel.released().countDown();
+        laterStarting.join(TimeUnit.SECONDS.toMillis(10));
+        reads.tryEmitEmpty();
+
+        // Then
+        assertAll(
+                () -> assertThat(failedStart).as("what the failed start threw").hasMessage("start failed"),
+                () -> assertThat(laterStartHeldInTheWrappedModel).as("whether the later start reached the wrapped start").isTrue(),
+                () -> assertThat(laterStarting.isAlive()).as("whether the later start is still under way").isFalse(),
+                () -> assertThat(laterStartFailure.get()).as("what the later start threw").isNull(),
+                () -> assertThat(catchup.isCatchingUp(STREAM)).as("whether the replay is still in flight").isFalse());
+        assertAll(
+                () -> assertThat(catchup.isRunning(STREAM)).as("whether the subscription runs after the replay handed over").isTrue(),
+                () -> assertThat(catchup.isPaused(STREAM)).as("whether the subscription is paused after the replay handed over").isFalse());
+    }
+
+    @Test
+    void a_subscription_that_a_later_start_resumed_keeps_running_when_the_start_before_it_failed_and_its_pause_reaches_the_wrapped_model_after_the_later_start_reopened_the_id() throws InterruptedException {
+        // Given
+        wrapped.refusesToPauseWhatItHoldsPaused = true;
+        subscribeHandedOver(AGNOSTIC, AgnosticSubscriptionFilter.filter(Filter.all()));
+        report(AGNOSTIC, new Run());
+        wrapped.pauseSubscription(AGNOSTIC);
+        Throwable pause = catchThrowable(() -> catchup.pauseSubscription(AGNOSTIC));
+        HeldThread pauseAgain = wrapped.holdTheNextPause();
+        HeldThread laterStartInTheWrappedModel = HeldThread.notEntered();
+        AtomicReference<@Nullable Throwable> laterStartFailure = new AtomicReference<>();
+        Thread laterStarting = new Thread(() -> laterStartFailure.set(catchThrowable(() -> catchup.start(true))));
+        // The wrapped start of the agnostic route, the last route to start, fails while the later start waits for it.
+        // The later start is held in that route's wrapped start too, so no later wrapped start reopens the id.
+        wrapped.beforeTheNextStart = () -> wrapped.beforeTheNextStart = () -> {
+            Thread failing = Thread.currentThread();
+            wrapped.beforeTheNextStart = () -> wrapped.beforeTheNextStart = laterStartInTheWrappedModel::hold;
+            laterStarting.start();
+            try {
+                awaitEndOrWaitOnALockOf(laterStarting, failing);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            throw new IllegalStateException("start failed");
+        };
+        AtomicReference<@Nullable Throwable> failedStart = new AtomicReference<>();
+        Thread failingStart = new Thread(() -> failedStart.set(catchThrowable(() -> catchup.start(true))));
+        failingStart.start();
+        awaitEnteredOrEnd(pauseAgain, failingStart);
+        boolean laterStartHeldInTheWrappedModel = laterStartInTheWrappedModel.entered().await(10, TimeUnit.SECONDS);
+
+        // When
+        laterStartInTheWrappedModel.released().countDown();
+        awaitEndOrWaitOnALockOf(laterStarting, failingStart);
+        pauseAgain.released().countDown();
+        failingStart.join(TimeUnit.SECONDS.toMillis(10));
+        laterStarting.join(TimeUnit.SECONDS.toMillis(10));
+
+        // Then
+        assertAll(
+                () -> assertThat(pause).as("what the pause asked for the proposed takeover threw").isNull(),
+                () -> assertThat(failedStart.get()).as("what the failed start threw").hasMessage("start failed"),
+                () -> assertThat(laterStartHeldInTheWrappedModel).as("whether the later start reached the wrapped start").isTrue(),
+                () -> assertThat(failingStart.isAlive()).as("whether the failed start is still under way").isFalse(),
+                () -> assertThat(laterStarting.isAlive()).as("whether the later start is still under way").isFalse(),
+                () -> assertThat(laterStartFailure.get()).as("what the later start threw").isNull());
+        assertAll(
+                () -> assertThat(catchup.isRunning(AGNOSTIC)).as("whether the subscription runs after the later start returned").isTrue(),
+                () -> assertThat(catchup.isPaused(AGNOSTIC)).as("whether the subscription is paused after the later start returned").isFalse());
+    }
+
     private SubscriptionModel streamRoute() throws ReflectiveOperationException {
         Field route = ReactorCatchupSubscriptionModel.class.getDeclaredField("streamCatchupSubscriptionModel");
         route.setAccessible(true);
