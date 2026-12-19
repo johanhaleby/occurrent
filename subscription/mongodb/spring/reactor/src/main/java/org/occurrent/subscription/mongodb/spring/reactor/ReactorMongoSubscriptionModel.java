@@ -1255,6 +1255,8 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
                 // under way moves
                 runStart = startRun(paused);
             } else {
+                // The caller picked where to start, so the cap after the 280 of the position it replaces no longer applies
+                paused.refusedResumeTokens.forgetLatestTime();
                 // A position of its own, since a step of the paused run that is still under way can move the old one
                 AtomicReference<Present> presentAt = new AtomicReference<>(presentNow());
                 InternalSubscription repositioned = new InternalSubscription(subscriptionId, paused.filter, new AtomicReference<>(repositioned(subscriptionId, startAt, paused, presentAt)), presentAt, paused.opened, paused.refusedResumeTokens, paused.action);
