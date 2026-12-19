@@ -26,7 +26,6 @@ import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import com.rabbitmq.client.AMQP.BasicProperties;
-import com.rabbitmq.client.AlreadyClosedException;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.ChannelContinuationTimeoutException;
 import com.rabbitmq.client.Connection;
@@ -63,6 +62,7 @@ import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -260,27 +260,12 @@ class RabbitMqDomainEventSourceCancelConsumerTest {
     }
 
     @Test
-    void a_cancel_on_a_permanent_stop_that_fails_because_the_channel_is_already_closed_is_logged_at_debug() throws Exception {
-        doThrow(new AlreadyClosedException(new ShutdownSignalException(false, false, null, channel))).when(channel).basicCancel(CONSUMER_TAG);
-
+    void a_permanent_stop_closes_the_channel_of_a_consuming_source_without_cancelling_the_consumer() throws Exception {
         source.route(RoutingOutcome.REFUSED, 1L, new BasicProperties(), new byte[0]);
 
-        assertThat(cancelLines()).singleElement().satisfies(event -> {
-            assertThat(event.getLevel()).isEqualTo(Level.DEBUG);
-            assertThat(event.getFormattedMessage()).contains("Didn't cancel the consumer", "\"queue\"");
-        });
-    }
-
-    @Test
-    void a_cancel_on_a_permanent_stop_that_fails_with_an_io_exception_is_logged_as_a_warning() throws Exception {
-        doThrow(new IOException("Unknown consumerTag")).when(channel).basicCancel(CONSUMER_TAG);
-
-        source.route(RoutingOutcome.REFUSED, 1L, new BasicProperties(), new byte[0]);
-
-        assertThat(cancelLines()).singleElement().satisfies(event -> {
-            assertThat(event.getLevel()).isEqualTo(Level.WARN);
-            assertThat(event.getFormattedMessage()).contains("Failed to cancel the consumer", "\"queue\"");
-        });
+        verify(channel).close();
+        verify(channel, never()).basicCancel(anyString());
+        assertThat(cancelLines()).isEmpty();
     }
 
     private List<ILoggingEvent> cancelLines() {

@@ -51,7 +51,7 @@ import static org.mockito.Mockito.when;
 /**
  * Proves the specific ordering {@code reconcileConsumption()} and {@code stopPermanently()} both read and write
  * {@code permanentlyStopped} under, by reproducing, deterministically enough for a regression test, a poll tick
- * that is mid-decision while a concurrent permanent stop tries to cancel the consumer. A real broker gives no way
+ * that is mid-decision while a concurrent permanent stop closes the channel. A real broker gives no way
  * to force this exact interleaving on demand, so this drives the source against a mocked {@link Connection} and
  * {@link Channel}, and forces the interleaving directly with latches around a stubbed
  * {@link DomainEventFeed#hasProjection()}, which {@code reconcileConsumption()} only calls after acquiring
@@ -136,7 +136,7 @@ class RabbitMqDomainEventSourceStopPermanentlyRaceTest {
             Thread.sleep(500);
             releaseSecondTick.countDown();
 
-            verify(channel, timeout(2000)).basicCancel("consumer-tag-1");
+            verify(channel, timeout(2000)).close();
             delivery.join(2000);
 
             // Gives a poll tick still queued behind the one this test blocked, or the scheduler's next one, a
@@ -146,7 +146,7 @@ class RabbitMqDomainEventSourceStopPermanentlyRaceTest {
 
             // The invariant under test: only the very first tick may ever have called basicConsume. Whatever the
             // blocked tick decided to do with the shouldConsume it read, and whatever any tick after it decided,
-            // none may restart the consumer once the permanent stop has cancelled it.
+            // none may restart the consumer once the permanent stop has closed its channel.
             verify(channel, times(1)).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
         } finally {
             source.close();
