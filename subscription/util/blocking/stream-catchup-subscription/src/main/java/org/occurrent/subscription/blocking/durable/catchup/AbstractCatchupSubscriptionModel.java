@@ -170,9 +170,16 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     private long liveDelegateResumes = 0;
     // Whether stopped was set by a start whose live delegate failed, rather than by a stop
     private boolean stoppedByFailedStart = false;
+    // The start that found this model stopped and whose live start hasn't returned or thrown yet. A start made from inside
+    // it with no stop asked since finds the model started, as it would have once that start took effect, and so does a
+    // resume made on its thread
+    private @Nullable StartAttempt awaitedLiveStart;
     // Replays subscribed while this model was stopped, and replays a stop() cut short. The live delegate knows none of
     // them until start(true) or a resume runs the replay again.
     private final ConcurrentMap<String, ParkedReplay> parkedReplays = new ConcurrentHashMap<>();
+    // The latest resume of each subscription made from inside a live start whose start hasn't run it yet, see
+    // ResumeMadeInside. Put under the id's handover lock, taken by the start under the id's claim and by a pause under both
+    private final ConcurrentMap<String, ResumeMadeInside> resumesMadeInside = new ConcurrentHashMap<>();
     // Replays whose CatchupListener registerOrPark tells that they start, which are neither parked nor registered yet,
     // so a cancel made from the listener on that thread finds them. Changed under the handover lock of the id
     private final ConcurrentMap<String, List<ParkedReplay>> launchingReplays = new ConcurrentHashMap<>();
@@ -1281,21 +1288,32 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 undoStart(attempt, liveDelegateRuns, e);
                 if (liveDelegateRuns) {
                     try {
-                        resumeOnceTheLiveDelegateStarted(resumeSubscriptionsAutomatically, resumeEachHere, startResumes, call, shutdownsBegunBefore);
+                        resumeOnceTheLiveDelegateStarted(resumeSubscriptionsAutomatically, resumeEachHere, startResumes, attempt, shutdownsBegunBefore);
                     } catch (Throwable resumeFailed) {
                         addSuppressed(e, resumeFailed);
                     }
                 }
                 throw e;
             }
-            resumeOnceTheLiveDelegateStarted(resumeSubscriptionsAutomatically, resumeEachHere, startResumes, call, shutdownsBegunBefore);
+            liveStartReturned(attempt);
+            resumeOnceTheLiveDelegateStarted(resumeSubscriptionsAutomatically, resumeEachHere, startResumes, attempt, shutdownsBegunBefore);
         });
         return true;
     }
 
     // In the turn of a start(..), once the live delegate's start(..) has returned or thrown
-    private void resumeOnceTheLiveDelegateStarted(boolean resumeSubscriptionsAutomatically, boolean resumeEachHere, StartResumes startResumes, LifecycleCall call,
+    private void resumeOnceTheLiveDelegateStarted(boolean resumeSubscriptionsAutomatically, boolean resumeEachHere, StartResumes startResumes, StartAttempt attempt,
                                                   long shutdownsBegunBefore) {
+        try {
+            resumeAsTheStartAsked(resumeSubscriptionsAutomatically, resumeEachHere, startResumes, attempt, shutdownsBegunBefore);
+        } finally {
+            forgetTheResumesMadeInside(attempt);
+        }
+    }
+
+    private void resumeAsTheStartAsked(boolean resumeSubscriptionsAutomatically, boolean resumeEachHere, StartResumes startResumes, StartAttempt attempt,
+                                       long shutdownsBegunBefore) {
+        LifecycleCall call = attempt.call();
         // A shutdown that didn't wait for this start has forgotten the catch-ups by now, so nothing is resumed after
         // it. A stop() made from inside this start has stopped the live delegate, so nothing is resumed after it
         // either. A stopReplay() made there leaves the live delegate running, and the resumes go on
@@ -1303,8 +1321,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             return;
         }
         List<Runnable> resumes = new ArrayList<>();
+        // A start(true) runs every parked replay, also those a resume from inside the live start left parked
         if (resumeSubscriptionsAutomatically) {
             resumes.add(this::relaunchParkedReplays);
+        } else {
+            resumes.add(() -> relaunchTheReplaysResumedInside(attempt));
         }
         if (resumeEachHere) {
             resumes.add(() -> resumeEach(subscriptionsTheLiveDelegateHoldsPaused(), id -> {
@@ -2053,9 +2074,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // Whether a resume that hasn't started this model yet starts it, which it does once per resume. Also when a replay a
     // stop missed or gave up on still runs, since that replay parks once it finds the model stopped. Decided from this
     // model's own state first, so a resume of a running model asks the wrapped model nothing. The wrapped model's
-    // isPaused(id) counts as a wait for one subscription, so a shutdown() shuts the live delegate down while it waits
+    // isPaused(id) counts as a wait for one subscription, so a shutdown() shuts the live delegate down while it waits. A
+    // resume from inside the live start of a start that found the model stopped starts nothing, see stoppedForAResume
     private boolean startsTheModel(String subscriptionId, boolean mayStart, boolean started) {
-        return mayStart && !started && stopped && whileWaitingForOneSubscription(() -> isPaused(subscriptionId) || runsAReplayOfItsOwn(subscriptionId));
+        return mayStart && !started && stoppedForAResume() && whileWaitingForOneSubscription(() -> isPaused(subscriptionId) || runsAReplayOfItsOwn(subscriptionId));
     }
 
     // Run once a resume that hasn't started this model gives up waiting for the claim, with the claim not held. Starts a
@@ -2067,7 +2089,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // the wrapped model's isPaused(id) count as waits for one subscription, since the call that kept the claim can hold
     // either up, so a shutdown() goes on past them
     private boolean startsAsTheResumeGivesUp(String subscriptionId, boolean mayStart, long shutdownsBegunBefore) {
-        if (!mayStart || !stopped || !holdsTheModelLock() || shutDownSince(this, shutdownsBegunBefore)) {
+        if (!mayStart || !stoppedForAResume() || !holdsTheModelLock() || shutDownSince(this, shutdownsBegunBefore)) {
             return false;
         }
         boolean starts;
@@ -3727,6 +3749,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 // Only a replay a resume started backs off, so heldByAPause isn't needed here
                 hold(subscriptionId, running);
             } else if (parkedReplays.containsKey(subscriptionId)) {
+                // A resume made from inside a live start parked the replay until that start runs it again, and a pause
+                // after that resume takes it off, so the replay stays parked, as the pause would have held it
+                if (takeOffTheResumeMadeInside(subscriptionId)) {
+                    return;
+                }
                 // Refused here, since the live delegate doesn't have the subscription yet when a subscribe started the
                 // replay, and would throw UnknownSubscriptionException
                 throw alreadyPausedByAPendingPause(subscriptionId);
@@ -4594,8 +4621,17 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 relaunchesBegun++;
             }
         }
-        runEach(List.copyOf(parkedReplays.keySet()), subscriptionId -> {
+        relaunchEach(List.copyOf(parkedReplays.keySet()), subscriptionId -> true);
+    }
+
+    // Runs the parked replay of each of subscriptionIds again, as relaunchParkedReplays() describes, when runs answers
+    // true for the id under its claim
+    private void relaunchEach(List<String> subscriptionIds, Predicate<String> runs) {
+        runEach(subscriptionIds, subscriptionId -> {
             try (Claim ignored = claim(subscriptionId, STARTED_BUT_NOT_RUN_AGAIN)) {
+                if (!runs.test(subscriptionId)) {
+                    return;
+                }
                 Subscribed made = subscribed.get(subscriptionId);
                 CatchupCannotResumeException lost = made == null || made.owner() != this ? null : made.historyLost().refusal(subscriptionId);
                 if (lost != null && hasParkedReplay(subscriptionId)) {
@@ -6097,6 +6133,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         HistoryLossReportingSubscriptions.findIn(subscriptionModel).ifPresent(model -> model.removeHistoryLossListener(historyLossListener));
         parkedReplays.values().forEach(parked -> parked.replay().result.cancel(false));
         parkedReplays.clear();
+        resumesMadeInside.clear();
     }
 
     /**
@@ -7477,23 +7514,139 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     }
 
     /**
-     * The call of a start, whether it found this model stopped, and where the lifecycle and the resumes of the live
-     * delegate stood once it allowed replays to run again.
+     * The call of a start, whether it found this model stopped, where the lifecycle, the resumes of the live delegate
+     * and the stops asked stood as it began, and the thread that runs it.
      */
-    record StartAttempt(LifecycleCall call, boolean wasStopped, long generation, long liveDelegateResumes) {
+    record StartAttempt(LifecycleCall call, boolean wasStopped, long generation, long liveDelegateResumes, long stopsAsked, Thread thread) {
     }
 
     /**
-     * Allows the next replay on this model to run, as {@link #resumeReplay()} does, before the live delegate is
-     * started for {@code call}, which {@link #startBegins()} returned. Hand the result to
+     * A resume made from inside the live start of {@code attempt}, for the record {@code made} the subscription had then.
+     * It parked the replay, since the model stays stopped until that live start returns, and that start runs the replay
+     * again once it has, see {@link #relaunchTheReplaysResumedInside(StartAttempt)}.
+     */
+    private record ResumeMadeInside(StartAttempt attempt, @Nullable Subscribed made) {
+    }
+
+    /**
+     * Records where the lifecycle stood as the live delegate is about to be started for {@code call}, which
+     * {@link #startBegins()} returned. A stopped model stays stopped until {@link #liveStartReturned(StartAttempt)}, so a
+     * call made while the live delegate starts acts as on a stopped model. A start made from inside that one, with no
+     * stop since it began, finds the model started, as it would once the outer start took effect. Hand the result to
      * {@link #undoStart(StartAttempt, boolean, Throwable)} when that start throws.
      */
     StartAttempt beginStart(LifecycleCall call) {
         synchronized (lifecycleLock) {
-            StartAttempt attempt = new StartAttempt(call, stopped, ++lifecycleGeneration, liveDelegateResumes);
+            boolean awaitsAnOuterLiveStart = awaitedLiveStart != null && awaitedLiveStart.stopsAsked() == stopsAsked;
+            StartAttempt attempt = new StartAttempt(call, stopped && !awaitsAnOuterLiveStart, ++lifecycleGeneration, liveDelegateResumes, stopsAsked,
+                    Thread.currentThread());
+            if (attempt.wasStopped()) {
+                awaitedLiveStart = attempt;
+            }
+            return attempt;
+        }
+    }
+
+    /**
+     * Whether a resume on this thread finds this model stopped. A resume made on the thread of a start whose live
+     * delegate hasn't returned yet, with no stop asked since that start began, finds it started, so it doesn't start the
+     * live delegate a second time. Other threads find it stopped until that start returns.
+     */
+    boolean stoppedForAResume() {
+        if (!stopped) {
+            return false;
+        }
+        synchronized (lifecycleLock) {
+            return stopped && liveStartAwaitedOnThisThread() == null;
+        }
+    }
+
+    // Under the lifecycle lock. The start whose live delegate hasn't returned yet, when it runs on this thread and no stop
+    // was asked since it began, or null
+    private @Nullable StartAttempt liveStartAwaitedOnThisThread() {
+        StartAttempt awaited = awaitedLiveStart;
+        return awaited != null && awaited.thread() == Thread.currentThread() && awaited.stopsAsked() == stopsAsked ? awaited : null;
+    }
+
+    // A resume from inside the live start of a start that found this model stopped finds the model started, see
+    // stoppedForAResume, and parks the replay, since the model is stopped until that live start returns. That start then
+    // runs the replay again, see relaunchTheReplaysResumedInside. Under the id's handover lock
+    private void runOnceTheAwaitedLiveStartReturns(String subscriptionId) {
+        synchronized (lifecycleLock) {
+            StartAttempt awaited = liveStartAwaitedOnThisThread();
+            if (awaited != null) {
+                resumesMadeInside.put(subscriptionId, new ResumeMadeInside(awaited, subscribed.get(subscriptionId)));
+            }
+        }
+    }
+
+    /**
+     * Runs the replay of each resume made from inside the live start of {@code attempt} again, as
+     * {@link #relaunchParkedReplays()} runs every parked replay, once that live start has returned. Each under the
+     * subscription's {@link #claim}, and only while the resume is the latest one of the subscription and still takes
+     * effect, see {@link #stillTakesEffect}, so a pause, a cancel, a new subscribe, a {@link #stop()} or a
+     * {@link #stopReplay()} that came after the resume keeps the replay parked.
+     */
+    void relaunchTheReplaysResumedInside(StartAttempt attempt) {
+        List<String> resumed = resumesMadeInside.entrySet().stream().filter(resume -> resume.getValue().attempt() == attempt).map(Map.Entry::getKey).toList();
+        relaunchEach(resumed, subscriptionId -> {
+            ResumeMadeInside resume = resumesMadeInside.get(subscriptionId);
+            return resume != null && resume.attempt() == attempt && resumesMadeInside.remove(subscriptionId, resume) && stillTakesEffect(subscriptionId, resume);
+        });
+    }
+
+    /**
+     * Drops the resumes made from inside the live start of {@code attempt}, once that start has run their replays or
+     * runs none, so a later pause of a parked replay is refused as on any stopped model.
+     */
+    void forgetTheResumesMadeInside(StartAttempt attempt) {
+        resumesMadeInside.values().removeIf(resume -> resume.attempt() == attempt);
+    }
+
+    // Under the id's claim. Whether resume still runs the replay once its start's live start returns, which it does while
+    // the subscription has the record the resume was made for, so no cancel or new subscribe came since, and no stop()
+    // or stopReplay() was asked since. A resume defers only while the stops asked are those its start began with, see
+    // liveStartAwaitedOnThisThread
+    private boolean stillTakesEffect(String subscriptionId, ResumeMadeInside resume) {
+        Subscribed now = subscribed.get(subscriptionId);
+        boolean recordKept = resume.made() == null ? now == null : now != null && now.isFromTheSameSubscribeAs(resume.made());
+        synchronized (lifecycleLock) {
+            return recordKept && stopsAsked == resume.attempt().stopsAsked();
+        }
+    }
+
+    // Under the id's claim and handover lock. Takes off a resume of subscriptionId made from inside a live start, and
+    // answers whether it would still have run the replay, so a pause made after it counts
+    private boolean takeOffTheResumeMadeInside(String subscriptionId) {
+        ResumeMadeInside resume = resumesMadeInside.remove(subscriptionId);
+        return resume != null && stillTakesEffect(subscriptionId, resume);
+    }
+
+    /**
+     * Allows the next replay on this model to run, as {@link #resumeReplay()} does, once the live delegate's start for
+     * {@code attempt} has returned, or has thrown with the delegate running. A {@link #stop()} or {@link #stopReplay()}
+     * since {@code attempt} began keeps the model stopped. A start since then that failed doesn't, since it changed
+     * nothing.
+     */
+    void liveStartReturned(StartAttempt attempt) {
+        synchronized (lifecycleLock) {
+            stopsAwaitingTheLiveStart(attempt);
+            startedUnlessStoppedSince(attempt);
+        }
+    }
+
+    // Under the lifecycle lock, once the live start of attempt has returned or thrown
+    private void stopsAwaitingTheLiveStart(StartAttempt attempt) {
+        if (awaitedLiveStart == attempt) {
+            awaitedLiveStart = null;
+        }
+    }
+
+    // Under the lifecycle lock
+    private void startedUnlessStoppedSince(StartAttempt attempt) {
+        if (stopsAsked == attempt.stopsAsked()) {
             stopped = false;
             stoppedByFailedStart = false;
-            return attempt;
         }
     }
 
@@ -7511,9 +7664,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     }
 
     /**
-     * Stops this model again after starting the live delegate threw, when the model was stopped before, the delegate
-     * is not running, and no other start or stop of this model and no resume of the delegate came since. A delegate
-     * that runs after all keeps this model started, so a later subscription replays and hands over to it.
+     * Keeps this model stopped after starting the live delegate threw, when the model was stopped before, the delegate
+     * is not running, and no other start or stop of this model and no resume of the delegate came since, and counts that
+     * as a stop. A delegate that runs after all starts this model as {@link #liveStartReturned(StartAttempt)} does, so a
+     * later subscription replays and hands over to it, and so does a resume of the delegate that came since.
      * <p>
      * It parks the replays in flight as {@link #stopReplay()} does, and tells each call to the subscriber's action that
      * one of them let through that its event is no longer wanted, without waiting for the action to return.
@@ -7523,13 +7677,25 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * @param startFailure     What the start threw, which a failure to park a replay is added to as suppressed
      */
     void undoStart(StartAttempt attempt, boolean liveDelegateRuns, Throwable startFailure) {
-        if (!attempt.wasStopped() || liveDelegateRuns) {
+        if (liveDelegateRuns) {
+            liveStartReturned(attempt);
+            return;
+        }
+        // The start took no effect, so no resume made inside its live start does either
+        forgetTheResumesMadeInside(attempt);
+        if (!attempt.wasStopped()) {
             return;
         }
         synchronized (lifecycleLock) {
-            // A resume of the delegate that returned after it was asked has moved liveDelegateResumes by now, and one
-            // still under way clears this stop in liveDelegateResumed() once it returns
-            if (attempt.generation() != lifecycleGeneration || attempt.liveDelegateResumes() != liveDelegateResumes) {
+            stopsAwaitingTheLiveStart(attempt);
+            if (attempt.generation() != lifecycleGeneration) {
+                return;
+            }
+            // A resume of the delegate that returned after it was asked has moved liveDelegateResumes by now and starts
+            // the model as resuming a subscription does, and one still under way clears this stop in
+            // liveDelegateResumed() once it returns
+            if (attempt.liveDelegateResumes() != liveDelegateResumes) {
+                startedUnlessStoppedSince(attempt);
                 return;
             }
             stopped = true;
@@ -7807,7 +7973,12 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             ParkedReplay parked = new ParkedReplay(replay, earlierAttemptsDone);
             // stopped asked again after the put, as parkIfStillCurrent does, so a start that allowed replays to run
             // again before it does not leave this replay parked
-            if (!parkUnlessShuttingDown(subscriptionId, parked, since) || holdPaused || stopped) {
+            boolean kept = parkUnlessShuttingDown(subscriptionId, parked, since);
+            if (!kept || holdPaused || stopped) {
+                // since is set only for a resume
+                if (kept && !holdPaused && since != null) {
+                    runOnceTheAwaitedLiveStartReturns(subscriptionId);
+                }
                 return null;
             }
             parkedReplays.remove(subscriptionId, parked);

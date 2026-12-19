@@ -518,14 +518,15 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
                 undoStart(attempts, liveDelegateRuns, e);
                 if (liveDelegateRuns) {
                     try {
-                        resumeOnceTheLiveDelegateStarted(resumeSubscriptionsAutomatically, replaysOnResume, startResumes, call, shutdownsBegunBefore);
+                        resumeOnceTheLiveDelegateStarted(resumeSubscriptionsAutomatically, replaysOnResume, startResumes, call, attempts, shutdownsBegunBefore);
                     } catch (Throwable resumeFailed) {
                         AbstractCatchupSubscriptionModel.addSuppressed(e, resumeFailed);
                     }
                 }
                 throw e;
             }
-            resumeOnceTheLiveDelegateStarted(resumeSubscriptionsAutomatically, replaysOnResume, startResumes, call, shutdownsBegunBefore);
+            attempts.forEach(AbstractCatchupSubscriptionModel::liveStartReturned);
+            resumeOnceTheLiveDelegateStarted(resumeSubscriptionsAutomatically, replaysOnResume, startResumes, call, attempts, shutdownsBegunBefore);
         });
         return true;
     }
@@ -533,7 +534,17 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
     // In the turn of a start(..), once the delegate's start(..) has returned or thrown
     private void resumeOnceTheLiveDelegateStarted(boolean resumeSubscriptionsAutomatically, @Nullable AbstractCatchupSubscriptionModel replaysOnResume,
                                                   AbstractCatchupSubscriptionModel.StartResumes startResumes, AbstractCatchupSubscriptionModel.LifecycleCall call,
-                                                  long shutdownsBegunBefore) {
+                                                  Map<AbstractCatchupSubscriptionModel, AbstractCatchupSubscriptionModel.StartAttempt> attempts, long shutdownsBegunBefore) {
+        try {
+            resumeAsTheStartAsked(resumeSubscriptionsAutomatically, replaysOnResume, startResumes, call, attempts, shutdownsBegunBefore);
+        } finally {
+            attempts.forEach(AbstractCatchupSubscriptionModel::forgetTheResumesMadeInside);
+        }
+    }
+
+    private void resumeAsTheStartAsked(boolean resumeSubscriptionsAutomatically, @Nullable AbstractCatchupSubscriptionModel replaysOnResume,
+                                       AbstractCatchupSubscriptionModel.StartResumes startResumes, AbstractCatchupSubscriptionModel.LifecycleCall call,
+                                       Map<AbstractCatchupSubscriptionModel, AbstractCatchupSubscriptionModel.StartAttempt> attempts, long shutdownsBegunBefore) {
         // A shutdown that didn't wait for this start has forgotten the catch-ups by now, so nothing is resumed after it.
         // A stop() made from inside this start has stopped the delegate, so nothing is resumed after it either. A
         // stopReplay() of a child made there leaves the delegate running, and the resumes go on
@@ -542,8 +553,11 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
         }
         // Each also when an earlier one throws, so a parked replay whose claim fails holds up no other subscription
         List<Runnable> resumes = new ArrayList<>();
+        // A start(true) runs every parked replay, also those a resume from inside the delegate's start left parked
         if (resumeSubscriptionsAutomatically) {
             resumes.add(() -> AbstractCatchupSubscriptionModel.runEach(presentCatchupModels().toList(), AbstractCatchupSubscriptionModel::relaunchParkedReplays));
+        } else {
+            resumes.add(() -> AbstractCatchupSubscriptionModel.runEach(attempts.entrySet(), started -> started.getKey().relaunchTheReplaysResumedInside(started.getValue())));
         }
         if (replaysOnResume != null) {
             resumes.add(() -> AbstractCatchupSubscriptionModel.resumeEach(replaysOnResume.subscriptionsTheLiveDelegateHoldsPaused(), id -> {
@@ -820,10 +834,11 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
     // replay a stop missed or gave up on still runs on a stopped child, since that replay parks once it finds the child
     // stopped. Decided from the children's own state first, so a resume of running children asks the wrapped model
     // nothing. The isPaused(id) calls count as a wait for one subscription, so a shutdown() shuts the live delegate down
-    // while they wait
+    // while they wait. A resume from inside the live start of a start that found the children stopped starts nothing,
+    // see stoppedForAResume
     private boolean startsTheChildren(String subscriptionId, boolean mayStart, boolean started) {
-        return mayStart && !started && (presentCatchupModels().anyMatch(model -> model.stopped) && anyCatchupModel().whileWaitingForOneSubscription(() -> isPaused(subscriptionId))
-                || presentCatchupModels().anyMatch(model -> model.stopped && model.runsAReplayOfItsOwn(subscriptionId)));
+        return mayStart && !started && (presentCatchupModels().anyMatch(AbstractCatchupSubscriptionModel::stoppedForAResume) && anyCatchupModel().whileWaitingForOneSubscription(() -> isPaused(subscriptionId))
+                || presentCatchupModels().anyMatch(model -> model.stoppedForAResume() && model.runsAReplayOfItsOwn(subscriptionId)));
     }
 
     // Run once a resume that hasn't started the children gives up waiting for the claim, with the claim not held. Starts
@@ -835,7 +850,7 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
     // resumeAlone. The wait for that lock and the isPaused(id) calls count as waits for one subscription, since the call
     // that kept the claim can hold either up, so a shutdown() goes on past them
     private boolean startsAsTheResumeGivesUp(String subscriptionId, boolean mayStart, long shutdownsBegunBefore) {
-        if (!mayStart || presentCatchupModels().noneMatch(model -> model.stopped) || !anyCatchupModel().holdsTheModelLock()
+        if (!mayStart || presentCatchupModels().noneMatch(AbstractCatchupSubscriptionModel::stoppedForAResume) || !anyCatchupModel().holdsTheModelLock()
             || anyCatchupModel().shutDownSince(this, shutdownsBegunBefore)) {
             return false;
         }
