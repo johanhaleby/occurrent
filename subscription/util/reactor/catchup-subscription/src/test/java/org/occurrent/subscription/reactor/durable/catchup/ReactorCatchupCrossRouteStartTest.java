@@ -759,6 +759,7 @@ class ReactorCatchupCrossRouteStartTest {
         // When
         Throwable startFailure = catchThrowable(() -> catchup.start(true));
         boolean pausedAfterTheStart = catchup.isPaused(STREAM);
+        await("the replay handed over").atMost(Duration.ofSeconds(10)).until(() -> !catchup.isCatchingUp(STREAM));
         wrapped.emitLive(STREAM, liveEvent("live while paused"));
         Throwable resume = catchThrowable(() -> catchup.resumeSubscription(STREAM));
         wrapped.emitLive(STREAM, liveEvent("live after the resume"));
