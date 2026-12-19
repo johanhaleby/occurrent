@@ -1098,8 +1098,7 @@ public final class ChangeStreamSubscriptions {
     public void cancelSubscription(String subscriptionId) {
         Held removed = held.remove(subscriptionId);
         if (removed != null) {
-            removed.run().cancel();
-            removed.run().firstStart.cancelled(subscriptionId);
+            removed.run().cancel(subscriptionId);
         }
     }
 
@@ -1115,8 +1114,7 @@ public final class ChangeStreamSubscriptions {
             // executor shuts down below
             held.forEach((subscriptionId, current) -> {
                 if (current.paused()) {
-                    current.run().cancel();
-                    current.run().firstStart.cancelled(subscriptionId);
+                    current.run().cancel(subscriptionId);
                 }
             });
             held.clear();
@@ -2198,13 +2196,17 @@ public final class ChangeStreamSubscriptions {
 
         // Unlike a pause, a cancel or a shutdown also stops an outstanding question for the present, since nothing
         // opens after it
-        void cancel() {
+        // The run is marked closed under the lock started() shares, and the cancel is published to the waiters, before
+        // any cursor is closed, since a close waits for the server and the waiters must not
+        void cancel(String subscriptionId) {
             lock.lock();
             try {
                 cancelled = true;
+                intentionallyClosed = true;
             } finally {
                 lock.unlock();
             }
+            firstStart.cancelled(subscriptionId);
             try {
                 close();
             } finally {
