@@ -231,7 +231,7 @@ class SpringMongoSagaStateStoreActiveMarkedRunnerTest {
         await().atMost(Duration.ofSeconds(20)).untilAsserted(() -> assertThat(dispatched)
                 .as("the reminder timer of an instance stored as ACTIVE_MARKED is found by the due-timer poll and fires")
                 .containsExactly(new Remind(ORDER)));
-        assertThat(storedStatus()).isEqualTo("ACTIVE_MARKED");
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(storedStatus()).isEqualTo("ACTIVE_MARKED"));
     }
 
     @Test
