@@ -189,9 +189,28 @@ class BlockingDynamicStartCancelMongoTest {
         }
 
         @ParameterizedTest
-        @EnumSource(Stack.class)
-        @DisplayName("the returned subscription never starts and the id is not running")
-        void the_returned_subscription_never_starts_and_the_id_is_not_running(Stack stack) {
+        @EnumSource(names = "MONGO")
+        @DisplayName("the returned subscription of the bare mongo model throws when waited on and the id is not running")
+        void the_returned_subscription_of_the_bare_mongo_model_throws_when_waited_on_and_the_id_is_not_running(Stack stack) {
+            // Given
+            model = build(stack);
+            Subscription returned = subscribeAndLetTheFunctionWaitForTheCancel(new CopyOnWriteArrayList<>());
+
+            // When
+            Throwable thrown = catchThrowable(() -> returned.waitUntilStarted(Duration.ofMillis(500)));
+
+            // Then
+            assertAll(
+                    () -> assertThat(thrown).as("the wait").isInstanceOf(IllegalStateException.class)
+                            .hasMessage("Subscription \"%s\" was cancelled before it started.", subscriptionId),
+                    () -> assertThat(model.isRunning(subscriptionId)).as("the id is running").isFalse()
+            );
+        }
+
+        @ParameterizedTest
+        @EnumSource(mode = EnumSource.Mode.EXCLUDE, names = "MONGO")
+        @DisplayName("the returned subscription of a wrapped model answers false when waited on and the id is not running")
+        void the_returned_subscription_of_a_wrapped_model_answers_false_when_waited_on_and_the_id_is_not_running(Stack stack) {
             // Given
             model = build(stack);
             Subscription returned = subscribeAndLetTheFunctionWaitForTheCancel(new CopyOnWriteArrayList<>());
