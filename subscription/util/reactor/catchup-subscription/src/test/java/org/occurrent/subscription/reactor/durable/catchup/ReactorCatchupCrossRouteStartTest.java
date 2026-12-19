@@ -23,6 +23,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
+import org.occurrent.cloudevents.OccurrentCloudEventExtension;
 import org.occurrent.eventstore.api.PositionRange;
 import org.occurrent.eventstore.api.reactor.PositionOrderedReader;
 import org.occurrent.eventstore.api.reactor.internal.CatchupReadScope;
@@ -35,7 +36,9 @@ import org.occurrent.subscription.HistoryLossHandling;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StreamSubscriptionFilter;
 import org.occurrent.subscription.StringBasedCheckpoint;
+import org.occurrent.subscription.SubscriptionAlreadyRunningException;
 import org.occurrent.subscription.SubscriptionFilter;
+import org.occurrent.subscription.SubscriptionNotRunningException;
 import org.occurrent.subscription.UnknownSubscriptionException;
 import org.occurrent.subscription.api.reactor.CheckpointAwareSubscriptionModel;
 import org.occurrent.subscription.api.reactor.HistoryLossReportingSubscriptions;
@@ -50,6 +53,10 @@ import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
 import reactor.test.StepVerifier;
 
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadInfo;
+import java.lang.management.ThreadMXBean;
+import java.lang.reflect.Field;
 import java.net.URI;
 import java.time.Duration;
 import java.util.List;
@@ -59,10 +66,12 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
+import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.junit.jupiter.api.Assertions.assertAll;
@@ -341,6 +350,653 @@ class ReactorCatchupCrossRouteStartTest {
                 () -> assertThat(wrapped.isPaused(AGNOSTIC)).as("whether the wrapped model holds the subscription paused").isTrue());
     }
 
+    @Test
+    void a_pause_the_wrapped_model_refused_for_a_proposed_takeover_holds_that_takeover_paused_when_it_is_committed_during_a_start_that_fails() {
+        // Given
+        wrapped.refusesToPauseWhatItHoldsPaused = true;
+        subscribeHandedOver(STREAM, StreamSubscriptionFilter.filter(Filter.all()));
+        HistoryLossHandling.TakeOver takeOver = report(STREAM, new Run());
+        wrapped.pauseSubscription(STREAM);
+        Throwable pause = catchThrowable(() -> catchup.pauseSubscription(STREAM));
+        AtomicBoolean commitWaitedForTheStart = new AtomicBoolean();
+        wrapped.beforeTheNextStart = () -> {
+            takeOver.afterPause().run();
+            commitWaitedForTheStart.set(!catchup.isCatchingUp(STREAM) && wrapped.resumedAt.isEmpty());
+            throw new IllegalStateException("start failed");
+        };
+
+        // When
+        Throwable startFailure = catchThrowable(() -> catchup.start(true));
+        CallerView seen = resumeOnceTheTakeoverIsDecided(STREAM);
+
+        // Then
+        assertAll(
+                () -> assertThat(pause).as("what the pause refused by the wrapped model threw").isNull(),
+                () -> assertThat(commitWaitedForTheStart).as("whether the commit during the start waited for its end").isTrue());
+        assertPausedUntilTheResume(startFailure, seen);
+    }
+
+    @Test
+    void a_pause_the_wrapped_model_refused_for_a_proposed_takeover_holds_that_takeover_paused_when_it_is_committed_after_a_start_that_failed() {
+        // Given
+        wrapped.refusesToPauseWhatItHoldsPaused = true;
+        subscribeHandedOver(STREAM, StreamSubscriptionFilter.filter(Filter.all()));
+        HistoryLossHandling.TakeOver takeOver = report(STREAM, new Run());
+        wrapped.pauseSubscription(STREAM);
+        Throwable pause = catchThrowable(() -> catchup.pauseSubscription(STREAM));
+        wrapped.beforeTheNextStart = () -> {
+            throw new IllegalStateException("start failed");
+        };
+        Throwable startFailure = catchThrowable(() -> catchup.start(true));
+        boolean takenOverBeforeTheCommit = catchup.isCatchingUp(STREAM) || !wrapped.resumedAt.isEmpty();
+
+        // When
+        takeOver.afterPause().run();
+        CallerView seen = resumeOnceTheTakeoverIsDecided(STREAM);
+
+        // Then
+        assertAll(
+                () -> assertThat(pause).as("what the pause refused by the wrapped model threw").isNull(),
+                () -> assertThat(takenOverBeforeTheCommit).as("whether anything was taken over before the commit").isFalse());
+        assertPausedUntilTheResume(startFailure, seen);
+    }
+
+    @Test
+    void a_subscription_subscribed_under_the_id_of_a_paused_replay_cancelled_during_a_start_that_fails_keeps_running() {
+        // Given
+        Sinks.Empty<Void> reads = reader.blockReads();
+        catchup.subscribe(STREAM, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), __ -> Mono.empty());
+        catchup.pauseSubscription(STREAM);
+        AtomicBoolean firstWaitedToHandOver = new AtomicBoolean();
+        AtomicBoolean secondHandedOverRunning = new AtomicBoolean();
+        wrapped.beforeTheNextStart = () -> {
+            reads.tryEmitEmpty();
+            firstWaitedToHandOver.set(catchup.isCatchingUp(STREAM) && !wrapped.subscribed.contains(STREAM));
+            catchup.cancelSubscription(STREAM).block(Duration.ofSeconds(10));
+            Subscription second = catchup.subscribe(STREAM, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), __ -> Mono.empty());
+            second.waitUntilStarted().block(Duration.ofSeconds(10));
+            secondHandedOverRunning.set(!catchup.isCatchingUp(STREAM) && wrapped.isRunning(STREAM));
+            throw new IllegalStateException("start failed");
+        };
+
+        // When
+        Throwable startFailure = catchThrowable(() -> catchup.start(true));
+
+        // Then
+        assertAll(
+                () -> assertThat(firstWaitedToHandOver).as("whether the first replay finished and waited to hand over during the start").isTrue(),
+                () -> assertThat(secondHandedOverRunning).as("whether the second subscription handed over running during the start").isTrue(),
+                () -> assertThat(startFailure).as("what the start threw").hasMessage("start failed"),
+                () -> assertThat(catchup.isPaused(STREAM)).as("whether the second subscription is paused after the start failed").isFalse(),
+                () -> assertThat(catchup.isRunning(STREAM)).as("whether the second subscription runs after the start failed").isTrue());
+    }
+
+    @Test
+    void a_subscription_resumed_after_a_pause_its_replay_applied_on_handing_over_during_a_start_that_fails_keeps_running() {
+        // Given
+        Sinks.Empty<Void> reads = reader.blockReads();
+        catchup.subscribe(STREAM, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), __ -> Mono.empty());
+        catchup.pauseSubscription(STREAM);
+        AtomicReference<@Nullable Throwable> pauseDuringTheStart = new AtomicReference<>();
+        AtomicBoolean handedOverPaused = new AtomicBoolean();
+        AtomicReference<@Nullable Throwable> resumeDuringTheStart = new AtomicReference<>();
+        AtomicBoolean runningAfterTheResume = new AtomicBoolean();
+        wrapped.beforeTheNextStart = () -> {
+            pauseDuringTheStart.set(catchThrowable(() -> catchup.pauseSubscription(STREAM)));
+            reads.tryEmitEmpty();
+            handedOverPaused.set(!catchup.isCatchingUp(STREAM) && wrapped.isPaused(STREAM));
+            resumeDuringTheStart.set(catchThrowable(() -> catchup.resumeSubscription(STREAM)));
+            runningAfterTheResume.set(wrapped.isRunning(STREAM));
+            throw new IllegalStateException("start failed");
+        };
+
+        // When
+        Throwable startFailure = catchThrowable(() -> catchup.start(true));
+
+        // Then
+        assertAll(
+                () -> assertThat(pauseDuringTheStart.get()).as("what the pause during the start threw").isNull(),
+                () -> assertThat(handedOverPaused).as("whether the replay handed over paused during the start").isTrue(),
+                () -> assertThat(resumeDuringTheStart.get()).as("what the resume during the start threw").isNull(),
+                () -> assertThat(runningAfterTheResume).as("whether the subscription ran after the resume during the start").isTrue(),
+                () -> assertThat(startFailure).as("what the start threw").hasMessage("start failed"),
+                () -> assertThat(catchup.isPaused(STREAM)).as("whether the subscription is paused after the start failed").isFalse(),
+                () -> assertThat(catchup.isRunning(STREAM)).as("whether the subscription runs after the start failed").isTrue());
+    }
+
+    @Test
+    void a_subscription_subscribed_under_the_id_of_a_replay_cancelled_while_a_start_that_failed_hands_that_replay_over_paused_keeps_running() throws InterruptedException {
+        // Given
+        Sinks.Empty<Void> reads = reader.blockReads();
+        catchup.subscribe(STREAM, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), __ -> Mono.empty());
+        catchup.pauseSubscription(STREAM);
+        HeldThread pauseOnHandingOver = wrapped.holdTheNextPause();
+        AtomicBoolean firstWaitedToHandOver = new AtomicBoolean();
+        wrapped.beforeTheNextStart = () -> {
+            reads.tryEmitEmpty();
+            firstWaitedToHandOver.set(catchup.isCatchingUp(STREAM) && !wrapped.subscribed.contains(STREAM));
+            throw new IllegalStateException("start failed");
+        };
+        AtomicReference<@Nullable Throwable> startFailure = new AtomicReference<>();
+        Thread starting = new Thread(() -> startFailure.set(catchThrowable(() -> catchup.start(true))));
+        AtomicReference<@Nullable Throwable> resubscribeFailure = new AtomicReference<>();
+        Thread resubscribing = new Thread(() -> resubscribeFailure.set(catchThrowable(() -> {
+            catchup.cancelSubscription(STREAM).block(Duration.ofSeconds(10));
+            catchup.subscribe(STREAM, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), __ -> Mono.empty())
+                    .waitUntilStarted().block(Duration.ofSeconds(10));
+        })));
+        boolean handOverHeldInItsPause;
+
+        // When
+        try {
+            starting.start();
+            handOverHeldInItsPause = pauseOnHandingOver.entered().await(10, TimeUnit.SECONDS);
+            resubscribing.start();
+            awaitEndOrWaitOnALockOf(resubscribing, starting);
+        } finally {
+            pauseOnHandingOver.released().countDown();
+            starting.join(TimeUnit.SECONDS.toMillis(10));
+            resubscribing.join(TimeUnit.SECONDS.toMillis(10));
+        }
+
+        // Then
+        assertAll(
+                () -> assertThat(firstWaitedToHandOver).as("whether the first replay finished and waited to hand over during the start").isTrue(),
+                () -> assertThat(handOverHeldInItsPause).as("whether the start that failed handed the first replay over paused").isTrue(),
+                () -> assertThat(startFailure.get()).as("what the start threw").hasMessage("start failed"),
+                () -> assertThat(resubscribeFailure.get()).as("what the cancel and the subscribe threw").isNull(),
+                () -> assertThat(catchup.isPaused(STREAM)).as("whether the second subscription is paused after the start failed").isFalse(),
+                () -> assertThat(catchup.isRunning(STREAM)).as("whether the second subscription runs after the start failed").isTrue());
+    }
+
+    @Test
+    void a_subscription_subscribed_under_the_id_of_a_replay_that_handed_over_paused_while_a_start_that_fails_waited_to_clear_its_pause_keeps_running() throws Exception {
+        // Given
+        GatedMap<String, Object> owned = gateTheOwnersOfTheStreamRoute();
+        Sinks.Empty<Void> reads = reader.blockReads();
+        catchup.subscribe(STREAM, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), __ -> Mono.empty());
+        catchup.pauseSubscription(STREAM);
+        HeldThread pauseOnHandingOver = wrapped.holdTheNextPause();
+        Thread handingOver = new Thread(reads::tryEmitEmpty);
+        wrapped.beforeTheNextStart = () -> {
+            throw new IllegalStateException("start failed");
+        };
+        AtomicReference<@Nullable Throwable> startFailure = new AtomicReference<>();
+        Thread starting = new Thread(() -> startFailure.set(catchThrowable(() -> catchup.start(true))));
+        AtomicReference<@Nullable Throwable> resubscribeFailure = new AtomicReference<>();
+        Thread resubscribing = new Thread(() -> resubscribeFailure.set(catchThrowable(() -> {
+            catchup.cancelSubscription(STREAM).block(Duration.ofSeconds(10));
+            catchup.subscribe(STREAM, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), __ -> Mono.empty())
+                    .waitUntilStarted().block(Duration.ofSeconds(10));
+        })));
+        boolean handOverHeldInItsPause;
+        boolean startWaitedForTheReplaysState;
+        boolean firstHandedOverPaused = false;
+        @Nullable HeldThread ownerRead = null;
+
+        // When
+        try {
+            handingOver.start();
+            handOverHeldInItsPause = pauseOnHandingOver.entered().await(10, TimeUnit.SECONDS);
+            Object stateOfTheFirstReplay = catchingUpStateOf(STREAM);
+            starting.start();
+            startWaitedForTheReplaysState = awaitBlockedOnACatchupStateOf(starting, handingOver);
+            if (startWaitedForTheReplaysState) {
+                ownerRead = owned.holdTheNextGetOf(starting, stateOfTheFirstReplay);
+                pauseOnHandingOver.released().countDown();
+                awaitEnteredOrEnd(ownerRead, starting);
+                firstHandedOverPaused = !catchup.isCatchingUp(STREAM) && wrapped.isPaused(STREAM);
+                resubscribing.start();
+                awaitEndOrWaitOnALockOf(resubscribing, starting);
+            }
+        } finally {
+            pauseOnHandingOver.released().countDown();
+            if (ownerRead != null) {
+                ownerRead.released().countDown();
+            }
+            starting.join(TimeUnit.SECONDS.toMillis(10));
+            resubscribing.join(TimeUnit.SECONDS.toMillis(10));
+            handingOver.join(TimeUnit.SECONDS.toMillis(10));
+        }
+
+        // Then
+        boolean heldInItsPause = handOverHeldInItsPause;
+        boolean waitedForTheState = startWaitedForTheReplaysState;
+        boolean handedOverPaused = firstHandedOverPaused;
+        assertAll(
+                () -> assertThat(heldInItsPause).as("whether the first replay's handover was held in its pause").isTrue(),
+                () -> assertThat(waitedForTheState).as("whether the start waited for the first replay's state").isTrue(),
+                () -> assertThat(handedOverPaused).as("whether the first replay handed over paused").isTrue(),
+                () -> assertThat(resubscribeFailure.get()).as("what the cancel and the subscribe threw").isNull(),
+                () -> assertThat(startFailure.get()).as("what the start threw").hasMessage("start failed"),
+                () -> assertThat(catchup.isPaused(STREAM)).as("whether the second subscription is paused after the start failed").isFalse(),
+                () -> assertThat(catchup.isRunning(STREAM)).as("whether the second subscription runs after the start failed").isTrue());
+    }
+
+    @Test
+    void a_proposed_takeover_resumed_while_a_start_that_fails_holds_its_pause_keeps_running() throws Exception {
+        // Given
+        subscribeHandedOver(STREAM, StreamSubscriptionFilter.filter(Filter.all()));
+        catchup.stop();
+        report(STREAM, new Run());
+        catchup.pauseSubscription(STREAM);
+        SubscriptionModel streamRoute = streamRoute();
+        HeldThread resumeBeforeItsIdLock = wrapped.holdTheNextIsPaused();
+        HeldThread resumeStartingTheModel = HeldThread.notEntered();
+        wrapped.beforeTheNextStart = () -> {
+            wrapped.beforeTheNextStart = resumeStartingTheModel::hold;
+            resumeBeforeItsIdLock.released().countDown();
+            throw new IllegalStateException("start failed");
+        };
+        AtomicReference<@Nullable Throwable> resumeFailure = new AtomicReference<>();
+        Thread resuming = new Thread(() -> resumeFailure.set(catchThrowable(() -> streamRoute.resumeSubscription(STREAM))));
+        AtomicReference<@Nullable Throwable> startFailure = new AtomicReference<>();
+        Thread starting = new Thread(() -> startFailure.set(catchThrowable(() -> catchup.start(true))));
+        boolean resumeHeld;
+        boolean resumeHeldStartingTheModel;
+
+        // When
+        try {
+            resuming.start();
+            resumeHeld = resumeBeforeItsIdLock.entered().await(10, TimeUnit.SECONDS);
+            starting.start();
+            resumeHeldStartingTheModel = resumeStartingTheModel.entered().await(10, TimeUnit.SECONDS);
+            resumeStartingTheModel.released().countDown();
+            awaitEndOrWaitOnALockOf(resuming, starting);
+        } finally {
+            resumeBeforeItsIdLock.released().countDown();
+            resumeStartingTheModel.released().countDown();
+            starting.join(TimeUnit.SECONDS.toMillis(10));
+            resuming.join(TimeUnit.SECONDS.toMillis(10));
+        }
+
+        // Then
+        assertAll(
+                () -> assertThat(resumeHeld).as("whether the resume was held before the lock of the id").isTrue(),
+                () -> assertThat(resumeHeldStartingTheModel).as("whether the resume was held starting the model once the start failed").isTrue(),
+                () -> assertThat(startFailure.get()).as("what the start threw").hasMessage("start failed"),
+                () -> assertThat(resumeFailure.get()).as("what the resume threw").isNull(),
+                () -> assertThat(catchup.isPaused(STREAM)).as("whether the subscription is paused after the start failed").isFalse(),
+                () -> assertThat(catchup.isRunning(STREAM)).as("whether the subscription runs after the start failed").isTrue());
+    }
+
+    @Test
+    void a_paused_replay_whose_resume_was_refused_during_a_start_that_fails_stays_paused_once_it_finished_during_that_start() {
+        // Given
+        Sinks.Empty<Void> reads = reader.blockReads();
+        catchup.subscribe(STREAM, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), __ -> Mono.empty());
+        catchup.pauseSubscription(STREAM);
+        AtomicReference<@Nullable Throwable> resumeDuringTheStart = new AtomicReference<>();
+        AtomicBoolean waitedToHandOver = new AtomicBoolean();
+        wrapped.beforeTheNextStart = () -> {
+            resumeDuringTheStart.set(catchThrowable(() -> catchup.resumeSubscription(STREAM)));
+            reads.tryEmitEmpty();
+            waitedToHandOver.set(catchup.isCatchingUp(STREAM) && !wrapped.subscribed.contains(STREAM));
+            throw new IllegalStateException("start failed");
+        };
+
+        // When
+        Throwable startFailure = catchThrowable(() -> catchup.start(true));
+
+        // Then
+        assertAll(
+                () -> assertThat(resumeDuringTheStart.get()).as("what the resume during the start threw").isInstanceOf(SubscriptionAlreadyRunningException.class),
+                () -> assertThat(waitedToHandOver).as("whether the replay finished and waited to hand over during the start").isTrue(),
+                () -> assertThat(startFailure).as("what the start threw").hasMessage("start failed"),
+                () -> assertThat(catchup.isPaused(STREAM)).as("whether the subscription is paused after the start failed").isTrue(),
+                () -> assertThat(catchup.isRunning(STREAM)).as("whether the subscription runs after the start failed").isFalse());
+    }
+
+    @Test
+    void a_subscription_that_a_later_start_resumed_keeps_running_when_a_resume_from_an_earlier_failed_start_is_refused_as_already_running_and_ends_before_that_start_returns() throws InterruptedException {
+        // Given
+        wrapped.refusesToResumeWhatItRuns = true;
+        wrapped.refusesToPauseWhatItHoldsPaused = true;
+        subscribeHandedOver(AGNOSTIC, AgnosticSubscriptionFilter.filter(Filter.all()));
+        report(AGNOSTIC, new Run());
+        wrapped.pauseSubscription(AGNOSTIC);
+        Throwable pause = catchThrowable(() -> catchup.pauseSubscription(AGNOSTIC));
+        HeldThread resumeInTheWrappedModel = wrapped.holdTheNextResume();
+        AtomicReference<@Nullable Throwable> resumeFailure = new AtomicReference<>();
+        Thread resuming = new Thread(() -> resumeFailure.set(catchThrowable(() -> catchup.resumeSubscription(AGNOSTIC))));
+        AtomicBoolean resumeHeldInTheWrappedModel = new AtomicBoolean();
+        // The wrapped start of the agnostic route throws, since that route clears the pause of the agnostic id. It is the
+        // last route to start, so no later wrapped start reopens the id.
+        wrapped.beforeTheNextStart = () -> wrapped.beforeTheNextStart = () -> {
+            resuming.start();
+            try {
+                resumeHeldInTheWrappedModel.set(resumeInTheWrappedModel.entered().await(10, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            throw new IllegalStateException("start failed");
+        };
+        Throwable failedStart = catchThrowable(() -> catchup.start(true));
+        HeldThread insideTheLaterStart = HeldThread.notEntered();
+        wrapped.afterTheNextStart = () -> wrapped.afterTheNextStart = () -> {
+            insideTheLaterStart.entered().countDown();
+            try {
+                insideTheLaterStart.released().await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        };
+        AtomicReference<@Nullable Throwable> laterStartFailure = new AtomicReference<>();
+        Thread laterStarting = new Thread(() -> laterStartFailure.set(catchThrowable(() -> catchup.start(true))));
+        laterStarting.start();
+        boolean laterStartHeldInTheWrappedModel = insideTheLaterStart.entered().await(10, TimeUnit.SECONDS);
+
+        // When
+        resumeInTheWrappedModel.released().countDown();
+        resuming.join(TimeUnit.SECONDS.toMillis(10));
+        boolean resumeEndedBeforeTheLaterStartReturned = !resuming.isAlive() && laterStarting.isAlive();
+        insideTheLaterStart.released().countDown();
+        laterStarting.join(TimeUnit.SECONDS.toMillis(10));
+
+        // Then
+        assertAll(
+                () -> assertThat(pause).as("what the pause asked for the proposed takeover threw").isNull(),
+                () -> assertThat(resumeHeldInTheWrappedModel).as("whether the resume reached the wrapped model during the failed start").isTrue(),
+                () -> assertThat(failedStart).as("what the failed start threw").hasMessage("start failed"),
+                () -> assertThat(laterStartHeldInTheWrappedModel).as("whether the later start reached the wrapped start").isTrue(),
+                () -> assertThat(resumeEndedBeforeTheLaterStartReturned).as("whether the resume ended while the later start was in the wrapped start").isTrue(),
+                () -> assertThat(laterStarting.isAlive()).as("whether the later start is still under way").isFalse(),
+                () -> assertThat(laterStartFailure.get()).as("what the later start threw").isNull(),
+                () -> assertThat(resumeFailure.get()).as("what the resume threw").isInstanceOf(SubscriptionAlreadyRunningException.class));
+        assertAll(
+                () -> assertThat(catchup.isRunning(AGNOSTIC)).as("whether the subscription runs after the later start returned").isTrue(),
+                () -> assertThat(catchup.isPaused(AGNOSTIC)).as("whether the subscription is paused after the later start returned").isFalse());
+    }
+
+    @Test
+    void a_resume_of_a_handed_over_subscription_returns_while_a_pause_of_it_is_in_the_wrapped_model() throws InterruptedException {
+        // Given
+        subscribeHandedOver(STREAM, StreamSubscriptionFilter.filter(Filter.all()));
+        HeldThread pauseInTheWrappedModel = wrapped.holdTheNextPause();
+        AtomicReference<@Nullable Throwable> pauseFailure = new AtomicReference<>();
+        Thread pausing = new Thread(() -> pauseFailure.set(catchThrowable(() -> catchup.pauseSubscription(STREAM))));
+        Thread resuming = new Thread(() -> catchThrowable(() -> catchup.resumeSubscription(STREAM)));
+        boolean pauseHeldInTheWrappedModel;
+        boolean resumeReturnedDuringThePause;
+
+        // When
+        try {
+            pausing.start();
+            pauseHeldInTheWrappedModel = pauseInTheWrappedModel.entered().await(10, TimeUnit.SECONDS);
+            resuming.start();
+            awaitEndOrWaitOnALockOf(resuming, pausing);
+            // A wrapped pause that waits for caller code resuming the id deadlocks under the lock of the id
+            resumeReturnedDuringThePause = !resuming.isAlive();
+        } finally {
+            pauseInTheWrappedModel.released().countDown();
+            pausing.join(TimeUnit.SECONDS.toMillis(10));
+            resuming.join(TimeUnit.SECONDS.toMillis(10));
+        }
+
+        // Then
+        assertAll(
+                () -> assertThat(pauseHeldInTheWrappedModel).as("whether the pause was held in the wrapped model").isTrue(),
+                () -> assertThat(resumeReturnedDuringThePause).as("whether the resume returned while the pause was in the wrapped model").isTrue(),
+                () -> assertThat(pauseFailure.get()).as("what the pause threw").isNull());
+    }
+
+    @Test
+    void a_replay_paused_before_a_start_that_fails_runs_no_live_action_once_it_finished_during_that_start() {
+        // Given
+        List<String> received = new CopyOnWriteArrayList<>();
+        Sinks.Empty<Void> reads = reader.blockReads();
+        catchup.subscribe(STREAM, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), event -> Mono.fromRunnable(() -> received.add(event.getId())));
+        catchup.pauseSubscription(STREAM);
+        AtomicReference<List<String>> receivedWhenTheStartThrew = new AtomicReference<>(List.of());
+        wrapped.beforeTheNextStart = () -> {
+            reads.tryEmitEmpty();
+            wrapped.emitLive(STREAM, liveEvent("live during the start"));
+            receivedWhenTheStartThrew.set(List.copyOf(received));
+            throw new IllegalStateException("start failed");
+        };
+
+        // When
+        Throwable startFailure = catchThrowable(() -> catchup.start(true));
+        boolean pausedAfterTheStart = catchup.isPaused(STREAM);
+        wrapped.emitLive(STREAM, liveEvent("live while paused"));
+        Throwable resume = catchThrowable(() -> catchup.resumeSubscription(STREAM));
+        wrapped.emitLive(STREAM, liveEvent("live after the resume"));
+
+        // Then
+        assertAll(
+                () -> assertThat(startFailure).as("what the start threw").hasMessage("start failed"),
+                () -> assertThat(receivedWhenTheStartThrew.get()).as("the events the action received by the time the start threw").doesNotContain("live during the start"),
+                () -> assertThat(pausedAfterTheStart).as("whether the subscription is paused after the start failed").isTrue(),
+                () -> assertThat(resume).as("what the resume threw").isNull(),
+                () -> assertThat(received).as("the events the action received once resumed").contains("live after the resume").doesNotContain("live during the start", "live while paused"));
+    }
+
+    @Test
+    void a_takeover_replay_paused_before_a_start_that_fails_runs_no_live_action_once_it_finished_during_that_start() {
+        // Given
+        List<String> received = new CopyOnWriteArrayList<>();
+        Subscription subscription = catchup.subscribe(STREAM, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), event -> Mono.fromRunnable(() -> received.add(event.getId())));
+        StepVerifier.create(subscription.waitUntilStarted()).expectComplete().verify(Duration.ofSeconds(10));
+        HistoryLossHandling.TakeOver takeOver = report(STREAM, new Run());
+        wrapped.pauseSubscription(STREAM);
+        Sinks.Empty<Void> reads = reader.blockReads();
+        takeOver.afterPause().run();
+        catchup.pauseSubscription(STREAM);
+        boolean takeOverInFlight = catchup.isCatchingUp(STREAM);
+        AtomicReference<List<String>> receivedWhenTheStartThrew = new AtomicReference<>(List.of());
+        wrapped.beforeTheNextStart = () -> {
+            reads.tryEmitEmpty();
+            wrapped.emitLive(STREAM, liveEvent("live during the start"));
+            receivedWhenTheStartThrew.set(List.copyOf(received));
+            throw new IllegalStateException("start failed");
+        };
+
+        // When
+        Throwable startFailure = catchThrowable(() -> catchup.start(true));
+        boolean takenOver = !wrapped.resumedAt.isEmpty();
+        boolean pausedAfterTheStart = catchup.isPaused(STREAM);
+        wrapped.emitLive(STREAM, liveEvent("live while paused"));
+        Throwable resume = catchThrowable(() -> catchup.resumeSubscription(STREAM));
+        wrapped.emitLive(STREAM, liveEvent("live after the resume"));
+
+        // Then
+        assertAll(
+                () -> assertThat(takeOverInFlight).as("whether the takeover replay was in flight when the pause came").isTrue(),
+                () -> assertThat(startFailure).as("what the start threw").hasMessage("start failed"),
+                () -> assertThat(receivedWhenTheStartThrew.get()).as("the events the action received by the time the start threw").doesNotContain("live during the start"),
+                () -> assertThat(takenOver).as("whether the takeover replay handed over").isTrue(),
+                () -> assertThat(pausedAfterTheStart).as("whether the subscription is paused after the start failed").isTrue(),
+                () -> assertThat(resume).as("what the resume threw").isNull(),
+                () -> assertThat(received).as("the events the action received once resumed").contains("live after the resume").doesNotContain("live during the start", "live while paused"));
+    }
+
+    @Test
+    void a_pause_asked_for_a_proposed_takeover_holds_the_takeover_proposed_again_by_the_run_a_start_that_fails_reopened_paused() {
+        // Given
+        wrapped.refusesToPauseWhatItHoldsPaused = true;
+        subscribeHandedOver(STREAM, StreamSubscriptionFilter.filter(Filter.all()));
+        Run run = new Run();
+        report(STREAM, run);
+        wrapped.pauseSubscription(STREAM);
+        Throwable pause = catchThrowable(() -> catchup.pauseSubscription(STREAM));
+        AtomicBoolean reopened = new AtomicBoolean();
+        // The wrapped start resumes every subscription it holds paused in a new run, which reports the loss again
+        wrapped.afterTheNextStart = () -> {
+            reopened.set(wrapped.latestRuns.get(STREAM) != run && wrapped.isRunning(STREAM));
+            HistoryLossHandling.TakeOver takeOver = report(STREAM, new Run());
+            wrapped.pauseSubscription(STREAM);
+            takeOver.afterPause().run();
+            throw new IllegalStateException("start failed");
+        };
+
+        // When
+        Throwable startFailure = catchThrowable(() -> catchup.start(true));
+        CallerView seen = resumeOnceTheTakeoverIsDecided(STREAM);
+
+        // Then
+        assertAll(
+                () -> assertThat(pause).as("what the pause refused by the wrapped model threw").isNull(),
+                () -> assertThat(reopened).as("whether the start reopened the subscription in a new run").isTrue());
+        assertPausedUntilTheResume(startFailure, seen);
+    }
+
+    @Test
+    void a_replay_that_a_later_start_resumed_hands_over_running_when_the_start_before_it_failed_while_the_later_start_waited_for_the_wrapped_start() throws InterruptedException {
+        // Given
+        Sinks.Empty<Void> reads = reader.blockReads();
+        catchup.subscribe(STREAM, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), __ -> Mono.empty());
+        catchup.pauseSubscription(STREAM);
+        HeldThread laterStartInTheWrappedModel = HeldThread.notEntered();
+        AtomicReference<@Nullable Throwable> laterStartFailure = new AtomicReference<>();
+        Thread laterStarting = new Thread(() -> laterStartFailure.set(catchThrowable(() -> catchup.start(true))));
+        // The later start scans the ids and waits for the wrapped start of the stream route, which then fails
+        wrapped.beforeTheNextStart = () -> {
+            Thread failing = Thread.currentThread();
+            wrapped.beforeTheNextStart = laterStartInTheWrappedModel::hold;
+            laterStarting.start();
+            try {
+                awaitEndOrWaitOnALockOf(laterStarting, failing);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            throw new IllegalStateException("start failed");
+        };
+        Throwable failedStart = catchThrowable(() -> catchup.start(true));
+        boolean laterStartHeldInTheWrappedModel = laterStartInTheWrappedModel.entered().await(10, TimeUnit.SECONDS);
+
+        // When
+        laterStartInTheWrappedModel.released().countDown();
+        laterStarting.join(TimeUnit.SECONDS.toMillis(10));
+        reads.tryEmitEmpty();
+
+        // Then
+        assertAll(
+                () -> assertThat(failedStart).as("what the failed start threw").hasMessage("start failed"),
+                () -> assertThat(laterStartHeldInTheWrappedModel).as("whether the later start reached the wrapped start").isTrue(),
+                () -> assertThat(laterStarting.isAlive()).as("whether the later start is still under way").isFalse(),
+                () -> assertThat(laterStartFailure.get()).as("what the later start threw").isNull(),
+                () -> assertThat(catchup.isCatchingUp(STREAM)).as("whether the replay is still in flight").isFalse());
+        assertAll(
+                () -> assertThat(catchup.isRunning(STREAM)).as("whether the subscription runs after the replay handed over").isTrue(),
+                () -> assertThat(catchup.isPaused(STREAM)).as("whether the subscription is paused after the replay handed over").isFalse());
+    }
+
+    @Test
+    void a_subscription_that_a_later_start_resumed_keeps_running_when_the_start_before_it_failed_and_its_pause_reaches_the_wrapped_model_after_the_later_start_reopened_the_id() throws InterruptedException {
+        // Given
+        wrapped.refusesToPauseWhatItHoldsPaused = true;
+        subscribeHandedOver(AGNOSTIC, AgnosticSubscriptionFilter.filter(Filter.all()));
+        report(AGNOSTIC, new Run());
+        wrapped.pauseSubscription(AGNOSTIC);
+        Throwable pause = catchThrowable(() -> catchup.pauseSubscription(AGNOSTIC));
+        HeldThread pauseAgain = wrapped.holdTheNextPause();
+        HeldThread laterStartInTheWrappedModel = HeldThread.notEntered();
+        AtomicReference<@Nullable Throwable> laterStartFailure = new AtomicReference<>();
+        Thread laterStarting = new Thread(() -> laterStartFailure.set(catchThrowable(() -> catchup.start(true))));
+        // The wrapped start of the agnostic route, the last route to start, fails while the later start waits for it.
+        // The later start is held in that route's wrapped start too, so no later wrapped start reopens the id.
+        wrapped.beforeTheNextStart = () -> wrapped.beforeTheNextStart = () -> {
+            Thread failing = Thread.currentThread();
+            wrapped.beforeTheNextStart = () -> wrapped.beforeTheNextStart = laterStartInTheWrappedModel::hold;
+            laterStarting.start();
+            try {
+                awaitEndOrWaitOnALockOf(laterStarting, failing);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            throw new IllegalStateException("start failed");
+        };
+        AtomicReference<@Nullable Throwable> failedStart = new AtomicReference<>();
+        Thread failingStart = new Thread(() -> failedStart.set(catchThrowable(() -> catchup.start(true))));
+        failingStart.start();
+        awaitEnteredOrEnd(pauseAgain, failingStart);
+        boolean laterStartHeldInTheWrappedModel = laterStartInTheWrappedModel.entered().await(10, TimeUnit.SECONDS);
+
+        // When
+        laterStartInTheWrappedModel.released().countDown();
+        awaitEndOrWaitOnALockOf(laterStarting, failingStart);
+        pauseAgain.released().countDown();
+        failingStart.join(TimeUnit.SECONDS.toMillis(10));
+        laterStarting.join(TimeUnit.SECONDS.toMillis(10));
+
+        // Then
+        assertAll(
+                () -> assertThat(pause).as("what the pause asked for the proposed takeover threw").isNull(),
+                () -> assertThat(failedStart.get()).as("what the failed start threw").hasMessage("start failed"),
+                () -> assertThat(laterStartHeldInTheWrappedModel).as("whether the later start reached the wrapped start").isTrue(),
+                () -> assertThat(failingStart.isAlive()).as("whether the failed start is still under way").isFalse(),
+                () -> assertThat(laterStarting.isAlive()).as("whether the later start is still under way").isFalse(),
+                () -> assertThat(laterStartFailure.get()).as("what the later start threw").isNull());
+        assertAll(
+                () -> assertThat(catchup.isRunning(AGNOSTIC)).as("whether the subscription runs after the later start returned").isTrue(),
+                () -> assertThat(catchup.isPaused(AGNOSTIC)).as("whether the subscription is paused after the later start returned").isFalse());
+    }
+
+    private SubscriptionModel streamRoute() throws ReflectiveOperationException {
+        Field route = ReactorCatchupSubscriptionModel.class.getDeclaredField("streamCatchupSubscriptionModel");
+        route.setAccessible(true);
+        return (SubscriptionModel) requireNonNull(route.get(catchup));
+    }
+
+    // Replaces the owners of the ids the stream route holds with a map that can hold a read, before anything is owned
+    private GatedMap<String, Object> gateTheOwnersOfTheStreamRoute() throws ReflectiveOperationException {
+        NamedCatchupSupport support = ((ReactorStreamCatchupSubscriptionModel) streamRoute()).namedSubscriptions;
+        Field owned = NamedCatchupSupport.class.getDeclaredField("owned");
+        owned.setAccessible(true);
+        GatedMap<String, Object> gated = new GatedMap<>();
+        owned.set(support, gated);
+        return gated;
+    }
+
+    // The replay in flight that the stream route holds for id
+    private Object catchingUpStateOf(String id) throws ReflectiveOperationException {
+        NamedCatchupSupport support = ((ReactorStreamCatchupSubscriptionModel) streamRoute()).namedSubscriptions;
+        Field catchingUp = NamedCatchupSupport.class.getDeclaredField("catchingUp");
+        catchingUp.setAccessible(true);
+        return requireNonNull(((Map<?, ?>) requireNonNull(catchingUp.get(support))).get(id), () -> "No replay of " + id + " is in flight");
+    }
+
+    // Returns once held was entered, thread ended, or after ten seconds
+    private static void awaitEnteredOrEnd(HeldThread held, Thread thread) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (held.entered().getCount() > 0 && thread.isAlive() && System.nanoTime() < deadline) {
+            Thread.sleep(5);
+        }
+    }
+
+    // Returns once thread ended, waits for a lock that holder owns, or after five seconds
+    private static void awaitEndOrWaitOnALockOf(Thread thread, Thread holder) throws InterruptedException {
+        ThreadMXBean threads = ManagementFactory.getThreadMXBean();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (thread.isAlive() && System.nanoTime() < deadline) {
+            ThreadInfo info = threads.getThreadInfo(thread.getId());
+            if (info != null && info.getLockOwnerId() == holder.getId()) {
+                return;
+            }
+            Thread.sleep(5);
+        }
+    }
+
+    // Whether thread came to wait for the monitor of a catch-up state that holder holds, within ten seconds
+    private static boolean awaitBlockedOnACatchupStateOf(Thread thread, Thread holder) throws InterruptedException {
+        ThreadMXBean threads = ManagementFactory.getThreadMXBean();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (thread.isAlive() && System.nanoTime() < deadline) {
+            ThreadInfo info = threads.getThreadInfo(thread.getId());
+            if (info != null && info.getThreadState() == Thread.State.BLOCKED && info.getLockOwnerId() == holder.getId()
+                    && info.getLockInfo() != null && info.getLockInfo().getClassName().endsWith("$CatchupState")) {
+                return true;
+            }
+            Thread.sleep(5);
+        }
+        return false;
+    }
+
+    // At a position after the one event the reader answers, which the live action takes as live
+    private static CloudEvent liveEvent(String id) {
+        return CloudEventBuilder.v1().withId(id).withSource(URI.create("urn:test")).withType("type").withExtension(OccurrentCloudEventExtension.POSITION, 2L).build();
+    }
+
     private void subscribeHandedOver(String id, SubscriptionFilter filter) {
         Subscription subscription = catchup.subscribe(id, filter, StartAt.checkpoint(GlobalCheckpoint.of(0)), __ -> Mono.empty());
         StepVerifier.create(subscription.waitUntilStarted()).expectComplete().verify(Duration.ofSeconds(10));
@@ -356,6 +1012,30 @@ class ReactorCatchupCrossRouteStartTest {
             }
         }
         throw new AssertionError("No listener took over the loss of " + id + " at " + liveStart);
+    }
+
+    // What the caller sees of a subscription once its takeover was decided, and once the caller resumed it
+    private record CallerView(boolean takenOver, boolean catchingUp, boolean paused, boolean running, @Nullable Throwable resumeFailure, boolean runningAfterTheResume) {
+    }
+
+    private CallerView resumeOnceTheTakeoverIsDecided(String id) {
+        boolean takenOver = !wrapped.resumedAt.isEmpty();
+        boolean catchingUp = catchup.isCatchingUp(id);
+        boolean paused = catchup.isPaused(id);
+        boolean running = catchup.isRunning(id);
+        Throwable resumeFailure = catchThrowable(() -> catchup.resumeSubscription(id));
+        return new CallerView(takenOver, catchingUp, paused, running, resumeFailure, catchup.isRunning(id));
+    }
+
+    private static void assertPausedUntilTheResume(Throwable startFailure, CallerView seen) {
+        assertAll(
+                () -> assertThat(startFailure).as("what the start threw").hasMessage("start failed"),
+                () -> assertThat(seen.takenOver()).as("whether the takeover replay handed over").isTrue(),
+                () -> assertThat(seen.catchingUp()).as("whether the takeover replay was still in flight before the resume").isFalse(),
+                () -> assertThat(seen.paused()).as("whether the subscription was paused before the resume").isTrue(),
+                () -> assertThat(seen.running()).as("whether the subscription ran before the resume").isFalse(),
+                () -> assertThat(seen.resumeFailure()).as("what the resume threw").isNull(),
+                () -> assertThat(seen.runningAfterTheResume()).as("whether the subscription runs after the resume").isTrue());
     }
 
     private void assertNothingTakenOver(String id, int readsBeforeTheStart) {
@@ -384,10 +1064,42 @@ class ReactorCatchupCrossRouteStartTest {
         final Map<String, NativeRun> latestRuns = new ConcurrentHashMap<>();
         final List<RunBoundHistoryLossListener> runBound = new CopyOnWriteArrayList<>();
         final List<String> resumedAt = new CopyOnWriteArrayList<>();
+        // The action each subscribe handed over, which emitLive(..) runs
+        final Map<String, Function<CloudEvent, Mono<Void>>> actions = new ConcurrentHashMap<>();
         volatile Runnable beforeTheNextStart = () -> {
         };
         volatile Runnable afterTheNextStart = () -> {
         };
+        // pauseSubscription(id) throws SubscriptionNotRunningException for a subscription it holds paused, as
+        // ReactorMongoSubscriptionModel does
+        volatile boolean refusesToPauseWhatItHoldsPaused;
+        // resumeSubscription(id) throws SubscriptionAlreadyRunningException for a subscription it runs, as
+        // ReactorMongoSubscriptionModel does
+        volatile boolean refusesToResumeWhatItRuns;
+        private final AtomicReference<@Nullable HeldThread> nextResumeHeld = new AtomicReference<>();
+        private final AtomicReference<@Nullable HeldThread> nextPauseHeld = new AtomicReference<>();
+        private final AtomicReference<@Nullable HeldThread> nextIsPausedHeld = new AtomicReference<>();
+
+        // Holds the next resumeSubscription(id) before it reads anything
+        HeldThread holdTheNextResume() {
+            return HeldThread.holdTheNextCall(nextResumeHeld);
+        }
+
+        HeldThread holdTheNextPause() {
+            return HeldThread.holdTheNextCall(nextPauseHeld);
+        }
+
+        HeldThread holdTheNextIsPaused() {
+            return HeldThread.holdTheNextCall(nextIsPausedHeld);
+        }
+
+        // Hands a live event to the action of id, as a wrapped model does only for a subscription it runs
+        void emitLive(String id, CloudEvent event) {
+            Function<CloudEvent, Mono<Void>> action = actions.get(id);
+            if (action != null && isRunning(id)) {
+                action.apply(event).subscribe();
+            }
+        }
 
         Checkpoint positionOf(String id) {
             Checkpoint liveStart = liveStarts.get(id);
@@ -445,6 +1157,7 @@ class ReactorCatchupCrossRouteStartTest {
                 throw new AssertionError("Expected the replay to hand over at a checkpoint, but was " + startAt.getClass().getName() + ": " + startAt);
             }
             liveStarts.put(subscriptionId, atCheckpoint.checkpoint);
+            actions.put(subscriptionId, action);
             subscribed.add(subscriptionId);
             latestRuns.put(subscriptionId, new Run());
             return handle(subscriptionId);
@@ -460,6 +1173,7 @@ class ReactorCatchupCrossRouteStartTest {
         public Mono<Void> cancelSubscription(String subscriptionId) {
             subscribed.remove(subscriptionId);
             paused.remove(subscriptionId);
+            actions.remove(subscriptionId);
             return Mono.empty();
         }
 
@@ -502,13 +1216,18 @@ class ReactorCatchupCrossRouteStartTest {
 
         @Override
         public boolean isPaused(String subscriptionId) {
+            HeldThread.holdIfAsked(nextIsPausedHeld);
             return paused.contains(subscriptionId);
         }
 
         @Override
         public Subscription resumeSubscription(String subscriptionId) {
+            HeldThread.holdIfAsked(nextResumeHeld);
             if (!subscribed.contains(subscriptionId)) {
                 throw new UnknownSubscriptionException(subscriptionId);
+            }
+            if (refusesToResumeWhatItRuns && !paused.contains(subscriptionId)) {
+                throw new SubscriptionAlreadyRunningException(subscriptionId);
             }
             paused.remove(subscriptionId);
             latestRuns.put(subscriptionId, new Run());
@@ -517,7 +1236,10 @@ class ReactorCatchupCrossRouteStartTest {
 
         @Override
         public void pauseSubscription(String subscriptionId) {
-            paused.add(subscriptionId);
+            HeldThread.holdIfAsked(nextPauseHeld);
+            if (!paused.add(subscriptionId) && refusesToPauseWhatItHoldsPaused) {
+                throw new SubscriptionNotRunningException(subscriptionId, "Subscription " + subscriptionId + " is already paused.");
+            }
         }
 
         private static Subscription handle(String subscriptionId) {
@@ -550,25 +1272,11 @@ class ReactorCatchupCrossRouteStartTest {
         }
 
         HeldThread blockTheNextCallingThread() {
-            HeldThread held = new HeldThread(new CountDownLatch(1), new CountDownLatch(1));
-            nextCallHeld.set(held);
-            return held;
+            return HeldThread.holdTheNextCall(nextCallHeld);
         }
 
         private void holdTheCallingThreadIfAsked() {
-            HeldThread held = nextCallHeld.getAndSet(null);
-            if (held == null) {
-                return;
-            }
-            held.entered().countDown();
-            try {
-                if (!held.released().await(10, TimeUnit.SECONDS)) {
-                    throw new AssertionError("The held read was never released");
-                }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new AssertionError(e);
-            }
+            HeldThread.holdIfAsked(nextCallHeld);
         }
 
         @Override
@@ -600,5 +1308,55 @@ class ReactorCatchupCrossRouteStartTest {
     }
 
     private record HeldThread(CountDownLatch entered, CountDownLatch released) {
+
+        static HeldThread notEntered() {
+            return new HeldThread(new CountDownLatch(1), new CountDownLatch(1));
+        }
+
+        static HeldThread holdTheNextCall(AtomicReference<@Nullable HeldThread> nextCallHeld) {
+            HeldThread held = notEntered();
+            nextCallHeld.set(held);
+            return held;
+        }
+
+        static void holdIfAsked(AtomicReference<@Nullable HeldThread> nextCallHeld) {
+            HeldThread held = nextCallHeld.getAndSet(null);
+            if (held != null) {
+                held.hold();
+            }
+        }
+
+        void hold() {
+            entered.countDown();
+            try {
+                if (!released.await(10, TimeUnit.SECONDS)) {
+                    throw new AssertionError("The held call was never released");
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(e);
+            }
+        }
+    }
+
+    // Holds the next get(..) that the gated thread makes while it holds the monitor, until the test releases it
+    private static final class GatedMap<K, V> extends ConcurrentHashMap<K, V> {
+        private final AtomicReference<@Nullable HeldThread> nextGetHeld = new AtomicReference<>();
+        private volatile @Nullable Thread gated;
+        private volatile Object monitor = new Object();
+
+        HeldThread holdTheNextGetOf(Thread caller, Object holdingTheMonitorOf) {
+            gated = caller;
+            monitor = holdingTheMonitorOf;
+            return HeldThread.holdTheNextCall(nextGetHeld);
+        }
+
+        @Override
+        public @Nullable V get(Object key) {
+            if (Thread.currentThread() == gated && Thread.holdsLock(monitor)) {
+                HeldThread.holdIfAsked(nextGetHeld);
+            }
+            return super.get(key);
+        }
     }
 }

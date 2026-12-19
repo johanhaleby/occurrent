@@ -292,6 +292,187 @@ class ReactorCatchupRunBoundHistoryLossTest {
     }
 
     @Test
+    void a_pause_the_wrapped_model_refused_while_the_takeover_waits_holds_the_takeover_that_a_start_that_fails_launches_as_it_ends_paused_until_a_resume() {
+        // Given a report of an open run, which the wrapped model then pauses for the takeover and refuses a pause of
+        Run run = new Run();
+        report(run);
+        wrapped.pauseSubscription(ID);
+        wrapped.refusesToPauseWhatItHoldsPaused = true;
+        wrapped.startResumesPausedSubscriptions = true;
+        Throwable pause = catchThrowable(() -> catchup.pauseSubscription(ID));
+
+        // When a start reopens the subscription in a new run, which reports the loss and has the takeover committed, and
+        // then throws, so the end of the start launches the takeover
+        AtomicBoolean reopened = new AtomicBoolean();
+        wrapped.afterTheNextStart = () -> {
+            Run reopenedIn = (Run) requireNonNull(wrapped.latestRuns.get(ID));
+            reopened.set(reopenedIn != run && wrapped.isRunning(ID));
+            HistoryLossHandling.TakeOver takeOver = report(reopenedIn);
+            wrapped.pauseSubscription(ID);
+            takeOver.afterPause().run();
+            throw new IllegalStateException("start failed");
+        };
+        Throwable start = catchThrowable(() -> catchup.start(true));
+        awaitNoReplayInFlight(catchup);
+        boolean pausedBeforeTheResume = catchup.isPaused(ID);
+        boolean wrappedPausedBeforeTheResume = wrapped.isPaused(ID);
+        Throwable resume = catchThrowable(() -> catchup.resumeSubscription(ID));
+
+        // Then the takeover hands over held paused, away from the lost live start, and runs once resumed
+        assertAll(
+                () -> assertThat(pause).as("what the pause throws").isNull(),
+                () -> assertThat(reopened).as("whether the start reopened the subscription in a new run").isTrue(),
+                () -> assertThat(start).as("what the start throws").hasMessage("start failed"),
+                () -> assertThat(wrapped.resumedAt).as("where the takeover handed over").hasSize(1).doesNotContain(liveStart),
+                () -> assertThat(pausedBeforeTheResume).as("whether the subscription is paused before the resume").isTrue(),
+                () -> assertThat(wrappedPausedBeforeTheResume).as("whether the wrapped model holds the subscription paused before the resume").isTrue(),
+                () -> assertThat(resume).as("what the resume throws").isNull(),
+                () -> assertThat(catchup.isRunning(ID)).as("whether the subscription runs").isTrue()
+        );
+    }
+
+    @Test
+    void a_start_that_resumes_every_subscription_drops_a_pause_the_wrapped_model_refused_while_the_takeover_waits_so_the_takeover_proposed_during_that_start_runs() {
+        // Given a report of an open run, which the wrapped model then pauses for the takeover and refuses a pause of
+        Run run = new Run();
+        report(run);
+        wrapped.pauseSubscription(ID);
+        wrapped.refusesToPauseWhatItHoldsPaused = true;
+        wrapped.startResumesPausedSubscriptions = true;
+        Throwable pause = catchThrowable(() -> catchup.pauseSubscription(ID));
+
+        // When a start reopens the subscription in a new run, which reports the loss and has the takeover committed
+        AtomicBoolean reopened = new AtomicBoolean();
+        wrapped.afterTheNextStart = () -> {
+            Run reopenedIn = (Run) requireNonNull(wrapped.latestRuns.get(ID));
+            reopened.set(reopenedIn != run && wrapped.isRunning(ID));
+            HistoryLossHandling.TakeOver takeOver = report(reopenedIn);
+            wrapped.pauseSubscription(ID);
+            takeOver.afterPause().run();
+        };
+        Throwable start = catchThrowable(() -> catchup.start(true));
+        awaitNoReplayInFlight(catchup);
+
+        // Then the takeover hands over away from the lost live start and runs, as the start resumed the subscription
+        assertAll(
+                () -> assertThat(pause).as("what the pause throws").isNull(),
+                () -> assertThat(reopened).as("whether the start reopened the subscription in a new run").isTrue(),
+                () -> assertThat(start).as("what the start throws").isNull(),
+                () -> assertThat(wrapped.resumedAt).as("where the takeover handed over").hasSize(1).doesNotContain(liveStart),
+                () -> assertThat(catchup.isPaused(ID)).as("whether the subscription is paused").isFalse(),
+                () -> assertThat(catchup.isRunning(ID)).as("whether the subscription runs").isTrue()
+        );
+    }
+
+    @Test
+    void a_resume_after_a_pause_the_wrapped_model_refused_while_the_takeover_waits_drops_that_pause_so_the_takeover_the_reopened_run_proposes_runs() {
+        // Given a report of an open run, which the wrapped model then pauses for the takeover and refuses a pause of
+        Run run = new Run();
+        report(run);
+        wrapped.pauseSubscription(ID);
+        run.open = false;
+        wrapped.refusesToPauseWhatItHoldsPaused = true;
+        Throwable pause = catchThrowable(() -> catchup.pauseSubscription(ID));
+
+        // When the subscription is resumed, which reopens it in a new run, and that run reports the loss and has the
+        // takeover committed
+        Throwable resume = catchThrowable(() -> catchup.resumeSubscription(ID));
+        Run reopenedIn = (Run) requireNonNull(wrapped.latestRuns.get(ID));
+        boolean reopened = reopenedIn != run && wrapped.isRunning(ID);
+        HistoryLossHandling.TakeOver takeOver = report(reopenedIn);
+        wrapped.pauseSubscription(ID);
+        takeOver.afterPause().run();
+        awaitNoReplayInFlight(catchup);
+
+        // Then the takeover hands over away from the lost live start and runs, as the resume dropped the pause
+        assertAll(
+                () -> assertThat(pause).as("what the pause throws").isNull(),
+                () -> assertThat(resume).as("what the resume throws").isNull(),
+                () -> assertThat(reopened).as("whether the resume reopened the subscription in a new run").isTrue(),
+                () -> assertThat(wrapped.resumedAt).as("where the takeover handed over").hasSize(1).doesNotContain(liveStart),
+                () -> assertThat(catchup.isPaused(ID)).as("whether the subscription is paused").isFalse(),
+                () -> assertThat(catchup.isRunning(ID)).as("whether the subscription runs").isTrue()
+        );
+    }
+
+    @Test
+    void a_resume_the_wrapped_model_refuses_after_a_pause_it_refused_while_the_takeover_waits_leaves_that_pause_holding_the_takeover_paused_until_a_resume() {
+        // Given a report of an open run, which the wrapped model then pauses for the takeover and refuses a pause of
+        Run run = new Run();
+        HistoryLossHandling.TakeOver takeOver = report(run);
+        wrapped.pauseSubscription(ID);
+        run.open = false;
+        wrapped.refusesToPauseWhatItHoldsPaused = true;
+        Throwable pause = catchThrowable(() -> catchup.pauseSubscription(ID));
+
+        // When a resume the wrapped model refuses before it reopens anything comes before what runs after that pause,
+        // and the takeover that then runs ends
+        IllegalStateException refusal = new IllegalStateException("The wrapped model refuses the resume");
+        wrapped.beforeTheNextResume = () -> {
+            throw refusal;
+        };
+        Throwable refusedResume = catchThrowable(() -> catchup.resumeSubscription(ID));
+        takeOver.afterPause().run();
+        awaitNoReplayInFlight(catchup);
+        boolean pausedBeforeTheResume = catchup.isPaused(ID);
+        Throwable resume = catchThrowable(() -> catchup.resumeSubscription(ID));
+
+        // Then the takeover hands over held paused, away from the lost live start, and runs once resumed
+        assertAll(
+                () -> assertThat(pause).as("what the pause throws").isNull(),
+                () -> assertThat(refusedResume).as("what the refused resume throws").isSameAs(refusal),
+                () -> assertThat(wrapped.resumedAt).as("where the takeover handed over").hasSize(1).doesNotContain(liveStart),
+                () -> assertThat(pausedBeforeTheResume).as("whether the subscription is paused before the resume").isTrue(),
+                () -> assertThat(resume).as("what the resume throws").isNull(),
+                () -> assertThat(catchup.isRunning(ID)).as("whether the subscription runs").isTrue()
+        );
+    }
+
+    @Test
+    void a_start_that_resumes_every_subscription_drops_a_pause_the_wrapped_model_refused_while_the_takeover_waits_after_a_resume_it_refused_during_that_start() {
+        // Given a report of an open run, which the wrapped model then pauses for the takeover and refuses a pause of
+        Run run = new Run();
+        report(run);
+        wrapped.pauseSubscription(ID);
+        run.open = false;
+        wrapped.refusesToPauseWhatItHoldsPaused = true;
+        wrapped.startResumesPausedSubscriptions = true;
+        Throwable pause = catchThrowable(() -> catchup.pauseSubscription(ID));
+
+        // When a start comes, during which a resume the wrapped model refuses before it reopens anything comes, and the
+        // start then reopens the subscription in a new run, which reports the loss and has the takeover committed
+        IllegalStateException refusal = new IllegalStateException("The wrapped model refuses the resume");
+        AtomicReference<Throwable> refusedResume = new AtomicReference<>();
+        wrapped.beforeTheNextStart = () -> {
+            wrapped.beforeTheNextResume = () -> {
+                throw refusal;
+            };
+            refusedResume.set(catchThrowable(() -> catchup.resumeSubscription(ID)));
+        };
+        AtomicBoolean reopened = new AtomicBoolean();
+        wrapped.afterTheNextStart = () -> {
+            Run reopenedIn = (Run) requireNonNull(wrapped.latestRuns.get(ID));
+            reopened.set(reopenedIn != run && wrapped.isRunning(ID));
+            HistoryLossHandling.TakeOver takeOver = report(reopenedIn);
+            wrapped.pauseSubscription(ID);
+            takeOver.afterPause().run();
+        };
+        Throwable start = catchThrowable(() -> catchup.start(true));
+        awaitNoReplayInFlight(catchup);
+
+        // Then the takeover hands over away from the lost live start and runs, as the start resumed the subscription
+        assertAll(
+                () -> assertThat(pause).as("what the pause throws").isNull(),
+                () -> assertThat(refusedResume.get()).as("what the resume during the start throws").isSameAs(refusal),
+                () -> assertThat(reopened).as("whether the start reopened the subscription in a new run").isTrue(),
+                () -> assertThat(start).as("what the start throws").isNull(),
+                () -> assertThat(wrapped.resumedAt).as("where the takeover handed over").hasSize(1).doesNotContain(liveStart),
+                () -> assertThat(catchup.isPaused(ID)).as("whether the subscription is paused").isFalse(),
+                () -> assertThat(catchup.isRunning(ID)).as("whether the subscription runs").isTrue()
+        );
+    }
+
+    @Test
     void a_restart_drops_the_takeover_a_pause_the_wrapped_model_refused_held_paused() {
         // Given a report of an open run, which the wrapped model then pauses for the takeover and refuses a pause of
         Run run = new Run();
