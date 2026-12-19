@@ -1104,8 +1104,11 @@ public final class ChangeStreamSubscriptions {
 
     /**
      * Takes the model's monitor itself while it cancels every subscription, and shuts the executor down without it.
+     * A cancel that throws doesn't stop the others or the executor's shutdown, and the first failure is thrown once
+     * they are all done, with the rest added as suppressed.
      */
     public void shutdown() {
+        List<RuntimeException> failures = new ArrayList<>();
         synchronized (monitor) {
             running = false;
             // Every waiter is released before the first close, since a close waits for the server, and one that stalls
@@ -1113,17 +1116,35 @@ public final class ChangeStreamSubscriptions {
             // handle that sees the flag stops waiting and answers false unless the cancel is already recorded
             held.forEach((subscriptionId, current) -> current.run().publishCancel(subscriptionId));
             shutdown = true;
-            idsThatAre(false).forEach(model::cancelSubscription);
-            // Cancelled too, so a question for the present still waiting for an executor thread isn't asked while the
+            for (String subscriptionId : idsThatAre(false)) {
+                try {
+                    model.cancelSubscription(subscriptionId);
+                } catch (RuntimeException e) {
+                    failures.add(e);
+                }
+            }
+            // Every run still held is cancelled here, the paused ones and any running one whose cancel threw before it
+            // was removed, so a question for the present still waiting for an executor thread isn't asked while the
             // executor shuts down below
             held.forEach((subscriptionId, current) -> {
-                if (current.paused()) {
+                try {
                     current.run().cancel(subscriptionId);
+                } catch (RuntimeException e) {
+                    failures.add(e);
                 }
             });
             held.clear();
         }
-        model.shutdownExecutor();
+        try {
+            model.shutdownExecutor();
+        } catch (RuntimeException e) {
+            failures.add(e);
+        }
+        if (!failures.isEmpty()) {
+            RuntimeException first = failures.getFirst();
+            failures.subList(1, failures.size()).forEach(first::addSuppressed);
+            throw first;
+        }
     }
 
     /**
