@@ -173,7 +173,7 @@ class ReactorStreamCatchupSubscriptionModelAfterShutdownTest {
         model.subscribe("replaying", FILTER, StartAt.checkpoint(GlobalCheckpoint.of(0)), cloudEvent -> Mono.empty());
 
         // The shutdown sets its flag and hasn't cancelled the catch-up yet
-        hook.afterTheReadIn("pauseSubscription", model.namedSubscriptions::beginShutdown);
+        hook.afterTheReadIn("pauseHoldingIdLock",model.namedSubscriptions::beginShutdown);
         Throwable thrown = catchThrowable(() -> model.pauseSubscription("replaying"));
         boolean pausedByTheRefusedPause = model.isPaused("replaying");
         model.shutdown();
