@@ -762,6 +762,47 @@ class ReactorCatchupCrossRouteStartTest {
                 () -> assertThat(catchup.isRunning(STREAM)).as("whether the subscription runs after the start failed").isFalse());
     }
 
+    @Test
+    void a_paused_replay_that_handed_over_during_a_start_that_fails_stays_paused_when_a_resume_under_way_in_the_wrapped_model_is_refused_as_already_running() throws InterruptedException {
+        // Given
+        wrapped.refusesToResumeWhatItRuns = true;
+        Sinks.Empty<Void> reads = reader.blockReads();
+        catchup.subscribe(STREAM, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), __ -> Mono.empty());
+        catchup.pauseSubscription(STREAM);
+        HeldThread resumeInTheWrappedModel = wrapped.holdTheNextResume();
+        AtomicReference<@Nullable Throwable> resumeFailure = new AtomicReference<>();
+        Thread resuming = new Thread(() -> resumeFailure.set(catchThrowable(() -> catchup.resumeSubscription(STREAM))));
+        AtomicBoolean handedOverRunning = new AtomicBoolean();
+        AtomicBoolean resumeHeldInTheWrappedModel = new AtomicBoolean();
+        wrapped.beforeTheNextStart = () -> {
+            reads.tryEmitEmpty();
+            handedOverRunning.set(!catchup.isCatchingUp(STREAM) && wrapped.isRunning(STREAM));
+            resuming.start();
+            try {
+                resumeHeldInTheWrappedModel.set(resumeInTheWrappedModel.entered().await(10, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            throw new IllegalStateException("start failed");
+        };
+        Throwable startFailure = catchThrowable(() -> catchup.start(true));
+
+        // When
+        resumeInTheWrappedModel.released().countDown();
+        resuming.join(TimeUnit.SECONDS.toMillis(10));
+
+        // Then
+        assertAll(
+                () -> assertThat(handedOverRunning).as("whether the replay handed over running during the start").isTrue(),
+                () -> assertThat(resumeHeldInTheWrappedModel).as("whether the resume reached the wrapped model during the start").isTrue(),
+                () -> assertThat(startFailure).as("what the start threw").hasMessage("start failed"),
+                () -> assertThat(resuming.isAlive()).as("whether the resume is still under way").isFalse(),
+                () -> assertThat(resumeFailure.get()).as("what the resume threw").isInstanceOf(SubscriptionAlreadyRunningException.class));
+        assertAll(
+                () -> assertThat(catchup.isPaused(STREAM)).as("whether the subscription is paused after the refused resume").isTrue(),
+                () -> assertThat(catchup.isRunning(STREAM)).as("whether the subscription runs after the refused resume").isFalse());
+    }
+
     private SubscriptionModel streamRoute() throws ReflectiveOperationException {
         Field route = ReactorCatchupSubscriptionModel.class.getDeclaredField("streamCatchupSubscriptionModel");
         route.setAccessible(true);
@@ -896,6 +937,10 @@ class ReactorCatchupCrossRouteStartTest {
         // pauseSubscription(id) throws SubscriptionNotRunningException for a subscription it holds paused, as
         // ReactorMongoSubscriptionModel does
         volatile boolean refusesToPauseWhatItHoldsPaused;
+        // resumeSubscription(id) throws SubscriptionAlreadyRunningException for a subscription it runs, as
+        // ReactorMongoSubscriptionModel does
+        volatile boolean refusesToResumeWhatItRuns;
+        private final AtomicReference<@Nullable HeldThread> nextResumeHeld = new AtomicReference<>();
         private final AtomicReference<@Nullable HeldThread> nextPauseHeld = new AtomicReference<>();
         private final AtomicReference<@Nullable HeldThread> nextIsPausedHeld = new AtomicReference<>();
         private final AtomicReference<@Nullable HeldThread> nextResumeReturnHeld = new AtomicReference<>();
@@ -903,6 +948,11 @@ class ReactorCatchupCrossRouteStartTest {
         // Holds the next resumeSubscription(id) once it resumed the subscription, before it returns
         HeldThread holdTheNextResumeReturn() {
             return HeldThread.holdTheNextCall(nextResumeReturnHeld);
+        }
+
+        // Holds the next resumeSubscription(id) before it reads anything
+        HeldThread holdTheNextResume() {
+            return HeldThread.holdTheNextCall(nextResumeHeld);
         }
 
         HeldThread holdTheNextPause() {
@@ -1032,8 +1082,12 @@ class ReactorCatchupCrossRouteStartTest {
 
         @Override
         public Subscription resumeSubscription(String subscriptionId) {
+            HeldThread.holdIfAsked(nextResumeHeld);
             if (!subscribed.contains(subscriptionId)) {
                 throw new UnknownSubscriptionException(subscriptionId);
+            }
+            if (refusesToResumeWhatItRuns && !paused.contains(subscriptionId)) {
+                throw new SubscriptionAlreadyRunningException(subscriptionId);
             }
             paused.remove(subscriptionId);
             latestRuns.put(subscriptionId, new Run());

@@ -227,8 +227,11 @@ final class NamedCatchupSupport {
     private final AtomicInteger startsUnderWay = new AtomicInteger();
     // How many resumes of each id that went to the wrapped model have not returned yet, whether or not the id had an
     // owner when they began. The wrapped model reopens by id, so a resume can replace the run of a record put in after it
-    // began. Raised under the lock of the id, see resumeEnded.
+    // began. Raised and lowered under the lock of the id, see resumeEnded.
     private final ConcurrentMap<String, Integer> resumesUnderWay = new ConcurrentHashMap<>();
+    // The pauses a start(true) that threw left to the resumes of each id under way, which the last of them to end
+    // restores unless a pause or resume took effect since, see resumeEnded. Changed under the lock of the id.
+    private final ConcurrentMap<String, List<ClearedPause>> pausesLeftToResumes = new ConcurrentHashMap<>();
     // What each id's cancelled subscribes can still leave in the wrapped model, see Leftovers
     private final ConcurrentMap<String, Leftovers> leftovers = new ConcurrentHashMap<>();
     // The catch-up route, which the evidence a reconciliation records is bound to, see ADR 192
@@ -1354,9 +1357,37 @@ final class NamedCatchupSupport {
         return false;
     }
 
+    // A failure of the pause a failed start left to the resume is thrown, with a failure of the decision suppressed on it
     private void resumeEnded(String subscriptionId) {
-        resumesUnderWay.compute(subscriptionId, (id, count) -> count == null || count <= 1 ? null : count - 1);
-        decideAfterReopens(subscriptionId);
+        Throwable failure = underIdLock(subscriptionId, () -> {
+            resumesUnderWay.compute(subscriptionId, (id, count) -> count == null || count <= 1 ? null : count - 1);
+            return resumesUnderWay.containsKey(subscriptionId) ? null : pauseLeftToResumes(subscriptionId);
+        });
+        try {
+            decideAfterReopens(subscriptionId);
+        } catch (RuntimeException | Error decisionFailure) {
+            failure = withFailure(failure, decisionFailure);
+        }
+        rethrow(failure);
+    }
+
+    // Called under the lock of the id once no resume of it that went to the wrapped model is under way. Pauses the id
+    // again for a start(true) that threw and left its pause to those resumes, as pauseAgain would have, unless a pause
+    // or resume of it took effect since. A resume that the wrapped model refused took none, so the subscription is
+    // paused again. Answers the failure of the pause.
+    private @Nullable Throwable pauseLeftToResumes(String subscriptionId) {
+        List<ClearedPause> left = pausesLeftToResumes.remove(subscriptionId);
+        if (left == null || shutdown || cancelledUnderWay(subscriptionId) || left.stream().noneMatch(pause -> pause.stillAsked(owned))) {
+            return null;
+        }
+        try {
+            pauseInWrappedModel(subscriptionId);
+        } catch (SubscriptionNotRunningException alreadyPaused) {
+            // Paused by the wrapped model, with no takeover of this class to mark
+        } catch (RuntimeException | Error e) {
+            return e;
+        }
+        return null;
     }
 
     // Unless a reopen of the id is still under way, decides the proposal of the record that owns the id now, which can
@@ -1672,9 +1703,10 @@ final class NamedCatchupSupport {
     // the wrapped model holds paused. That happens only while the record that owned the id at the clear still owns it
     // and no pause or resume of it took effect since, so neither a later subscribe under the id nor a later resume is
     // paused. The check and the pause run under the lock of the id. A resume that goes to the wrapped model calls it
-    // with no lock held and counts once it returned, so an id with such a resume under way is left to that resume, and
-    // one that fails leaves the subscription as the wrapped model has it. A pause that fails is suppressed on the
-    // failure of the start.
+    // with no lock held and counts once it returned, so an id with such a resume under way is left to that resume. The
+    // last such resume to end pauses it again unless a pause or resume took effect since, see resumeEnded, so a resume
+    // the wrapped model refuses doesn't drop the pause. A pause that fails here is suppressed on the failure of the
+    // start.
     private void pauseAgain(Collection<Unpaused> unpaused, List<ClearedPause> pauseAskedDropped, Throwable startFailure) {
         List<ClearedPause> inWrappedModel = new ArrayList<>(pauseAskedDropped);
         for (Unpaused cleared : unpaused) {
@@ -1696,8 +1728,14 @@ final class NamedCatchupSupport {
             // Under the lock of the id, so no cancel, subscribe, pause or resume of the id comes between the check and
             // the pause
             underIdLock(subscriptionId, () -> {
-                if (shutdown || !pause.stillAsked(owned) || cancelledUnderWay(subscriptionId) || resumesUnderWay.containsKey(subscriptionId)
-                        || !paused.add(subscriptionId)) {
+                if (shutdown || !pause.stillAsked(owned) || cancelledUnderWay(subscriptionId)) {
+                    return null;
+                }
+                if (resumesUnderWay.containsKey(subscriptionId)) {
+                    pausesLeftToResumes.computeIfAbsent(subscriptionId, id -> new ArrayList<>()).add(pause);
+                    return null;
+                }
+                if (!paused.add(subscriptionId)) {
                     return null;
                 }
                 try {
