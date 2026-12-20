@@ -314,6 +314,45 @@ public class MongoCommons {
     }
 
     /**
+     * {@code resolved}, or the position at {@code refusedTime} as an operation time, which includes what was written at
+     * that time, when {@code resolved} is an operation time after it or a resume token at or after it. A resume token
+     * at {@code refusedTime} is replaced too, since changes of one transaction share a cluster time and a token opens
+     * after its own change. The refused token itself is returned as it is, since opening at its time is already what
+     * {@link OpenedAt#of(StartAt, StartAt, RefusedResumeTokens)} does with it. A position that holds no time this can
+     * read, or is an operation time at or before {@code refusedTime}, is returned as it is, and so is any position
+     * when {@code refusedTime} is {@code null}.
+     */
+    public static StartAt notAfter(StartAt resolved, @Nullable BsonTimestamp refusedTime, @Nullable BsonDocument refusedToken) {
+        if (refusedTime == null) {
+            return resolved;
+        }
+        boolean replace = applyResolvedStartPosition(false,
+                (none, resumeToken) -> {
+                    BsonTimestamp time = clusterTimeOf(resumeToken);
+                    return time != null && time.compareTo(refusedTime) >= 0 && !resumeToken.equals(refusedToken);
+                },
+                (none, operationTime) -> operationTime.compareTo(refusedTime) > 0, resolved);
+        return replace ? StartAt.checkpoint(new MongoOperationTimeCheckpoint(refusedTime)) : resolved;
+    }
+
+    /**
+     * The dynamic position {@code tracked} with a bound: what it answers never opens later than {@code refusedTime},
+     * the cluster time of the resume token MongoDB refused, or the event that made MongoDB refuse it is skipped. An
+     * answer at the present opens at {@code refusedTime}, since the present is after it, and any other answer goes
+     * through {@link #notAfter(StartAt, BsonTimestamp, BsonDocument)}. A model keeps the bound in the position it
+     * tracks, so reading a document or choosing another position drops it.
+     */
+    public static StartAt boundedByRefusedToken(StartAt tracked, BsonTimestamp refusedTime, BsonDocument refusedToken) {
+        return StartAt.dynamic(context -> {
+            StartAt answered = tracked.get(context);
+            if (answered != null && opensAtThePresent(answered)) {
+                return StartAt.checkpoint(new MongoOperationTimeCheckpoint(refusedTime));
+            }
+            return answered == null ? null : notAfter(answered, refusedTime, refusedToken);
+        });
+    }
+
+    /**
      * The resume token {@code resolved} opens a change stream at, or {@code null} when it opens at a time or at the
      * present.
      */
@@ -1232,6 +1271,14 @@ public class MongoCommons {
 
         public StartAt tracked() {
             return tracked;
+        }
+
+        /**
+         * This opening with {@code tracked} as the position it tracked. Decodes nothing, so a model can call it under a
+         * lock.
+         */
+        public OpenedAt withTracked(StartAt tracked) {
+            return new OpenedAt(openingPosition, tracked, atThePresent, resumeToken, refusedTokenTime);
         }
 
         public @Nullable BsonDocument resumeToken() {

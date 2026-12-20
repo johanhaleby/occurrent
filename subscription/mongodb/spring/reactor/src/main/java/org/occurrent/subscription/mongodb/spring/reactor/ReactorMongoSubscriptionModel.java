@@ -588,6 +588,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
                         changeStreamAt(position, internalSubscription.filter).flatMap(changeStream -> DriverChangeStreamCursor.open(changeStream).doOnError(opening::raisedByCursor)).doOnNext(__ -> internalSubscription.changeStreamOpened(run)).doOnSubscribe(__ -> run.opened()),
                         cursor -> Mono.defer(() -> nextBatch(internalSubscription, run, cursor, opening)).repeat(),
                         cursor -> Mono.fromRunnable(cursor::close)))
+                .doOnError(throwable -> opening.boundTrackedPosition(throwable, (expected, bounded) -> run.compareAndMove(currentStartAt, expected, bounded)))
                 .onErrorMap(throwable -> opening.refusedResumeTokenOrItself(internalSubscription.subscriptionId, throwable, internalSubscription.refusedResumeTokens))
                 .onErrorResume(DriverChangeStreamCursor.Unavailable.class, unavailable -> {
                     if (readsQuietPositions.compareAndSet(true, false)) {
@@ -786,12 +787,18 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
                     });
         }).doOnError(throwable -> {
             if (cannotOpenAt(throwable)) {
+                // Judged outside the lock, see Opening
+                RefusalBound bound = opening.refusalBound(throwable);
                 whileOpen.accept(() -> {
                     OpenedAt recorded = recordedUntilRead.getAndSet(null);
-                    if (recorded != null && recordOpeningPosition.test(recorded.openingPosition(), recorded.tracked())) {
-                        // Puts back the opening that tracked the dynamic position, since a later opening at the recorded
-                        // position replaced it, and lostFrom would then name no checkpoint
-                        opened.accept(recorded);
+                    if (recorded != null) {
+                        // The dynamic position comes back with the bound of a refused token, see RefusalBound
+                        StartAt restored = bound == null ? recorded.tracked() : bound.applyTo(recorded.tracked());
+                        if (recordOpeningPosition.test(recorded.openingPosition(), restored)) {
+                            // Puts back the opening that tracked the dynamic position, since a later opening at the recorded
+                            // position replaced it, and lostFrom would then name no checkpoint
+                            opened.accept(restored == recorded.tracked() ? recorded : recorded.withTracked(restored));
+                        }
                     }
                 });
             }
@@ -1270,8 +1277,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         return StartAt.dynamic(ctx -> {
             StartAt answered = startAt.get(ctx);
             if (MongoCommons.isCatchupPosition(answered)) {
-                logResumingFromItsOwnPosition(subscriptionId, answered);
-                // Answered before the present is read, since a paused position that is itself a resume at a dynamic
+                logResumingFromItsOwnPosition(subscriptionId, answered);                // Answered before the present is read, since a paused position that is itself a resume at a dynamic
                 // position sets the present it was made with when it answers
                 StartAt readTo = paused.currentStartAt.get().get(ctx);
                 presentAt.set(paused.presentAt.get());
@@ -1728,6 +1734,26 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
             readSinceOpened = true;
         }
 
+        // The bound of the resume token MongoDB refused when throwable is its refusal of the token this opening sent,
+        // judged as refusedResumeTokenOrItself does, and null for anything else or a token with no time to read. Outside
+        // any lock, since it walks the causes of throwable
+        @Nullable RefusalBound refusalBound(Throwable throwable) {
+            BsonDocument token = throwable == raisedByCursor ? MongoCommons.refusedResumeToken(throwable, openedAt, readSinceOpened) : null;
+            BsonTimestamp time = token == null ? null : MongoCommons.clusterTimeOf(token);
+            return time == null ? null : new RefusalBound(time, token);
+        }
+
+        // Where the driver's cursor refused the token before it returned a cursor, the position the run tracked is still the
+        // dynamic one, since changeStreamOpened records where the run opened only once the cursor is there. Puts the bound on
+        // it, through the run's compare and move, so a run that no longer owns the subscription writes nothing. A token
+        // refused later finds the tracked position already fixed at the token, which opens at its time
+        void boundTrackedPosition(Throwable throwable, BiPredicate<StartAt, StartAt> compareAndMove) {
+            RefusalBound bound = refusalBound(throwable);
+            OpenedAt at = openedAt;
+            if (bound != null && at != null && at.tracked().isDynamic()) {
+                compareAndMove.test(at.tracked(), bound.applyTo(at.tracked()));
+            }
+        }
         void reached(BsonDocument position) {
             OpenedAt current = openedAt;
             if (current == null || !position.equals(current.resumeToken())) {
@@ -1752,6 +1778,18 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
                 return new StartPositionRefused(refusal);
             }
             return new ResumeTokenRefused(resumeToken, fallBackTo, refused.add(resumeToken, fallBackTo), throwable);
+        }
+    }
+
+    // What MongoDB's refusal of a resume token says about where the retry may open: never later than the token's cluster time,
+    // or the event that made it refuse is skipped. One rule for every path that opens a change stream, the driver's cursor and
+    // Spring's changeStream alike: wherever a 280 for the token an opening sent is recorded, the run puts the bound on the
+    // position it tracks, through its own compare and move. The bound belongs to that position, so a document read, a position
+    // the caller picks with resumeSubscription(id, startAt) or a run that no longer owns the subscription never carries or
+    // writes one
+    private record RefusalBound(BsonTimestamp time, BsonDocument token) {
+        StartAt applyTo(StartAt tracked) {
+            return MongoCommons.boundedByRefusedToken(tracked, time, token);
         }
     }
 
