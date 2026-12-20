@@ -235,9 +235,9 @@ The counter has to end at or above the highest position any event holds, and a w
 can reserve a position an event already holds, or one a consumer has read past. So the raise comes last. Stop every
 application that writes to the store before the first position repair in this step, and keep them stopped through
 every one of them: the hand fixes below, including each string position you restore, and the second run of the
-repair. Raise the counter only after the last of them, and start the writers only once the read-back below has shown
-the raise. A position repaired after the raise can sit above the counter, so if one is, run the commands below again
-before the writers start. A raise can also make a position the repair rejected eligible, which the repeat loop after
+repair. Raise the counter only after the last of them. The writers start only under [the restart rule](#the-restart-rule)
+at the end of step 6, which includes the read-back below. A position repaired after the raise can sit above the
+counter, so if one is, run the commands below again. A raise can also make a position the repair rejected eligible, which the repeat loop after
 the second run handles. The raise is a write like any other. If the primary steps down before it reaches
 a majority of the members, the new primary comes up without it and the old counter is back. A writer that started in
 between reserves positions below the ones a consumer has already read past, and that consumer never sees those
@@ -256,7 +256,7 @@ db.events.find({ $expr: { $isNumber: "$position" } }, { position: 1 }).sort({ po
 db.events_position.updateOne({ _id: "dcb" }, { $max: { position: NumberLong("<n>") } }, { upsert: true, writeConcern: { w: "majority" } })
 ```
 
-Then read the counter back at majority, and start the writers only once it shows at least `<n>` as an int64:
+Then read the counter back at majority. It has to show at least `<n>` as an int64:
 
 ```javascript
 db.events_position.find({ _id: "dcb" }).readConcern("majority")
@@ -289,7 +289,7 @@ above 2^53 before `NumberLong` sees it.
 
 If the counter is still not a whole number the store accepts after that, which its next startup still refuses, replace
 it with `$set: { position: NumberLong("<n>") }` in place of `$max`, with the same `<n>`, the same
-`writeConcern: { w: "majority" }`, the writers still stopped and the same read-back before they start.
+`writeConcern: { w: "majority" }`, the writers still stopped and the same read-back.
 
 `PositionBackfill.seedCounter()` from `occurrent-eventstore-mongodb-position-backfill` runs the same `$max` with
 `upsert`, to the number of events plus its `counterSeedSlack`, 10,000 by default, and fails on a counter document
@@ -375,11 +375,12 @@ writers stay stopped through all of it, and the loop is:
 3. Look at the unrecoverable events that run reported. If any is `POSITION_ABOVE_COUNTER` and its position is now at or
    below the counter you read back, or you have restored a position by hand since that run, go back to step 1 and run the
    repair again. Keep every run's range.
-4. Stop when a run reports no `POSITION_ABOVE_COUNTER` event at or below the counter you last read back, and the
-   `find` in step 6 returns a position no higher than that counter. Only then start the writers.
+4. Stop when a run reports no `POSITION_ABOVE_COUNTER` event at or below the counter you last read back. That makes
+   the loop stable and does not let the writers start. Go on to step 6.
 
 Each pass either raises the counter or finishes, and the counter only grows, so the loop ends. A `POSITION_ABOVE_COUNTER`
-event still above the final counter is one you decided to leave, as step 5 describes.
+event still above the final counter is one you decided to leave, as step 5 describes. If a check in step 6 finds
+damage, it sends you back to step 1 of this loop, as [the restart rule](#the-restart-rule) says.
 
 ### 6. [you] Verify
 
@@ -392,7 +393,7 @@ db.getMongo().setReadConcern("majority")
 
 The repair and the hand fixes in step 5 are written at the write concern your deployment gives them, which can be
 `w: 1`. A write that a failover has rolled back puts the damage back, and only a majority read shows what stays. If
-a count below is not `0` after a failover that happened since the repair, run the repair again.
+a count below is not `0`, [the restart rule](#the-restart-rule) says what to do.
 
 ```javascript
 const validPosition = { $and: [
@@ -434,8 +435,8 @@ and it should be no higher than the `position` field of the counter document the
 to be an int32 or an int64 at or above zero. mongosh prints an int32 and a double the same way, so
 `db.events_position.findOne({ _id: "dcb", position: { $type: ["int", "long"] } })` is the check, and it returns
 nothing for any other type. Without
-a counter document the stores read the counter as zero, so the `find` should then return nothing. Restart the
-application and confirm the startup warning is gone, unless step 5 left an event alone on purpose. A position still
+a counter document the stores read the counter as zero, so the `find` should then return nothing. Once the restart
+rule is met and the application is running, confirm the startup warning is gone, unless step 5 left an event alone on purpose. A position still
 stored as a string, which every `POSITION_ALREADY_TAKEN` event you accepted has, brings that warning back on every
 start of a store that writes position. A store that writes no position, one built with `withoutStreamPosition()` or
 one that turned position off over unpositioned history, runs the damage check only while `requireRepairedEvents` is
@@ -444,8 +445,33 @@ on. With the setting off it logs no warning, so a quiet start there does not sho
 A store with `requireRepairedEvents` on runs these same checks when it starts and refuses while any of them finds an
 event or a counter it cannot use, so an event you left alone keeps it down. Fix the event by hand as step 5 describes, or turn the setting off
 once you have decided to live with it. A fix by hand here is a position repair like the others, so stop the writers
-again first and raise the counter after it, as step 5 describes. If the fix raises a position the counter now covers, or
-makes an event the repair rejected eligible, repeat the loop in step 5 before the writers start.
+again first and raise the counter after it, as step 5 describes. Then the restart rule applies again from the top.
+
+#### The restart rule
+
+This is the only condition for starting the writers, and every other paragraph in this runbook points here. Start them
+only when all of these hold at once:
+
+1. The repair loop in step 5 is stable. Its last run reported no `POSITION_ABOVE_COUNTER` event at or below the counter
+   you last read back, and you have restored no position by hand since that run.
+2. The counter read back at majority is an int64 at or above `<n>`, and `db.events_position.findOne({ _id: "dcb",
+   position: { $type: ["int", "long"] } })` returns it.
+3. Every check in this step passes on a majority read: the four counts are `0`, the `find` returns a position no higher
+   than the counter, and the counter document exists with a numeric `position`.
+
+The exceptions are the events step 5 told you to leave alone and you accepted: a position left as a string, a
+`POSITION_ABOVE_COUNTER` event left above the final counter, and a plain stream event whose `position` holds `null`.
+Each may make a count above `0`. Nothing else is an exception.
+
+A repair that reported success is not enough for check 3. The repair and the hand fixes can be written at `w: 1`, and a
+failover can roll back a restored string position or a rebuilt tag array after the tool said it succeeded. The counter
+read-back and the `find` can both still pass then, because the `find` reads only valid numeric positions and the
+counter is a different document. Only the four counts see it, so a position-based or DCB consumer that started
+against such a store would read past events that are still invisible.
+
+If a check finds damage you did not accept, or a failover happened since the last run, keep the writers stopped, go back
+to step 1 of the loop in step 5, keep every run's range and every hand-set position, and run this step again from its
+first query. Do not start the writers on the argument that the damage is small.
 
 ### 7. [you] Recover consumers that read past a repaired position
 
@@ -575,7 +601,8 @@ There is nothing to roll back in the tool itself. A repaired event is what a run
 0.33.0 reads it exactly as it reads any other event, and downgrading after a repair is safe.
 
 A replica set failover is a different rollback, and the counter raise in step 5 is the write it can hurt. See that step
-for why the writers are stopped and the raise is read back at majority.
+for why the writers are stopped, and see [the restart rule](#the-restart-rule) for what has to pass before they
+start.
 
 Rolling back to 0.33.0 does bring back the defect. Calling `updateEvent` there damages events again, including ones
 you just repaired.
