@@ -225,6 +225,10 @@ final class NamedCatchupSupport {
     // How many start(true)s have not returned yet. The wrapped start reopens every id it holds, including one this model
     // had no owner of when the start began, so every proposal waits for each of them, see startEnded.
     private final AtomicInteger startsUnderWay = new AtomicInteger();
+    // What the handovers waiting for every start(true) under way to end wait for, null when none waits. Changed under
+    // its own monitor, together with the last end of a start, see whileStartsUnderWay.
+    private final Object startsEndedLock = new Object();
+    private Sinks.@Nullable Empty<Void> startsEnded;
     // How many resumes of each id that went to the wrapped model have not returned yet, whether or not the id had an
     // owner when they began. The wrapped model reopens by id, so a resume can replace the run of a record put in after it
     // began. Raised under the lock of the id, see resumeEnded.
@@ -1007,6 +1011,12 @@ final class NamedCatchupSupport {
                 if (held == null && record != null) {
                     held = record.pauseAsked.whileHeld();
                 }
+                // A pause no start holds, asked for once a start(true) under way read the pauses, waits for that start
+                // to end, since its wrapped start can reopen the subscription the handover paused, whether it returns
+                // or throws after that
+                if (held == null && state.pendingPause.get()) {
+                    held = whileStartsUnderWay();
+                }
                 if (held != null) {
                     return held;
                 }
@@ -1218,11 +1228,22 @@ final class NamedCatchupSupport {
         CatchupState taking = registerTakeOver(subscriptionId, made);
         if (taking != null && pauseAsked) {
             synchronized (taking) {
-                taking.pendingPause.set(true);
+                pauseTakeOver(taking);
             }
         }
         proposal.launches = taking;
         return taking;
+    }
+
+    // Called with the monitor of taking held, for a takeover of a subscription the caller paused while its takeover was
+    // proposed. Parked until a resume, or a start(true) that returned, launches it, since the wrapped model calls the
+    // action of a paused subscription for no event, and the takeover replay would call it for each event it reads. A
+    // takeover already launched, by a start that held the pause and then threw, hands over paused.
+    private static void pauseTakeOver(CatchupState taking) {
+        taking.pendingPause.set(true);
+        if (taking.launchPending) {
+            taking.parked.set(true);
+        }
     }
 
     // Called under the lock of the id by a resume. A proposal whose run is still open is applied, as a report applied
@@ -1310,7 +1331,33 @@ final class NamedCatchupSupport {
     // Ends a start counted by startBegins or by start(true). True once the last start under way ended, and then
     // decideAfterStart decides what waited for it.
     boolean startEnds() {
-        return startsUnderWay.decrementAndGet() == 0;
+        Sinks.Empty<Void> woken;
+        synchronized (startsEndedLock) {
+            if (startsUnderWay.decrementAndGet() != 0) {
+                return false;
+            }
+            woken = startsEnded;
+            startsEnded = null;
+        }
+        // A woken handover goes on on boundedElastic, see handOverOnceNoStartHoldsThePause
+        if (woken != null) {
+            woken.tryEmitEmpty();
+        }
+        return true;
+    }
+
+    // What completes once no start(true) is under way, or null when none is. A start that begins after the read below
+    // began after the pause the waiting handover found, so that start resumes the subscription as any start(true) does.
+    private @Nullable Mono<Void> whileStartsUnderWay() {
+        synchronized (startsEndedLock) {
+            if (startsUnderWay.get() == 0) {
+                return null;
+            }
+            if (startsEnded == null) {
+                startsEnded = Sinks.empty();
+            }
+            return startsEnded.asMono();
+        }
     }
 
     // Decides the proposal of every id, and still decides the other ids when the decision of one throws. Adds the
@@ -1343,7 +1390,7 @@ final class NamedCatchupSupport {
         return failure;
     }
 
-    private static Throwable withFailure(@Nullable Throwable failure, Throwable e) {
+    static Throwable withFailure(@Nullable Throwable failure, Throwable e) {
         if (failure == null) {
             return e;
         }
@@ -1353,13 +1400,16 @@ final class NamedCatchupSupport {
         return failure;
     }
 
+    // Unchanged, a checked exception from a wrapped start included
     static void rethrow(@Nullable Throwable failure) {
-        if (failure instanceof Error error) {
-            throw error;
-        }
         if (failure != null) {
-            throw (RuntimeException) failure;
+            NamedCatchupSupport.<RuntimeException>throwUnchecked(failure);
         }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T extends Throwable> void throwUnchecked(Throwable failure) throws T {
+        throw (T) failure;
     }
 
     private static boolean isSuppressedOn(Throwable failure, Throwable suppressed) {
@@ -1539,12 +1589,23 @@ final class NamedCatchupSupport {
 
     void start(boolean resumeSubscriptionsAutomatically) {
         if (managesNamedSubscriptions()) {
-            startUnlessShutdown(resumeSubscriptionsAutomatically);
+            startUnlessShutdown(resumeSubscriptionsAutomatically, null);
         }
     }
 
-    // False when this model was shut down, which starts nothing
-    private boolean startUnlessShutdown(boolean resumeSubscriptionsAutomatically) {
+    // A start of one route of a model that runs several routes over one wrapped model. Adds the replays this start
+    // launches to launches instead of running them, so the model runs them once every route has started, since a replay
+    // can run its reader or action on this thread and block it before a later route clears its stopped flag and claims
+    // its parked replays.
+    void startDeferringLaunches(boolean resumeSubscriptionsAutomatically, List<Runnable> launches) {
+        if (managesNamedSubscriptions()) {
+            startUnlessShutdown(resumeSubscriptionsAutomatically, launches);
+        }
+    }
+
+    // False when this model was shut down, which starts nothing. Runs the launches here when deferred is null, and adds
+    // them to deferred otherwise.
+    private boolean startUnlessShutdown(boolean resumeSubscriptionsAutomatically, @Nullable List<Runnable> deferred) {
         SubscriptionModel delegate = requireNamed();
         // Each pause asked for before this start, which it clears only once the wrapped start returned
         List<HeldPause> held = new ArrayList<>();
@@ -1570,27 +1631,26 @@ final class NamedCatchupSupport {
                         // Before the wrapped model starts, since a replay can hand over while it starts
                         catchingUp.forEach((subscriptionId, state) -> holdPause(subscriptionId, state, held));
                     }
-                    // Cleared only once the wrapped model has started, so a start that throws keeps this model stopped and a
-                    // parked replay, or one a pause held before its first launch, waits for the next start or resume.
                     synchronized (startLock) {
                         if (shutdown) {
                             return false;
                         }
-                        delegate.start(resumeSubscriptionsAutomatically);
-                        stopped = false;
+                        startFailure = startWrapped(delegate, resumeSubscriptionsAutomatically);
                     }
-                    // Before the proposals are decided and before a replay this start held hands over
-                    clearHeldPauses(held, unpaused, woken);
+                    // Before the proposals are decided and before a replay this start held hands over. A start that threw
+                    // clears none of the pauses it held.
+                    if (startFailure == null) {
+                        clearHeldPauses(held, unpaused, woken);
+                    }
                 } catch (RuntimeException | Error e) {
                     startFailure = e;
                     throw e;
                 } finally {
                     if (resumeSubscriptionsAutomatically) {
-                        decisionFailure = startEnded(startFailure, launches);
+                        decisionFailure = startEnded(null, launches);
                     }
                 }
             } finally {
-                // Also when the start threw, which clears none of the pauses it held
                 releaseHeldPauses(held, woken);
             }
             // Each parked replay, and each takeover this start unpaused before its first launch, is claimed before the
@@ -1599,36 +1659,96 @@ final class NamedCatchupSupport {
             // flight, which can be handing over on its own thread, is never waited for. Neither kind can be handing
             // over, since a handover runs only for a replay that is launched and not parked. A resume or another start
             // can launch a parked replay between the pick and the monitor, and its handover then holds this start up,
-            // as every start(true) of 0.34.0 waits on any handover. A decision that threw launches none.
-            if (resumeSubscriptionsAutomatically && decisionFailure == null) {
-                catchingUp.values().forEach(state -> {
-                    if (!state.parked.get() && !(state.launchPending && unpaused.contains(state))) {
-                        return;
-                    }
-                    Object launched;
-                    synchronized (state) {
-                        Object unparked = launch(state, true);
-                        // A takeover a pause held before its first launch, which the wrapped model then never launches
-                        // since that pause reached it first, launches here as a resume would launch it
-                        launched = unparked == null && unpaused.contains(state) ? launch(state, false) : unparked;
-                    }
-                    if (launched != null) {
-                        launches.add(() -> state.launcher.accept(launched));
-                    }
-                });
+            // as every start(true) of 0.34.0 waits on any handover. A decision that threw launches none. A wrapped start
+            // that threw while the wrapped model runs launches them too. A parked replay whose pause is still set, which
+            // a start that threw kept or the caller asked for during the start, stays parked until a resume.
+            if (resumeSubscriptionsAutomatically && decisionFailure == null && !stopped) {
+                claimLaunchesAfterStart(unpaused, launches);
             }
         } finally {
             // Once every pause and proposal is decided and every launch claimed. A woken handover goes on on
             // boundedElastic, so it doesn't wait for a replay launched below, and no launch waits for it. The launches
             // run on this thread, one after the other, as in 0.34.0, so a replay whose reader or action blocks this
-            // thread holds the launch of the next one.
+            // thread holds the launch of the next one. Deferred, the model of several routes runs them the same way once
+            // every route has started.
             woken.forEach(Sinks.Empty::tryEmitEmpty);
-            Throwable failure = launchAll(launches, decisionFailure);
-            if (startFailure == null) {
-                rethrow(failure);
+            // The wrapped start's own exception stays the one this start throws, with the others suppressed on it
+            Throwable failure = startFailure == null || decisionFailure == null ? startFailure : withFailure(startFailure, decisionFailure);
+            failure = failure == null ? decisionFailure : failure;
+            if (deferred == null) {
+                failure = launchAll(launches, failure);
+            } else {
+                deferred.addAll(launches);
             }
+            rethrow(failure);
         }
         return true;
+    }
+
+    // Adds to launches each parked replay whose pause isn't set, and each takeover in unpaused that waits for its first
+    // launch
+    private void claimLaunchesAfterStart(Set<CatchupState> unpaused, List<Runnable> launches) {
+        catchingUp.values().forEach(state -> {
+            if (!state.parked.get() && !(state.launchPending && unpaused.contains(state))) {
+                return;
+            }
+            if (state.parked.get() && state.pendingPause.isSet()) {
+                return;
+            }
+            Object launched;
+            synchronized (state) {
+                Object unparked = launch(state, true);
+                // A takeover a pause held before its first launch, which the wrapped model then never launches since
+                // that pause reached it first, launches here as a resume would launch it
+                launched = unparked == null && unpaused.contains(state) ? launch(state, false) : unparked;
+            }
+            if (launched != null) {
+                launches.add(() -> state.launcher.accept(launched));
+            }
+        });
+    }
+
+    // A start of a model that runs several routes over one wrapped model, for a route whose own start didn't run since
+    // the start of an earlier route threw. Doesn't start the wrapped model again, since a second wrapped start(true)
+    // would resume the subscriptions paused in the wrapped model and the pauses this route holds. When the wrapped
+    // model runs, this route counts as started and, for start(true), launches the parked replays whose pause isn't set,
+    // as its own start would after a wrapped start that threw, adding them to launches for the model to run once every
+    // route has started. Does nothing once this model was shut down.
+    void startAfterAnEarlierRouteThrew(boolean resumeSubscriptionsAutomatically, List<Runnable> launches) {
+        if (!managesNamedSubscriptions()) {
+            return;
+        }
+        SubscriptionModel delegate = requireNamed();
+        synchronized (startLock) {
+            if (shutdown || !delegate.isRunning()) {
+                return;
+            }
+            stopped = false;
+        }
+        if (resumeSubscriptionsAutomatically) {
+            claimLaunchesAfterStart(Collections.emptySet(), launches);
+        }
+    }
+
+    // Starts the wrapped model and answers what its start threw, or null. Any throwable, since a wrapped model written in
+    // Kotlin, or one that throws sneakily, can throw a checked exception from start(..). This model is started once the
+    // wrapped start returned, and also when it threw while the wrapped model runs, whether it started and then threw or
+    // ran before the start, as the blocking catch-up models do, since nothing tells the two apart. Called under startLock.
+    private @Nullable Throwable startWrapped(SubscriptionModel delegate, boolean resumeSubscriptionsAutomatically) {
+        try {
+            delegate.start(resumeSubscriptionsAutomatically);
+        } catch (Throwable failure) {
+            try {
+                if (delegate.isRunning()) {
+                    stopped = false;
+                }
+            } catch (RuntimeException | Error e) {
+                failure.addSuppressed(e);
+            }
+            return failure;
+        }
+        stopped = false;
+        return null;
     }
 
     boolean isStopped() {
@@ -1753,7 +1873,7 @@ final class NamedCatchupSupport {
             synchronized (taking) {
                 if (!taking.handedOver.get() && !taking.cancelled.get()) {
                     record.pauseAsked.set(false);
-                    taking.pendingPause.set(true);
+                    pauseTakeOver(taking);
                     addWake(woken, taking.pendingPause);
                 }
             }
@@ -1854,7 +1974,7 @@ final class NamedCatchupSupport {
         refuseIfHistoryLost(subscriptionId);
         // Resuming one subscription starts a stopped model without resuming the others, as the life-cycle contract
         // says, whether its replay is parked or it has handed over. A start that throws resumes nothing.
-        if (stopped && isPaused(subscriptionId) && !startUnlessShutdown(false)) {
+        if (stopped && isPaused(subscriptionId) && !startUnlessShutdown(false, null)) {
             throw shutDownRefusal("resume", subscriptionId);
         }
         Resumed resumed = underIdLock(subscriptionId, () -> resumeHoldingIdLock(subscriptionId));

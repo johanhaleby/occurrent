@@ -213,7 +213,7 @@ class ReactorStreamCatchupSubscriptionModelAfterShutdownTest {
         model.subscribe("parked", FILTER, StartAt.checkpoint(GlobalCheckpoint.of(0)), cloudEvent -> Mono.empty());
 
         // The read the start makes itself to go through the parked subscriptions
-        hook.afterTheReadIn("startUnlessShutdown", model.namedSubscriptions::beginShutdown);
+        hook.afterTheReadIn("claimLaunchesAfterStart",model.namedSubscriptions::beginShutdown);
         model.start(true);
         model.shutdown();
 
