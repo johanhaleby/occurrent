@@ -984,7 +984,7 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
     // also catches ShutdownSignalException, which extends it.
     private void closeChannelIgnoringFailure() {
         try {
-            consumeChannel.close();
+            RabbitMqTeardown.closeUnlessBrokerClosed(consumeChannel);
         } catch (IOException | TimeoutException | RuntimeException ignored) {
             // See above.
         }
@@ -1114,7 +1114,7 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
 
     private void closeChannelIgnoringIoFailure() {
         try {
-            consumeChannel.close();
+            RabbitMqTeardown.closeUnlessBrokerClosed(consumeChannel);
         } catch (IOException | ShutdownSignalException | TimeoutException ignored) {
             // Best effort, mirroring RabbitMqCloudEventSink#close's own channel teardown.
         }

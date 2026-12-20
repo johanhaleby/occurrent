@@ -26,6 +26,7 @@ import com.mongodb.MongoClientSettings;
 import com.mongodb.MongoCommandException;
 import com.mongodb.ServerAddress;
 import com.mongodb.client.model.changestream.ChangeStreamDocument;
+import com.mongodb.reactivestreams.client.ChangeStreamPublisher;
 import com.mongodb.reactivestreams.client.MongoClient;
 import com.mongodb.reactivestreams.client.MongoClients;
 import com.mongodb.reactivestreams.client.MongoCollection;
@@ -34,6 +35,7 @@ import io.cloudevents.core.builder.CloudEventBuilder;
 import org.bson.BsonDocument;
 import org.bson.BsonInt32;
 import org.bson.BsonString;
+import org.bson.BsonTimestamp;
 import org.bson.Document;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -45,8 +47,10 @@ import org.occurrent.eventstore.mongodb.spring.reactor.EventStoreConfig;
 import org.occurrent.eventstore.mongodb.spring.reactor.ReactorMongoEventStore;
 import org.occurrent.filter.Filter;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
+import org.occurrent.subscription.CatchupTimeCheckpoint;
 import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.CheckpointAwareCloudEvent;
+import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StreamSubscriptionFilter;
 import org.occurrent.subscription.SubscriptionFilter;
@@ -66,6 +70,9 @@ import reactor.core.Disposable;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -77,6 +84,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static java.util.Objects.requireNonNull;
@@ -296,6 +304,328 @@ class ReactorMongoSubscriptionModelResumeTokenRefusedTest {
     }
 
     @Test
+    void a_dynamic_start_that_answers_a_later_time_after_a_resume_token_of_another_collection_is_refused_still_delivers_the_event_that_provoked_the_refusal() {
+        // Given
+        String otherCollection = "other-" + UUID.randomUUID();
+        ReactorMongoEventStore otherStore = eventStoreOn(otherCollection);
+        MongoResumeTokenCheckpoint tokenOfTheOtherCollection;
+        try (RawChanges raw = new RawChanges(otherCollection)) {
+            write(otherStore, event("other", "Something"));
+            tokenOfTheOtherCollection = new MongoResumeTokenCheckpoint(raw.awaitChanges(1).get(0).getResumeToken());
+        }
+        BsonTimestamp wellAfterTheEvent = new BsonTimestamp(MongoCommons.clusterTimeOf(tokenOfTheOtherCollection.resumeToken).getTime() + 3600, 0);
+        useTheChangeStreamOfSpring();
+        AtomicInteger supplierCalls = new AtomicInteger();
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        int openedBefore = commands.changeStreamsOpened().size();
+
+        // When
+        subscriptionModel.subscribe(SUBSCRIPTION_ID, StartAt.dynamic(context -> StartAt.checkpoint(supplierCalls.incrementAndGet() == 1 ? tokenOfTheOtherCollection : new MongoOperationTimeCheckpoint(wellAfterTheEvent))), cloudEvent -> {
+            delivered.add(cloudEvent.getId());
+            return Mono.empty();
+        });
+        await().atMost(Duration.ofSeconds(20)).until(() -> commands.changeStreamsOpened().size() > openedBefore && commands.changeStreamsOpened().get(openedBefore).reply() != null);
+        write(eventStore, event("matching", "Something"));
+        try {
+            await().atMost(Duration.ofSeconds(15)).until(() -> delivered.contains("matching"));
+        } catch (RuntimeException ignored) {
+            // Observed below
+        }
+
+        // Then
+        assertThat(delivered).as("the event written while the stream was open on the refused token, which the retry must reopen at the time inside the token rather than at what the supplier answers next"
+                + "\nsupplier calls: " + supplierCalls.get() + "\nmodel log (WARN and above): " + logLines(Level.WARN)).containsExactly("matching");
+    }
+
+    @Test
+    void a_dynamic_start_that_answers_now_after_a_resume_token_of_another_collection_is_refused_still_delivers_the_event_that_provoked_the_refusal() throws InterruptedException {
+        // Given
+        String otherCollection = "other-" + UUID.randomUUID();
+        ReactorMongoEventStore otherStore = eventStoreOn(otherCollection);
+        MongoResumeTokenCheckpoint tokenOfTheOtherCollection;
+        try (RawChanges raw = new RawChanges(otherCollection)) {
+            write(otherStore, event("other", "Something"));
+            tokenOfTheOtherCollection = new MongoResumeTokenCheckpoint(raw.awaitChanges(1).get(0).getResumeToken());
+        }
+        write(eventStore, event("matching", "Something"));
+        // The present of the subscription is then a later second than the event, so a retry that opens there skips it
+        Thread.sleep(1_100);
+        useTheChangeStreamOfSpring();
+        AtomicInteger supplierCalls = new AtomicInteger();
+        List<String> delivered = new CopyOnWriteArrayList<>();
+
+        // When
+        subscriptionModel.subscribe(SUBSCRIPTION_ID, StartAt.dynamic(context -> supplierCalls.incrementAndGet() == 1 ? StartAt.checkpoint(tokenOfTheOtherCollection) : StartAt.now()), cloudEvent -> {
+            delivered.add(cloudEvent.getId());
+            return Mono.empty();
+        });
+        try {
+            await().atMost(Duration.ofSeconds(15)).until(() -> delivered.contains("matching"));
+        } catch (RuntimeException ignored) {
+            // Observed below
+        }
+
+        // Then
+        assertThat(delivered).as("the event written after the refused token and before the subscription, which the retry must reopen at the time inside the token rather than at now"
+                + "\nsupplier calls: " + supplierCalls.get() + "\nmodel log (WARN and above): " + logLines(Level.WARN)).containsExactly("matching");
+    }
+
+    @Test
+    void an_explicit_resume_with_a_dynamic_start_that_answers_now_after_a_pause_that_followed_a_refused_resume_token_delivers_only_what_is_written_after_the_resume() throws InterruptedException {
+        // Given
+        String otherCollection = "other-" + UUID.randomUUID();
+        ReactorMongoEventStore otherStore = eventStoreOn(otherCollection);
+        MongoResumeTokenCheckpoint tokenOfTheOtherCollection;
+        try (RawChanges raw = new RawChanges(otherCollection)) {
+            write(otherStore, event("other", "Something"));
+            tokenOfTheOtherCollection = new MongoResumeTokenCheckpoint(raw.awaitChanges(1).get(0).getResumeToken());
+        }
+        write(eventStore, event("preResume", "Something"));
+        useTheChangeStreamOfSpring();
+        AtomicInteger supplierCalls = new AtomicInteger();
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        CountDownLatch refusalLogged = new CountDownLatch(1);
+        CountDownLatch letTheRefusalGo = new CountDownLatch(1);
+        AtomicBoolean held = new AtomicBoolean();
+        // Holds the thread that logs the refusal, so the subscription is paused before it has read a document
+        ListAppender<ILoggingEvent> holdingTheRefusal = new ListAppender<>() {
+            @Override
+            protected void append(ILoggingEvent entry) {
+                if (entry.getLevel() == Level.WARN && entry.getFormattedMessage().startsWith("MongoDB refused to resume") && held.compareAndSet(false, true)) {
+                    refusalLogged.countDown();
+                    try {
+                        letTheRefusalGo.await(30, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            }
+        };
+        holdingTheRefusal.start();
+        Logger modelLogger = (Logger) LoggerFactory.getLogger(ReactorMongoSubscriptionModel.class);
+        modelLogger.addAppender(holdingTheRefusal);
+        try {
+            subscriptionModel.subscribe(SUBSCRIPTION_ID, StartAt.dynamic(context -> supplierCalls.incrementAndGet() == 1 ? StartAt.checkpoint(tokenOfTheOtherCollection) : StartAt.now()), cloudEvent -> {
+                delivered.add(cloudEvent.getId());
+                return Mono.empty();
+            });
+            assertThat(refusalLogged.await(20, TimeUnit.SECONDS)).as("the model logged that MongoDB refused the token").isTrue();
+            subscriptionModel.pauseSubscription(SUBSCRIPTION_ID);
+        } finally {
+            letTheRefusalGo.countDown();
+            modelLogger.detachAppender(holdingTheRefusal);
+            holdingTheRefusal.stop();
+        }
+        // The present of the resume is then a later second than the event, so a run that opens at the refused time replays it
+        Thread.sleep(1_100);
+
+        // When
+        subscriptionModel.resumeSubscription(SUBSCRIPTION_ID, StartAt.dynamic(context -> StartAt.now())).waitUntilStarted(Duration.ofSeconds(10)).block(Duration.ofSeconds(15));
+        write(eventStore, event("postResume", "Something"));
+        try {
+            await().atMost(Duration.ofSeconds(15)).until(() -> delivered.contains("postResume"));
+        } catch (RuntimeException ignored) {
+            // Observed below
+        }
+
+        // Then
+        assertThat(delivered).as("the events delivered after the resume, which opens at the present of the resume rather than at the time inside the refused token"
+                + "\nsupplier calls: " + supplierCalls.get() + "\nmodel log (WARN and above): " + logLines(Level.WARN)).containsExactly("postResume");
+    }
+
+    @Test
+    void an_explicit_resume_with_a_dynamic_start_that_answers_a_catch_up_position_after_a_pause_that_followed_a_refused_resume_token_still_delivers_the_event_written_after_the_refused_token() throws InterruptedException {
+        // Given
+        String otherCollection = "other-" + UUID.randomUUID();
+        ReactorMongoEventStore otherStore = eventStoreOn(otherCollection);
+        MongoResumeTokenCheckpoint tokenOfTheOtherCollection;
+        try (RawChanges raw = new RawChanges(otherCollection)) {
+            write(otherStore, event("other", "Something"));
+            tokenOfTheOtherCollection = new MongoResumeTokenCheckpoint(raw.awaitChanges(1).get(0).getResumeToken());
+        }
+        BsonTimestamp wellAfterTheEvent = new BsonTimestamp(MongoCommons.clusterTimeOf(tokenOfTheOtherCollection.resumeToken).getTime() + 3600, 0);
+        write(eventStore, event("betweenTheRefusedTokenAndTheLaterPosition", "Something"));
+        useTheChangeStreamOfSpring();
+        AtomicInteger supplierCalls = new AtomicInteger();
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        CountDownLatch refusalLogged = new CountDownLatch(1);
+        CountDownLatch letTheRefusalGo = new CountDownLatch(1);
+        AtomicBoolean held = new AtomicBoolean();
+        // Holds the thread that logs the refusal, so the subscription is paused before it has read a document
+        ListAppender<ILoggingEvent> holdingTheRefusal = new ListAppender<>() {
+            @Override
+            protected void append(ILoggingEvent entry) {
+                if (entry.getLevel() == Level.WARN && entry.getFormattedMessage().startsWith("MongoDB refused to resume") && held.compareAndSet(false, true)) {
+                    refusalLogged.countDown();
+                    try {
+                        letTheRefusalGo.await(30, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            }
+        };
+        holdingTheRefusal.start();
+        Logger modelLogger = (Logger) LoggerFactory.getLogger(ReactorMongoSubscriptionModel.class);
+        modelLogger.addAppender(holdingTheRefusal);
+        try {
+            subscriptionModel.subscribe(SUBSCRIPTION_ID, StartAt.dynamic(context -> StartAt.checkpoint(supplierCalls.incrementAndGet() == 1 ? tokenOfTheOtherCollection : new MongoOperationTimeCheckpoint(wellAfterTheEvent))), cloudEvent -> {
+                delivered.add(cloudEvent.getId());
+                return Mono.empty();
+            });
+            assertThat(refusalLogged.await(20, TimeUnit.SECONDS)).as("the model logged that MongoDB refused the token").isTrue();
+            subscriptionModel.pauseSubscription(SUBSCRIPTION_ID);
+        } finally {
+            letTheRefusalGo.countDown();
+            modelLogger.detachAppender(holdingTheRefusal);
+            holdingTheRefusal.stop();
+        }
+        StartAt catchUpPosition = StartAt.checkpoint(CatchupTimeCheckpoint.of("2026-01-01T00:00:00Z", GlobalCheckpoint.of(7), "2026-01-01T00:00:00Z"));
+
+        // When
+        subscriptionModel.resumeSubscription(SUBSCRIPTION_ID, StartAt.dynamic(context -> catchUpPosition)).waitUntilStarted(Duration.ofSeconds(10)).block(Duration.ofSeconds(15));
+        try {
+            await().atMost(Duration.ofSeconds(15)).until(() -> delivered.contains("betweenTheRefusedTokenAndTheLaterPosition"));
+        } catch (RuntimeException ignored) {
+            // Observed below
+        }
+
+        // Then
+        assertThat(delivered).as("the event written after the refused token and before the later position the paused subscription falls back to, which the resume must still reach since it replaced no position"
+                + "\nsupplier calls: " + supplierCalls.get() + "\nmodel log (WARN and above): " + logLines(Level.WARN)).containsExactly("betweenTheRefusedTokenAndTheLaterPosition");
+    }
+
+    @Test
+    void a_dynamic_start_of_an_ended_resume_that_answers_while_a_later_resume_handles_a_refused_resume_token_does_not_make_that_resume_skip_the_event_written_after_the_token() throws InterruptedException {
+        // Given
+        String otherCollection = "other-" + UUID.randomUUID();
+        ReactorMongoEventStore otherStore = eventStoreOn(otherCollection);
+        MongoResumeTokenCheckpoint tokenOfTheOtherCollection;
+        MongoResumeTokenCheckpoint laterTokenOfTheOtherCollection;
+        try (RawChanges raw = new RawChanges(otherCollection)) {
+            write(otherStore, event("other", "Something"));
+            write(otherStore, event("laterOther", "Something"));
+            List<ChangeStreamDocument<Document>> changes = raw.awaitChanges(2);
+            tokenOfTheOtherCollection = new MongoResumeTokenCheckpoint(changes.get(0).getResumeToken());
+            laterTokenOfTheOtherCollection = new MongoResumeTokenCheckpoint(changes.get(1).getResumeToken());
+        }
+        StartAt wellAfterTheEvent = StartAt.checkpoint(new MongoOperationTimeCheckpoint(new BsonTimestamp(MongoCommons.clusterTimeOf(laterTokenOfTheOtherCollection.resumeToken).getTime() + 3600, 0)));
+        write(eventStore, event("behindTheRefusedToken", "Something"));
+        useTheChangeStreamOfSpring();
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        AtomicInteger refusals = new AtomicInteger();
+        CountDownLatch firstRefusalLogged = new CountDownLatch(1);
+        CountDownLatch letTheFirstRefusalGo = new CountDownLatch(1);
+        CountDownLatch secondRefusalLogged = new CountDownLatch(1);
+        CountDownLatch letTheSecondRefusalGo = new CountDownLatch(1);
+        // Holds the thread that logs a refusal, so the subscription is paused, or the other run is still answering, before the retry asks again
+        ListAppender<ILoggingEvent> holdingTheRefusals = new ListAppender<>() {
+            @Override
+            protected void append(ILoggingEvent entry) {
+                if (entry.getLevel() == Level.WARN && entry.getFormattedMessage().startsWith("MongoDB refused to resume")) {
+                    int refusal = refusals.incrementAndGet();
+                    if (refusal <= 2) {
+                        (refusal == 1 ? firstRefusalLogged : secondRefusalLogged).countDown();
+                        try {
+                            (refusal == 1 ? letTheFirstRefusalGo : letTheSecondRefusalGo).await(30, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                }
+            }
+        };
+        CountDownLatch supplierEntered = new CountDownLatch(1);
+        CountDownLatch letTheSupplierAnswer = new CountDownLatch(1);
+        AtomicBoolean supplierAnswered = new AtomicBoolean();
+        StartAt resumeAtThatEnds = StartAt.dynamic(context -> {
+            supplierEntered.countDown();
+            try {
+                letTheSupplierAnswer.await(30, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            supplierAnswered.set(true);
+            return wellAfterTheEvent;
+        });
+        // Answers a token MongoDB refuses until it has refused it, and a position well after the event from then on
+        StartAt resumeAtThatIsRefused = StartAt.dynamic(context -> refusals.get() < 2 ? StartAt.checkpoint(laterTokenOfTheOtherCollection) : wellAfterTheEvent);
+        holdingTheRefusals.start();
+        Logger modelLogger = (Logger) LoggerFactory.getLogger(ReactorMongoSubscriptionModel.class);
+        modelLogger.addAppender(holdingTheRefusals);
+        try {
+            subscriptionModel.subscribe(SUBSCRIPTION_ID, StartAt.dynamic(context -> StartAt.checkpoint(tokenOfTheOtherCollection)), cloudEvent -> {
+                delivered.add(cloudEvent.getId());
+                return Mono.empty();
+            });
+            assertThat(firstRefusalLogged.await(20, TimeUnit.SECONDS)).as("the model logged that MongoDB refused the token").isTrue();
+            subscriptionModel.pauseSubscription(SUBSCRIPTION_ID);
+            letTheFirstRefusalGo.countDown();
+
+            // When
+            // The run of this resume is still answering its position when the pause ends it
+            CompletableFuture<Subscription> endedResume = CompletableFuture.supplyAsync(() -> subscriptionModel.resumeSubscription(SUBSCRIPTION_ID, resumeAtThatEnds));
+            assertThat(supplierEntered.await(20, TimeUnit.SECONDS)).as("the dynamic start of the resume was asked").isTrue();
+            subscriptionModel.pauseSubscription(SUBSCRIPTION_ID);
+            subscriptionModel.resumeSubscription(SUBSCRIPTION_ID, resumeAtThatIsRefused);
+            assertThat(secondRefusalLogged.await(20, TimeUnit.SECONDS)).as("the model logged that MongoDB refused the later token").isTrue();
+            letTheSupplierAnswer.countDown();
+            await().atMost(Duration.ofSeconds(10)).untilTrue(supplierAnswered);
+            // The answer of the run that ended gets the time to reach whatever it can still change
+            Thread.sleep(500);
+            endedResume.cancel(true);
+        } finally {
+            letTheFirstRefusalGo.countDown();
+            letTheSecondRefusalGo.countDown();
+            letTheSupplierAnswer.countDown();
+        }
+        try {
+            await().atMost(Duration.ofSeconds(15)).until(() -> delivered.contains("behindTheRefusedToken"));
+        } catch (RuntimeException ignored) {
+            // Observed below
+        } finally {
+            modelLogger.detachAppender(holdingTheRefusals);
+            holdingTheRefusals.stop();
+        }
+
+        // Then
+        assertThat(delivered).as("the event written after the refused token, which the resume that was refused again reopens at the time of the token to reach"
+                + "\nrefusals: " + refusals.get() + "\nmodel log (WARN and above): " + logLines(Level.WARN)).containsExactly("behindTheRefusedToken");
+    }
+
+    @Test
+    void a_dynamic_start_that_answers_the_resume_token_of_a_later_change_of_the_transaction_of_the_refused_resume_token_still_delivers_the_earlier_change_of_that_transaction() {
+        // Given
+        List<ChangeStreamDocument<Document>> changesOfOneTransaction;
+        try (RawChanges raw = new RawChanges(eventCollection)) {
+            eventStore.write("stream-" + UUID.randomUUID(), Flux.just(event("refused", "Something"), event("first", "Other"), event("second", "Other"))).block(Duration.ofSeconds(10));
+            changesOfOneTransaction = raw.awaitChanges(3);
+        }
+        BsonDocument refusedToken = changesOfOneTransaction.get(0).getResumeToken();
+        BsonDocument tokenOfTheSecondChange = changesOfOneTransaction.get(1).getResumeToken();
+        assertThat(changesOfOneTransaction.stream().map(ChangeStreamDocument::getClusterTime).distinct().toList()).as("the changes of one transaction share one cluster time").hasSize(1);
+        assertThat(tokenOfTheSecondChange).as("the token answered after the refusal is not the refused one").isNotEqualTo(refusedToken);
+        useTheChangeStreamOfSpring();
+        AtomicInteger supplierCalls = new AtomicInteger();
+        List<String> delivered = new CopyOnWriteArrayList<>();
+
+        // When
+        subscriptionModel.subscribe(SUBSCRIPTION_ID, OTHER_ONLY, StartAt.dynamic(context -> StartAt.checkpoint(new MongoResumeTokenCheckpoint(supplierCalls.incrementAndGet() == 1 ? refusedToken : tokenOfTheSecondChange))), cloudEvent -> {
+            delivered.add(cloudEvent.getId());
+            return Mono.empty();
+        });
+        try {
+            await().atMost(Duration.ofSeconds(15)).until(() -> delivered.contains("second"));
+        } catch (RuntimeException ignored) {
+            // Observed below
+        }
+
+        // Then
+        assertThat(delivered).as("the changes of the transaction that the filter selects, which share the cluster time of the refused token, so the retry must reopen at that time rather than after the token that the supplier answers next"
+                + "\nsupplier calls: " + supplierCalls.get() + "\nmodel log (WARN and above): " + logLines(Level.WARN)).containsExactly("first", "second");
+    }
+
+    @Test
     void the_events_written_at_exactly_the_time_of_a_refused_resume_token_are_delivered() {
         // Given
         List<ChangeStreamDocument<Document>> sameWrite;
@@ -468,6 +798,41 @@ class ReactorMongoSubscriptionModelResumeTokenRefusedTest {
 
     private static String tokenData(Checkpoint checkpoint) {
         return ((MongoResumeTokenCheckpoint) checkpoint).resumeToken.getString("_data").getValue();
+    }
+
+    // The first subscription finds out that the driver's cursor can't be read, and the model reads through Spring's changeStream from then on
+    private void useTheChangeStreamOfSpring() {
+        subscriptionModel.shutdown();
+        subscriptionModel = new ReactorMongoSubscriptionModel(new ReactiveMongoTemplate(subscriberClient, databaseName) {
+            @Override
+            public Mono<MongoCollection<Document>> getCollection(String collectionName) {
+                return super.getCollection(collectionName).map(ReactorMongoSubscriptionModelResumeTokenRefusedTest::collectionWithoutBatchCursors);
+            }
+        }, eventCollection, TimeRepresentation.RFC_3339_STRING);
+        Subscription first = subscriptionModel.subscribe("first-to-fall-back", null, StartAt.now(), event -> Mono.empty());
+        assertThat(first.waitUntilStarted(Duration.ofSeconds(10)).block(Duration.ofSeconds(15))).isTrue();
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(subscriptionModel.readsQuietPositions()).as("reads quiet positions").isFalse());
+        subscriptionModel.cancelSubscription("first-to-fall-back").block(Duration.ofSeconds(10));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static MongoCollection<Document> collectionWithoutBatchCursors(MongoCollection<Document> collection) {
+        return (MongoCollection<Document>) Proxy.newProxyInstance(MongoCollection.class.getClassLoader(), new Class<?>[]{MongoCollection.class}, delegatingTo(collection));
+    }
+
+    private static InvocationHandler delegatingTo(Object delegate) {
+        return (proxy, method, args) -> {
+            Object result;
+            try {
+                result = method.invoke(delegate, args);
+            } catch (InvocationTargetException e) {
+                throw e.getCause();
+            }
+            if (result instanceof ChangeStreamPublisher<?> changeStream) {
+                return Proxy.newProxyInstance(ChangeStreamPublisher.class.getClassLoader(), new Class<?>[]{ChangeStreamPublisher.class}, delegatingTo(changeStream));
+            }
+            return result;
+        };
     }
 
     private ReactorMongoSubscriptionModel modelOn(String collection) {

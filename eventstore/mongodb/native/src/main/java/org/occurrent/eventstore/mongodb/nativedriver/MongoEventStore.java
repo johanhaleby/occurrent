@@ -34,6 +34,8 @@ import org.occurrent.eventstore.api.*;
 import org.occurrent.eventstore.api.blocking.*;
 import org.occurrent.eventstore.api.blocking.internal.CatchupReadScope;
 import org.occurrent.eventstore.api.blocking.internal.CatchupReads;
+import org.occurrent.eventstore.api.blocking.internal.CompleteHistoryRead;
+import org.occurrent.eventstore.api.blocking.internal.CompleteHistoryReads;
 import org.occurrent.eventstore.api.dcb.*;
 import org.occurrent.eventstore.api.dcb.Tag;
 import org.occurrent.eventstore.api.dcb.internal.DcbCatchupReadScope;
@@ -122,7 +124,7 @@ import static org.occurrent.functionalsupport.internal.FunctionalSupport.mapWith
  * a mongos. The store answers {@link DcbAppendConfirmation} with a majority read on the primary that joins no session.
  */
 @NullMarked
-public class MongoEventStore implements EventStore, EventStoreOperations, EventStoreQueries, ReadEventStreamWithFilter, DcbEventStore, PositionOrderedReader, DcbAppendConfirmation, CatchupReads, DcbCatchupReads {
+public class MongoEventStore implements EventStore, EventStoreOperations, EventStoreQueries, ReadEventStreamWithFilter, DcbEventStore, PositionOrderedReader, CompleteHistoryReads, DcbAppendConfirmation, CatchupReads, DcbCatchupReads {
     private static final Logger log = LoggerFactory.getLogger(MongoEventStore.class);
     private static final String ID = "_id";
     private static final String NATURAL = "$natural";
@@ -135,6 +137,8 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     private final TimeRepresentation timeRepresentation;
     private final TransactionOptions transactionOptions;
     private final Function<FindIterable<Document>, FindIterable<Document>> queryOptions;
+    // Marks, on the calling thread, a readInPositionOrder made for readCompleteInPositionOrder
+    private final CompleteHistoryRead completeHistoryRead = new CompleteHistoryRead();
     private final Set<EventStoreCapability> eventStoreCapabilities;
     private final DcbStreamIdGenerator dcbStreamIdGenerator;
     private final boolean streamPositionEnabled;
@@ -703,7 +707,25 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     @Override
     public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
         requirePosition();
-        return readInPositionOrder(filter, range, this::currentPosition, this::findEvents, queryOptions);
+        return readInPositionOrder(filter, range, this::currentPosition, this::findEvents,
+                completeHistoryRead.isActive() ? this::withoutPartialResults : queryOptions);
+    }
+
+    /**
+     * Internal. Reads like {@link #readInPositionOrder(Filter, PositionRange)} with partial results turned off, see
+     * {@link CompleteHistoryReads}. It goes through {@link #readInPositionOrder(Filter, PositionRange)} itself, so a
+     * subclass that overrides that method decides what the read returns, as it does for any other caller. Partial
+     * results are turned off for the reads the override makes on the calling thread, while it runs or while its stream
+     * is traversed. A read the override makes on another thread gets the store's own options.
+     */
+    @Override
+    public Stream<CloudEvent> readCompleteInPositionOrder(Filter filter, PositionRange range) {
+        return completeHistoryRead.around(() -> readInPositionOrder(filter, range));
+    }
+
+    // A partial cursor can omit an entire shard, and a catch-up replay would then move past events it never read
+    private FindIterable<Document> withoutPartialResults(FindIterable<Document> documents) {
+        return queryOptions.apply(documents).partial(false);
     }
 
     // The head, the find and the query options are passed in so a catch-up read scope can read through its own session
@@ -1262,9 +1284,8 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
             return events.find(session, query);
         }
 
-        // A partial cursor can omit an entire shard, and the replay would then move past events it never read
         private FindIterable<Document> complete(FindIterable<Document> documents) {
-            return queryOptions.apply(documents).partial(false);
+            return withoutPartialResults(documents);
         }
 
         @Override
