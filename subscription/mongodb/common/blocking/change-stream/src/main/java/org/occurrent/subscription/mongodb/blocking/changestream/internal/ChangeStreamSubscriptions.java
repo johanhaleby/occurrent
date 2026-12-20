@@ -593,8 +593,11 @@ public final class ChangeStreamSubscriptions {
             });
             openedAt = OpenedAt.of(openingPosition, currentStartAt.get(), internalSubscription.refusedResumeTokens);
             boolean startsOnceTheFirstReplyCame = startsOnceTheFirstReplyCame(subscriptionId, internalSubscription, openingPosition, presentToOpenAt.get(), answerCameForThisOpen);
+            // Decoded outside what counts as raised by the cursor, since a custom checkpoint's asString is the caller's
+            // code and a 286 from it says nothing about this change stream's history. Only the driver runs inside.
+            MongoCommons.DecodedStartPosition decodedPosition = MongoCommons.decodeStartPosition(openedAt.changeStreamPosition(), subscriptionModelContext);
             try {
-                ChangeStreamIterable<Document> changeStreamDocumentsAtPosition = MongoCommons.applyStartPosition(changeStreamDocuments, ChangeStreamIterable::startAfter, ChangeStreamIterable::startAtOperationTime, openedAt.changeStreamPosition(), subscriptionModelContext);
+                ChangeStreamIterable<Document> changeStreamDocumentsAtPosition = decodedPosition.applyTo(changeStreamDocuments, ChangeStreamIterable::startAfter, ChangeStreamIterable::startAtOperationTime);
                 cursor = changeStreamDocumentsAtPosition.cursor();
             } catch (RuntimeException e) {
                 raisedByCursor = e;

@@ -1029,6 +1029,35 @@ public class MongoCommons {
      */
     private static final Object NOTHING = new Object();
 
+    /**
+     * A start position that is already decoded, so applying it to a driver object runs none of the caller's code.
+     * Decoding calls {@link Checkpoint#asString()} of a custom checkpoint and the function of a dynamic {@link StartAt},
+     * and a MongoDB exception such as error 286 that code throws says nothing about the change stream's history. A
+     * subscription model decodes before the boundary that counts what it throws as raised by the cursor, and applies
+     * inside it.
+     */
+    public record DecodedStartPosition(@Nullable BsonDocument resumeToken, @Nullable BsonTimestamp operationTime) {
+        public <T> T applyTo(T t, BiFunction<T, BsonDocument, T> applyResumeToken, BiFunction<T, BsonTimestamp, T> applyOperationTime) {
+            if (resumeToken != null) {
+                return applyResumeToken.apply(t, resumeToken);
+            }
+            return operationTime == null ? t : applyOperationTime.apply(t, operationTime);
+        }
+    }
+
+    public static DecodedStartPosition decodeStartPosition(@Nullable StartAt startAt, SubscriptionModelContext ctx) {
+        AtomicReference<@Nullable BsonDocument> resumeToken = new AtomicReference<>();
+        AtomicReference<@Nullable BsonTimestamp> operationTime = new AtomicReference<>();
+        applyStartPosition(NOTHING, (nothing, token) -> {
+            resumeToken.set(token);
+            return nothing;
+        }, (nothing, time) -> {
+            operationTime.set(time);
+            return nothing;
+        }, startAt, ctx);
+        return new DecodedStartPosition(resumeToken.get(), operationTime.get());
+    }
+
     public static <T> T applyStartPosition(T t, BiFunction<T, BsonDocument, T> applyResumeToken, BiFunction<T, BsonTimestamp, T> applyOperationTime, @Nullable StartAt startAt, SubscriptionModelContext ctx) {
         return applyResolvedStartPosition(t, applyResumeToken, applyOperationTime, startAt == null ? null : startAt.get(ctx));
     }

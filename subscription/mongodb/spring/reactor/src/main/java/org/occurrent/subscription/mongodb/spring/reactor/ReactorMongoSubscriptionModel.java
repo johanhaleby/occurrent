@@ -605,9 +605,12 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
     // The pipeline is built before, since building it can run the caller's code, see changeStreamPipeline.
     private Mono<DriverChangeStreamCursor> cursorAt(StartAt position, @Nullable SubscriptionFilter filter, Opening opening) {
         List<Document> pipeline = changeStreamPipeline(filter);
+        // Decoded here for the same reason, since a custom checkpoint's asString is the caller's code and runs outside
+        // the Mono that opens the cursor
+        MongoCommons.DecodedStartPosition decodedPosition = MongoCommons.decodeStartPosition(position, new SubscriptionModelContext(ReactorMongoSubscriptionModel.class));
         final Mono<ChangeStreamPublisher<Document>> changeStream;
         try {
-            changeStream = changeStreamAt(position, pipeline);
+            changeStream = changeStreamAt(decodedPosition, pipeline);
         } catch (RuntimeException e) {
             opening.raisedByCursor(e);
             throw e;
@@ -723,12 +726,12 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
     }
 
     // Built the way ReactiveMongoOperations.changeStream builds it
-    private Mono<ChangeStreamPublisher<Document>> changeStreamAt(StartAt position, List<Document> pipeline) {
+    private Mono<ChangeStreamPublisher<Document>> changeStreamAt(MongoCommons.DecodedStartPosition position, List<Document> pipeline) {
         return mongo.getCollection(eventCollection).map(collection -> {
             ChangeStreamPublisher<Document> changeStream = collection.watch(pipeline, Document.class).fullDocument(FullDocument.DEFAULT);
             // A position at an operation time maps to startAtOperationTime, which includes an operation at exactly the
             // given time.
-            return MongoCommons.applyStartPosition(changeStream, ChangeStreamPublisher::startAfter, ChangeStreamPublisher::startAtOperationTime, position, new SubscriptionModelContext(ReactorMongoSubscriptionModel.class));
+            return position.applyTo(changeStream, ChangeStreamPublisher::startAfter, ChangeStreamPublisher::startAtOperationTime);
         });
     }
 

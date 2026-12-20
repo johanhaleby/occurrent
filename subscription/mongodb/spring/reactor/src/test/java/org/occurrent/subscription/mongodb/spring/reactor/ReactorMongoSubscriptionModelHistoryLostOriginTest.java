@@ -165,6 +165,35 @@ class ReactorMongoSubscriptionModelHistoryLostOriginTest {
     }
 
     @Test
+    void error_286_thrown_by_a_custom_checkpoint_while_the_start_position_is_decoded_is_not_taken_for_the_history_of_the_subscription_being_lost_so_the_retry_reopens_after_the_checkpoint_and_delivers_the_event_written_after_it() {
+        // Given the checkpoint of a delivered event, wrapped in a custom checkpoint, and an event written after it
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        MongoResumeTokenCheckpoint captured = (MongoResumeTokenCheckpoint) deliverTheFirstEventAndCaptureItsCheckpoint(delivered);
+        subscriptionModel.cancelSubscription(SUBSCRIPTION_ID).block(Duration.ofSeconds(10));
+        write(event("b"));
+        awaitThatTheServerClockHasPassedTheSecondOfTheLastWrite();
+        delivered.clear();
+        ThrowsOnDecode custom = new ThrowsOnDecode(captured);
+        int openedBefore = commands.changeStreamsOpened().size();
+
+        // When the subscription starts from it and its asString throws 286 once, while the start position is decoded
+        Subscription subscription = subscriptionModel.subscribe(SUBSCRIPTION_ID, StartAt.checkpoint(custom), cloudEvent -> {
+            delivered.add(cloudEvent.getId());
+            return Mono.empty();
+        });
+        await().atMost(Duration.ofSeconds(10)).until(() -> custom.threw.get());
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(delivered).as("the events delivered after the checkpoint threw" + observations(delivered, openedBefore)).contains("b"));
+        letARetryLoopShowItself();
+
+        // Then the event written after the checkpoint is delivered once, and the subscription never reopened at the present
+        assertThat(delivered).as("the events delivered after the checkpoint threw" + observations(delivered, openedBefore)).containsExactly("b");
+        List<CommandLog.Sent> opened = commands.changeStreamsOpened().subList(openedBefore, commands.changeStreamsOpened().size());
+        assertThat(opened).as("the change streams opened by the restart" + observations(delivered, openedBefore)).isNotEmpty()
+                .allSatisfy(sent -> assertThat(sent.changeStreamStage()).containsEntry("startAfter", captured.resumeToken).doesNotContainKey("startAtOperationTime"));
+        assertThat(subscription.waitUntilStarted(Duration.ofSeconds(10)).block(Duration.ofSeconds(15))).isTrue();
+    }
+
+    @Test
     void error_286_thrown_by_a_bson_stage_of_the_filter_while_the_driver_cursor_is_reopened_is_not_taken_for_the_history_of_the_subscription_being_lost_so_the_retry_reopens_after_the_checkpoint_and_delivers_the_event_written_after_it() {
         // Given a subscription that reads through the driver's cursor
         HistoryLostOnce historyLost = new HistoryLostOnce();
@@ -278,6 +307,28 @@ class ReactorMongoSubscriptionModelHistoryLostOriginTest {
 
     private void write(CloudEvent event) {
         eventStore.write("stream-" + UUID.randomUUID(), Flux.just(event)).block(Duration.ofSeconds(10));
+    }
+
+    // A checkpoint of the caller's own, not a MongoResumeTokenCheckpoint, so the subscription model decodes it through
+    // asString. It throws 286 once, on the call made while the start position is applied to the change stream, and
+    // answers the calls made before it.
+    private static final class ThrowsOnDecode implements Checkpoint {
+        final AtomicBoolean threw = new AtomicBoolean();
+        private final String asString;
+
+        ThrowsOnDecode(MongoResumeTokenCheckpoint wrapped) {
+            this.asString = wrapped.asString();
+        }
+
+        @Override
+        public String asString() {
+            List<String> methods = StackWalker.getInstance().walk(frames -> frames.map(StackWalker.StackFrame::getMethodName).toList());
+            boolean opening = methods.contains("applyStartPosition") && !methods.contains("checkStartPosition");
+            if (opening && threw.compareAndSet(false, true)) {
+                throw changeStreamHistoryLost();
+            }
+            return asString;
+        }
     }
 
     private static MongoCommandException changeStreamHistoryLost() {
