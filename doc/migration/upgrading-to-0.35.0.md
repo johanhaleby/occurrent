@@ -2250,22 +2250,7 @@ delivery back on the queue.
   `406 PRECONDITION_FAILED` after a delivery outlived `consumer_timeout`, or a connection without automatic recovery
   closed the client's own channel. In 0.34.0 a source holding a delivery tried to release it again and logged a warning
   on every poll, and one holding none consumed nothing and logged nothing. A source holding none stops too, and when the
-  application closed the channel or its connection, the line is at `warn`. On a channel that wraps the client's own and
-  isn't `Recoverable`, a connection close that the recovery condition accepts doesn't stop
-  the source, as in 0.34.0, whether or not the connection under the wrapper recovers, since a recovery there may reopen
-  the channel. The source logs a warning when it's built on such a channel, and if no recovery reopens it, the source
-  stays up and consumes nothing.
-
-An `IOException` because the connection dropped doesn't stop the source. It keeps running and consumes again after the
-recovery.
-
-The source tests a close of its connection against the recovery condition you give its builder with
-`recoveryCondition`, and against amqp-client's default recovery-triggering condition when you give none. The client
-doesn't expose the condition a connection was built with, so if you give a `ConnectionFactory` a condition of your own
-with `setConnectionRecoveryTriggeringCondition`, pass the same predicate to the builder. Without it, the source counts a
-close your condition rejects as a dropped connection, waits for a recovery that never comes, and consumes nothing. A
-close or an abort your application started stops the source whatever the condition says, since the client doesn't
-recover from a close or an abort of the connection.
+  application closed the channel or its connection, the line is at `warn`.
 
 Two log lines of the delivery failure policy have new text, and a search or an alert on the old one stops matching.
 
@@ -2276,6 +2261,14 @@ Two log lines of the delivery failure policy have new text, and a search or an a
 
 Both are still logged at `warn`. After a recovery the client ignores an acknowledgement for a tag from before it, so the
 old text said more than the source knew.
+
+### The RabbitMQ connection recovery condition
+
+Set a custom condition on the `ConnectionFactory` with `setConnectionRecoveryTriggeringCondition`. In 0.34.0, a source
+could keep waiting after that condition declined a broker close. The poll now stops the source once the client finishes
+without reopening its channel. Closing or aborting the outer connection leaves the channel closed even if your
+condition accepts the shutdown. Connection decorators must forward shutdown listener registration and the client's
+shutdown signals.
 
 ## The reactive `executeAndReturnState` emits a non-null state
 

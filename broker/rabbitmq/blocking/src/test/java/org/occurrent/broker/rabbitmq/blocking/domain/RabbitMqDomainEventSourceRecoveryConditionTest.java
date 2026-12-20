@@ -30,6 +30,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.occurrent.application.converter.CloudEventConverter;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventMapper;
+import org.occurrent.broker.rabbitmq.blocking.RabbitMqInstrumentedConnection;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqSourceStatus;
 import org.occurrent.dsl.projection.blocking.DomainEventFeed;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
@@ -38,7 +39,6 @@ import org.testcontainers.containers.Container;
 import org.testcontainers.containers.RabbitMQContainer;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
-import java.lang.reflect.Field;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -52,9 +52,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
 /**
- * What {@link RabbitMqDomainEventSource.Builder#recoveryCondition(Predicate)} decides when the broker closes the
- * source's connection, on a quorum queue and with {@code rabbitmqctl close_all_connections} forcing the close. The
- * domain-feed twin of {@code RabbitMqCloudEventSourceRecoveryConditionTest}.
+ * How the domain source responds to the client's recovery decision on a quorum queue.
  * <p>
  * Its own container and its own connections, rather than the one {@code RabbitMqTestSupport} shares, because
  * {@code close_all_connections} closes every connection on the broker. Fails outright, rather than skipping quietly,
@@ -100,9 +98,7 @@ class RabbitMqDomainEventSourceRecoveryConditionTest {
         sourceConnection = connectionFactory.newConnection();
         List<TestOrderPlaced> handled = new CopyOnWriteArrayList<>();
 
-        try (RabbitMqDomainEventSource<TestOrderPlaced> source = sourceOn(sourceConnection, handled)
-                .recoveryCondition(REJECTS_EVERY_CLOSE)
-                .build()) {
+        try (RabbitMqDomainEventSource<TestOrderPlaced> source = sourceOn(sourceConnection, handled).build()) {
             publish("order-1");
             await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(handled).containsExactly(new TestOrderPlaced("order-1")));
 
@@ -121,9 +117,7 @@ class RabbitMqDomainEventSourceRecoveryConditionTest {
     void a_source_given_a_recovery_condition_that_accepts_every_close_stops_for_good_when_the_application_closes_its_connection() throws Exception {
         sourceConnection = acceptingEveryCloseConnection();
 
-        try (RabbitMqDomainEventSource<TestOrderPlaced> source = sourceOn(sourceConnection, new CopyOnWriteArrayList<>())
-                .recoveryCondition(ACCEPTS_EVERY_CLOSE)
-                .build()) {
+        try (RabbitMqDomainEventSource<TestOrderPlaced> source = sourceOn(sourceConnection, new CopyOnWriteArrayList<>()).build()) {
             sourceConnection.close();
 
             awaitStatus(source, RabbitMqSourceStatus.STOPPED);
@@ -137,9 +131,7 @@ class RabbitMqDomainEventSourceRecoveryConditionTest {
     void a_source_given_a_recovery_condition_that_accepts_every_close_stops_for_good_when_the_application_aborts_its_connection() throws Exception {
         sourceConnection = acceptingEveryCloseConnection();
 
-        try (RabbitMqDomainEventSource<TestOrderPlaced> source = sourceOn(sourceConnection, new CopyOnWriteArrayList<>())
-                .recoveryCondition(ACCEPTS_EVERY_CLOSE)
-                .build()) {
+        try (RabbitMqDomainEventSource<TestOrderPlaced> source = sourceOn(sourceConnection, new CopyOnWriteArrayList<>()).build()) {
             sourceConnection.abort();
 
             awaitStatus(source, RabbitMqSourceStatus.STOPPED);
@@ -179,9 +171,8 @@ class RabbitMqDomainEventSourceRecoveryConditionTest {
         sourceConnection = acceptingEveryCloseConnection();
         List<TestOrderPlaced> handled = new CopyOnWriteArrayList<>();
 
-        try (RabbitMqDomainEventSource<TestOrderPlaced> source = sourceOn(sourceConnection, handled)
-                .recoveryCondition(ACCEPTS_EVERY_CLOSE)
-                .build()) {
+        Connection wrapped = RabbitMqInstrumentedConnection.around(sourceConnection).connection();
+        try (RabbitMqDomainEventSource<TestOrderPlaced> source = sourceOn(wrapped, handled).build()) {
             publish("order-1");
             await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(handled).containsExactly(new TestOrderPlaced("order-1")));
 
@@ -190,17 +181,26 @@ class RabbitMqDomainEventSourceRecoveryConditionTest {
             await().atMost(Duration.ofSeconds(30)).until(() -> sourceConnection.isOpen());
             publishOnceTheAdminConnectionHasRecovered("order-2");
 
-            await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertThat(handled)
+            try {
+                await().atMost(Duration.ofSeconds(30)).until(() -> handled.size() >= 2);
+            } catch (ConditionTimeoutException ignored) {
+                // Assert both deliveries below if the source did not resume.
+            }
+            assertThat(handled)
                     .as("a source whose condition accepts a close the client recovers from consumes again after the recovery")
-                    .containsExactly(new TestOrderPlaced("order-1"), new TestOrderPlaced("order-2")));
+                    .containsExactly(new TestOrderPlaced("order-1"), new TestOrderPlaced("order-2"));
             assertThat(source.status()).isEqualTo(RabbitMqSourceStatus.OPEN);
+
+            wrapped.close();
+
+            awaitStatus(source, RabbitMqSourceStatus.STOPPED);
+            assertThat(source.status()).isEqualTo(RabbitMqSourceStatus.STOPPED);
+            assertThat(sourceConnection.isOpen()).isFalse();
         }
     }
 
     private static void closeTheConnectionUnderneath(Connection autorecoveringConnection) throws Exception {
-        Field delegate = AutorecoveringConnection.class.getDeclaredField("delegate");
-        delegate.setAccessible(true);
-        ((Connection) delegate.get(autorecoveringConnection)).close();
+        ((AutorecoveringConnection) autorecoveringConnection).getDelegate().close();
     }
 
     private static Connection acceptingEveryCloseConnection() throws Exception {

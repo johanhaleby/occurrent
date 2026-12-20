@@ -31,6 +31,8 @@ import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.Recoverable;
 import com.rabbitmq.client.ShutdownSignalException;
 import com.rabbitmq.client.impl.AMQChannel;
+import com.rabbitmq.client.impl.AMQConnection;
+import com.rabbitmq.client.impl.recovery.RecoveryAwareAMQConnection;
 import com.rabbitmq.client.impl.recovery.AutorecoveringConnection;
 import org.jspecify.annotations.Nullable;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
@@ -40,13 +42,11 @@ import org.occurrent.subscription.RoutingOutcome;
 import org.slf4j.Logger;
 
 import java.io.IOException;
-import java.lang.reflect.Field;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.TimeoutException;
 import java.util.function.BooleanSupplier;
-import java.util.function.Predicate;
 
 import static java.util.Objects.requireNonNull;
 
@@ -86,21 +86,14 @@ public final class RabbitMqDeliveryFailureAction implements AutoCloseable {
      */
     private static final Duration PARK_ACKNOWLEDGEMENT_TIMEOUT = Duration.ofSeconds(5);
 
-    // The client sets it before it closes or aborts an AutorecoveringConnection, and keeps it private. Null when it
-    // can't be read.
-    private static final @Nullable Field MANUALLY_CLOSED = manuallyClosedField();
-
     private final Channel consumeChannel;
     private final @Nullable Connection connection;
+    private final RabbitMqConnectionRecovery connectionRecovery = new RabbitMqConnectionRecovery();
     private final DeliveryFailurePolicy policy;
     private final @Nullable RabbitMqConfirmPublisher parkingPublisher;
     private final @Nullable RabbitMqDestination parkingDestination;
     private final Logger log;
     private final RabbitMqSourceListenerCalls listener;
-    private final Predicate<ShutdownSignalException> recoveryCondition;
-    private final Object classificationLock = new Object();
-    // Guarded by classificationLock
-    private @Nullable Classified classified;
 
     /**
      * Calls no listener. See
@@ -131,34 +124,13 @@ public final class RabbitMqDeliveryFailureAction implements AutoCloseable {
      */
     public RabbitMqDeliveryFailureAction(Channel consumeChannel, DeliveryFailurePolicy policy, @Nullable RabbitMqConfirmPublisher parkingPublisher,
                                           @Nullable RabbitMqDestination parkingDestination, Logger log, RabbitMqSourceListenerCalls listener) {
-        this(consumeChannel, policy, parkingPublisher, parkingDestination, log, listener, AutorecoveringConnection.DEFAULT_CONNECTION_RECOVERY_TRIGGERING_CONDITION);
+        this(consumeChannel, policy, parkingPublisher, parkingDestination, log, listener, null);
     }
 
-    /**
-     * @param recoveryCondition Tells whether the client recovers the connection from a close. The condition the
-     *                          {@code ConnectionFactory} was given with {@code setConnectionRecoveryTriggeringCondition},
-     *                          or amqp-client's default one when it was given none.
-     * @see #RabbitMqDeliveryFailureAction(Channel, DeliveryFailurePolicy, RabbitMqConfirmPublisher, RabbitMqDestination, Logger, RabbitMqSourceListenerCalls)
-     */
-    public RabbitMqDeliveryFailureAction(Channel consumeChannel, DeliveryFailurePolicy policy, @Nullable RabbitMqConfirmPublisher parkingPublisher,
+    private RabbitMqDeliveryFailureAction(Channel consumeChannel, DeliveryFailurePolicy policy, @Nullable RabbitMqConfirmPublisher parkingPublisher,
                                           @Nullable RabbitMqDestination parkingDestination, Logger log, RabbitMqSourceListenerCalls listener,
-                                          Predicate<ShutdownSignalException> recoveryCondition) {
-        this(consumeChannel, policy, parkingPublisher, parkingDestination, log, listener, recoveryCondition, null);
-    }
-
-    /**
-     * @param connection The connection {@code consumeChannel} was opened on, the one the application closes and
-     *                   aborts. Read for whether the application closed it. A channel the client's own
-     *                   {@code AutorecoveringConnection} opened returns the connection underneath it from
-     *                   {@code getConnection()}, so it can't stand in for this. The channel's own connection is read
-     *                   when this is {@code null}.
-     * @see #RabbitMqDeliveryFailureAction(Channel, DeliveryFailurePolicy, RabbitMqConfirmPublisher, RabbitMqDestination, Logger, RabbitMqSourceListenerCalls, Predicate)
-     */
-    public RabbitMqDeliveryFailureAction(Channel consumeChannel, DeliveryFailurePolicy policy, @Nullable RabbitMqConfirmPublisher parkingPublisher,
-                                          @Nullable RabbitMqDestination parkingDestination, Logger log, RabbitMqSourceListenerCalls listener,
-                                          Predicate<ShutdownSignalException> recoveryCondition, @Nullable Connection connection) {
+                                          @Nullable Connection connection) {
         this.connection = connection;
-        this.recoveryCondition = requireNonNull(recoveryCondition, "recoveryCondition cannot be null");
         this.listener = requireNonNull(listener, "listener cannot be null");
         this.consumeChannel = requireNonNull(consumeChannel, "consumeChannel cannot be null");
         this.policy = requireNonNull(policy, DeliveryFailurePolicy.class.getSimpleName() + " cannot be null");
@@ -190,25 +162,15 @@ public final class RabbitMqDeliveryFailureAction implements AutoCloseable {
     public static RabbitMqDeliveryFailureAction create(Connection connection, Channel consumeChannel, DeliveryFailurePolicy policy,
                                                          @Nullable RabbitMqDestination parkingDestination, Logger log,
                                                          RabbitMqSourceListenerCalls listener) {
-        return create(connection, consumeChannel, policy, parkingDestination, log, listener, AutorecoveringConnection.DEFAULT_CONNECTION_RECOVERY_TRIGGERING_CONDITION);
-    }
-
-    /**
-     * Internal factory for the CloudEvent and domain event sources. It also takes the condition a close is tested
-     * against, see {@link #isLostToConnectionRecovery(Throwable)}.
-     */
-    public static RabbitMqDeliveryFailureAction create(Connection connection, Channel consumeChannel, DeliveryFailurePolicy policy,
-                                                         @Nullable RabbitMqDestination parkingDestination, Logger log,
-                                                         RabbitMqSourceListenerCalls listener, Predicate<ShutdownSignalException> recoveryCondition) {
         if (policy == DeliveryFailurePolicy.PARK && parkingDestination == null) {
             throw new IllegalStateException("A parkingDestination is required when onDeliveryFailure(PARK) is set");
         }
         if (policy != DeliveryFailurePolicy.PARK) {
-            return new RabbitMqDeliveryFailureAction(consumeChannel, policy, null, null, log, listener, recoveryCondition, connection);
+            return new RabbitMqDeliveryFailureAction(consumeChannel, policy, null, null, log, listener, connection);
         }
         RabbitMqConfirmPublisher parkingPublisher = new RabbitMqConfirmPublisher(connection, PARK_ACKNOWLEDGEMENT_TIMEOUT);
         try {
-            return new RabbitMqDeliveryFailureAction(consumeChannel, policy, parkingPublisher, parkingDestination, log, listener, recoveryCondition, connection);
+            return new RabbitMqDeliveryFailureAction(consumeChannel, policy, parkingPublisher, parkingDestination, log, listener, connection);
         } catch (Throwable e) {
             // The caller gets no action to close, so the publisher made for it is closed here
             try {
@@ -326,161 +288,58 @@ public final class RabbitMqDeliveryFailureAction implements AutoCloseable {
     }
 
     /**
-     * Whether {@code failure}, thrown by {@link #ack(long)}, {@link #redeliver(long)} or
-     * {@link #apply(long, BasicProperties, byte[], BooleanSupplier)}, or reported to a shutdown listener on the delivery's channel, can
-     * mean that the connection under that channel went away and the RabbitMQ client is going to recover it. RabbitMQ
-     * puts the delivery back on the queue when the connection drops, and delivers it again once a consumer is
-     * registered on the recovered channel. The client registers it with topology recovery turned on, and the source
-     * does it on its next poll otherwise. Closing the channel to put the delivery back would take that channel out of
-     * recovery for good.
-     * <p>
-     * A source does not stop for a {@link ShutdownSignalException} this accepts. For an {@link IOException} this
-     * accepts, the source stops at its first poll a poll interval or more after the failure, unless the connection
-     * dropped after the call, because the frame may not have been sent.
-     * <p>
-     * True only for a channel that is {@link Recoverable}, as every channel of a connection with automatic recovery
-     * enabled is, and then for two failures. One is a {@link ShutdownSignalException}, {@code AlreadyClosedException}
-     * included, for the whole connection rather than only the channel, that
-     * the recovery condition accepts. A channel the broker closed on its own is never recovered at all. The other is a {@link RabbitMqSourceException} caused by an
-     * {@link IOException}. A failed flush of the connection's socket throws one, and before the throw a recovering
-     * connection starts a thread that closes it, then recovers after that close. A write that fails before the flush,
-     * while the frame is copied into the socket's buffer, throws one without starting that thread. A
-     * {@code TrafficListener} or {@code MetricsCollector} written in Kotlin throws one too, and so does NIO's
-     * {@code Frame enqueuing failed} on a connection a memory alarm has blocked, both with the connection still up. A
-     * connection without automatic recovery never comes back, so every failure on it is false here.
-     * <p>
-     * A close is judged by the recovery condition this action was given, which should be the one the
-     * {@code ConnectionFactory} was given with {@code setConnectionRecoveryTriggeringCondition}, since the client
-     * doesn't expose it. Without one it is amqp-client's default recovery triggering condition, which recovers from
-     * every connection close the application didn't start, and from a close after a missed heartbeat. A close or an
-     * abort called on the {@code AutorecoveringConnection} is never accepted, whatever the condition says, since the
-     * client doesn't recover from it. The source tells one from the connection's own manual-close flag, which the
-     * client sets before it closes or aborts, and not from {@link ShutdownSignalException#isInitiatedByApplication()},
-     * which a close of the connection underneath carries too, as one from an exception handler does. The condition
-     * decides that close like any other, and the client recovers when it accepts. When the flag can't be read, for a
-     * connection that isn't the client's own {@code AutorecoveringConnection}, every close with that mark counts as
-     * one the application called. The condition is asked exactly once per close, whichever thread sees it first,
-     * about the close itself rather than the {@code AlreadyClosedException} an acknowledgement on the closed channel
-     * throws, and every other failure from the same close, on any thread, gets that answer. A condition that throws
-     * gives the answer that the client doesn't recover from the close.
+     * Whether RabbitMQ can reopen the channel and redeliver the unsettled delivery.
+     * An I/O failure on a recovering channel may precede the connection shutdown signal.
      */
     public boolean isLostToConnectionRecovery(Throwable failure) {
-        if (!(consumeChannel instanceof Recoverable)) {
-            return false;
+        if (failure instanceof ShutdownSignalException close) {
+            return close.isHardError() && (close.getReference() instanceof RecoveryAwareAMQConnection
+                    || consumeChannel instanceof Recoverable && mayRecoverWithoutClientCallback(close));
         }
-        if (failure instanceof ShutdownSignalException shutdown) {
-            return isRecoveredFrom(shutdown);
-        }
-        return failure instanceof RabbitMqSourceException && failure.getCause() instanceof IOException;
+        return consumeChannel instanceof Recoverable
+                && failure instanceof RabbitMqSourceException && failure.getCause() instanceof IOException;
     }
 
-    /**
-     * Whether {@code close}, reported to a shutdown listener on the delivery's channel, ends that channel for good, so
-     * the source on it stops. False for a close {@link #isLostToConnectionRecovery(Throwable)} accepts.
-     * <p>
-     * Every other close of a {@link Recoverable} channel is final. So is every close of the client's own
-     * {@link AMQChannel}, which only a connection without automatic recovery hands out. On any other channel, a
-     * wrapper around the client's own say, a close of the channel alone is final, and so is a connection close that
-     * the recovery condition doesn't accept, since the client underneath reopens neither. A connection close that the
-     * recovery condition accepts isn't final
-     * there, since a recovery underneath may reopen the channel.
-     */
     public boolean isClosedForGood(ShutdownSignalException close) {
-        if (isLostToConnectionRecovery(close)) {
-            return false;
-        }
-        return !mayHideRecovery() || !isRecoveredFrom(close);
+        return !isLostToConnectionRecovery(close) && (!mayHideRecovery() || !mayRecoverWithoutClientCallback(close));
     }
 
     /**
-     * Whether the delivery's channel is neither {@link Recoverable} nor the client's own {@link AMQChannel}, as a
-     * channel a wrapping {@code Connection} hands out can be, so a recovery underneath may reopen it without the
-     * source being told.
+     * Whether a channel decorator may hide the client's recovery callbacks.
      */
     public boolean mayHideRecovery() {
         return !(consumeChannel instanceof Recoverable) && !(consumeChannel instanceof AMQChannel);
     }
 
-    // Asks the recovery condition once per close, so the shutdown listener and an acknowledgement that failed on the
-    // same close always get the same answer. A connection or channel closes once, so the object a close refers to tells
-    // two signals of one close apart from those of the next. The client rejects an acknowledgement on a closed channel
-    // with an AlreadyClosedException copied from the close, and the condition is asked about that close rather than the
-    // copy whenever the channel still has it.
-    // The lookup and the condition call are one step under the lock, so a second thread that sees the same close waits
-    // for the first one's answer and reuses it rather than asking again. Nothing here calls back into this action, and
-    // the lock is held only while the condition runs once per close.
-    private boolean isRecoveredFrom(ShutdownSignalException close) {
-        ShutdownSignalException original = originalOf(close);
-        synchronized (classificationLock) {
-            Classified last = classified;
-            if (last != null && isSameClose(last.close(), original)) {
-                return last.recovered();
-            }
-            boolean recovered = isRecoverable(original);
-            classified = new Classified(original, recovered);
-            return recovered;
+    // Some channel implementations supply no RabbitMQ connection reference in the shutdown signal.
+    private static boolean mayRecoverWithoutClientCallback(ShutdownSignalException close) {
+        return close.isHardError() && !(close.getReference() instanceof AMQConnection)
+                && AutorecoveringConnection.DEFAULT_CONNECTION_RECOVERY_TRIGGERING_CONDITION.test(close);
+    }
+
+    public void watchConnectionShutdowns() {
+        if (connection != null) {
+            connection.addShutdownListener(connectionRecovery);
         }
     }
 
-    private boolean isRecoverable(ShutdownSignalException close) {
-        if (!close.isHardError() || isApplicationClose(close)) {
-            return false;
-        }
-        try {
-            return recoveryCondition.test(close);
-        } catch (RuntimeException e) {
-            log.warn("The recovery condition threw for a close of the connection under the channel. Treating the close as one "
-                    + "the client doesn't recover from, and not asking again for it.", e);
-            return false;
+    public void stopWatchingConnectionShutdowns() {
+        if (connection != null) {
+            connection.removeShutdownListener(connectionRecovery);
         }
     }
 
-    // AutorecoveringConnection never recovers from its own close or abort, whatever its recovery triggering condition
-    // says. A close of the connection underneath it, which an exception handler can call, carries the same
-    // initiated-by-application mark but leaves the manual-close flag unset, and the condition decides it. A flag that
-    // can't be read leaves the mark to decide.
-    private boolean isApplicationClose(ShutdownSignalException close) {
-        if (!close.isInitiatedByApplication()) {
-            return false;
-        }
-        Boolean manuallyClosed = manuallyClosed(connection != null ? connection : consumeChannel.getConnection());
-        return manuallyClosed == null || manuallyClosed;
+    public void observeChannelShutdown(ShutdownSignalException close) {
+        connectionRecovery.shutdownCompleted(close);
     }
 
-    private static @Nullable Boolean manuallyClosed(@Nullable Connection connection) {
-        if (MANUALLY_CLOSED == null || !(connection instanceof AutorecoveringConnection)) {
-            return null;
-        }
-        try {
-            return MANUALLY_CLOSED.getBoolean(connection);
-        } catch (IllegalAccessException | RuntimeException e) {
-            return null;
-        }
-    }
-
-    private static @Nullable Field manuallyClosedField() {
-        try {
-            Field field = AutorecoveringConnection.class.getDeclaredField("manuallyClosed");
-            field.setAccessible(true);
-            return field;
-        } catch (ReflectiveOperationException | RuntimeException e) {
-            return null;
-        }
-    }
-
-    private ShutdownSignalException originalOf(ShutdownSignalException close) {
-        if (!(close instanceof AlreadyClosedException)) {
+    public @Nullable ShutdownSignalException closeAfterRecoveryEnded() {
+        ShutdownSignalException close = consumeChannel.getCloseReason();
+        // The channel may have switched delegates between the first read and the client's callback.
+        if (close != null && connectionRecovery.finished(close) && consumeChannel.getCloseReason() == close) {
             return close;
         }
-        ShutdownSignalException closeReason = consumeChannel.getCloseReason();
-        return closeReason != null && isSameClose(closeReason, close) ? closeReason : close;
-    }
-
-    private static boolean isSameClose(ShutdownSignalException a, ShutdownSignalException b) {
-        return a == b || a.isHardError() == b.isHardError() && a.getReference() != null && a.getReference() == b.getReference();
-    }
-
-    private record Classified(ShutdownSignalException close, boolean recovered) {
+        return null;
     }
 
     /**

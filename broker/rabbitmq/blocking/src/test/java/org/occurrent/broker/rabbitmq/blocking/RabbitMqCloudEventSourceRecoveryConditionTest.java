@@ -34,21 +34,20 @@ import org.testcontainers.containers.Container;
 import org.testcontainers.containers.RabbitMQContainer;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
-import java.lang.reflect.Field;
 import java.net.URI;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
 /**
- * What {@link RabbitMqCloudEventSource.Builder#recoveryCondition(Predicate)} decides when the broker closes the
- * source's connection, on a quorum queue and with {@code rabbitmqctl close_all_connections} forcing the close.
+ * How the source responds to the client's recovery decision, on a quorum queue and with {@code rabbitmqctl close_all_connections} forcing the close.
  * <p>
  * Its own container and its own connections, rather than the one {@code RabbitMqTestSupport} shares, because
  * {@code close_all_connections} closes every connection on the broker. Fails outright, rather than skipping quietly,
@@ -94,9 +93,7 @@ class RabbitMqCloudEventSourceRecoveryConditionTest {
         sourceConnection = connectionFactory.newConnection();
         List<String> handled = new CopyOnWriteArrayList<>();
 
-        try (RabbitMqCloudEventSource source = sourceOn(sourceConnection, handled)
-                .recoveryCondition(REJECTS_EVERY_CLOSE)
-                .build()) {
+        try (RabbitMqCloudEventSource source = sourceOn(sourceConnection, handled).build()) {
             publish("id-1");
             await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(handled).containsExactly("id-1"));
 
@@ -115,9 +112,7 @@ class RabbitMqCloudEventSourceRecoveryConditionTest {
     void a_source_given_a_recovery_condition_that_accepts_every_close_stops_for_good_when_the_application_closes_its_connection() throws Exception {
         sourceConnection = acceptingEveryCloseConnection();
 
-        try (RabbitMqCloudEventSource source = sourceOn(sourceConnection, new CopyOnWriteArrayList<>())
-                .recoveryCondition(ACCEPTS_EVERY_CLOSE)
-                .build()) {
+        try (RabbitMqCloudEventSource source = sourceOn(sourceConnection, new CopyOnWriteArrayList<>()).build()) {
             sourceConnection.close();
 
             awaitStatus(source, RabbitMqSourceStatus.STOPPED);
@@ -131,9 +126,7 @@ class RabbitMqCloudEventSourceRecoveryConditionTest {
     void a_source_given_a_recovery_condition_that_accepts_every_close_stops_for_good_when_the_application_aborts_its_connection() throws Exception {
         sourceConnection = acceptingEveryCloseConnection();
 
-        try (RabbitMqCloudEventSource source = sourceOn(sourceConnection, new CopyOnWriteArrayList<>())
-                .recoveryCondition(ACCEPTS_EVERY_CLOSE)
-                .build()) {
+        try (RabbitMqCloudEventSource source = sourceOn(sourceConnection, new CopyOnWriteArrayList<>()).build()) {
             sourceConnection.abort();
 
             awaitStatus(source, RabbitMqSourceStatus.STOPPED);
@@ -172,9 +165,7 @@ class RabbitMqCloudEventSourceRecoveryConditionTest {
         sourceConnection = acceptingEveryCloseConnection();
         List<String> handled = new CopyOnWriteArrayList<>();
 
-        try (RabbitMqCloudEventSource source = sourceOn(sourceConnection, handled)
-                .recoveryCondition(ACCEPTS_EVERY_CLOSE)
-                .build()) {
+        try (RabbitMqCloudEventSource source = sourceOn(sourceConnection, handled).build()) {
             publish("id-1");
             await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(handled).containsExactly("id-1"));
 
@@ -190,10 +181,43 @@ class RabbitMqCloudEventSourceRecoveryConditionTest {
         }
     }
 
+    @Test
+    void a_wrapped_connection_resumes_delivery_when_its_condition_grants_one_recovery_and_stops_after_outer_close() throws Exception {
+        AtomicInteger decisions = new AtomicInteger();
+        ConnectionFactory factory = newConnectionFactory();
+        factory.setConnectionRecoveryTriggeringCondition(close -> decisions.incrementAndGet() == 1);
+        sourceConnection = factory.newConnection();
+        Connection wrapped = RabbitMqInstrumentedConnection.around(sourceConnection).connection();
+        List<String> handled = new CopyOnWriteArrayList<>();
+
+        try (RabbitMqCloudEventSource source = sourceOn(wrapped, handled).build()) {
+            publish("id-1");
+            await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(handled).containsExactly("id-1"));
+
+            closeTheConnectionUnderneath(sourceConnection);
+            publish("id-2");
+
+            try {
+                await().atMost(Duration.ofSeconds(30)).until(() -> handled.size() >= 2);
+            } catch (ConditionTimeoutException ignored) {
+                // Assert both deliveries below if the source did not resume.
+            }
+            assertThat(handled)
+                    .as("events handled after RabbitMQ accepted the delegate close")
+                    .containsExactly("id-1", "id-2");
+            assertThat(decisions).hasValue(1);
+            assertThat(source.status()).isEqualTo(RabbitMqSourceStatus.OPEN);
+
+            wrapped.close();
+
+            awaitStatus(source, RabbitMqSourceStatus.STOPPED);
+            assertThat(source.status()).isEqualTo(RabbitMqSourceStatus.STOPPED);
+            assertThat(sourceConnection.isOpen()).isFalse();
+        }
+    }
+
     private static void closeTheConnectionUnderneath(Connection autorecoveringConnection) throws Exception {
-        Field delegate = AutorecoveringConnection.class.getDeclaredField("delegate");
-        delegate.setAccessible(true);
-        ((Connection) delegate.get(autorecoveringConnection)).close();
+        ((AutorecoveringConnection) autorecoveringConnection).getDelegate().close();
     }
 
     private static Connection acceptingEveryCloseConnection() throws Exception {
