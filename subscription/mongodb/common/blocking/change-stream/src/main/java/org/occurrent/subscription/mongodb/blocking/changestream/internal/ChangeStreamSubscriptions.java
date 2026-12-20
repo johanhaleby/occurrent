@@ -1263,6 +1263,13 @@ public final class ChangeStreamSubscriptions {
         return !shutdown && runningRun(subscriptionId) != null;
     }
 
+    // The retry strategy of the running run gave up opening its change stream, and the run stays running until a pause
+    // and a resume
+    public boolean hasStoppedRetrying(String subscriptionId) {
+        InternalSubscription run = shutdown ? null : runningRun(subscriptionId);
+        return run != null && run.hasStoppedRestarting();
+    }
+
     // Reads the one entry of the id without the model's monitor, so it waits for no pause, resume, start or stop
     public boolean isPaused(String subscriptionId) {
         return !shutdown && pausedRun(subscriptionId) != null;

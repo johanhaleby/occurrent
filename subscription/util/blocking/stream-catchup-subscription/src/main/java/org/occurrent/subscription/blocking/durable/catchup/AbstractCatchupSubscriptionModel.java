@@ -53,6 +53,7 @@ import org.occurrent.subscription.api.blocking.ReplayAwareSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.api.blocking.SubscriptionModel;
 import org.occurrent.subscription.api.blocking.SubscriptionModelCapability;
+import org.occurrent.subscription.api.blocking.internal.RetryExhaustingSubscriptions;
 import org.occurrent.subscription.blocking.durable.catchup.CheckpointStorageConfig.PersistCheckpointDuringCatchupPhase;
 import org.occurrent.subscription.blocking.durable.catchup.CheckpointStorageConfig.UseCheckpointInStorage;
 import org.occurrent.subscription.internal.BoundedIdCache;
@@ -1660,13 +1661,17 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         // A pause, a cancel, a stop or a refusal ends the wait, as does a shutdown. So does a takeover after the live
         // delegate lost the history, asked for or under way, or a handover record that changed since the resume, since
         // the live delegate then runs the subscription from another open than the one this handle answers for, as a
-        // MongoDB delegate's own start(true) stops waiting once the run it resumed is no longer the running one. Asked
-        // once more then, since a refused handle throws its refusal by the time the live delegate no longer runs it
+        // MongoDB delegate's own start(true) stops waiting once the run it resumed is no longer the running one. A run
+        // whose retry strategy gave up stays running and never opens without a pause and a resume, so that ends the wait
+        // too, as it does for a MongoDB delegate's own start(true). Asked once more then, since a refused handle throws
+        // its refusal by the time the live delegate no longer runs it
         private void waitUntilStartedOrNoLongerRunning(SubscriptionModel liveDelegate, String subscriptionId, LiveResume liveResume) {
             Subscription resumed = liveResume.subscription();
             @Nullable HandedOver atTheResume = liveResume.handedOverAtTheResume();
+            @Nullable RetryExhaustingSubscriptions retries = RetryExhaustingSubscriptions.findIn(liveDelegate).orElse(null);
             while (!resumed.waitUntilStarted(Duration.ofMillis(100))) {
                 if (shutDownSince(model, shutdownsBegunBefore) || !liveDelegate.isRunning(subscriptionId) || handedOver.get(subscriptionId) != atTheResume
+                        || retries != null && retries.hasStoppedRetrying(subscriptionId)
                         || atTheResume != null && (atTheResume.takeOverAsked().get() || atTheResume.takingOver().get())) {
                     resumed.waitUntilStarted(Duration.ZERO);
                     return;
