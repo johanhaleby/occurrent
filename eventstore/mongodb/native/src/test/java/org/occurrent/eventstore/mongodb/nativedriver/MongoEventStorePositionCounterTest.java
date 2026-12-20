@@ -1,0 +1,162 @@
+/*
+ * Copyright 2026 Johan Haleby
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *        http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.occurrent.eventstore.mongodb.nativedriver;
+
+import com.mongodb.MongoException;
+import com.mongodb.MongoNamespace;
+import com.mongodb.WriteConcern;
+import com.mongodb.client.FindIterable;
+import com.mongodb.client.ListCollectionNamesIterable;
+import com.mongodb.client.MongoClient;
+import com.mongodb.client.MongoCollection;
+import com.mongodb.client.MongoCursor;
+import com.mongodb.client.MongoDatabase;
+import com.mongodb.client.model.FindOneAndUpdateOptions;
+import com.mongodb.client.model.UpdateOptions;
+import com.mongodb.client.result.UpdateResult;
+import io.cloudevents.CloudEvent;
+import io.cloudevents.core.builder.CloudEventBuilder;
+import org.bson.BsonArray;
+import org.bson.BsonDocument;
+import org.bson.BsonInt64;
+import org.bson.BsonString;
+import org.bson.Document;
+import org.bson.conversions.Bson;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.occurrent.eventstore.mongodb.dcb.internal.DcbMarkerModel;
+import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
+
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Proxy;
+import java.net.URI;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.function.BiFunction;
+import java.util.function.Function;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.occurrent.eventstore.api.EventStoreCapability.STREAM;
+
+class MongoEventStorePositionCounterTest {
+
+    @Test
+    void startup_reports_an_exhausted_counter_before_the_first_write() {
+        assertThatThrownBy(() -> store(Long.MAX_VALUE, (filter, options) -> {
+            throw new AssertionError("Startup must not reserve a position");
+        }, creation -> {
+            throw new AssertionError("Startup must not create the counter");
+        }))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("is exhausted at Long.MAX_VALUE");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void only_counter_creation_uses_upsert_and_both_increments_check_the_batch_limit(boolean creationReportsDuplicateKey) {
+        List<BsonDocument> filters = new ArrayList<>();
+        List<Boolean> upserts = new ArrayList<>();
+        List<CounterCreation> creations = new ArrayList<>();
+        MongoEventStore store = store(Long.MAX_VALUE - 1, (filter, options) -> {
+            filters.add(filter);
+            upserts.add(options.isUpsert());
+            if (options.isUpsert()) {
+                throw new MongoException(11000, "An upsert with a range filter misses the existing counter");
+            }
+            return null;
+        }, creation -> {
+            creations.add(creation);
+            if (creationReportsDuplicateKey) {
+                throw new MongoException(11000, "Duplicate counter");
+            }
+            return UpdateResult.acknowledged(1, 0L, null);
+        });
+
+        Throwable failure = catchThrowable(() -> store.write("stream", List.of(event("1"), event("2"))));
+
+        BsonDocument limit = new BsonDocument(DcbMarkerModel.COUNTER_POSITION,
+                new BsonDocument("$lte", new BsonInt64(Long.MAX_VALUE - 2)));
+        assertThat(filters).hasSize(2).allSatisfy(filter ->
+                assertThat(filter.getArray("$and", new BsonArray())).contains(limit));
+        assertThat(upserts).containsExactly(false, false);
+        assertThat(creations).containsExactly(new CounterCreation(
+                new BsonDocument("_id", new BsonString(DcbMarkerModel.POSITION_DOCUMENT_ID)),
+                new BsonDocument("$setOnInsert", new BsonDocument(DcbMarkerModel.COUNTER_POSITION, new BsonInt64(2))),
+                true));
+        assertThat(failure).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("too few positions left in the int64 range for a batch of size 2");
+    }
+
+    private static MongoEventStore store(long position, BiFunction<BsonDocument, FindOneAndUpdateOptions, Document> reserve,
+                                         Function<CounterCreation, UpdateResult> createCounter) {
+        String eventsName = "events";
+        String counterName = DcbMarkerModel.positionCollectionName(eventsName);
+        MongoCollection<Document> events = collection(eventsName, null, reserve, createCounter);
+        MongoCollection<Document> counter = collection(counterName, new Document(DcbMarkerModel.COUNTER_POSITION, position), reserve, createCounter);
+        MongoClient client = proxy(MongoClient.class, (self, method, args) -> {
+            throw new AssertionError("Unexpected client call " + method.getName());
+        });
+        MongoDatabase database = proxy(MongoDatabase.class, (self, method, args) -> switch (method.getName()) {
+            case "getCollection" -> counter;
+            case "createCollection" -> null;
+            case "listCollectionNames" -> proxy(ListCollectionNamesIterable.class, (names, ignored, parameters) ->
+                    proxy(MongoCursor.class, (cursor, next, arguments) -> false));
+            default -> throw new AssertionError("Unexpected database call " + method.getName());
+        });
+        EventStoreConfig config = new EventStoreConfig.Builder()
+                .timeRepresentation(TimeRepresentation.RFC_3339_STRING)
+                .eventStoreCapabilities(STREAM)
+                .withStreamPosition()
+                .build();
+        return new MongoEventStore(client, database, events, config);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static MongoCollection<Document> collection(String name, Document first,
+                                                         BiFunction<BsonDocument, FindOneAndUpdateOptions, Document> reserve,
+                                                         Function<CounterCreation, UpdateResult> createCounter) {
+        return proxy(MongoCollection.class, (self, method, args) -> switch (method.getName()) {
+            case "getNamespace" -> new MongoNamespace("test", name);
+            case "createIndex" -> "index";
+            case "find" -> proxy(FindIterable.class, (find, call, arguments) -> switch (call.getName()) {
+                case "first" -> first;
+                case "sort", "limit", "projection" -> find;
+                default -> throw new AssertionError("Unexpected find call " + call.getName());
+            });
+            case "estimatedDocumentCount" -> 0L;
+            case "getWriteConcern" -> WriteConcern.MAJORITY;
+            case "getTimeout" -> null;
+            case "withReadPreference", "withWriteConcern" -> self;
+            case "findOneAndUpdate" -> reserve.apply(((Bson) args[0]).toBsonDocument(), (FindOneAndUpdateOptions) args[2]);
+            case "updateOne" -> createCounter.apply(new CounterCreation(((Bson) args[0]).toBsonDocument(),
+                    ((Bson) args[1]).toBsonDocument(), ((UpdateOptions) args[2]).isUpsert()));
+            default -> throw new AssertionError("Unexpected collection call " + method.getName());
+        });
+    }
+
+    private record CounterCreation(BsonDocument filter, BsonDocument update, boolean upsert) {}
+
+    private static <T> T proxy(Class<T> type, InvocationHandler handler) {
+        return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type}, handler));
+    }
+
+    private static CloudEvent event(String id) {
+        return CloudEventBuilder.v1().withId(id).withType("Event").withSource(URI.create("urn:test")).build();
+    }
+}

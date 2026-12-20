@@ -802,7 +802,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         // across transient-transaction-error retries, a doomed or condition-failed append abandons it, so position
         // may have gaps (DCB permits this, see ADR 0021).
         long firstPosition = reservePositions(eventsToAppend.size());
-        long lastPosition = firstPosition + eventsToAppend.size() - 1;
+        long lastPosition = firstPosition + (eventsToAppend.size() - 1);
         // A DCB append always persists at least one event (validateDcbEvents above refuses an empty list), so this
         // is minted unconditionally, unlike the stream write path.
         AppendId appendId = AppendId.mint();
@@ -999,20 +999,37 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
      * for at most {@code markerVersionsCommitTimeout}, or the client's {@code timeoutMS} when that is set and not 0.
      */
     private long reservePositions(int eventCount) {
-        // Retry the cold-start race: when the counter document does not exist yet, concurrent upserts all try to insert
-        // it and all but one get a duplicate key. On retry the document exists, so the upsert becomes an update.
-        return RetryStrategy.retry()
-                .backoff(Backoff.fixed(20))
-                .maxAttempts(5)
-                .retryIf(MongoEventStore::isDuplicateKeyError)
-                .execute(() -> {
-                    Document updated = reservationCollection().findOneAndUpdate(
-                            eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID),
-                            Updates.inc(DcbMarkerModel.COUNTER_POSITION, (long) eventCount),
-                            new FindOneAndUpdateOptions().upsert(true).returnDocument(ReturnDocument.AFTER));
-                    long lastPosition = ((Number) requireNonNull(updated, "DCB position document cannot be null").get(DcbMarkerModel.COUNTER_POSITION)).longValue();
-                    return lastPosition - eventCount + 1;
-                });
+        Bson counterId = eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID);
+        Bson fits = and(counterId,
+                gte(DcbMarkerModel.COUNTER_POSITION, 0L),
+                lte(DcbMarkerModel.COUNTER_POSITION, Long.MAX_VALUE - eventCount),
+                or(type(DcbMarkerModel.COUNTER_POSITION, BsonType.INT32),
+                        type(DcbMarkerModel.COUNTER_POSITION, BsonType.INT64)),
+                not(type(DcbMarkerModel.COUNTER_POSITION, BsonType.ARRAY)));
+        Bson increment = Updates.inc(DcbMarkerModel.COUNTER_POSITION, (long) eventCount);
+        FindOneAndUpdateOptions returnUpdatedCounter = new FindOneAndUpdateOptions().returnDocument(ReturnDocument.AFTER);
+        MongoCollection<Document> collection = reservationCollection();
+        Document updated = collection.findOneAndUpdate(fits, increment, returnUpdatedCounter);
+        if (updated == null) {
+            // Match only the counter ID when creating it. If another writer inserts it, retry the guarded increment.
+            try {
+                if (collection.updateOne(counterId, Updates.setOnInsert(DcbMarkerModel.COUNTER_POSITION, (long) eventCount),
+                        new UpdateOptions().upsert(true)).getUpsertedId() != null) {
+                    return 1;
+                }
+            } catch (MongoException e) {
+                if (ErrorCategory.fromErrorCode(e.getCode()) != ErrorCategory.DUPLICATE_KEY) {
+                    throw e;
+                }
+            }
+            updated = collection.findOneAndUpdate(fits, increment, returnUpdatedCounter);
+        }
+        if (updated == null) {
+            throw new IllegalStateException("The position counter of the event collection '"
+                    + eventCollection.getNamespace().getCollectionName() + "' has too few positions left in the int64 range for a batch of size " + eventCount + ".");
+        }
+        long lastPosition = ((Number) updated.get(DcbMarkerModel.COUNTER_POSITION)).longValue();
+        return lastPosition - eventCount + 1;
     }
 
     private MongoCollection<Document> reservationCollection() {
@@ -1485,14 +1502,16 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         if (!requireRepairedEvents && UpdateEventDamage.negativeCounter(positionCollection.find(eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID)).first())) {
             throw UpdateEventRepairValidator.negativeCounter(eventCollection.getNamespace().getCollectionName());
         }
-        if (!requireRepairedEvents && writesPosition && wrongCounter(eventCollection, positionCollection)) {
-            throw UpdateEventRepairValidator.counterBehindEvents(eventCollection.getNamespace().getCollectionName());
+        if (wrongCounter(eventCollection, positionCollection, writesPosition)) {
+            throw requireRepairedEvents
+                    ? UpdateEventRepairValidator.damagedEventsExist(eventCollection.getNamespace().getCollectionName())
+                    : UpdateEventRepairValidator.counterBehindEvents(eventCollection.getNamespace().getCollectionName());
         }
         Bson damaged = requireRepairedEvents ? UpdateEventDamage.wrongPositionOrTagIndex() : UpdateEventDamage.positionStoredAsString();
         // Whether one exists, not what is in it. Without the projection this pulls a whole stored event, payload and
         // all, into the startup path of an affected store.
         Document firstDamagedEvent = eventCollection.find(damaged).limit(1).projection(Projections.include(ID)).first();
-        if (firstDamagedEvent == null && !(requireRepairedEvents && wrongCounter(eventCollection, positionCollection))) {
+        if (firstDamagedEvent == null) {
             return;
         }
         String collectionName = eventCollection.getNamespace().getCollectionName();
@@ -1505,7 +1524,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     // The highest position is read before the counter, which is what keeps an append in flight from looking like a
     // position above it. Both reads go to the primary, so the counter read is never older than the position read.
     // UpdateEventDamage.wrongCounter says why.
-    private static boolean wrongCounter(MongoCollection<Document> eventCollection, MongoCollection<Document> positionCollection) {
+    private static boolean wrongCounter(MongoCollection<Document> eventCollection, MongoCollection<Document> positionCollection, boolean writesPosition) {
         // A numeric array element can match the number filter and sort above a scalar position.
         Bson scalarPositions = and(UpdateEventDamage.positionIsANumber(),
                 not(type(OccurrentCloudEventExtension.POSITION, BsonType.ARRAY)));
@@ -1515,6 +1534,10 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
                 .projection(Projections.include(OccurrentCloudEventExtension.POSITION))
                 .first();
         Document counter = positionCollection.withReadPreference(ReadPreference.primary()).find(eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID)).first();
+        if (writesPosition && counter != null && Long.valueOf(Long.MAX_VALUE).equals(counter.get(DcbMarkerModel.COUNTER_POSITION))) {
+            throw new IllegalStateException("The position counter of the event collection '"
+                    + eventCollection.getNamespace().getCollectionName() + "' is exhausted at Long.MAX_VALUE. See doc/runbooks/update-event-repair.md.");
+        }
         // Positive infinity and numbers too large for a double exceed every valid counter.
         Object position = highestPositioned == null ? null : highestPositioned.get(OccurrentCloudEventExtension.POSITION);
         return (position instanceof Number number && number.doubleValue() == Double.POSITIVE_INFINITY)

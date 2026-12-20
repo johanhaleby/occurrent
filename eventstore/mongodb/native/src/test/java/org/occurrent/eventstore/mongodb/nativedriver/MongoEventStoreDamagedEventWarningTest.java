@@ -37,6 +37,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.occurrent.cloudevents.OccurrentCloudEventExtension;
 import org.occurrent.eventstore.api.dcb.DcbCloudEvents;
 import org.occurrent.eventstore.api.dcb.Tag;
@@ -59,6 +60,7 @@ import org.testcontainers.mongodb.MongoDBContainer;
 import java.net.URI;
 import java.util.List;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.function.UnaryOperator;
 import java.util.stream.Stream;
 
@@ -449,6 +451,47 @@ class MongoEventStoreDamagedEventWarningTest {
         assertThatNoException()
                 .as("a store that writes no position never reserves one, so the missing counter hides nothing it will write over")
                 .isThrownBy(this::newStoreWithoutPosition);
+    }
+
+    @ParameterizedTest(name = "requireRepairedEvents = {0}")
+    @ValueSource(booleans = {false, true})
+    void a_positioned_store_refuses_to_start_with_an_exhausted_position_counter(boolean requireRepairedEvents) {
+        giveThePositionCounter(DCB_COLLECTION, new StoredCounterShapes.Shape("the largest long", Long.MAX_VALUE, false));
+
+        assertThatThrownBy(() -> newDcbEventStore(builder -> builder.requireRepairedEvents(requireRepairedEvents)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("is exhausted at Long.MAX_VALUE")
+                .hasMessageContaining(DCB_COLLECTION)
+                .hasMessageContaining("update-event-repair.md");
+    }
+
+    @ParameterizedTest(name = "DCB append = {0}")
+    @ValueSource(booleans = {false, true})
+    void an_append_reserves_the_last_position_but_refuses_a_batch_that_needs_two(boolean dcb) {
+        giveThePositionCounter(DCB_COLLECTION, new StoredCounterShapes.Shape("one below the largest long", Long.MAX_VALUE - 1, true));
+        MongoEventStore store = newDcbEventStore(builder -> builder.eventStoreCapabilities(STREAM, DCB).withStreamPosition());
+        Consumer<List<CloudEvent>> append = dcb
+                ? events -> store.append(events.stream().map(cloudEvent -> DcbCloudEvents.withTags(cloudEvent, List.of(TAG))).toList())
+                : events -> store.write("stream:1", events);
+
+        assertThatThrownBy(() -> append.accept(List.of(event("First"), event("Second"))))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("too few positions left in the int64 range for a batch of size 2");
+        MongoCollection<Document> events = mongoClient.getDatabase(databaseName).getCollection(DCB_COLLECTION);
+        assertThat(events.countDocuments()).isZero();
+        assertThat(counter(DCB_COLLECTION)).isEqualTo(Long.MAX_VALUE - 1);
+
+        append.accept(List.of(event("Last")));
+
+        assertThat(events.countDocuments()).isEqualTo(1);
+        assertThat(requireNonNull(events.find().first()).getLong(OccurrentCloudEventExtension.POSITION)).isEqualTo(Long.MAX_VALUE);
+        assertThat(counter(DCB_COLLECTION)).isEqualTo(Long.MAX_VALUE);
+        assertThatThrownBy(() -> append.accept(List.of(event("Beyond"))))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("too few positions left in the int64 range for a batch of size 1");
+        assertThat(events.countDocuments()).isEqualTo(1);
+        assertThat(requireNonNull(events.find().first()).getLong(OccurrentCloudEventExtension.POSITION)).isEqualTo(Long.MAX_VALUE);
+        assertThat(counter(DCB_COLLECTION)).isEqualTo(Long.MAX_VALUE);
     }
 
     @Test

@@ -17,6 +17,7 @@
 package org.occurrent.eventstore.mongodb.spring.blocking;
 
 import com.mongodb.ClientSessionOptions;
+import com.mongodb.ErrorCategory;
 import com.mongodb.MongoCommandException;
 import com.mongodb.ReadConcern;
 import com.mongodb.ReadPreference;
@@ -30,6 +31,7 @@ import com.mongodb.client.model.IndexOptions;
 import com.mongodb.client.model.Indexes;
 import com.mongodb.client.model.Projections;
 import com.mongodb.client.model.ReturnDocument;
+import com.mongodb.client.model.UpdateOptions;
 import com.mongodb.client.model.Updates;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.v1.CloudEventV1;
@@ -910,7 +912,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         // conflict, and the block is reused across transient-transaction-error retries. A doomed or condition-failed
         // append abandons its block, so position may have gaps (DCB permits this, see ADR 0021).
         long firstPosition = reservePositions(eventsToAppend.size());
-        long lastPosition = firstPosition + eventsToAppend.size() - 1;
+        long lastPosition = firstPosition + (eventsToAppend.size() - 1);
         // A DCB append always persists at least one event (validateDcbEvents above refuses an empty list), so this
         // is minted unconditionally, unlike the stream write path.
         AppendId appendId = AppendId.mint();
@@ -1038,11 +1040,6 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         long deadlineNanos = System.nanoTime() + deadline.toNanos();
         return TRANSIENT_CONFLICT_RETRY.mapRetryPredicate(retryable -> throwable -> retryable.test(throwable) && System.nanoTime() - deadlineNanos < 0);
     }
-
-    private static final RetryStrategy COLD_START_COUNTER_RETRY = RetryStrategy.retry()
-            .backoff(Backoff.fixed(20))
-            .maxAttempts(5)
-            .retryIf(SpringMongoEventStore::isDuplicateKeyError);
 
     private static boolean isTransientTransactionError(Throwable throwable) {
         // Bounded walk so a cyclic cause chain (self-cause or a longer A -> B -> A cycle) cannot spin forever.
@@ -1222,26 +1219,43 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
      * monotonic sequence cannot be sharded away.
      */
     private long reservePositions(int eventCount) {
-        // Retry the cold-start race: when the counter document does not exist yet, concurrent upserts all try to insert
-        // it and all but one get a duplicate key. On retry the document exists, so the upsert becomes an update. No
-        // transaction holds the upsert, so the retry needs no ownership check.
-        return COLD_START_COUNTER_RETRY.execute(
-                () -> {
-                    // Not through mongoTemplate, which would bind the update to a transaction open on this thread. Its
-                    // failures are translated the way mongoTemplate would, which the duplicate check of the retry needs.
-                    Document updated;
-                    try {
-                        updated = reservationCollection().findOneAndUpdate(
-                                Filters.eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID),
-                                Updates.inc(DcbMarkerModel.COUNTER_POSITION, eventCount),
-                                new FindOneAndUpdateOptions().upsert(true).returnDocument(ReturnDocument.AFTER));
-                    } catch (RuntimeException e) {
-                        DataAccessException translated = mongoTemplate.getExceptionTranslator().translateExceptionIfPossible(e);
-                        throw translated == null ? e : translated;
+        Bson counterId = Filters.eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID);
+        Bson fits = Filters.and(counterId,
+                Filters.gte(DcbMarkerModel.COUNTER_POSITION, 0L),
+                Filters.lte(DcbMarkerModel.COUNTER_POSITION, Long.MAX_VALUE - eventCount),
+                Filters.or(Filters.type(DcbMarkerModel.COUNTER_POSITION, BsonType.INT32),
+                        Filters.type(DcbMarkerModel.COUNTER_POSITION, BsonType.INT64)),
+                Filters.not(Filters.type(DcbMarkerModel.COUNTER_POSITION, BsonType.ARRAY)));
+        Bson increment = Updates.inc(DcbMarkerModel.COUNTER_POSITION, (long) eventCount);
+        FindOneAndUpdateOptions returnUpdatedCounter = new FindOneAndUpdateOptions().returnDocument(ReturnDocument.AFTER);
+        Document updated;
+        try {
+            MongoCollection<Document> collection = reservationCollection();
+            updated = collection.findOneAndUpdate(fits, increment, returnUpdatedCounter);
+            if (updated == null) {
+                // Match only the counter ID when creating it. If another writer inserts it, retry the guarded increment.
+                try {
+                    if (collection.updateOne(counterId, Updates.setOnInsert(DcbMarkerModel.COUNTER_POSITION, (long) eventCount),
+                            new UpdateOptions().upsert(true)).getUpsertedId() != null) {
+                        return 1;
                     }
-                    long lastPosition = ((Number) requireNonNull(updated, "DCB position document cannot be null").get(DcbMarkerModel.COUNTER_POSITION)).longValue();
-                    return lastPosition - eventCount + 1;
-                });
+                } catch (MongoException e) {
+                    if (ErrorCategory.fromErrorCode(e.getCode()) != ErrorCategory.DUPLICATE_KEY) {
+                        throw e;
+                    }
+                }
+                updated = collection.findOneAndUpdate(fits, increment, returnUpdatedCounter);
+            }
+        } catch (RuntimeException e) {
+            DataAccessException translated = mongoTemplate.getExceptionTranslator().translateExceptionIfPossible(e);
+            throw translated == null ? e : translated;
+        }
+        if (updated == null) {
+            throw new IllegalStateException("The position counter of the event collection '"
+                    + eventStoreCollectionName + "' has too few positions left in the int64 range for a batch of size " + eventCount + ".");
+        }
+        long lastPosition = ((Number) updated.get(DcbMarkerModel.COUNTER_POSITION)).longValue();
+        return lastPosition - eventCount + 1;
     }
 
     private MongoCollection<Document> reservationCollection() {
@@ -1716,13 +1730,15 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         if (!mongoTemplate.collectionExists(eventStoreCollectionName)) {
             return;
         }
-        if (!requireRepairedEvents && writesPosition && wrongCounter(eventStoreCollectionName, positionCollectionName, mongoTemplate)) {
-            throw UpdateEventRepairValidator.counterBehindEvents(eventStoreCollectionName);
+        if (wrongCounter(eventStoreCollectionName, positionCollectionName, mongoTemplate, writesPosition)) {
+            throw requireRepairedEvents
+                    ? UpdateEventRepairValidator.damagedEventsExist(eventStoreCollectionName)
+                    : UpdateEventRepairValidator.counterBehindEvents(eventStoreCollectionName);
         }
         Bson damaged = requireRepairedEvents ? UpdateEventDamage.wrongPositionOrTagIndex() : UpdateEventDamage.positionStoredAsString();
         Boolean hasDamagedEvents = mongoTemplate.execute(eventStoreCollectionName, collection ->
                 collection.find(damaged).limit(1).projection(Projections.include(ID)).first() != null);
-        if (!Boolean.TRUE.equals(hasDamagedEvents) && !(requireRepairedEvents && wrongCounter(eventStoreCollectionName, positionCollectionName, mongoTemplate))) {
+        if (!Boolean.TRUE.equals(hasDamagedEvents)) {
             return;
         }
         if (requireRepairedEvents) {
@@ -1736,7 +1752,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
      * position above it. Both reads go to the primary, so the counter read is never older than the position read.
      * {@link UpdateEventDamage#wrongCounter(Document, Document)} says why.
      */
-    private static boolean wrongCounter(String eventStoreCollectionName, String positionCollectionName, MongoTemplate mongoTemplate) {
+    private static boolean wrongCounter(String eventStoreCollectionName, String positionCollectionName, MongoTemplate mongoTemplate, boolean writesPosition) {
         // A numeric array element can match the number filter and sort above a scalar position.
         Bson scalarPositions = Filters.and(UpdateEventDamage.positionIsANumber(),
                 Filters.not(Filters.type(OccurrentCloudEventExtension.POSITION, BsonType.ARRAY)));
@@ -1747,6 +1763,10 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
                         .projection(Projections.include(OccurrentCloudEventExtension.POSITION))
                         .first());
         Document counter = mongoTemplate.findOne(Query.query(where(ID).is(DcbMarkerModel.POSITION_DOCUMENT_ID)).withReadPreference(ReadPreference.primary()), Document.class, positionCollectionName);
+        if (writesPosition && counter != null && Long.valueOf(Long.MAX_VALUE).equals(counter.get(DcbMarkerModel.COUNTER_POSITION))) {
+            throw new IllegalStateException("The position counter of the event collection '"
+                    + eventStoreCollectionName + "' is exhausted at Long.MAX_VALUE. See doc/runbooks/update-event-repair.md.");
+        }
         // Positive infinity and numbers too large for a double exceed every valid counter.
         Object position = highestPositioned == null ? null : highestPositioned.get(OccurrentCloudEventExtension.POSITION);
         return (position instanceof Number number && number.doubleValue() == Double.POSITIVE_INFINITY)

@@ -381,8 +381,9 @@ public class EventStoreConfig {
          * with no position field at all is what {@code requireBackfilledPosition} checks.
          *
          * <p>{@code requireRepairedEvents} is off by default. A store that writes positions still checks the counter
-         * against the highest numeric position and warns about positions stored as strings. Turn this setting on to
-         * refuse startup when the collection contains any of the damaged events described above.
+         * against the highest numeric position. It refuses to start if the counter is already at
+         * {@link Long#MAX_VALUE} and warns about positions stored as strings. Turn this setting on to refuse
+         * startup when the collection contains any of the damaged events described above.
          *
          * <p>An event the repair described in {@code doc/runbooks/update-event-repair.md} cannot fix, such as a DCB
          * event whose position is gone, can keep the store from starting until you fix it by hand, as step 5 of that

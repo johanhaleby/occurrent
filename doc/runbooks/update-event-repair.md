@@ -221,6 +221,10 @@ counter at startup if they write positions or if `requireRepairedEvents` is on. 
 int32 or int64 at or above zero and cover the highest position stored as a number. The lookup excludes
 strings and arrays so a malformed field cannot hide a valid position.
 
+A store that writes positions refuses to start when the counter is at `Long.MAX_VALUE`. A running store at
+`Long.MAX_VALUE - 1` can write one more event. An attempt to append a batch of two throws
+`IllegalStateException` and leaves the counter and events unchanged.
+
 A missing counter document counts as zero. A new collection can start with no counter, but an event
 collection renamed without its `_position` collection cannot start if it already holds positive positions.
 With a missing or low counter, reads in position order skip positions above the counter and the next
@@ -235,7 +239,7 @@ Turn a double or `Decimal128` counter into an int64, find the highest position a
 to at least `<n>`:
 
 ```javascript
-db.events_position.updateOne({ _id: "dcb", position: { $type: ["double", "decimal"] } }, [{ $set: { position: { $toLong: { $ceil: { $max: ["$position", { $toDouble: "$position" }] } } } } }])
+db.events_position.updateOne({ _id: "dcb", $expr: { $in: [{ $type: "$position" }, ["double", "decimal"]] } }, [{ $set: { position: { $toLong: { $ceil: { $max: ["$position", { $toDouble: "$position" }] } } } } }])
 db.events.find({ $expr: { $isNumber: "$position" } }, { position: 1 }).sort({ position: -1 }).limit(1)
 db.events_position.updateOne({ _id: "dcb" }, { $max: { position: NumberLong("<n>") } }, { upsert: true })
 ```
@@ -249,9 +253,9 @@ exceeds the largest int64, restore the event's position from your records before
 The minimum covers the highest position the `find`
 returns, every position a consumer recorded, and the value of the counter and of any old copy of it, such as the one
 a rename left behind, taking for one that is not an int32 or an int64 the value the first update gives for it. `0` is
-enough when there is none of these. The first update fails only on a counter the stores read as 0 or less, which any
-`<n>` covers, or as the largest int64. The only `<n>` for that counter is the largest int64 itself, so this store
-cannot take appends again and cannot be repaired in place.
+enough when there is none of these. If any of those values is `Long.MAX_VALUE`, the counter is exhausted and
+the store cannot take appends again. It cannot be repaired in place. Lowering the counter could reuse positions
+that a consumer has already read past.
 
 A value above what is needed only skips some positions, which every store already allows. `upsert` creates the
 counter document when there is none, and `$max` never lowers the counter. Each update changes one document
@@ -369,8 +373,8 @@ since nothing in the document says what it was. Set the position your own record
 `requireRepairedEvents` off once you have accepted the loss. Run the last two in this order. The `find` returns the highest valid position, never an array or a string,
 and it should be no higher than the `position` field of the counter document the `findOne` returns. That field has
 to be an int32 or an int64 at or above zero. mongosh prints an int32 and a double the same way, so
-`db.events_position.findOne({ _id: "dcb", position: { $type: ["int", "long"] } })` is the check, and it returns
-nothing for any other type. Without
+`db.events_position.findOne({ _id: "dcb", $expr: { $in: [{ $type: "$position" }, ["int", "long"]] } })` is the check, and it returns
+nothing for any other type. A store that writes positions also needs the value to be below `Long.MAX_VALUE`. Without
 a counter document the stores read the counter as zero, so the `find` should then return nothing. Restart the
 application and confirm the startup warning is gone, unless step 5 left an event alone on purpose. A position still
 stored as a string, which every `POSITION_ALREADY_TAKEN` event you accepted has, brings that warning back on every
