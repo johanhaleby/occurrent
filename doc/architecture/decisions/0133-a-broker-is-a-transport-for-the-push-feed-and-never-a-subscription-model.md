@@ -21,8 +21,8 @@ decision 9. The `@RabbitSaga` and `@KafkaSaga` sketches on
 part of this design.
 
 Amended by [ADR 153](0153-a-rabbitmq-source-registers-a-new-consumer-when-a-recovery-leaves-it-without-one.md). A
-RabbitMQ source on a connection with topology recovery turned off registers a new consumer after a recovery, so it no
-longer stops consuming as the 2026-09-15 amendment below says.
+RabbitMQ source built with the Java client's own `AutorecoveringConnection` registers a new consumer after a recovery
+with topology recovery turned off.
 
 Corrected by [ADR 159](0159-six-passages-in-released-adrs-do-not-describe-the-code.md). The default
 `destinationsFor(SubscriptionFilter)` answers every `SubscriptionFilter` other than an `AgnosticSubscriptionFilter` or

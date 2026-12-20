@@ -77,12 +77,14 @@ source believes something that stopped being true.
    tag the client reports. If the connection's `handleRecovery` runs without that report, the source clears the tag,
    logs it at `info`, and the poll registers a new consumer on its next tick. The listeners come off when the source
    closes, stops for good or fails to build.
-2. **It has to be the connection the builder was given.** `Channel.getConnection()` on an `AutorecoveringChannel`
-   returns the plain connection underneath it, which never calls a recovery listener. The listeners go on the
-   `AutorecoveringConnection` the source was built with, and a connection that isn't one gets none. When that
-   connection or the source's channel recovers anyway, as a `Connection` that wraps an `AutorecoveringConnection` for
-   metrics or tracing does, the source logs at `warn` that it can't follow the recoveries. With topology recovery off
-   it then stops consuming after a recovery.
+2. **The source listens on the `AutorecoveringConnection` passed to the builder.** `Channel.getConnection()` on an
+   `AutorecoveringChannel` returns the plain connection underneath it. When a wrapped connection or its channel
+   implements `Recoverable`, the source logs at `warn` that it can't follow the connection's recoveries.
+
+   With a wrapped connection and topology recovery on, the client's topology replay can send a consumer tag that
+   the recovered channel already accepted. RabbitMQ can then close the shared connection with 530. With topology
+   recovery off, the source stops consuming after a recovery. Pass the client's own `AutorecoveringConnection` to
+   the builder to avoid both cases.
 3. **The poll starts registrations and cancels between recoveries.** `RabbitMqConsumerRecovery` counts each
    recovery that starts and each that ends. A consumer the source no longer wants is retired, which means the source
    stops holding its tag and keeps it for the next cancel. When the client reports a retired consumer registered
@@ -213,13 +215,12 @@ source believes something that stopped being true.
 
 ## Consequences
 
-A source on a connection with topology recovery turned off consumes again after a recovery. The delivery that was in
-flight is requeued by the broker and arrives on the new consumer, the same at-least-once delivery as with topology
-recovery. The limit in ADR 133 is gone, and a deployment that turned topology recovery off on purpose needs no other
-change.
+A source on the Java client's own `AutorecoveringConnection` consumes again after a recovery with topology recovery
+turned off. RabbitMQ requeues the delivery that was in flight, and the new consumer receives it with the same
+at-least-once delivery as with topology recovery.
 
-With topology recovery on the source keeps the consumer the client registered and starts no second one. The tests
-check that the broker shows exactly one consumer after the recovery.
+On that connection with topology recovery on, the source keeps a consumer the client recovered unless the poll has
+retired it. The tests check that the broker shows exactly one consumer after recovery and any replacement registration.
 
 The source relies on three details in amqp-client 5.37.0. `getRecordedConsumers()` returns the live map,
 `AutorecoveringConnection` calls the record's `recover()` during topology replay, and the connection notifies
@@ -251,6 +252,10 @@ Nothing persisted changes. No event, checkpoint, header or message body is writt
 **Register on the delegate without recording the consumer.** Topology replay then has no callback to install on
 the replacement channel. A handler still settling a delivery from the old channel can hold up the poll that would
 register a new consumer. A topology replay can already receive the requeued delivery while that handler runs.
+
+For a wrapped connection, the channel's recovery listener runs before the client restores queues. If a poll starts
+consuming at that point, it can get `404 NOT_FOUND`. That closes the channel and the source stops. The channel
+listener gives the source no way to tell when the client finishes restoring queues.
 
 **Remove the wrapper's record after the registration returns.** The client may have copied the record before the
 poll gets control back, so topology replay can still send the duplicate registration.

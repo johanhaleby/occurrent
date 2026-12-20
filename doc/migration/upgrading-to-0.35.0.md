@@ -392,8 +392,9 @@ other sections compile fine and behave differently, so read them first.
 #### RabbitMQ
 
 - [A RabbitMQ source consumes again after a recovery without topology recovery](#a-rabbitmq-source-consumes-again-after-a-recovery-without-topology-recovery).
-  A source on a connection with topology recovery turned off registers a new consumer after a recovery. A source stops
-  in three cases where it kept running in 0.34.0. Two log lines change their text. Compiles unchanged.
+  A source on the Java client's own recovering connection can register a new consumer after a recovery with topology
+  recovery turned off. A source stops in three cases where it kept running in 0.34.0. Two log lines change their text.
+  Compiles unchanged.
 - [A blocking catch-up waits for its live feed before it replays](#a-blocking-catch-up-waits-for-its-live-feed-before-it-replays).
   A source built after its catch-up started no longer loses an event published before the source bound its queue,
   except a Kafka source set to `latest` or `by_duration`. An annotated subscription, projection, saga or snapshot
@@ -2224,19 +2225,18 @@ nothing to add, and the four entries stay in `UpgradeToOccurrent_0_34`.
 ## A RabbitMQ source consumes again after a recovery without topology recovery
 
 A `RabbitMqCloudEventSource` or `RabbitMqDomainEventSource` on a connection with automatic recovery and topology
-recovery turned off stopped consuming after a recovery in 0.34.0. From 0.35.0 it registers a new consumer
-once the recovery has finished and consumes again. The reason is in
+recovery turned off stopped consuming after a recovery in 0.34.0. From 0.35.0, a source built with the Java client's
+own `AutorecoveringConnection` can register a new consumer after the connection recovers. The reason is in
 [ADR 153](../architecture/decisions/0153-a-rabbitmq-source-registers-a-new-consumer-when-a-recovery-leaves-it-without-one.md),
 and the report is [#1066](https://github.com/johanhaleby/occurrent/issues/1066).
 
-Nothing in your code changes. If you restart the source after a recovery, or turned topology recovery on only to keep
-the source consuming, you can stop doing that. With topology recovery on, the source keeps the consumer the client
-registered and starts no second one.
+With topology recovery on, the source can keep the consumer the client registers again. When a registration overlaps
+recovery, the poll cancels any tag it retires before starting a new consumer.
 
-On the Java client's own recovering connection and channel, topology recovery also checks whether a source
-registration that overlapped the recovery already installed its tag on the recovered channel. In 0.34.0 the client
-could send that tag twice and RabbitMQ could close the connection with 530.
-[Issue #1354](https://github.com/johanhaleby/occurrent/issues/1354) describes the connection close.
+If you pass a wrapped `Connection` to the builder, the client can register the same consumer tag twice during
+topology recovery and RabbitMQ can close the shared connection with 530. With topology recovery off, the source
+stops consuming after a recovery. Pass the client's own `AutorecoveringConnection` to the builder to avoid both
+cases. [Issue #1354](https://github.com/johanhaleby/occurrent/issues/1354) describes the connection close.
 
 A source now stops, with a line at `error`, in three cases where 0.34.0 kept it running. Closing its channel puts the
 delivery back on the queue.

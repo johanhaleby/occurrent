@@ -122,8 +122,10 @@ public final class RabbitMqConsumerRecovery {
      * {@link Channel#getConnection()} is the plain connection underneath, which never calls a recovery listener.
      * <p>
      * Logs at {@code warn} when {@code connection} is not an {@code AutorecoveringConnection} but it or
-     * {@code channel} recovers, as a {@code Connection} that wraps an {@code AutorecoveringConnection} does. With
-     * topology recovery turned off, the source then stops consuming after a recovery.
+     * {@code channel} recovers. With a wrapped connection and topology recovery on, the client can register a
+     * consumer tag twice and RabbitMQ can close the shared connection with 530. With topology recovery off, the
+     * source stops consuming after a recovery. Build the source with the client's own
+     * {@code AutorecoveringConnection} to avoid both cases.
      *
      * @param channel The channel the source consumes on, created from {@code connection}.
      */
@@ -132,10 +134,11 @@ public final class RabbitMqConsumerRecovery {
         requireNonNull(channel, "channel cannot be null");
         if (!(connection instanceof AutorecoveringConnection recovering)) {
             if (connection instanceof Recoverable || channel instanceof Recoverable) {
-                log.warn("The connection of the source on queue \"{}\" recovers, but it is a {} rather than the client's own "
-                        + "AutorecoveringConnection, so the source can't follow its recoveries. With topology recovery turned "
-                        + "off, the source stops consuming after a recovery. Build the source with the "
-                        + "AutorecoveringConnection itself.", queue, connection.getClass().getName());
+                log.warn("The source on queue \"{}\" gets its channel from a {} and can't follow the connection's recoveries. "
+                        + "With topology recovery on, the client can register a consumer tag twice and RabbitMQ can close "
+                        + "the shared connection with 530. With topology recovery off, the source stops consuming after "
+                        + "a recovery. Build the source with the client's own AutorecoveringConnection to avoid both cases.",
+                        queue, connection.getClass().getName());
             }
             return;
         }

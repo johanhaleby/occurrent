@@ -714,18 +714,18 @@ class RabbitMqConsumerRecoveryTest {
         assertThat(logged.list).isEmpty();
     }
 
-    /**
-     * A {@code Connection} that wraps an {@code AutorecoveringConnection}, for metrics or tracing, hands out the
-     * client's recovering channels but calls no recovery listener, so with topology recovery off the source would stop
-     * consuming after a recovery with nothing logged.
-     */
     @Test
     void attachTo_logs_a_warning_naming_the_queue_for_a_connection_that_wraps_a_recovering_one() {
         Channel recoveringChannel = mock(Channel.class, withSettings().extraInterfaces(Recoverable.class));
 
         recovery.attachTo(mock(Connection.class), recoveringChannel);
 
-        assertThat(warnings()).singleElement().satisfies(event -> assertThat(event.getFormattedMessage()).contains(QUEUE));
+        assertThat(warnings()).singleElement().satisfies(event -> assertThat(event.getFormattedMessage())
+                .contains(QUEUE,
+                        "With topology recovery on, the client can register a consumer tag twice",
+                        "RabbitMQ can close the shared connection with 530",
+                        "With topology recovery off, the source stops consuming after a recovery",
+                        "Build the source with the client's own AutorecoveringConnection"));
     }
 
     /**
