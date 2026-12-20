@@ -20,37 +20,58 @@ import com.mongodb.ConnectionString;
 import com.mongodb.MongoClientSettings;
 import com.mongodb.MongoCommandException;
 import com.mongodb.ServerAddress;
+import com.mongodb.client.model.Aggregates;
+import com.mongodb.client.model.Filters;
+import com.mongodb.reactivestreams.client.ChangeStreamPublisher;
 import com.mongodb.reactivestreams.client.MongoClient;
 import com.mongodb.reactivestreams.client.MongoClients;
+import com.mongodb.reactivestreams.client.MongoCollection;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
 import org.bson.BsonDocument;
 import org.bson.BsonInt32;
 import org.bson.BsonString;
 import org.bson.Document;
+import org.bson.codecs.configuration.CodecRegistry;
+import org.bson.conversions.Bson;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.occurrent.condition.Condition;
 import org.occurrent.eventstore.mongodb.spring.reactor.EventStoreConfig;
+import org.occurrent.filter.Filter;
 import org.occurrent.eventstore.mongodb.spring.reactor.ReactorMongoEventStore;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.CheckpointAwareCloudEvent;
 import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.StreamSubscriptionFilter;
+import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.reactor.Subscription;
+import org.occurrent.subscription.mongodb.MongoFilterSpecification.MongoBsonFilterSpecification;
 import org.occurrent.subscription.mongodb.MongoResumeTokenCheckpoint;
 import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
+import org.springframework.core.convert.converter.Converter;
+import org.springframework.data.core.TypeInformation;
+import org.springframework.data.convert.WritingConverter;
 import org.springframework.data.mongodb.ReactiveMongoTransactionManager;
 import org.springframework.data.mongodb.core.ReactiveMongoTemplate;
 import org.springframework.data.mongodb.core.SimpleReactiveMongoDatabaseFactory;
+import org.springframework.data.mongodb.core.convert.MappingMongoConverter;
+import org.springframework.data.mongodb.core.convert.MongoCustomConversions;
+import org.springframework.data.mongodb.core.convert.NoOpDbRefResolver;
+import org.springframework.data.mongodb.core.mapping.MongoMappingContext;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -58,6 +79,7 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static java.time.temporal.ChronoUnit.MILLIS;
@@ -88,6 +110,7 @@ class ReactorMongoSubscriptionModelHistoryLostOriginTest {
     private CommandLog commands;
     private ReactorMongoSubscriptionModel subscriptionModel;
     private ReactorMongoEventStore eventStore;
+    private String eventCollection;
 
     @BeforeEach
     void create_the_subscription_model_and_the_event_store() {
@@ -96,9 +119,8 @@ class ReactorMongoSubscriptionModelHistoryLostOriginTest {
         mongoClient = MongoClients.create(connectionString);
         commands = new CommandLog();
         subscriberClient = MongoClients.create(MongoClientSettings.builder().applyConnectionString(connectionString).addCommandListener(commands).build());
-        String eventCollection = "events-" + UUID.randomUUID();
-        subscriptionModel = new ReactorMongoSubscriptionModel(new ReactiveMongoTemplate(subscriberClient, databaseName), eventCollection, TimeRepresentation.RFC_3339_STRING,
-                ReactorMongoSubscriptionModelConfig.withConfig().backoff(Duration.of(20, MILLIS), Duration.of(200, MILLIS)).restartSubscriptionsOnChangeStreamHistoryLost(true));
+        eventCollection = "events-" + UUID.randomUUID();
+        subscriptionModel = subscriptionModelOver(new ReactiveMongoTemplate(subscriberClient, databaseName));
         EventStoreConfig config = new EventStoreConfig.Builder().eventStoreCollectionName(eventCollection)
                 .transactionConfig(new ReactiveMongoTransactionManager(new SimpleReactiveMongoDatabaseFactory(mongoClient, databaseName)))
                 .timeRepresentation(TimeRepresentation.RFC_3339_STRING).build();
@@ -140,6 +162,83 @@ class ReactorMongoSubscriptionModelHistoryLostOriginTest {
         assertThat(opened).as("the change streams opened by the restart" + observations(delivered, openedBefore)).isNotEmpty()
                 .allSatisfy(sent -> assertThat(sent.changeStreamStage()).containsEntry("startAfter", resumeToken).doesNotContainKey("startAtOperationTime"));
         assertThat(subscription.waitUntilStarted(Duration.ofSeconds(10)).block(Duration.ofSeconds(15))).isTrue();
+    }
+
+    @Test
+    void error_286_thrown_by_a_bson_stage_of_the_filter_while_the_driver_cursor_is_reopened_is_not_taken_for_the_history_of_the_subscription_being_lost_so_the_retry_reopens_after_the_checkpoint_and_delivers_the_event_written_after_it() {
+        // Given a subscription that reads through the driver's cursor
+        HistoryLostOnce historyLost = new HistoryLostOnce();
+        SubscriptionFilter filter = MongoBsonFilterSpecification.filter(new ThrowingBsonStage(historyLost, Aggregates.match(Filters.eq("fullDocument.type", "Something"))));
+
+        // When / Then
+        assertThatError286FromTheFilterDoesNotSkipTheEventBehindTheCheckpoint(filter, historyLost);
+    }
+
+    @Test
+    void error_286_thrown_by_the_mapping_of_a_filter_value_while_springs_change_stream_is_reopened_is_not_taken_for_the_history_of_the_subscription_being_lost_so_the_retry_reopens_after_the_checkpoint_and_delivers_the_event_written_after_it() {
+        // Given a subscription that reads through Spring's change stream, since the driver's cursor can't be read, with a converter of a filter value that throws 286 once when armed
+        HistoryLostOnce historyLost = new HistoryLostOnce();
+        useTheChangeStreamOfSpringWithAConverterOf(historyLost);
+        SubscriptionFilter filter = StreamSubscriptionFilter.filter(Filter.data("k", Condition.eq(new Key("v"))));
+
+        // When / Then
+        assertThatError286FromTheFilterDoesNotSkipTheEventBehindTheCheckpoint(filter, historyLost);
+    }
+
+    // The subscription is paused while its action is still handling b, and the filter throws 286 once when the resume builds it again. The resume must reopen after a, so b is delivered.
+    private void assertThatError286FromTheFilterDoesNotSkipTheEventBehindTheCheckpoint(SubscriptionFilter filter, HistoryLostOnce historyLost) {
+        // Given a subscription that delivered a and moved its checkpoint, and an event b written after it that its action is still handling when the subscription is paused
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        AtomicBoolean handlingB = new AtomicBoolean();
+        AtomicInteger openedBeforeTheResume = new AtomicInteger(-1);
+        Subscription subscription = subscriptionModel.subscribe(SUBSCRIPTION_ID, filter, StartAt.subscriptionModelDefault(), cloudEvent -> {
+            if (cloudEvent.getId().equals("b") && handlingB.compareAndSet(false, true)) {
+                return Mono.never();
+            }
+            delivered.add(cloudEvent.getId());
+            return Mono.empty();
+        });
+        assertThat(subscription.waitUntilStarted(Duration.ofSeconds(10)).block(Duration.ofSeconds(15))).isTrue();
+        write(event("a"));
+        await().atMost(Duration.ofSeconds(10)).until(() -> delivered.contains("a"));
+        write(event("b"));
+        await().atMost(Duration.ofSeconds(10)).until(handlingB::get);
+        subscriptionModel.pauseSubscription(SUBSCRIPTION_ID);
+        awaitThatTheServerClockHasPassedTheSecondOfTheLastWrite();
+        openedBeforeTheResume.set(commands.changeStreamsOpened().size());
+        historyLost.arm();
+
+        // When the subscription is resumed and the filter throws 286 once as it is built again
+        subscriptionModel.resumeSubscription(SUBSCRIPTION_ID);
+        await().atMost(Duration.ofSeconds(10)).until(historyLost::hasThrown);
+        letARetryLoopShowItself();
+
+        // Then b is delivered, and no change stream was opened at the present
+        int openedBefore = openedBeforeTheResume.get();
+        assertThat(delivered).as("the events delivered" + observations(delivered, openedBefore)).containsExactly("a", "b");
+        List<CommandLog.Sent> opened = commands.changeStreamsOpened().subList(openedBefore, commands.changeStreamsOpened().size());
+        assertThat(opened).as("the change streams opened by the retry" + observations(delivered, openedBefore)).isNotEmpty()
+                .allSatisfy(sent -> assertThat(sent.changeStreamStage()).containsKey("startAfter").doesNotContainKey("startAtOperationTime"));
+    }
+
+    // The first subscription finds out that the driver's cursor can't be read, and the model reads through Spring's changeStream from then on
+    private void useTheChangeStreamOfSpringWithAConverterOf(HistoryLostOnce historyLost) {
+        subscriptionModel.shutdown();
+        subscriptionModel = subscriptionModelOver(new ReactiveMongoTemplate(new SimpleReactiveMongoDatabaseFactory(subscriberClient, databaseName), new ThrowingMongoConverter(historyLost)) {
+            @Override
+            public Mono<MongoCollection<Document>> getCollection(String collectionName) {
+                return super.getCollection(collectionName).map(ReactorMongoSubscriptionModelHistoryLostOriginTest::collectionWithoutBatchCursors);
+            }
+        });
+        Subscription first = subscriptionModel.subscribe("first-to-fall-back", null, StartAt.now(), event -> Mono.empty());
+        assertThat(first.waitUntilStarted(Duration.ofSeconds(10)).block(Duration.ofSeconds(15))).isTrue();
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(subscriptionModel.readsQuietPositions()).as("reads quiet positions").isFalse());
+        subscriptionModel.cancelSubscription("first-to-fall-back").block(Duration.ofSeconds(10));
+    }
+
+    private ReactorMongoSubscriptionModel subscriptionModelOver(ReactiveMongoTemplate template) {
+        return new ReactorMongoSubscriptionModel(template, eventCollection, TimeRepresentation.RFC_3339_STRING,
+                ReactorMongoSubscriptionModelConfig.withConfig().backoff(Duration.of(20, MILLIS), Duration.of(200, MILLIS)).restartSubscriptionsOnChangeStreamHistoryLost(true));
     }
 
     private Checkpoint deliverTheFirstEventAndCaptureItsCheckpoint(List<String> delivered) {
@@ -190,6 +289,87 @@ class ReactorMongoSubscriptionModelHistoryLostOriginTest {
 
     private static CloudEvent event(String id) {
         return CloudEventBuilder.v1().withId(id).withSource(URI.create("urn:test")).withType("Something")
-                .withDataContentType("application/json").withData("{}".getBytes(StandardCharsets.UTF_8)).build();
+                .withDataContentType("application/json").withData("{\"k\":\"v\"}".getBytes(StandardCharsets.UTF_8)).build();
+    }
+
+    @SuppressWarnings("unchecked")
+    private static MongoCollection<Document> collectionWithoutBatchCursors(MongoCollection<Document> collection) {
+        return (MongoCollection<Document>) Proxy.newProxyInstance(MongoCollection.class.getClassLoader(), new Class<?>[]{MongoCollection.class}, delegatingTo(collection));
+    }
+
+    private static InvocationHandler delegatingTo(Object delegate) {
+        return (proxy, method, args) -> {
+            Object result;
+            try {
+                result = method.invoke(delegate, args);
+            } catch (InvocationTargetException e) {
+                throw e.getCause();
+            }
+            if (result instanceof ChangeStreamPublisher<?> changeStream) {
+                return Proxy.newProxyInstance(ChangeStreamPublisher.class.getClassLoader(), new Class<?>[]{ChangeStreamPublisher.class}, delegatingTo(changeStream));
+            }
+            return result;
+        };
+    }
+
+    /**
+     * Throws 286 the first time something calls it after it is armed, so the calls that validate the filter when the subscription
+     * is created pass.
+     */
+    private static final class HistoryLostOnce {
+        private final AtomicBoolean armed = new AtomicBoolean();
+        private final AtomicBoolean thrown = new AtomicBoolean();
+
+        void arm() {
+            armed.set(true);
+        }
+
+        boolean hasThrown() {
+            return thrown.get();
+        }
+
+        void throwIfArmed() {
+            if (armed.get() && thrown.compareAndSet(false, true)) {
+                throw changeStreamHistoryLost();
+            }
+        }
+    }
+
+    // A stage of the caller's that turns into the stage it wraps
+    private record ThrowingBsonStage(HistoryLostOnce historyLost, Bson stage) implements Bson {
+        @Override
+        public <TDocument> BsonDocument toBsonDocument(Class<TDocument> documentClass, CodecRegistry codecRegistry) {
+            historyLost.throwIfArmed();
+            return stage.toBsonDocument(documentClass, codecRegistry);
+        }
+    }
+
+    private record Key(String value) {
+    }
+
+    @WritingConverter
+    private static final class KeyConverter implements Converter<Key, String> {
+        @Override
+        public String convert(Key key) {
+            return key.value();
+        }
+    }
+
+    // A converter of the caller's that maps the values of a filter. It throws what it throws as it is, since Spring's conversion service would wrap what a Converter throws.
+    private static final class ThrowingMongoConverter extends MappingMongoConverter {
+        private final HistoryLostOnce historyLost;
+
+        ThrowingMongoConverter(HistoryLostOnce historyLost) {
+            super(NoOpDbRefResolver.INSTANCE, new MongoMappingContext());
+            this.historyLost = historyLost;
+            setCustomConversions(MongoCustomConversions.create(adapter -> adapter.registerConverter(new KeyConverter())));
+            afterPropertiesSet();
+        }
+
+        @Override
+        public Object convertToMongoType(Object obj, TypeInformation<?> typeInformation) {
+            historyLost.throwIfArmed();
+            return super.convertToMongoType(obj, typeInformation);
+        }
     }
 }

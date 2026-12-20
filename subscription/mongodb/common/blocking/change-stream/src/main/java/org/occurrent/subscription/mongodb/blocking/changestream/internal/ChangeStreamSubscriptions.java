@@ -574,7 +574,16 @@ public final class ChangeStreamSubscriptions {
         // exception with the same code, and that one says nothing about the resume token
         RuntimeException raisedByCursor = null;
         try {
-            ChangeStreamIterable<Document> changeStreamDocuments = configured(model.watch(internalSubscription.pipeline));
+            // Creating the change stream and setting its start position are part of opening it, so what they throw counts
+            // as raised by the cursor too. Reading the present between them doesn't. The pipeline was built when
+            // subscribing, so no filter conversion runs here.
+            final ChangeStreamIterable<Document> changeStreamDocuments;
+            try {
+                changeStreamDocuments = configured(model.watch(internalSubscription.pipeline));
+            } catch (RuntimeException e) {
+                raisedByCursor = e;
+                throw e;
+            }
             SubscriptionModelContext subscriptionModelContext = subscriptionModelContext();
             AtomicReference<@Nullable Checkpoint> presentToOpenAt = new AtomicReference<>();
             StartAt openingPosition = MongoCommons.resolveOpeningPosition(currentStartAt, subscriptionModelContext, () -> {
@@ -584,8 +593,8 @@ public final class ChangeStreamSubscriptions {
             });
             openedAt = OpenedAt.of(openingPosition, currentStartAt.get(), internalSubscription.refusedResumeTokens);
             boolean startsOnceTheFirstReplyCame = startsOnceTheFirstReplyCame(subscriptionId, internalSubscription, openingPosition, presentToOpenAt.get(), answerCameForThisOpen);
-            ChangeStreamIterable<Document> changeStreamDocumentsAtPosition = MongoCommons.applyStartPosition(changeStreamDocuments, ChangeStreamIterable::startAfter, ChangeStreamIterable::startAtOperationTime, openedAt.changeStreamPosition(), subscriptionModelContext);
             try {
+                ChangeStreamIterable<Document> changeStreamDocumentsAtPosition = MongoCommons.applyStartPosition(changeStreamDocuments, ChangeStreamIterable::startAfter, ChangeStreamIterable::startAtOperationTime, openedAt.changeStreamPosition(), subscriptionModelContext);
                 cursor = changeStreamDocumentsAtPosition.cursor();
             } catch (RuntimeException e) {
                 raisedByCursor = e;

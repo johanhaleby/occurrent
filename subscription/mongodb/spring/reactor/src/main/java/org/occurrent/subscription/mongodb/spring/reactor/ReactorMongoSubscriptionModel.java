@@ -601,11 +601,13 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
                 });
     }
 
-    // Getting the collection is part of opening the change stream, so what it throws counts as raised by the cursor too
+    // Getting the collection is part of opening the change stream, so what it throws counts as raised by the cursor too.
+    // The pipeline is built before, since building it can run the caller's code, see changeStreamPipeline.
     private Mono<DriverChangeStreamCursor> cursorAt(StartAt position, @Nullable SubscriptionFilter filter, Opening opening) {
+        List<Document> pipeline = changeStreamPipeline(filter);
         final Mono<ChangeStreamPublisher<Document>> changeStream;
         try {
-            changeStream = changeStreamAt(position, filter);
+            changeStream = changeStreamAt(position, pipeline);
         } catch (RuntimeException e) {
             opening.raisedByCursor(e);
             throw e;
@@ -721,14 +723,20 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
     }
 
     // Built the way ReactiveMongoOperations.changeStream builds it
-    private Mono<ChangeStreamPublisher<Document>> changeStreamAt(StartAt position, @Nullable SubscriptionFilter filter) {
+    private Mono<ChangeStreamPublisher<Document>> changeStreamAt(StartAt position, List<Document> pipeline) {
         return mongo.getCollection(eventCollection).map(collection -> {
-            List<Document> pipeline = ApplyFilterToChangeStreamOptionsBuilder.changeStreamPipeline(timeRepresentation, filter, filterContext());
             ChangeStreamPublisher<Document> changeStream = collection.watch(pipeline, Document.class).fullDocument(FullDocument.DEFAULT);
             // A position at an operation time maps to startAtOperationTime, which includes an operation at exactly the
             // given time.
             return MongoCommons.applyStartPosition(changeStream, ChangeStreamPublisher::startAfter, ChangeStreamPublisher::startAtOperationTime, position, new SubscriptionModelContext(ReactorMongoSubscriptionModel.class));
         });
+    }
+
+    // The stages ReactiveMongoOperations.changeStream would build for the filter. Built before the change stream opens,
+    // outside what counts as raised by its cursor, since a Bson stage's toBsonDocument and a custom converter mapping a
+    // filter value are the caller's code, and a 286 from them says nothing about this change stream's history.
+    private List<Document> changeStreamPipeline(@Nullable SubscriptionFilter filter) {
+        return filter == null ? List.of() : ApplyFilterToChangeStreamOptionsBuilder.changeStreamPipeline(timeRepresentation, filter, filterContext());
     }
 
     // The same mapping of filter values ReactiveMongoOperations.changeStream uses
@@ -768,7 +776,9 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
             // builder::resumeAt maps to the driver's startAtOperationTime here rather than to a resume token,
             // and that includes an operation stamped at exactly the given time.
             ChangeStreamOptionsBuilder builder = MongoCommons.applyStartPosition(ChangeStreamOptions.builder(), ChangeStreamOptionsBuilder::startAfter, ChangeStreamOptionsBuilder::resumeAt, openingPosition, subscriptionModelContext);
-            final ChangeStreamOptions changeStreamOptions = ApplyFilterToChangeStreamOptionsBuilder.applyFilter(timeRepresentation, filter, builder);
+            // As stages, so ReactiveMongoOperations.changeStream maps no filter value while creating the change stream
+            List<Document> pipeline = changeStreamPipeline(filter);
+            final ChangeStreamOptions changeStreamOptions = pipeline.isEmpty() ? builder.build() : builder.filter(pipeline.toArray(Document[]::new)).build();
             // What creating the change stream throws counts as raised by its cursor
             final Flux<ChangeStreamEvent<Document>> changeStream;
             try {
