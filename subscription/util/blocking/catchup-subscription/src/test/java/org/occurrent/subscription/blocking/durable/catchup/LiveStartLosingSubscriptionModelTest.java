@@ -222,6 +222,70 @@ class LiveStartLosingSubscriptionModelTest {
         await().atMost(15, TimeUnit.SECONDS).untilAsserted(() -> assertThat(received).as("the events the resumed subscription got").contains(written));
     }
 
+    /**
+     * A cancel can take a subscription the start snapshotted before the start claims it, since a callback runs outside
+     * the lock. The start skips it, as ChangeStreamSubscriptions.start does, and still starts the other subscription.
+     */
+    @Test
+    @Timeout(60)
+    void a_start_that_resumes_where_subscriptions_are_held_skips_one_a_cancel_took_and_starts_the_other() throws Exception {
+        // Given a model of its own that opens on the calling thread, with two subscriptions held paused
+        String first = "first-subscription";
+        String second = "second-subscription";
+        InMemorySubscriptionModel delegate = new InMemorySubscriptionModel();
+        LiveStartLosingSubscriptionModel model = new LiveStartLosingSubscriptionModel(delegate, true, true, () -> {
+        });
+        try {
+            model.addHistoryLossListener(new Answering(() -> HistoryLossHandling.takeOver(() -> {
+            })));
+            model.subscribe(first, null, StartAt.checkpoint(HELD_AT), action());
+            model.subscribe(second, null, StartAt.checkpoint(HELD_AT), action());
+            await().atMost(15, TimeUnit.SECONDS).until(() -> model.isPaused(first) && model.isPaused(second));
+            // And each is held paused, by a pause that took the place of a positioned open, at a position that is still resumable
+            model.neverLosingAnOpen();
+            for (String id : List.of(first, second)) {
+                CountDownLatch openHeld = new CountDownLatch(1);
+                CountDownLatch openGoes = new CountDownLatch(1);
+                CountDownLatch openEnded = new CountDownLatch(1);
+                model.beforeTheNextResumedOpen(() -> {
+                    openHeld.countDown();
+                    holdUntil(openGoes);
+                });
+                model.afterTheNextOpenEnds(openEnded::countDown);
+                Thread.ofVirtual().start(() -> model.resumeSubscription(id, StartAt.checkpoint(RESUMED_AT)));
+                assertThat(openHeld.await(15, TimeUnit.SECONDS)).as("whether the open of the resume of " + id + " is in flight").isTrue();
+                model.pauseSubscription(id);
+                openGoes.countDown();
+                assertThat(openEnded.await(15, TimeUnit.SECONDS)).as("whether the open the pause of " + id + " took the place of ended").isTrue();
+            }
+
+            // And the first resume of the start cancels the subscription it has not reached yet, whichever that is
+            AtomicReference<@Nullable String> cancelled = new AtomicReference<>();
+            model.startResumingWhereItWasHeldOnceThisReturns(() -> {
+            });
+            model.beforeTheNextResumedOpen(() -> {
+                String stillHeld = model.isRunning(first) ? second : first;
+                cancelled.set(stillHeld);
+                model.cancelSubscription(stillHeld);
+            });
+
+            // When the model is started and resumes subscriptions automatically
+            Throwable threw = catchThrowable(() -> model.start(true));
+
+            // Then the start doesn't throw, the cancelled subscription is gone, and the other runs and is not paused
+            assertThat(threw).as("what the start threw").isNull();
+            String cancelledId = cancelled.get();
+            assertThat(cancelledId).as("the subscription the hook cancelled").isNotNull();
+            String survivor = first.equals(cancelledId) ? second : first;
+            assertThat(model.isPaused(cancelledId)).as("whether the cancelled subscription reads paused").isFalse();
+            assertThat(model.isRunning(cancelledId)).as("whether the cancelled subscription reads running").isFalse();
+            assertThat(model.isPaused(survivor)).as("whether the subscription the start resumed reads paused").isFalse();
+            assertThat(model.isRunning(survivor)).as("whether the subscription the start resumed reads running").isTrue();
+        } finally {
+            delegate.shutdown();
+        }
+    }
+
     private void holdThePositionedOpenPaused() throws InterruptedException {
         CountDownLatch openEnded = new CountDownLatch(1);
         CountDownLatch openHeld = new CountDownLatch(1);

@@ -671,8 +671,28 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
         }
         if (resumesWhereHeld) {
             // Through resume, so a subscription held paused with what the delegate holds back for it opens at the position it holds
-            Set.copyOf(paused.keySet()).forEach(subscriptionId -> resume(subscriptionId, Held::heldAt, () -> {
-            }, false));
+            // A cancel or an explicit resume may take a snapshotted id before it's claimed, since a callback runs outside the lock,
+            // and that id is skipped as ChangeStreamSubscriptions.start does. The other ids still start, and a failure is thrown last
+            java.util.List<RuntimeException> failures = new java.util.ArrayList<>();
+            for (String subscriptionId : Set.copyOf(paused.keySet())) {
+                try {
+                    resume(subscriptionId, Held::heldAt, () -> {
+                    }, false);
+                } catch (RuntimeException e) {
+                    boolean stillHeld;
+                    synchronized (opening) {
+                        stillHeld = paused.containsKey(subscriptionId);
+                    }
+                    if (stillHeld) {
+                        failures.add(e);
+                    }
+                }
+            }
+            if (!failures.isEmpty()) {
+                RuntimeException first = failures.getFirst();
+                failures.subList(1, failures.size()).forEach(first::addSuppressed);
+                throw first;
+            }
         }
     }
 
