@@ -1273,6 +1273,14 @@ public class MongoCommons {
             return tracked;
         }
 
+        /**
+         * This opening with {@code tracked} as the position it tracked. Decodes nothing, so a model can call it under a
+         * lock.
+         */
+        public OpenedAt withTracked(StartAt tracked) {
+            return new OpenedAt(openingPosition, tracked, atThePresent, resumeToken, refusedTokenTime);
+        }
+
         public @Nullable BsonDocument resumeToken() {
             return resumeToken;
         }
