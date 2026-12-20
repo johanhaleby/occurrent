@@ -1171,7 +1171,13 @@ public final class ChangeStreamSubscriptions {
         return false;
     }
 
+    // The cancel is marked on the question for the present before the registration goes, so a subscribe whose attempt
+    // tests it once the subscription is unknown asks MongoDB nothing
     public void cancelSubscription(String subscriptionId) {
+        Held current = held.get(subscriptionId);
+        if (current != null) {
+            current.run().presentAtSubscribe.cancelStarted();
+        }
         Held removed = held.remove(subscriptionId);
         if (removed != null) {
             removed.run().cancel(subscriptionId);
@@ -1709,9 +1715,15 @@ public final class ChangeStreamSubscriptions {
         // Without an interrupt, since the question runs on an executor thread that a later task reuses, and some
         // executors don't clear the interrupt between tasks
         void cancel() {
-            cancelled = true;
+            cancelStarted();
             asking.cancel(false);
             readOfThePresent.close();
+        }
+
+        // Set as a cancel or a shutdown starts, before the registration goes and before any cursor closes, so an attempt
+        // that tests it from then on asks MongoDB nothing. The question itself is cancelled by cancel()
+        void cancelStarted() {
+            cancelled = true;
         }
 
         // Asks here when nobody has yet, and otherwise waits for the answer, so the change stream never opens later
@@ -2394,8 +2406,10 @@ public final class ChangeStreamSubscriptions {
 
         // Marks the run closed under the lock started() shares, then releases the waiters no run answered. It never
         // waits for the server, so a shutdown runs it for every subscription before it closes any. A second call changes
-        // nothing
+        // nothing. The question for the present is marked first, so a subscribe that reaches its attempt from here on
+        // asks MongoDB nothing
         void publishCancel(String subscriptionId) {
+            presentAtSubscribe.cancelStarted();
             lock.lock();
             try {
                 cancelled = true;
