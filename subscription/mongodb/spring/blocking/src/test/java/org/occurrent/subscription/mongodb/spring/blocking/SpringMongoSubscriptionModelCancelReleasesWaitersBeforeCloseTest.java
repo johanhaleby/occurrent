@@ -188,6 +188,7 @@ class SpringMongoSubscriptionModelCancelReleasesWaitersBeforeCloseTest {
         Subscription subscribed = subscribeWhileTheModelReadsThePresent(subscriptionId);
         Waiter waiter = startWaiting(subscribed);
         model.stop();
+        assertThatStopPausedTheSubscriptionWithoutClosingItsRead(subscriptionId);
 
         // When
         Future<?> cancel = threads.submit(() -> model.cancelSubscription(subscriptionId));
@@ -205,6 +206,7 @@ class SpringMongoSubscriptionModelCancelReleasesWaitersBeforeCloseTest {
         Subscription subscribed = subscribeWhileTheModelReadsThePresent(subscriptionId);
         Waiter waiter = startWaiting(subscribed);
         model.stop();
+        assertThatStopPausedTheSubscriptionWithoutClosingItsRead(subscriptionId);
 
         // When
         Future<?> shutdown = threads.submit(model::shutdown);
@@ -471,6 +473,12 @@ class SpringMongoSubscriptionModelCancelReleasesWaitersBeforeCloseTest {
             }
             return result instanceof ChangeStreamIterable ? changeStreamWhoseCursorIsHeldWhenToldTo((ChangeStreamIterable<?>) result) : result;
         });
+    }
+
+    // Without this a stop() that left the subscription running lets the test pass through the running path
+    private void assertThatStopPausedTheSubscriptionWithoutClosingItsRead(String subscriptionId) {
+        assertThat(model.isPaused(subscriptionId)).as("subscription paused by stop()").isTrue();
+        assertThat(closingTheReadOfThePresent.getCount()).as("close of the read of the present entered by stop()").isEqualTo(1);
     }
 
     private MongoChangeStreamCursor<?> cursorHeldInReadAndClose(MongoChangeStreamCursor<?> cursor) {
