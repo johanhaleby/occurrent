@@ -5002,8 +5002,10 @@ against all three. A `start(..)`, `stop()` or `resumeSubscription(id)` called fr
 live call of the same model returns at once and takes effect on another thread once the action has returned. See
 [ADR 177](../architecture/decisions/0177-a-lifecycle-call-takes-effect-at-one-instant-as-in-some-serial-order.md).
 
-A `resumeSubscription(id)` of an unknown or successfully cancelled id throws
-`UnknownSubscriptionException` while a concurrent `start(true)` finishes too.
+If `start(true)` queues a resume while `cancelSubscription(id)` is in progress, it still resumes the subscription
+when the cancel throws and the wrapped model keeps it paused. A successful cancel removes the subscription.
+An explicit `resumeSubscription(id)` of an unknown or successfully cancelled id throws
+`UnknownSubscriptionException` even while a concurrent `start(true)` finishes.
 
 ### Who is affected
 
@@ -5042,7 +5044,11 @@ the catch-up is not affected.
   seconds for, such as one whose checkpoint storage doesn't answer, is withdrawn and changes nothing, unless it has
   entered its turn under the model's lock or taken the subscription's claim by then. Either way the calls handed over
   after it go on, and that is logged at `ERROR` too. One that isn't withdrawn takes effect once it finishes, after
-  those calls. A resume that a handed `start(true)` left until after its turn is never withdrawn, and a `stop()`, or a pause or a cancel of that subscription that returns, or a new subscribe of it, made after the start's turn keeps it from changing anything. A `resumeSubscription(id)` of that subscription made while that resume is still to run throws `SubscriptionAlreadyRunningException` and changes nothing, unless a `stop()` came after the start's turn. Made before the action hands a call over, these calls run at once as in 0.34.0.
+  those calls. Made before the action hands a call over, these calls run at once as in 0.34.0.
+* A resume queued by a handed `start(true)` is never withdrawn. A later `stop()`, a successful pause or cancel, or
+  a new registration for the id prevents that resume from changing the subscription. While the start still owes a
+  resume for a registered subscription, an explicit `resumeSubscription(id)` throws
+  `SubscriptionAlreadyRunningException` unless a `stop()` has intervened.
 * After a `stop()` from a replay's action, that replay delivers no further event once the action has returned, also
   when the lifecycle thread hasn't run the `stop()` yet. Other replays can go on to their next event until the
   lifecycle thread runs it. After a `stop()` from a live call's action, the wrapped model can go on delivering live

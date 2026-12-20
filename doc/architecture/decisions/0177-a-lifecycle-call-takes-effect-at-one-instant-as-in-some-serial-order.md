@@ -156,10 +156,12 @@ The serial result of each call, as one step on that state:
 | `start(false)` | any | model running, nothing resumed |
 | `start(true)` | any | model running, parked replays and paused subscriptions run again |
 
-If a cancel is in progress when `start(true)` lists subscriptions to resume, the start includes that id in case the
-subscription stays paused after a failed cancel. For an id the catch-up doesn't hold, the wrapped model must still hold it paused
-for an explicit resume to count it as already running. A resume of an absent id throws
-`UnknownSubscriptionException`, including while the start finishes after the wrapped model threw.
+If a cancel is in progress when `start(true)` lists subscriptions to resume, the start includes that id. If the
+cancel succeeds before the queued resume runs, the resume skips the removed subscription. If the cancel throws
+and the wrapped model still holds the subscription paused, the queued resume still applies to that registration.
+For an id the catch-up didn't register, the queued resume causes an explicit resume to throw
+`SubscriptionAlreadyRunningException` only while the wrapped model holds the subscription paused. A resume of an
+absent id throws `UnknownSubscriptionException`, including while the catch-up finishes after a wrapped start threw.
 
 Four more rows decide what a failure means:
 
@@ -257,19 +259,21 @@ time and is still current. It resumes every other one once its turn is over, wit
 turn it reads again and resumes the subscription without starting the model again, and a replay it starts parks at
 once, as the replay the turn would have started was parked by that `stopReplay()`. It parks also after a
 `resumeReplay()` or `start(false)` that came since, and runs once a `start(true)` or a `resumeSubscription(X)` runs
-it again. A pause, a cancel or a new subscribe of X after the turn takes the resume of X off, and it changes nothing
-then. A pause or a cancel of X made on the resuming thread, from a `StartAt.dynamic(..)` function or a
+it again. A successful pause or cancel, or a new subscribe of X, prevents the queued resume from changing X. A
+queued resume for a subscription registered through the catch-up checks for the same registration. It still matches
+when a failed cancel replaces the record for that registration, including when the start queued it during the cancel.
+A pause or a cancel of X made on the resuming thread, from a `StartAt.dynamic(..)` function or a
 `CatchupListener` the resume calls, keeps the resume from resuming X too, whether that code then returns or throws,
-since the resume asks again after each of them, before it resumes X or parks a replay whose listener threw. A pause or a
-cancel of X that throws changed nothing, so the resume stays owed. The exception is a cancel of X from the listener the
-replay tells that it starts. That cancel ends the replay before it asks the wrapped model to cancel X, as a cancel ends
-a running replay, so the replay doesn't run or park even when the cancel then throws. A pause of X while that resume is still owed
+since the resume asks again after each of them, before it resumes X or parks a replay whose listener threw. A pause
+or cancel that throws without taking effect keeps the resume owed. A cancel from a listener told that the replay is
+starting ends that replay before asking the wrapped model to cancel X. The replay stays ended even if the wrapped
+model then throws. A pause of X while that resume is still owed
 returns, as a pause made once the resume had run would, and after a `stop()` since the turn it throws
-`SubscriptionNotRunningException`, as a pause of X in a stopped model does. A `resumeSubscription(X)` while that
-resume is still owed throws `SubscriptionAlreadyRunningException` and changes nothing, as a resume of a running X
-does, and after a `stop()` since the turn it resumes X. Each of those resumes runs on a thread of its own, at the same time as the others, so a checkpoint storage that never answers for X holds up the
-resume of X and no other. A resume whose read didn't come in time waits for that read and resumes from it. It reads
-again when that read failed, or when its subscription's registration or stored position changed after the read
+`SubscriptionNotRunningException`, as a pause of X in a stopped model does. While a registered X still has a queued
+resume, an explicit `resumeSubscription(X)` throws `SubscriptionAlreadyRunningException`. After a `stop()`, an
+explicit `resumeSubscription(X)` resumes X. Each queued resume runs on a thread of its own, so a checkpoint storage
+that never answers for X holds up only X. A resume whose read didn't come in time waits for that read and resumes
+from it. It reads again when that read failed, or when its subscription's registration or stored position changed after the read
 began. So the `start(true)` returns only once those resumes have returned or thrown, but it holds the lock for none
 of them. From an action, the lifecycle thread reads nothing once a `shutdown()` has begun. Otherwise it hands each
 of them over as described next, starts them all at once, and waits at most 10 seconds in all for them to begin. It

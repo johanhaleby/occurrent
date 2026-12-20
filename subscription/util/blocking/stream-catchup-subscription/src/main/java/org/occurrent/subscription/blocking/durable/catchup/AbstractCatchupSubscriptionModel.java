@@ -1378,18 +1378,15 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     }
 
     /**
-     * The resume a {@code start(true)} left until after its turn owes one subscription, made in that turn for the
-     * record the subscription had then. It acts only while {@link #owedResumes} still holds it and the subscription
-     * still has that record, so it never resumes a subscription made again since the turn, and a pause or a cancel that
-     * counted since takes it off, so it never undoes either. Asked under the subscription's {@link #claim}, which the
-     * pause and the cancel hold as they take it off, and asked again after each {@code StartAt.dynamic(..)} function and
-     * {@link CatchupListener} the resume calls before it resumes the subscription, since such code can pause or cancel
-     * the subscription on the resuming thread, which holds the claim already.
+     * The resume a {@code start(true)} queued for a subscription during its turn. It acts only while
+     * {@link #owedResumes} still holds it and the registration matches. A failed cancel can replace the record for
+     * the same registration while a start queues the resume. The resume checks again under the subscription's
+     * {@link #claim} and after calling a {@code StartAt.dynamic(..)} function or a {@link CatchupListener}, which can
+     * pause or cancel the subscription on that same thread.
      */
     static final class OwedResume {
         private final String subscriptionId;
-        // Moved only to the record a cancel that threw keeps in place of it, under the claim
-        private volatile @Nullable Subscribed made;
+        private final @Nullable Subscribed made;
         // Per model, its stops and stopReplay() calls and the relaunchParkedReplays() calls begun, at the end of the turn
         private final IdentityHashMap<AbstractCatchupSubscriptionModel, long[]> atTheTurn = new IdentityHashMap<>();
         // The stop() calls of these models and their dispatcher begun, at the end of the turn
@@ -1409,18 +1406,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             return model.owedResumes.get(subscriptionId) == this && recordKept(model);
         }
 
-        // Whether the subscription still has the record the resume is owed for, so no cancel or new subscribe of it has
-        // counted since the turn
         boolean recordKept(AbstractCatchupSubscriptionModel model) {
-            return model.subscribed.get(subscriptionId) == made;
-        }
-
-        // A cancel that threw changed nothing, so the resume stays owed for the record the cancel kept in place of the
-        // one it began with
-        void keptAs(@Nullable Subscribed began, Subscribed kept) {
-            if (made == began) {
-                made = kept;
-            }
+            Subscribed now = model.subscribed.get(subscriptionId);
+            return made == null ? now == null : now != null && now.isFromTheSameSubscribeAs(made);
         }
 
         // Whether a stop() began since the turn, after which the resume changes nothing, see resumeReadingFirst
@@ -5797,9 +5785,6 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 }
                 if (now == kept) {
                     current.kept = kept;
-                    if (owed != null) {
-                        owed.keptAs(made, kept);
-                    }
                 }
             }
             throw e;
