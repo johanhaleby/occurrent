@@ -47,6 +47,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.BiPredicate;
@@ -1036,26 +1037,39 @@ public class MongoCommons {
      * subscription model decodes before the boundary that counts what it throws as raised by the cursor, and applies
      * inside it.
      */
-    public record DecodedStartPosition(@Nullable BsonDocument resumeToken, @Nullable BsonTimestamp operationTime) {
+    public record DecodedStartPosition(@Nullable BsonDocument resumeToken, boolean hasResumeToken, @Nullable BsonTimestamp operationTime, boolean hasOperationTime) {
+        /**
+         * Whether the start position set no driver position on purpose, which opens the cursor at the present. An
+         * explicit checkpoint whose payload is {@code null} is not that: it has a position, a missing one, and
+         * {@link #applyTo} hands the {@code null} to the driver setter that rejects it, so it never opens at the present.
+         */
+        public boolean isEmpty() {
+            return !hasResumeToken && !hasOperationTime;
+        }
+
         public <T> T applyTo(T t, BiFunction<T, BsonDocument, T> applyResumeToken, BiFunction<T, BsonTimestamp, T> applyOperationTime) {
-            if (resumeToken != null) {
+            if (hasResumeToken) {
                 return applyResumeToken.apply(t, resumeToken);
             }
-            return operationTime == null ? t : applyOperationTime.apply(t, operationTime);
+            return hasOperationTime ? applyOperationTime.apply(t, operationTime) : t;
         }
     }
 
     public static DecodedStartPosition decodeStartPosition(@Nullable StartAt startAt, SubscriptionModelContext ctx) {
         AtomicReference<@Nullable BsonDocument> resumeToken = new AtomicReference<>();
         AtomicReference<@Nullable BsonTimestamp> operationTime = new AtomicReference<>();
+        AtomicBoolean hasResumeToken = new AtomicBoolean();
+        AtomicBoolean hasOperationTime = new AtomicBoolean();
         applyStartPosition(NOTHING, (nothing, token) -> {
             resumeToken.set(token);
+            hasResumeToken.set(true);
             return nothing;
         }, (nothing, time) -> {
             operationTime.set(time);
+            hasOperationTime.set(true);
             return nothing;
         }, startAt, ctx);
-        return new DecodedStartPosition(resumeToken.get(), operationTime.get());
+        return new DecodedStartPosition(resumeToken.get(), hasResumeToken.get(), operationTime.get(), hasOperationTime.get());
     }
 
     public static <T> T applyStartPosition(T t, BiFunction<T, BsonDocument, T> applyResumeToken, BiFunction<T, BsonTimestamp, T> applyOperationTime, @Nullable StartAt startAt, SubscriptionModelContext ctx) {

@@ -52,6 +52,7 @@ import org.occurrent.subscription.StreamSubscriptionFilter;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.reactor.Subscription;
 import org.occurrent.subscription.mongodb.MongoFilterSpecification.MongoBsonFilterSpecification;
+import org.occurrent.subscription.mongodb.MongoOperationTimeCheckpoint;
 import org.occurrent.subscription.mongodb.MongoResumeTokenCheckpoint;
 import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
 import org.springframework.core.convert.converter.Converter;
@@ -298,6 +299,44 @@ class ReactorMongoSubscriptionModelHistoryLostOriginTest {
     // Gives a retry loop time to show itself
     private static void letARetryLoopShowItself() {
         await().pollDelay(Duration.ofSeconds(2)).atMost(Duration.ofSeconds(5)).until(() -> true);
+    }
+
+    @Test
+    void a_resume_token_checkpoint_with_a_null_resume_token_is_rejected_by_the_driver_instead_of_opening_the_change_stream_at_the_present() {
+        assertThatANullPayloadCheckpointNeverOpensTheChangeStreamAtThePresent(new MongoResumeTokenCheckpoint(null));
+    }
+
+    @Test
+    void an_operation_time_checkpoint_with_a_null_operation_time_is_rejected_by_the_driver_instead_of_opening_the_change_stream_at_the_present() {
+        assertThatANullPayloadCheckpointNeverOpensTheChangeStreamAtThePresent(new MongoOperationTimeCheckpoint(null));
+    }
+
+    private void assertThatANullPayloadCheckpointNeverOpensTheChangeStreamAtThePresent(Checkpoint nullPayloadCheckpoint) {
+        // Given an event written before the subscription starts, which only a position can reach
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        write(event("a"));
+        awaitThatTheServerClockHasPassedTheSecondOfTheLastWrite();
+        int openedBefore = commands.changeStreamsOpened().size();
+
+        // When the subscription starts from a checkpoint that has a null payload, and another event is written
+        Subscription subscription = null;
+        Throwable thrownByStart = null;
+        try {
+            subscription = subscriptionModel.subscribe(SUBSCRIPTION_ID, StartAt.checkpoint(nullPayloadCheckpoint), cloudEvent -> {
+                delivered.add(cloudEvent.getId());
+                return Mono.empty();
+            });
+        } catch (RuntimeException e) {
+            thrownByStart = e;
+        }
+        write(event("b"));
+        letARetryLoopShowItself();
+
+        // Then no change stream was opened at the present, and no event was delivered as if the start position was the present
+        List<CommandLog.Sent> opened = commands.changeStreamsOpened().subList(openedBefore, commands.changeStreamsOpened().size());
+        assertThat(opened).as("the change streams opened without a start position" + observations(delivered, openedBefore) + "\nthrown by subscribe: " + thrownByStart)
+                .noneSatisfy(sent -> assertThat(sent.changeStreamStage()).doesNotContainKeys("startAfter", "startAtOperationTime"));
+        assertThat(delivered).as("the events delivered by a subscription that has no position" + observations(delivered, openedBefore) + "\nthrown by subscribe: " + thrownByStart).isEmpty();
     }
 
     private String observations(List<String> delivered, int openedBefore) {

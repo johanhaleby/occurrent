@@ -115,6 +115,84 @@ class MongoCommonsTest {
     private static final StartAt RESUME_TOKEN_POSITION = StartAt.checkpoint(new MongoResumeTokenCheckpoint(new BsonDocument("_data", new BsonString("8263"))));
 
     @Test
+    void a_resume_token_checkpoint_with_a_null_resume_token_is_a_position_that_is_handed_to_the_resume_token_setter_as_null() {
+        MongoCommons.DecodedStartPosition decoded = MongoCommons.decodeStartPosition(StartAt.checkpoint(new MongoResumeTokenCheckpoint(null)), CONTEXT);
+
+        List<String> calls = new ArrayList<>();
+        String result = decoded.applyTo("start", (t, token) -> {
+            calls.add("resumeToken=" + token);
+            return "applied";
+        }, (t, time) -> {
+            calls.add("operationTime=" + time);
+            return "wrong";
+        });
+
+        assertAll(
+                () -> assertThat(decoded.isEmpty()).as("opens at the present").isFalse(),
+                () -> assertThat(calls).containsExactly("resumeToken=null"),
+                () -> assertThat(result).isEqualTo("applied")
+        );
+    }
+
+    @Test
+    void an_operation_time_checkpoint_with_a_null_operation_time_is_a_position_that_is_handed_to_the_operation_time_setter_as_null() {
+        MongoCommons.DecodedStartPosition decoded = MongoCommons.decodeStartPosition(StartAt.checkpoint(new MongoOperationTimeCheckpoint(null)), CONTEXT);
+
+        List<String> calls = new ArrayList<>();
+        String result = decoded.applyTo("start", (t, token) -> {
+            calls.add("resumeToken=" + token);
+            return "wrong";
+        }, (t, time) -> {
+            calls.add("operationTime=" + time);
+            return "applied";
+        });
+
+        assertAll(
+                () -> assertThat(decoded.isEmpty()).as("opens at the present").isFalse(),
+                () -> assertThat(calls).containsExactly("operationTime=null"),
+                () -> assertThat(result).isEqualTo("applied")
+        );
+    }
+
+    @Test
+    void a_start_position_that_sets_no_driver_position_is_empty_and_applies_nothing() {
+        List<StartAt> positions = new ArrayList<>(List.of(StartAt.now(), StartAt.subscriptionModelDefault(), StartAt.checkpoint(GlobalCheckpoint.of(7)), StartAt.checkpoint(new StringBasedCheckpoint("unrecognized"))));
+        positions.add(null);
+
+        for (StartAt position : positions) {
+            MongoCommons.DecodedStartPosition decoded = MongoCommons.decodeStartPosition(position, CONTEXT);
+            List<String> calls = new ArrayList<>();
+            String result = decoded.applyTo("start", (t, token) -> {
+                calls.add("resumeToken");
+                return "wrong";
+            }, (t, time) -> {
+                calls.add("operationTime");
+                return "wrong";
+            });
+
+            assertAll(
+                    () -> assertThat(decoded.isEmpty()).as("is empty for " + position).isTrue(),
+                    () -> assertThat(calls).as("setters called for " + position).isEmpty(),
+                    () -> assertThat(result).isEqualTo("start")
+            );
+        }
+    }
+
+    @Test
+    void a_resume_token_and_an_operation_time_that_are_not_null_are_applied_as_they_were_before() {
+        BsonDocument token = new BsonDocument("_data", new BsonString("8263"));
+        MongoCommons.DecodedStartPosition withToken = MongoCommons.decodeStartPosition(StartAt.checkpoint(new MongoResumeTokenCheckpoint(token)), CONTEXT);
+        MongoCommons.DecodedStartPosition withTime = MongoCommons.decodeStartPosition(StartAt.checkpoint(new MongoOperationTimeCheckpoint(OPERATION_TIME)), CONTEXT);
+
+        assertAll(
+                () -> assertThat(withToken.isEmpty()).isFalse(),
+                () -> assertThat(withToken.<Object>applyTo("start", (t, applied) -> applied, (t, time) -> "wrong")).isEqualTo(token),
+                () -> assertThat(withTime.isEmpty()).isFalse(),
+                () -> assertThat(withTime.<Object>applyTo("start", (t, applied) -> "wrong", (t, time) -> time)).isEqualTo(OPERATION_TIME)
+        );
+    }
+
+    @Test
     void operation_time_after_is_one_increment_past_the_reply_operation_time() {
         Document reply = new Document("ok", 1.0).append(MongoCommons.OPERATION_TIME, OPERATION_TIME);
 
