@@ -211,12 +211,18 @@ tests run both settings of topology recovery.
 
 The poll waits out a recovery before it registers or cancels a consumer. A source paused while a recovery runs keeps
 the consumer the recovery registers again until its first poll after the recovery, and a source that should resume
-during one starts consuming on that poll. The poll holds its lock while it registers, so a recovery can't start, and
-can't swap the channel, until the registration has returned and the source holds the new tag. Without that, the
-client could register the new tag on the recovered channel and topology recovery would register it there a second
-time, which the broker answers with a 530 connection close
-([#1354](https://github.com/johanhaleby/occurrent/issues/1354)). The client tells every channel it is shutting down
-before it starts a recovery, so a registration still in flight then fails at once and the recovery doesn't wait on it.
+during one starts consuming on that poll. The poll doesn't hold a lock while it registers. When the connection drops,
+the client can fail to tell the `basicConsume` call that is waiting for its reply, and the call then waits for the
+RPC timeout, ten minutes by default and forever with none. A recovery that needed the lock would wait just as long,
+and so would every other channel on the connection.
+
+The source instead counts the recoveries that have started or ended, reads the count before the call and reads it
+again when the call returns. A recovery in between means the call may have run on the old channel or on the recovered
+one, and the client may have registered the new tag a second time on the recovered channel, which the broker answers
+with a 530 connection close ([#1354](https://github.com/johanhaleby/occurrent/issues/1354)). The source then doesn't
+hold the tag it got. It retires that tag and every consumer the client has recorded on the channel that the source
+doesn't know, and its next poll cancels them and registers a new consumer, the same way it cancels any retired
+consumer.
 
 The source relies on the client calling the connection's `handleRecovery`. The client calls its recovery listeners
 one after another, and one that throws from `handleTopologyRecoveryStarted` or `handleRecovery` keeps the client from

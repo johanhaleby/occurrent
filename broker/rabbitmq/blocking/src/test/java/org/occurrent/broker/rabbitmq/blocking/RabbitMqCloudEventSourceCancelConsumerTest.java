@@ -90,6 +90,7 @@ class RabbitMqCloudEventSourceCancelConsumerTest {
     private static final Duration FIVE_SECONDS = Duration.ofSeconds(5);
     private static final String CONSUMER_TAG = "consumer-tag-1";
     private static final String RECOVERED_CONSUMER_TAG = "consumer-tag-2";
+    private static final String REGISTERED_AFTER_THE_RECOVERY_CONSUMER_TAG = "consumer-tag-3";
 
     private final Channel channel = mock(Channel.class);
     private final AtomicBoolean ready = new AtomicBoolean(true);
@@ -356,10 +357,12 @@ class RabbitMqCloudEventSourceCancelConsumerTest {
     /**
      * A recovery that started under a registration in flight could swap the channel under the call, so the new tag
      * ended up on the recovered channel, and topology recovery would register it a second time and have the broker close
-     * the connection. The recovery waits for the registration, so the consumer is registered once and kept.
+     * the connection. The recovery does not wait for the registration, since the call can wait for a reply that never
+     * comes. The tag the registration returns is retired instead, the next poll cancels it, and the source registers
+     * one consumer on the recovered channel.
      */
     @Test
-    void a_recovery_that_starts_while_the_poll_registers_the_consumer_waits_for_it_and_the_consumer_is_kept_without_a_cancel() throws Exception {
+    void a_recovery_that_starts_while_the_poll_registers_the_consumer_does_not_wait_for_it_and_the_source_ends_with_one_consumer_on_the_recovered_channel() throws Exception {
         AutorecoveringConnection connection = mock(AutorecoveringConnection.class);
         Channel recoverableChannel = mock(Channel.class, withSettings().extraInterfaces(Recoverable.class));
         RabbitMqDeliveryFence registeringFence = RabbitMqDeliveryFence.withoutShutdownCount();
@@ -376,19 +379,22 @@ class RabbitMqCloudEventSourceCancelConsumerTest {
             consumerRecoveryOf(registeringSource).attachTo(connection, recoverableChannel);
             RecoveryListener recoveryListener = captured(RecoveryListener.class, captor -> verify(connection).addRecoveryListener(captor.capture()));
             ConsumerRecoveryListener consumerListener = captured(ConsumerRecoveryListener.class, captor -> verify(connection).addConsumerRecoveryListener(captor.capture()));
-            AtomicReference<Thread> recoveryThread = new AtomicReference<>();
-            AtomicReference<Thread.State> stateDuringRegistration = new AtomicReference<>();
+            AtomicReference<Boolean> recoveryStartCompletedDuringRegistration = new AtomicReference<>();
             AtomicReference<com.rabbitmq.client.Consumer> registeredConsumer = new AtomicReference<>();
+            AtomicInteger registrations = new AtomicInteger();
             when(recoverableChannel.basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class))).thenAnswer(invocation -> {
                 registeredConsumer.set(invocation.getArgument(2));
+                if (registrations.incrementAndGet() > 1) {
+                    return REGISTERED_AFTER_THE_RECOVERY_CONSUMER_TAG;
+                }
                 Thread thread = new Thread(() -> recoveryListener.handleRecoveryStarted(connection));
-                recoveryThread.set(thread);
-                stateDuringRegistration.set(startAndAwaitBlockedOrFinished(thread));
+                thread.start();
+                thread.join(FIVE_SECONDS.toMillis());
+                recoveryStartCompletedDuringRegistration.set(!thread.isAlive());
                 return CONSUMER_TAG;
             });
 
             poll(registeringSource);
-            recoveryThread.get().join();
             // The lost channel ends the consumer under its old tag, and topology recovery registers the same consumer again
             ShutdownListener shutdownListener = captured(ShutdownListener.class, captor -> verify(recoverableChannel).addShutdownListener(captor.capture()));
             shutdownListener.shutdownCompleted(new ShutdownSignalException(true, false, null, mock(Connection.class)));
@@ -397,20 +403,20 @@ class RabbitMqCloudEventSourceCancelConsumerTest {
             registeredConsumer.get().handleConsumeOk(RECOVERED_CONSUMER_TAG);
             recoveryListener.handleRecovery(connection);
             await().atMost(FIVE_SECONDS).until(registeringWorker::isIdle);
+            // This poll cancels the retired consumer, and registers none since a delivery sent to it can still arrive
+            poll(registeringSource);
+            registeredConsumer.get().handleCancelOk(RECOVERED_CONSUMER_TAG);
+            await().atMost(FIVE_SECONDS).until(registeringWorker::isIdle);
             poll(registeringSource);
 
-            assertThat(stateDuringRegistration.get()).isEqualTo(Thread.State.BLOCKED);
-            verify(recoverableChannel, times(1)).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
-            verify(recoverableChannel, never()).basicCancel(anyString());
+            assertThat(recoveryStartCompletedDuringRegistration.get()).isTrue();
+            verify(recoverableChannel, times(2)).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
+            verify(recoverableChannel).basicCancel(RECOVERED_CONSUMER_TAG);
+            verify(recoverableChannel, never()).basicCancel(CONSUMER_TAG);
+            verify(recoverableChannel, never()).basicCancel(REGISTERED_AFTER_THE_RECOVERY_CONSUMER_TAG);
         } finally {
             registeringSource.close();
         }
-    }
-
-    private static Thread.State startAndAwaitBlockedOrFinished(Thread thread) {
-        thread.start();
-        await().atMost(FIVE_SECONDS).until(() -> thread.getState() == Thread.State.BLOCKED || thread.getState() == Thread.State.TERMINATED);
-        return thread.getState();
     }
 
     private static void poll(RabbitMqCloudEventSource polled) throws ReflectiveOperationException {

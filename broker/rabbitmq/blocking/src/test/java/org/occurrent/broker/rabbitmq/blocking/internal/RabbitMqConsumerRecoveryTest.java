@@ -26,7 +26,9 @@ import com.rabbitmq.client.Recoverable;
 import com.rabbitmq.client.RecoveryListener;
 import com.rabbitmq.client.ShutdownSignalException;
 import com.rabbitmq.client.impl.recovery.AutorecoveringConnection;
+import com.rabbitmq.client.impl.recovery.AutorecoveringChannel;
 import com.rabbitmq.client.impl.recovery.ConsumerRecoveryListener;
+import com.rabbitmq.client.impl.recovery.RecordedConsumer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -34,17 +36,22 @@ import org.mockito.ArgumentCaptor;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
-import java.time.Duration;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
-import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
@@ -268,57 +275,152 @@ class RabbitMqConsumerRecoveryTest {
     }
 
     @Test
-    void a_recovery_that_starts_while_the_consumer_is_being_registered_waits_for_the_registration_and_the_tag_stays_held() throws Exception {
+    void a_recovery_that_starts_while_the_consumer_is_being_registered_does_not_wait_for_it_and_the_tag_is_retired_when_the_registration_returns() throws Exception {
         recovery.attachTo(connection, channel);
         RecoveryListener recoveryListener = capturedRecoveryListener();
-        ConsumerRecoveryListener consumerListener = capturedConsumerRecoveryListener();
-        AtomicReference<Thread> recoveryThread = new AtomicReference<>();
-        AtomicReference<Thread.State> stateDuringRegistration = new AtomicReference<>();
+        AtomicReference<Boolean> recoveryStartCompletedDuringRegistration = new AtomicReference<>();
 
         recovery.consume(() -> {
-            Thread thread = new Thread(() -> recoveryListener.handleRecoveryStarted(connection));
-            recoveryThread.set(thread);
-            stateDuringRegistration.set(startAndAwaitBlockedOrFinished(thread));
+            recoveryStartCompletedDuringRegistration.set(runOnAnotherThreadAndAwait(() -> recoveryListener.handleRecoveryStarted(connection)));
             return "tag-1";
         });
-        recoveryThread.get().join();
-        consumerListener.consumerRecovered("tag-1", "tag-2");
         recoveryListener.handleRecovery(connection);
         boolean noneLeft = recovery.cancelRetired(channel);
+        recovery.consume(() -> "tag-2");
 
         assertAll(
-                () -> assertThat(stateDuringRegistration.get()).isEqualTo(Thread.State.BLOCKED),
-                () -> assertThat(consumerTag.get()).isEqualTo("tag-2"),
+                () -> assertThat(recoveryStartCompletedDuringRegistration.get()).isTrue(),
                 () -> assertThat(noneLeft).isTrue(),
-                () -> verifyNoInteractions(channel));
+                () -> verify(channel).basicCancel("tag-1"),
+                () -> assertThat(consumerTag.get()).isEqualTo("tag-2"));
     }
 
     @Test
-    void a_broker_cancel_that_arrives_while_the_consumer_is_being_registered_waits_for_the_registration_and_retires_the_tag() throws Exception {
+    void a_broker_cancel_that_arrives_while_the_consumer_is_being_registered_does_not_wait_for_it_and_retires_the_tag() throws Exception {
         recovery.attachTo(connection, channel);
-        AtomicReference<Thread> cancelThread = new AtomicReference<>();
-        AtomicReference<Thread.State> stateDuringRegistration = new AtomicReference<>();
+        AtomicReference<Boolean> cancelCompletedDuringRegistration = new AtomicReference<>();
 
         recovery.consume(() -> {
-            Thread thread = new Thread(() -> recovery.brokerCancelled("tag-1"));
-            cancelThread.set(thread);
-            stateDuringRegistration.set(startAndAwaitBlockedOrFinished(thread));
+            cancelCompletedDuringRegistration.set(runOnAnotherThreadAndAwait(() -> recovery.brokerCancelled("tag-1")));
             return "tag-1";
         });
-        cancelThread.get().join();
         boolean noneLeft = recovery.cancelRetired(channel);
 
         assertAll(
-                () -> assertThat(stateDuringRegistration.get()).isEqualTo(Thread.State.BLOCKED),
+                () -> assertThat(cancelCompletedDuringRegistration.get()).isTrue(),
                 () -> assertThat(consumerTag.get()).isNull(),
                 () -> assertThat(noneLeft).isTrue(),
                 () -> verify(channel).basicCancel("tag-1"));
     }
 
-    private static Thread.State startAndAwaitBlockedOrFinished(Thread thread) {
+    @Test
+    void a_recovery_start_and_end_do_not_wait_for_a_registration_whose_reply_never_arrives_and_its_tag_is_retired_when_it_returns() throws Exception {
+        recovery.attachTo(connection, channel);
+        RecoveryListener recoveryListener = capturedRecoveryListener();
+        CountDownLatch registrationStarted = new CountDownLatch(1);
+        CountDownLatch consumeOkArrives = new CountDownLatch(1);
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            Future<?> registration = executor.submit(() -> {
+                recovery.consume(() -> {
+                    registrationStarted.countDown();
+                    awaitUninterruptibly(consumeOkArrives);
+                    return "tag-1";
+                });
+                return null;
+            });
+            assertThat(registrationStarted.await(10, SECONDS)).isTrue();
+
+            Future<?> recoveryCallbacks = executor.submit(() -> {
+                recoveryListener.handleRecoveryStarted(connection);
+                recoveryListener.handleRecovery(connection);
+            });
+            Throwable recoveryFailure = catchThrowable(() -> recoveryCallbacks.get(5, SECONDS));
+            boolean registrationStillBlocked = !registration.isDone();
+            consumeOkArrives.countDown();
+            registration.get(10, SECONDS);
+            boolean noneLeft = recovery.cancelRetired(channel);
+            recovery.consume(() -> "tag-2");
+
+            assertAll(
+                    () -> assertThat(recoveryFailure).as("the recovery callbacks must return while the registration waits for its reply").isNull(),
+                    () -> assertThat(registrationStillBlocked).isTrue(),
+                    () -> assertThat(noneLeft).isTrue(),
+                    () -> verify(channel).basicCancel("tag-1"),
+                    () -> assertThat(consumerTag.get()).isEqualTo("tag-2"));
+        } finally {
+            consumeOkArrives.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void a_registration_that_throws_after_a_recovery_overlapped_it_holds_nothing_and_the_source_can_register_again() throws Exception {
+        recovery.attachTo(connection, channel);
+        RecoveryListener recoveryListener = capturedRecoveryListener();
+
+        Throwable thrown = catchThrowable(() -> recovery.consume(() -> {
+            runOnAnotherThreadAndAwait(() -> {
+                recoveryListener.handleRecoveryStarted(connection);
+                recoveryListener.handleRecovery(connection);
+            });
+            throw new IOException("the channel was shut down");
+        }));
+        boolean noneLeft = recovery.cancelRetired(channel);
+        recovery.consume(() -> "tag-2");
+
+        assertAll(
+                () -> assertThat(thrown).isInstanceOf(IOException.class).hasMessage("the channel was shut down"),
+                () -> assertThat(noneLeft).isTrue(),
+                () -> verifyNoInteractions(channel),
+                () -> assertThat(consumerTag.get()).isEqualTo("tag-2"));
+    }
+
+    @Test
+    void a_consumer_the_recovery_registered_under_another_tag_while_the_registration_was_in_flight_is_retired_with_the_tag_the_registration_returns() throws Exception {
+        AutorecoveringChannel recoverableChannel = mock(AutorecoveringChannel.class);
+        recovery.attachTo(connection, recoverableChannel);
+        RecoveryListener recoveryListener = capturedRecoveryListener();
+        Map<String, RecordedConsumer> recorded = new HashMap<>();
+        RecordedConsumer recordedByRecovery = mock(RecordedConsumer.class);
+        when(recordedByRecovery.getChannel()).thenReturn(recoverableChannel);
+        when(connection.getRecordedConsumers()).thenReturn(recorded);
+
+        recovery.consume(() -> {
+            runOnAnotherThreadAndAwait(() -> recoveryListener.handleRecoveryStarted(connection));
+            synchronized (recorded) {
+                recorded.put("tag-2", recordedByRecovery);
+            }
+            return "tag-1";
+        });
+        recoveryListener.handleRecovery(connection);
+        boolean noneLeft = recovery.cancelRetired(recoverableChannel);
+
+        assertAll(
+                () -> assertThat(consumerTag.get()).isNull(),
+                () -> assertThat(noneLeft).isTrue(),
+                () -> verify(recoverableChannel).basicCancel("tag-1"),
+                () -> verify(recoverableChannel).basicCancel("tag-2"));
+    }
+
+    private static boolean runOnAnotherThreadAndAwait(Runnable runnable) {
+        Thread thread = new Thread(runnable);
         thread.start();
-        await().atMost(Duration.ofSeconds(10)).until(() -> thread.getState() == Thread.State.BLOCKED || thread.getState() == Thread.State.TERMINATED);
-        return thread.getState();
+        try {
+            thread.join(10_000);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(e);
+        }
+        return !thread.isAlive();
+    }
+
+    private static void awaitUninterruptibly(CountDownLatch latch) {
+        try {
+            latch.await(30, SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     @Test

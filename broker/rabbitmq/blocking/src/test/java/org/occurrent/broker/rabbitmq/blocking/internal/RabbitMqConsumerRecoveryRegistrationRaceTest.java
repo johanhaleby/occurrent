@@ -52,13 +52,13 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.awaitility.Awaitility.await;
 
 /**
- * A recovery that starts while the source registers its consumer waits for the registration, against RabbitMQ in
- * Testcontainers with a quorum queue and topology recovery on. The connection is forced down from inside the registration, and the
- * client's recovery thread then blocks in {@code handleRecoveryStarted} on the lock the registration holds. The
- * {@code basicConsume} the registration makes next runs on a channel the client has already shut down, so it fails at
- * once instead of hanging. The recovery then runs once, and registers nothing a second time, which the broker would
- * answer with a 530 close of the connection. The next registration is made on the recovered channel and receives a
- * message.
+ * A recovery that starts while the source registers its consumer does not wait for the registration, against RabbitMQ
+ * in Testcontainers with a quorum queue and topology recovery on. The connection is forced down from inside the
+ * registration, and the client's recovery thread then gets through {@code handleRecoveryStarted} while the registration
+ * is still in flight. The {@code basicConsume} the registration makes next runs on a channel the client has already
+ * shut down, so it fails at once instead of hanging, and the source holds nothing. The recovery runs once, and
+ * registers nothing a second time, which the broker would answer with a 530 close of the connection. The next
+ * registration is made on the recovered channel and receives a message.
  * <p>
  * Fails outright, rather than skipping quietly, when {@code close_all_connections} reports a non-zero exit code.
  */
@@ -100,6 +100,12 @@ class RabbitMqConsumerRecoveryRegistrationRaceTest {
                 connectionCloseCodes.add(close.getReplyCode());
             }
         });
+        queue = "test-queue-" + UUID.randomUUID();
+        publishChannel = connection.createChannel();
+        publishChannel.queueDeclare(queue, true, false, false, Map.of("x-queue-type", "quorum"));
+        sourceChannel = connection.createChannel();
+        recovery = new RabbitMqConsumerRecovery(consumerTag, queue, LoggerFactory.getLogger(RabbitMqConsumerRecoveryRegistrationRaceTest.class));
+        recovery.attachTo(connection, sourceChannel);
         connection.addRecoveryListener(new RecoveryListener() {
             @Override
             public void handleRecoveryStarted(Recoverable recoverable) {
@@ -111,12 +117,6 @@ class RabbitMqConsumerRecoveryRegistrationRaceTest {
                 recoveriesFinished.incrementAndGet();
             }
         });
-        queue = "test-queue-" + UUID.randomUUID();
-        publishChannel = connection.createChannel();
-        publishChannel.queueDeclare(queue, true, false, false, Map.of("x-queue-type", "quorum"));
-        sourceChannel = connection.createChannel();
-        recovery = new RabbitMqConsumerRecovery(consumerTag, queue, LoggerFactory.getLogger(RabbitMqConsumerRecoveryRegistrationRaceTest.class));
-        recovery.attachTo(connection, sourceChannel);
     }
 
     @AfterEach
@@ -126,17 +126,23 @@ class RabbitMqConsumerRecoveryRegistrationRaceTest {
     }
 
     @Test
-    void a_registration_a_connection_drop_starts_a_recovery_under_fails_at_once_and_the_recovery_runs_once_without_registering_a_tag_twice() throws Exception {
+    void a_registration_a_connection_drop_starts_a_recovery_under_fails_at_once_and_the_recovery_runs_once_without_waiting_for_it_or_registering_a_tag_twice() throws Exception {
         Throwable registrationFailure = catchRegistrationFailureWhileConnectionDrops();
 
         awaitRecoveryFinished();
+        // The registration made after the recovery started either failed on the dead channel, or succeeded on the
+        // recovered one and was retired. This is the poll cancelling what is retired before it registers again.
+        await().atMost(Duration.ofSeconds(15)).until(() -> recovery.cancelRetired(sourceChannel));
         List<String> received = new CopyOnWriteArrayList<>();
         recovery.consume(() -> sourceChannel.basicConsume(queue, false, collecting(received)));
         publishChannel.basicPublish("", queue, com.rabbitmq.client.MessageProperties.PERSISTENT_BASIC, "hello".getBytes(StandardCharsets.UTF_8));
         await().atMost(Duration.ofSeconds(15)).until(() -> !received.isEmpty());
+        await().atMost(Duration.ofSeconds(15)).until(() -> publishChannel.consumerCount(queue) == 1);
 
         assertAll(
-                () -> assertThat(registrationFailure).isInstanceOfAny(com.rabbitmq.client.ShutdownSignalException.class, IOException.class),
+                () -> assertThat(registrationFailure).satisfiesAnyOf(
+                        failure -> assertThat(failure).isNull(),
+                        failure -> assertThat(failure).isInstanceOfAny(com.rabbitmq.client.ShutdownSignalException.class, IOException.class)),
                 () -> assertThat(recoveriesStarted).hasValue(1),
                 () -> assertThat(recoveriesFinished).hasValue(1),
                 () -> assertThat(topologyRecoveryFailures).isEmpty(),
@@ -146,30 +152,23 @@ class RabbitMqConsumerRecoveryRegistrationRaceTest {
     }
 
     private Throwable catchRegistrationFailureWhileConnectionDrops() {
-        AtomicBoolean recoveryWaitedForRegistration = new AtomicBoolean();
+        AtomicBoolean recoveryStartedDuringRegistration = new AtomicBoolean();
         Throwable failure = catchThrowable(() -> recovery.consume(() -> {
             forceCloseAllConnectionsOrFail();
-            // A recovery that did not wait has already started by the time this ends, so it is not left to time out
-            await().atMost(Duration.ofSeconds(30)).until(() -> recoveryThreadBlockedOnTheLock() || recoveriesStarted.get() > 0);
-            recoveryWaitedForRegistration.set(recoveryThreadBlockedOnTheLock());
+            // The test's own listener comes after the source's in the client's list, so it is called only once the
+            // source's handleRecoveryStarted has returned
+            await().atMost(Duration.ofSeconds(30)).until(() -> recoveriesStarted.get() > 0);
+            recoveryStartedDuringRegistration.set(true);
             return sourceChannel.basicConsume(queue, false, collecting(new CopyOnWriteArrayList<>()));
         }));
-        assertThat(recoveryWaitedForRegistration)
-                .as("the recovery thread waits in handleRecoveryStarted for the registration in flight")
+        assertThat(recoveryStartedDuringRegistration)
+                .as("the recovery starts, and the source's handleRecoveryStarted returns, while the registration is in flight")
                 .isTrue();
         return failure;
     }
 
     private void awaitRecoveryFinished() {
         await().atMost(Duration.ofSeconds(30)).until(() -> recoveriesFinished.get() > 0 && connection.isOpen());
-    }
-
-    private static boolean recoveryThreadBlockedOnTheLock() {
-        return Thread.getAllStackTraces().entrySet().stream()
-                .filter(entry -> entry.getKey().getState() == Thread.State.BLOCKED)
-                .anyMatch(entry -> java.util.Arrays.stream(entry.getValue())
-                        .anyMatch(frame -> frame.getClassName().startsWith(RabbitMqConsumerRecovery.class.getName() + "$Registration")
-                                && frame.getMethodName().equals("handleRecoveryStarted")));
     }
 
     private Consumer collecting(List<String> received) {
