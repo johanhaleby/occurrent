@@ -27,6 +27,7 @@ import org.slf4j.LoggerFactory;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
@@ -294,6 +295,10 @@ public final class BlockingHandover<T, K> {
     // deliveredIds. Without this a key could be marked delivered before deliver.accept(payload) actually succeeds,
     // and a delivery that then throws would leave a broker redelivery of the same payload silently skipped.
     private final Set<K> inFlight = new HashSet<>();
+    // Payloads fed through acceptReportingDelivery(..) that a drain took while a live delivery of the same key was still
+    // running, by key. Their caller was told they were handled and offers nothing again, so the running attempt owes
+    // them. Its success applies the event and drops the entry, and its failure delivers the payload again (#1677).
+    private final Map<K, T> owedByInFlight = new HashMap<>();
     private boolean live = false;
     private boolean stopped = false;
     // While a replay runs, live payloads buffer even on a handover that was already live, because a view that buffers
@@ -482,6 +487,9 @@ public final class BlockingHandover<T, K> {
      * has applied it. That is only for the write path of an in-memory store the replay reads, where the payload is
      * already stored and a crash empties the store as well as the buffer. A payload from anywhere else goes through
      * {@link #accept(Object)}, which waits until it is applied.
+     * <p>
+     * A buffered payload whose drain finds another delivery of the same payload still running is applied by that
+     * delivery if it succeeds, and delivered again if it fails.
      * <p>
      * While the drain after a replay runs, this call waits on the calling thread until the drain goes live, stops or
      * throws, and then delivers the payload live, or buffers it when the handover is still not live. The wait lasts as
@@ -732,7 +740,8 @@ public final class BlockingHandover<T, K> {
     /**
      * Whether this engine refuses every live payload from now on and will go on refusing. True once a
      * {@link #catchUp(Source)} attempt has thrown a failure it records, which is every failure except one on an
-     * interrupted thread, or once {@link #acceptReportingDelivery(Object)} has found the live buffer full, and never
+     * interrupted thread, once {@link #acceptReportingDelivery(Object)} has found the live buffer full, or once a
+     * payload it reported buffered failed to apply after another delivery of the same payload failed, and never
      * false again after that, since the failure it records is never cleared. False while replaying, while buffering,
      * and once live.
      * <p>
@@ -1983,8 +1992,25 @@ public final class BlockingHandover<T, K> {
             throw e;
         }
         synchronized (lock) {
+            List<Held<T>> undelivered = new ArrayList<>();
             for (int i = 0; i < repeats.size(); i++) {
-                repeats.get(i).answer(deliveredIds.contains(repeatKeys.get(i)) ? Answer.APPLIED : Answer.STILL_DELIVERING, null);
+                Held<T> repeat = repeats.get(i);
+                K key = repeatKeys.get(i);
+                if (deliveredIds.contains(key)) {
+                    repeat.answer(Answer.APPLIED, null);
+                } else if (repeat.awaited) {
+                    // Its caller throws on this and offers the payload again
+                    repeat.answer(Answer.STILL_DELIVERING, null);
+                } else if (inFlight.contains(key)) {
+                    // Reported handled to a caller that offers nothing again, so the attempt still running owes it
+                    owedByInFlight.putIfAbsent(key, repeat.payload);
+                } else {
+                    // The attempt that held the key failed during this round, so the next round delivers it
+                    undelivered.add(repeat);
+                }
+            }
+            if (!undelivered.isEmpty()) {
+                putBackUnansweredUnderLock(undelivered);
             }
             lock.notifyAll();
         }
@@ -2154,6 +2180,9 @@ public final class BlockingHandover<T, K> {
     // to delivered, failure only clears the in-flight marker, so a payload whose delivery threw is not recorded and
     // a later redelivery is free to try again. Only live deliveries reach here, so only they write deliveredIds. The
     // replay writes replayedIds instead.
+    // A payload a drain left owed to this attempt is applied by its success. Its failure hands that payload to the
+    // drain of the catch-up holding live off, or, on a live handover, delivers it here under the key this attempt still
+    // holds, before this attempt's own failure is thrown.
     private void deliverOutsideLock(T payload, K key) {
         boolean succeeded = false;
         try {
@@ -2169,13 +2198,42 @@ public final class BlockingHandover<T, K> {
                 exitOwnCall();
             }
         } finally {
+            T owed;
             synchronized (lock) {
-                inFlight.remove(key);
+                owed = owedByInFlight.remove(key);
                 if (succeeded) {
                     deliveredIds.add(key);
+                    owed = null;
+                } else if (owed != null && !live) {
+                    // The drain of the catch-up holding live off takes it, or the next catch-up's drain after a stop.
+                    // A failed handover drains nothing, and what replaces it replays the payload from the store
+                    buffer.add(new Held<>(owed, false));
+                    owed = null;
+                }
+                if (owed == null) {
+                    inFlight.remove(key);
                 }
                 lock.notifyAll();
             }
+            if (owed != null) {
+                deliverOwed(owed, key);
+            }
+        }
+    }
+
+    // Runs while the handover is live, on the thread whose own attempt at the key failed, which still holds the key in
+    // inFlight. Nothing offers the payload again, so a failure here fails the handover the way a drain's failure
+    // does, and what replaces it replays the payload from the store.
+    private void deliverOwed(T owed, K key) {
+        try {
+            deliverOutsideLock(owed, key);
+        } catch (Throwable e) {
+            synchronized (lock) {
+                recordFailureOfDrainUnderLock(e);
+                lock.notifyAll();
+            }
+            log.error("The {} failed to apply a payload it had already reported handled, after another delivery of "
+                    + "the same payload failed. It refuses every later payload.", describe(), e);
         }
     }
 

@@ -1239,6 +1239,146 @@ class BlockingHandoverTest {
         }
     }
 
+    // The first attempt at A is held, a catch-up that needs a replay waits for it, and A is offered again, which the
+    // handover buffers and answers true. The catch-up is then interrupted and restores live delivery, with the first
+    // attempt still running. The buffered copy is the only other chance A has, so it must not be dropped when that
+    // attempt fails.
+    @Test
+    void a_buffered_offer_of_a_payload_still_in_flight_is_delivered_when_the_first_attempt_fails_after_an_interrupted_catch_up_restored_live_delivery() throws Exception {
+        List<String> applied = new CopyOnWriteArrayList<>();
+        CountDownLatch deliveringFirst = new CountDownLatch(1);
+        CountDownLatch releaseFirst = new CountDownLatch(1);
+        BlockingHandover<String, String> handover = handoverFailingAttemptsAt("A", applied, deliveringFirst, releaseFirst,
+                new IllegalStateException("BOOM"), null);
+        handover.catchUp(source(List.of(), true));
+        AtomicReference<Throwable> thrownByFirst = new AtomicReference<>();
+        AtomicBoolean secondOfferAnswered = new AtomicBoolean();
+        Thread first = new Thread(() -> thrownByFirst.set(catchThrowable(() -> handover.acceptReportingDelivery("A"))), "first-attempt");
+        Thread catchUp = new Thread(() -> handover.catchUp(source(List.of("R1"), false)), "catch-up");
+        try {
+            first.start();
+            awaitLatch(deliveringFirst);
+            catchUp.start();
+            awaitWaiting(catchUp);
+            secondOfferAnswered.set(handover.acceptReportingDelivery("A"));
+            catchUp.interrupt();
+            catchUp.join(5_000);
+            assertThat(catchUp.isAlive()).as("the interrupted catch-up ended").isFalse();
+
+            releaseFirst.countDown();
+            first.join(5_000);
+
+            assertThat(first.isAlive()).as("the first attempt ended").isFalse();
+            assertThat(secondOfferAnswered.get()).as("the second offer of A was answered applied").isTrue();
+            assertThat(thrownByFirst.get()).as("what the first attempt threw").hasMessage("BOOM");
+            assertThat(applied).as("what the view applied").containsExactly("A");
+            assertThat(handover.acceptReportingDelivery("B")).as("a later payload is delivered live").isTrue();
+            assertThat(applied).containsExactly("A", "B");
+        } finally {
+            releaseFirst.countDown();
+            first.interrupt();
+            catchUp.interrupt();
+        }
+    }
+
+    @Test
+    void a_buffered_offer_of_a_payload_still_in_flight_is_applied_once_when_the_first_attempt_succeeds_after_an_interrupted_catch_up_restored_live_delivery() throws Exception {
+        List<String> applied = new CopyOnWriteArrayList<>();
+        CountDownLatch deliveringFirst = new CountDownLatch(1);
+        CountDownLatch releaseFirst = new CountDownLatch(1);
+        BlockingHandover<String, String> handover = handoverFailingAttemptsAt("A", applied, deliveringFirst, releaseFirst, null, null);
+        handover.catchUp(source(List.of(), true));
+        AtomicReference<Throwable> thrownByFirst = new AtomicReference<>();
+        AtomicBoolean secondOfferAnswered = new AtomicBoolean();
+        Thread first = new Thread(() -> thrownByFirst.set(catchThrowable(() -> handover.acceptReportingDelivery("A"))), "first-attempt");
+        Thread catchUp = new Thread(() -> handover.catchUp(source(List.of("R1"), false)), "catch-up");
+        try {
+            first.start();
+            awaitLatch(deliveringFirst);
+            catchUp.start();
+            awaitWaiting(catchUp);
+            secondOfferAnswered.set(handover.acceptReportingDelivery("A"));
+            catchUp.interrupt();
+            catchUp.join(5_000);
+            assertThat(catchUp.isAlive()).as("the interrupted catch-up ended").isFalse();
+
+            releaseFirst.countDown();
+            first.join(5_000);
+
+            assertThat(first.isAlive()).as("the first attempt ended").isFalse();
+            assertThat(secondOfferAnswered.get()).as("the second offer of A was answered applied").isTrue();
+            assertThat(thrownByFirst.get()).as("what the first attempt threw").isNull();
+            assertThat(applied).as("what the view applied").containsExactly("A");
+            assertThat(handover.acceptReportingDelivery("B")).as("a later payload is delivered live").isTrue();
+            assertThat(applied).containsExactly("A", "B");
+        } finally {
+            releaseFirst.countDown();
+            first.interrupt();
+            catchUp.interrupt();
+        }
+    }
+
+    // The redelivery has no caller to tell, so its failure fails the handover, and what replaces it replays A from the
+    // store, rather than letting live delivery go on without A.
+    @Test
+    void a_failed_delivery_of_the_buffered_offer_of_a_payload_the_first_attempt_failed_at_fails_the_handover() throws Exception {
+        List<String> applied = new CopyOnWriteArrayList<>();
+        CountDownLatch deliveringFirst = new CountDownLatch(1);
+        CountDownLatch releaseFirst = new CountDownLatch(1);
+        BlockingHandover<String, String> handover = handoverFailingAttemptsAt("A", applied, deliveringFirst, releaseFirst,
+                new IllegalStateException("BOOM"), new IllegalStateException("AGAIN"));
+        handover.catchUp(source(List.of(), true));
+        AtomicReference<Throwable> thrownByFirst = new AtomicReference<>();
+        Thread first = new Thread(() -> thrownByFirst.set(catchThrowable(() -> handover.acceptReportingDelivery("A"))), "first-attempt");
+        Thread catchUp = new Thread(() -> handover.catchUp(source(List.of("R1"), false)), "catch-up");
+        try {
+            first.start();
+            awaitLatch(deliveringFirst);
+            catchUp.start();
+            awaitWaiting(catchUp);
+            assertThat(handover.acceptReportingDelivery("A")).as("the second offer of A was answered applied").isTrue();
+            catchUp.interrupt();
+            catchUp.join(5_000);
+            assertThat(catchUp.isAlive()).as("the interrupted catch-up ended").isFalse();
+
+            releaseFirst.countDown();
+            first.join(5_000);
+
+            assertThat(first.isAlive()).as("the first attempt ended").isFalse();
+            assertThat(thrownByFirst.get()).as("what the first attempt threw").hasMessage("BOOM");
+            assertThat(catchThrowable(() -> handover.acceptReportingDelivery("B")))
+                    .as("what a later payload is answered with")
+                    .isInstanceOf(BlockingHandover.PreDispatchRefusalException.class);
+            assertThat(applied).as("what the view applied").isEmpty();
+        } finally {
+            releaseFirst.countDown();
+            first.interrupt();
+            catchUp.interrupt();
+        }
+    }
+
+    // The first attempt at held is held until released and then throws firstFailure, if there is one. Any later attempt
+    // at it throws redeliveryFailure, if there is one. Everything that does not throw is applied.
+    private static BlockingHandover<String, String> handoverFailingAttemptsAt(String held, List<String> applied, CountDownLatch reached,
+                                                                              CountDownLatch release, RuntimeException firstFailure,
+                                                                              RuntimeException redeliveryFailure) {
+        AtomicInteger attempts = new AtomicInteger();
+        return BlockingHandover.create(payload -> {
+            if (payload.equals(held)) {
+                if (attempts.getAndIncrement() == 0) {
+                    reached.countDown();
+                    awaitLatch(release);
+                    if (firstFailure != null) {
+                        throw firstFailure;
+                    }
+                } else if (redeliveryFailure != null) {
+                    throw redeliveryFailure;
+                }
+            }
+            applied.add(payload);
+        }, payload -> payload, CatchupThenLiveOptions.defaults(), NOUN);
+    }
+
     @Test
     void a_later_catch_up_revives_a_handover_a_previous_one_stopped() {
         List<String> delivered = new ArrayList<>();
