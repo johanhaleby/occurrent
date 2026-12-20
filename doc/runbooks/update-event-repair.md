@@ -216,13 +216,15 @@ db.events.updateOne({ _id: ObjectId("<_id>") }, { $unset: { dcbTags: "" } })
 If you cannot tell what the tags were, the tool has nothing to rebuild the tag array from, so turn
 `requireRepairedEvents` off rather than guess.
 
-**A missing or unreadable position counter keeps the store refusing.** A store that writes positions, a DCB
-store or a stream store with stream positions on, refuses to start on it whatever `requireRepairedEvents` says, and a
-store that writes no position does only with `requireRepairedEvents`. Every store reads a missing counter document as
-zero, so DCB reads and reads in position order return nothing and the next append reserves a position an event
-already holds. An event collection renamed without its `_position` collection is in that state.
-Every writer stores the counter as an int32 or an int64 at or above zero, and a counter that is anything else keeps
-the store refusing too.
+**Position counter repair.** `MongoEventStore`, `SpringMongoEventStore` and `ReactorMongoEventStore` check the
+counter at startup if they write positions or if `requireRepairedEvents` is on. The counter must be an
+int32 or int64 at or above zero and cover the highest position stored as a number. The lookup excludes
+strings and arrays so a malformed field cannot hide a valid position.
+
+A missing counter document counts as zero. A new collection can start with no counter, but an event
+collection renamed without its `_position` collection cannot start if it already holds positive positions.
+With a missing or low counter, reads in position order skip positions above the counter and the next
+append can reserve a position an event already holds.
 
 No command in this runbook puts the counter below any value the stores have read from it. A DCB read returns the
 counter as `lastSequencePosition`, so a consumer may have recorded any such value, including positions no event holds
@@ -242,7 +244,9 @@ The first update changes only a double or `Decimal128` counter. The stores read 
 which above 2^53 can give a different number, so the update keeps the higher of the stored value and the one the
 stores read, rounding a fraction up, or fails and changes nothing.
 
-`<n>` is at least every value the stores may have read from the counter. That covers the highest position the `find`
+`<n>` is at least every value the stores may have read from the counter. If the highest stored position
+exceeds the largest int64, restore the event's position from your records before raising the counter.
+The minimum covers the highest position the `find`
 returns, every position a consumer recorded, and the value of the counter and of any old copy of it, such as the one
 a rename left behind, taking for one that is not an int32 or an int64 the value the first update gives for it. `0` is
 enough when there is none of these. The first update fails only on a counter the stores read as 0 or less, which any

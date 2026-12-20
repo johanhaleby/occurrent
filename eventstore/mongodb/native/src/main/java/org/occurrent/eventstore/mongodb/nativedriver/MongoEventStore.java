@@ -23,6 +23,7 @@ import com.mongodb.client.result.UpdateResult;
 import io.cloudevents.CloudEvent;
 import org.bson.BsonDocument;
 import org.bson.BsonTimestamp;
+import org.bson.BsonType;
 import org.bson.Document;
 import org.bson.conversions.Bson;
 import org.jspecify.annotations.NullMarked;
@@ -209,7 +210,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         // that happens are withoutStreamPosition() and the resolver turning position off over unpositioned
         // history, and an operator who asked to be refused meant both.
         if (writesPosition() || config.requireRepairedEvents) {
-            warnOrFailOnEventsDamagedByUpdateEvent(eventCollection, dcbPositionCollection, config.requireRepairedEvents);
+            warnOrFailOnEventsDamagedByUpdateEvent(eventCollection, dcbPositionCollection, config.requireRepairedEvents, writesPosition());
         }
         if (writesPosition()) {
             warnOrFailOnUnpositionedEvents(eventCollection, requireBackfilledPosition);
@@ -1474,12 +1475,18 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     // is wrong. The warning looks for a string position only, what updateEvent wrote before 0.34.0, which reads no index
     // keys on a store that was never damaged. requireRepairedEvents refuses every event whose position is not a
     // positive integer, every event whose tag fields are not what an append writes, a counter no writer would
-    // store and a position above the counter, a missing one counting as zero, at the cost of a collection scan.
-    private static void warnOrFailOnEventsDamagedByUpdateEvent(MongoCollection<Document> eventCollection, MongoCollection<Document> positionCollection, boolean requireRepairedEvents) {
+    // store and a position above the counter, a missing one counting as zero, at the cost of a collection scan. A store
+    // that writes positions, DCB or a stream store with positions on, refuses a counter that is missing, unreadable or
+    // below the highest position whatever requireRepairedEvents says, since reads in position order stop at the counter
+    // and the next append reserves a position an event already holds.
+    private static void warnOrFailOnEventsDamagedByUpdateEvent(MongoCollection<Document> eventCollection, MongoCollection<Document> positionCollection, boolean requireRepairedEvents, boolean writesPosition) {
         // A negative counter is refused whatever requireRepairedEvents says, the next append would lose its event.
         // With it set, wrongCounter below refuses it with the repair message.
         if (!requireRepairedEvents && UpdateEventDamage.negativeCounter(positionCollection.find(eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID)).first())) {
             throw UpdateEventRepairValidator.negativeCounter(eventCollection.getNamespace().getCollectionName());
+        }
+        if (!requireRepairedEvents && writesPosition && wrongCounter(eventCollection, positionCollection)) {
+            throw UpdateEventRepairValidator.counterBehindEvents(eventCollection.getNamespace().getCollectionName());
         }
         Bson damaged = requireRepairedEvents ? UpdateEventDamage.wrongPositionOrTagIndex() : UpdateEventDamage.positionStoredAsString();
         // Whether one exists, not what is in it. Without the projection this pulls a whole stored event, payload and
@@ -1496,15 +1503,22 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     }
 
     // The highest position is read before the counter, which is what keeps an append in flight from looking like a
-    // position above it. UpdateEventDamage.wrongCounter says why.
+    // position above it. Both reads go to the primary, so the counter read is never older than the position read.
+    // UpdateEventDamage.wrongCounter says why.
     private static boolean wrongCounter(MongoCollection<Document> eventCollection, MongoCollection<Document> positionCollection) {
-        Document highestPositioned = eventCollection.find(UpdateEventDamage.positionIsANumber())
+        // A numeric array element can match the number filter and sort above a scalar position.
+        Bson scalarPositions = and(UpdateEventDamage.positionIsANumber(),
+                not(type(OccurrentCloudEventExtension.POSITION, BsonType.ARRAY)));
+        Document highestPositioned = eventCollection.withReadPreference(ReadPreference.primary()).find(scalarPositions)
                 .sort(descending(OccurrentCloudEventExtension.POSITION))
                 .limit(1)
                 .projection(Projections.include(OccurrentCloudEventExtension.POSITION))
                 .first();
-        Document counter = positionCollection.find(eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID)).first();
-        return UpdateEventDamage.wrongCounter(highestPositioned, counter);
+        Document counter = positionCollection.withReadPreference(ReadPreference.primary()).find(eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID)).first();
+        // Positive infinity and numbers too large for a double exceed every valid counter.
+        Object position = highestPositioned == null ? null : highestPositioned.get(OccurrentCloudEventExtension.POSITION);
+        return (position instanceof Number number && number.doubleValue() == Double.POSITIVE_INFINITY)
+                || UpdateEventDamage.wrongCounter(highestPositioned, counter);
     }
 
     private static boolean collectionExists(MongoDatabase mongoDatabase, String collectionName) {

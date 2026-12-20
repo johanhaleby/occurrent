@@ -28,6 +28,7 @@ import com.mongodb.client.MongoCollection;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
 import org.bson.Document;
+import org.bson.types.Decimal128;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayNameGeneration;
@@ -62,6 +63,7 @@ import java.net.URI;
 import java.util.List;
 import java.util.UUID;
 import java.util.function.UnaryOperator;
+import java.util.stream.Stream;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Objects.requireNonNull;
@@ -451,6 +453,89 @@ class SpringMongoEventStoreDamagedEventWarningTest {
     }
 
     @Test
+    void a_dcb_store_refuses_to_start_when_an_event_holds_an_array_position_and_the_position_counter_document_is_missing() {
+        appendDcbEvents(2);
+        insertAnEventHoldingTheRawPosition(DCB_COLLECTION, List.of(100L));
+        deleteThePositionCounter(DCB_COLLECTION);
+
+        assertThatThrownBy(() -> newDcbEventStore(builder -> builder))
+                .as("the array [100] sorts above the valid positions 1 and 2 and cannot be compared with the counter, so it must not stand in for the highest position and let a missing counter through")
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("position counter")
+                .hasMessageContaining("update-event-repair.md")
+                .hasMessageContaining("'" + DCB_COLLECTION + "'");
+    }
+
+    @Test
+    void a_dcb_store_refuses_to_start_when_an_event_holds_an_array_position_and_the_position_counter_is_below_the_highest_scalar_position() {
+        appendDcbEvents(2);
+        insertAnEventHoldingTheRawPosition(DCB_COLLECTION, List.of(100L));
+        giveThePositionCounter(DCB_COLLECTION, new StoredCounterShapes.Shape("the long 1", 1L, false));
+
+        assertThatThrownBy(() -> newDcbEventStore(builder -> builder))
+                .as("a counter of 1 hides the event at position 2 from every DCB read, and the array at 100 must not hide that")
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("position counter")
+                .hasMessageContaining("update-event-repair.md")
+                .hasMessageContaining("'" + DCB_COLLECTION + "'");
+    }
+
+    @Test
+    void a_dcb_store_starts_when_an_event_holds_an_array_position_and_the_position_counter_equals_the_highest_scalar_position() {
+        appendDcbEvents(2);
+        insertAnEventHoldingTheRawPosition(DCB_COLLECTION, List.of(100L));
+
+        assertThatNoException()
+                .as("the default check never refuses a right counter, and what the array holds is for requireRepairedEvents to refuse")
+                .isThrownBy(() -> newDcbEventStore(builder -> builder));
+    }
+
+    @Test
+    void a_positioned_stream_store_refuses_to_start_when_an_event_holds_an_array_position_and_the_position_counter_document_is_missing() {
+        newEventStore().write("stream:1", List.of(event("Defined"), event("Renamed")));
+        insertAnEventHoldingTheRawPosition(EVENT_COLLECTION, List.of(100L));
+        deleteThePositionCounter(EVENT_COLLECTION);
+
+        assertThatThrownBy(this::newEventStore)
+                .as("the array [100] must not stand in for the highest position and let a missing counter through")
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("position counter")
+                .hasMessageContaining("update-event-repair.md")
+                .hasMessageContaining("'" + EVENT_COLLECTION + "'");
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("positiveInfinities")
+    void a_dcb_store_refuses_to_start_when_an_event_holds_a_position_of_positive_infinity_and_the_position_counter_document_is_missing(Object infinity) {
+        appendDcbEvents(2);
+        insertAnEventHoldingTheRawPosition(DCB_COLLECTION, infinity);
+        deleteThePositionCounter(DCB_COLLECTION);
+
+        assertThatThrownBy(() -> newDcbEventStore(builder -> builder))
+                .as("positive infinity sorts above every position and is above any counter")
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("position counter")
+                .hasMessageContaining("'" + DCB_COLLECTION + "'");
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("positiveInfinities")
+    void a_dcb_store_refuses_to_start_when_an_event_holds_a_position_of_positive_infinity_even_when_the_position_counter_is_right_for_the_other_events(Object infinity) {
+        appendDcbEvents(2);
+        insertAnEventHoldingTheRawPosition(DCB_COLLECTION, infinity);
+
+        assertThatThrownBy(() -> newDcbEventStore(builder -> builder))
+                .as("a counter of 2 is right for the positions 1 and 2, and no counter is above positive infinity")
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("position counter")
+                .hasMessageContaining("'" + DCB_COLLECTION + "'");
+    }
+
+    private static Stream<Object> positiveInfinities() {
+        return Stream.of(Double.POSITIVE_INFINITY, Decimal128.POSITIVE_INFINITY);
+    }
+
+    @Test
     void a_store_told_to_require_repaired_events_refuses_even_when_it_writes_no_position() {
         newEventStore().write("stream:1", List.of(event("Defined")));
         makePositionAString();
@@ -518,6 +603,19 @@ class SpringMongoEventStoreDamagedEventWarningTest {
             store.append(List.of(DcbCloudEvents.withTags(event("E" + i), List.of(TAG))));
         }
         assertThat(counter(DCB_COLLECTION)).isEqualTo(count);
+    }
+
+    // Raw, so that the position is stored as given, which no store would write
+    private void insertAnEventHoldingTheRawPosition(String eventCollection, Object position) {
+        String id = UUID.randomUUID().toString();
+        mongoClient.getDatabase(databaseName).getCollection(eventCollection).insertOne(new Document()
+                .append("specversion", "1.0")
+                .append("id", id)
+                .append("source", SOURCE.toString())
+                .append("type", "Raw")
+                .append(OccurrentCloudEventExtension.STREAM_ID, id)
+                .append(OccurrentCloudEventExtension.STREAM_VERSION, 1L)
+                .append(OccurrentCloudEventExtension.POSITION, position));
     }
 
     private void deleteThePositionCounter(String eventCollection) {

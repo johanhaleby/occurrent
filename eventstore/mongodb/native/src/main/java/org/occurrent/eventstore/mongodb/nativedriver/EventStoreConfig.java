@@ -347,9 +347,11 @@ public class EventStoreConfig {
          * event they skip. Occurrent's own {@code updateEvent}
          * produced such events in 0.33.0 or earlier, by storing a position as a string or by dropping a DCB event's
          * {@code dcbTags} index, its position, or both, and a position set by hand can produce one too. A non DCB event
-         * with no position field at all is what {@code requireBackfilledPosition} checks instead. Off by default, and
-         * then a store that writes position logs a warning about a string position and says nothing about the rest.
-         * Turn it on to keep the application down while such an event is left.
+         * with no position field at all is what {@code requireBackfilledPosition} checks.
+         *
+         * <p>{@code requireRepairedEvents} is off by default. A store that writes positions still checks the counter
+         * against the highest numeric position and warns about positions stored as strings. Turn this setting on to
+         * refuse startup when the collection contains any of the damaged events described above.
          *
          * <p>An event the repair described in {@code doc/runbooks/update-event-repair.md} cannot fix, such as a DCB
          * event whose position is gone, can keep the store from starting until you fix it by hand, as step 5 of that

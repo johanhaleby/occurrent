@@ -35,6 +35,7 @@ import com.mongodb.reactivestreams.client.ClientSession;
 import com.mongodb.reactivestreams.client.MongoCollection;
 import io.cloudevents.CloudEvent;
 import org.bson.BsonTimestamp;
+import org.bson.BsonType;
 import org.bson.Document;
 import org.bson.conversions.Bson;
 import org.bson.types.ObjectId;
@@ -1550,9 +1551,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
 
     // A store that writes positions, DCB or a stream store with positions on, refuses a counter that is missing,
     // unreadable or below the highest position, since reads in position order stop at the counter and the next append
-    // reserves a position an event already holds. With requireRepairedEvents set warnOrFailOnDamagedEvents asks the
-    // same question. A string position can hide the highest position, so this can miss a wrong counter but never
-    // refuses a right one.
+    // reserves a position an event already holds.
     private Mono<Void> failOnCounterBehindEvents(String eventStoreCollectionName, ReactiveMongoTemplate mongoTemplate) {
         if (requireRepairedEvents || !writesPosition()) {
             return Mono.empty();
@@ -1581,8 +1580,11 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
     // position above it. Both reads go to the primary, so the counter read is never older than the position read.
     // UpdateEventDamage.wrongCounter says why.
     private Mono<Boolean> wrongCounter(String eventStoreCollectionName, ReactiveMongoTemplate mongoTemplate) {
+        // A numeric array element can match the number filter and sort above a scalar position.
+        Bson scalarPositions = Filters.and(UpdateEventDamage.positionIsANumber(),
+                Filters.not(Filters.type(OccurrentCloudEventExtension.POSITION, BsonType.ARRAY)));
         return mongoTemplate.execute(eventStoreCollectionName, collection ->
-                        collection.withReadPreference(ReadPreference.primary()).find(UpdateEventDamage.positionIsANumber())
+                        collection.withReadPreference(ReadPreference.primary()).find(scalarPositions)
                                 .sort(com.mongodb.client.model.Sorts.descending(OccurrentCloudEventExtension.POSITION))
                                 .limit(1)
                                 .projection(Projections.include(OccurrentCloudEventExtension.POSITION))
@@ -1593,7 +1595,12 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
                 .flatMap(highestPositioned -> mongoTemplate.findOne(Query.query(where(ID).is(DcbMarkerModel.POSITION_DOCUMENT_ID)).withReadPreference(ReadPreference.primary()), Document.class, dcbPositionCollectionName)
                         .map(Optional::of)
                         .defaultIfEmpty(Optional.empty())
-                        .map(counter -> UpdateEventDamage.wrongCounter(highestPositioned.orElse(null), counter.orElse(null))));
+                        .map(counter -> {
+                            // Positive infinity and numbers too large for a double exceed every valid counter.
+                            Object position = highestPositioned.map(event -> event.get(OccurrentCloudEventExtension.POSITION)).orElse(null);
+                            return (position instanceof Number number && number.doubleValue() == Double.POSITIVE_INFINITY)
+                                    || UpdateEventDamage.wrongCounter(highestPositioned.orElse(null), counter.orElse(null));
+                        }));
     }
 
     private static Mono<String> createIndex(String eventStoreCollectionName, ReactiveMongoTemplate mongoTemplate, Bson index, IndexOptions indexOptions) {

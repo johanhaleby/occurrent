@@ -34,6 +34,7 @@ import com.mongodb.client.model.Updates;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.v1.CloudEventV1;
 import org.bson.BsonTimestamp;
+import org.bson.BsonType;
 import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.bson.conversions.Bson;
@@ -1704,8 +1705,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
      * no writer would store and a position above the counter, a missing one counting as zero, at the cost of a
      * collection scan. A store that writes positions, DCB or a stream store with positions on, refuses a counter that
      * is missing, unreadable or below the highest position whatever {@code requireRepairedEvents} says, since reads in
-     * position order stop at the counter and the next append reserves a position an event already holds. That check
-     * reads one key of the {@code position} index and one document.
+     * position order stop at the counter and the next append reserves a position an event already holds.
      */
     private static void warnOrFailOnEventsDamagedByUpdateEvent(String eventStoreCollectionName, String positionCollectionName, MongoTemplate mongoTemplate, boolean requireRepairedEvents, boolean writesPosition) {
         // A negative counter is refused whatever requireRepairedEvents says, the next append would lose its event.
@@ -1716,8 +1716,6 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         if (!mongoTemplate.collectionExists(eventStoreCollectionName)) {
             return;
         }
-        // With requireRepairedEvents set the check further down asks the same question. A string position can hide the
-        // highest position, so this can miss a wrong counter but never refuses a right one.
         if (!requireRepairedEvents && writesPosition && wrongCounter(eventStoreCollectionName, positionCollectionName, mongoTemplate)) {
             throw UpdateEventRepairValidator.counterBehindEvents(eventStoreCollectionName);
         }
@@ -1739,14 +1737,20 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
      * {@link UpdateEventDamage#wrongCounter(Document, Document)} says why.
      */
     private static boolean wrongCounter(String eventStoreCollectionName, String positionCollectionName, MongoTemplate mongoTemplate) {
+        // A numeric array element can match the number filter and sort above a scalar position.
+        Bson scalarPositions = Filters.and(UpdateEventDamage.positionIsANumber(),
+                Filters.not(Filters.type(OccurrentCloudEventExtension.POSITION, BsonType.ARRAY)));
         Document highestPositioned = mongoTemplate.execute(eventStoreCollectionName, collection ->
-                collection.withReadPreference(ReadPreference.primary()).find(UpdateEventDamage.positionIsANumber())
+                collection.withReadPreference(ReadPreference.primary()).find(scalarPositions)
                         .sort(com.mongodb.client.model.Sorts.descending(OccurrentCloudEventExtension.POSITION))
                         .limit(1)
                         .projection(Projections.include(OccurrentCloudEventExtension.POSITION))
                         .first());
         Document counter = mongoTemplate.findOne(Query.query(where(ID).is(DcbMarkerModel.POSITION_DOCUMENT_ID)).withReadPreference(ReadPreference.primary()), Document.class, positionCollectionName);
-        return UpdateEventDamage.wrongCounter(highestPositioned, counter);
+        // Positive infinity and numbers too large for a double exceed every valid counter.
+        Object position = highestPositioned == null ? null : highestPositioned.get(OccurrentCloudEventExtension.POSITION);
+        return (position instanceof Number number && number.doubleValue() == Double.POSITIVE_INFINITY)
+                || UpdateEventDamage.wrongCounter(highestPositioned, counter);
     }
 
     private void requireStreamCapability() {

@@ -12,6 +12,9 @@ Amended in place before 0.34.0 shipped, on what `requireRepairedEvents` checks. 
 a string position alone.
 Sections 2 and 4 say why.
 
+[ADR 196](0196-mongodb-event-stores-check-the-position-counter-at-startup.md) amends the startup counter check
+for stores that write positions.
+
 ## Context
 
 Up to and including 0.33.0, `updateEvent` rebuilt the stored document through the stream-only
