@@ -33,6 +33,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.Timeout;
 import org.occurrent.eventstore.mongodb.spring.blocking.EventStoreConfig;
 import org.occurrent.eventstore.mongodb.spring.blocking.SpringMongoEventStore;
@@ -41,6 +43,7 @@ import org.occurrent.retry.RetryStrategy;
 import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.CheckpointAwareCloudEvent;
 import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.UnsupportedStartAtException;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.mongodb.MongoOperationTimeCheckpoint;
@@ -163,6 +166,29 @@ class SpringMongoSubscriptionModelHistoryLostOriginTest {
     @Test
     void an_operation_time_checkpoint_with_a_null_operation_time_that_is_resolved_later_ends_the_start_with_a_refusal_the_waiter_gets_and_is_asked_once() {
         assertThatADynamicCheckpointWithoutAPayloadEndsTheStartWithARefusalTheWaiterGets(new MongoOperationTimeCheckpoint(null));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void a_checkpoint_string_with_a_null_operation_time_is_refused_without_opening_a_change_stream(boolean dynamic) {
+        StartAt answered = StartAt.checkpoint(new StringBasedCheckpoint("{\"operationTime\":null}"));
+        AtomicInteger asked = new AtomicInteger();
+        StartAt startAt = dynamic ? StartAt.dynamic(ctx -> {
+            asked.incrementAndGet();
+            return answered;
+        }) : answered;
+
+        Throwable refusal = catchThrowable(() -> {
+            Subscription subscription = subscriptionModel.subscribe(SUBSCRIPTION_ID, startAt, event -> {});
+            if (dynamic) {
+                subscription.waitUntilStarted(Duration.ofSeconds(30));
+            }
+        });
+
+        assertThat(commands.changeStreamsOpened()).as("change streams opened").isEmpty();
+        assertThat(refusal).isExactlyInstanceOf(UnsupportedStartAtException.class);
+        assertThat(((UnsupportedStartAtException) refusal).startAt()).isSameAs(answered);
+        assertThat(asked).hasValue(dynamic ? 1 : 0);
     }
 
     private void assertThatAFixedCheckpointWithoutAPayloadIsRefusedByTheSubscribeCall(Checkpoint nullPayloadCheckpoint) {

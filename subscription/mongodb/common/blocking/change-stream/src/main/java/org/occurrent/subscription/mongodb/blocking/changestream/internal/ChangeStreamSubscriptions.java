@@ -682,7 +682,7 @@ public final class ChangeStreamSubscriptions {
                 // since a retry asks the same server and a run left neither running nor paused can't be resumed
                 heldPausedWithoutAPosition(subscriptionId, internalSubscription, noPosition);
             } else if (cursor == null && e instanceof UnsupportedStartAtException unsupportedStartAt
-                    && (MongoCommons.isCatchupPosition(unsupportedStartAt.startAt()) || MongoCommons.isMissingPosition(unsupportedStartAt.startAt()))) {
+                    && MongoCommons.isStartPositionRefusal(unsupportedStartAt)) {
                 // Only a catch-up's position or a checkpoint that holds no position before the cursor exists, since an
                 // action can throw this type too, as can the function with another position, and those restart like
                 // any other failure.

@@ -858,9 +858,14 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         return Mono.defer(() -> {
             SubscriptionModelContext subscriptionModelContext = new SubscriptionModelContext(ReactorMongoSubscriptionModel.class);
             StartAt tracked = currentStartAt.get();
-            StartAt resolved = asked(tracked, subscriptionModelContext);
-            if (!MongoCommons.opensAtThePresent(resolved)) {
-                OpenedAt openedAt = OpenedAt.of(requireNonNull(resolved), tracked, refusedResumeTokens);
+            final @Nullable OpenedAt openedAt;
+            try {
+                StartAt resolved = tracked.get(subscriptionModelContext);
+                openedAt = MongoCommons.opensAtThePresent(resolved) ? null : OpenedAt.of(requireNonNull(resolved), tracked, refusedResumeTokens);
+            } catch (UnsupportedStartAtException e) {
+                throw refusedOrItself(e);
+            }
+            if (openedAt != null) {
                 opened.accept(openedAt);
                 return Mono.just(openedAt.changeStreamPosition());
             }
@@ -971,20 +976,11 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         }
     }
 
-    // Only what asking the position throws counts as a refusal. The same exception from a listener or an action is a failure that restarts
-    private static @Nullable StartAt asked(StartAt position, SubscriptionModelContext context) {
-        try {
-            return position.get(context);
-        } catch (UnsupportedStartAtException e) {
-            throw refusedOrItself(e);
-        }
-    }
-
     // A catch-up's position, and a checkpoint that holds no position, stop the subscription instead of going round the
     // retry. Neither opens a change stream. Any other refusal is thrown as it is, since a listener or an action can
     // throw the same type, and that one restarts
     private static RuntimeException refusedOrItself(UnsupportedStartAtException e) {
-        return MongoCommons.isCatchupPosition(e.startAt()) || MongoCommons.isMissingPosition(e.startAt()) ? new StartPositionRefused(e) : e;
+        return MongoCommons.isStartPositionRefusal(e) ? new StartPositionRefused(e) : e;
     }
 
     // ChangeStreamHistoryLost (286) restarts from StartAt.now() only when configured to. Everything else

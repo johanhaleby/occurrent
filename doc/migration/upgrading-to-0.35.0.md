@@ -5340,6 +5340,20 @@ the exception can stop the application from starting, with no call of your own i
 `waitUntilStarted = false` to the Kotlin DSL's `subscribe(..)`. The refusal is then logged as an error and the
 subscription is removed.
 
+## A MongoDB subscription refuses a checkpoint with a missing operation time
+
+`NativeMongoSubscriptionModel`, `SpringMongoSubscriptionModel` and `ReactorMongoSubscriptionModel` refuse a
+`StringBasedCheckpoint` holding `{"operationTime":null}` before opening a change stream. The operation time
+tells MongoDB where to start reading. Opening without it could skip events after the checkpoint.
+
+For a subscription with an id, `subscribe(..)` throws `UnsupportedStartAtException` for a fixed checkpoint.
+If a dynamic `StartAt` returns the checkpoint, `waitUntilStarted(..)` reports the exception and the start
+ends without retrying. An unnamed reactor subscription reports the exception through its `Flux`. A
+`canResumeFrom(..)` check also reports the exception before it asks MongoDB.
+
+If you see this error, restore the last valid checkpoint saved for this subscription or replay from the event
+store. Starting at the present can skip events the subscription still needs to handle.
+
 ## A MongoDB subscription whose history is lost is refused when restarts are off
 
 `NativeMongoSubscriptionModel` and `SpringMongoSubscriptionModel` don't restart a subscription whose change stream

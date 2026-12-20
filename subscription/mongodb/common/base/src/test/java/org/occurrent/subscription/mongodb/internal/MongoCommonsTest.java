@@ -147,6 +147,60 @@ class MongoCommonsTest {
     }
 
     @Test
+    void a_fixed_checkpoint_string_with_a_null_operation_time_does_not_open_a_change_stream() {
+        StartAt answered = StartAt.checkpoint(new StringBasedCheckpoint("{\"operationTime\":null}"));
+
+        assertNullOperationTimePreventsOpening(answered, answered);
+    }
+
+    @Test
+    void a_dynamic_checkpoint_string_with_a_null_operation_time_does_not_open_a_change_stream() {
+        StartAt answered = StartAt.checkpoint(new StringBasedCheckpoint("{\"operationTime\":null}"));
+        AtomicInteger asked = new AtomicInteger();
+        StartAt dynamic = StartAt.dynamic(ctx -> {
+            asked.incrementAndGet();
+            return answered;
+        });
+
+        assertNullOperationTimePreventsOpening(dynamic, answered);
+        assertThat(asked).hasValue(1);
+    }
+
+    private static void assertNullOperationTimePreventsOpening(StartAt startAt, StartAt answered) {
+        AtomicBoolean opened = new AtomicBoolean();
+        Throwable thrown = catchThrowable(() -> {
+            MongoCommons.decodeStartPosition(startAt, CONTEXT);
+            opened.set(true);
+        });
+
+        assertAll(
+                () -> assertThat(opened).as("change stream opening reached after decoding").isFalse(),
+                () -> assertThat(thrown).isExactlyInstanceOf(UnsupportedStartAtException.class)
+                        .satisfies(refusal -> {
+                            UnsupportedStartAtException unsupported = (UnsupportedStartAtException) refusal;
+                            assertThat(unsupported.startAt()).isSameAs(answered);
+                            assertThat(MongoCommons.isStartPositionRefusal(unsupported)).isTrue();
+                        })
+        );
+    }
+
+    @Test
+    void a_history_probe_does_not_open_a_change_stream_for_a_checkpoint_string_with_a_null_operation_time() {
+        Checkpoint checkpoint = new StringBasedCheckpoint("{\"operationTime\":null}");
+        AtomicBoolean commandSent = new AtomicBoolean();
+
+        Throwable thrown = catchThrowable(() -> MongoCommons.canResumeFrom("events", checkpoint, command -> {
+            commandSent.set(true);
+            return new Document();
+        }));
+
+        assertAll(
+                () -> assertThat(commandSent).as("aggregate command sent").isFalse(),
+                () -> assertThat(thrown).isExactlyInstanceOf(UnsupportedStartAtException.class)
+        );
+    }
+
+    @Test
     void applying_a_checkpoint_whose_payload_is_null_is_refused_and_calls_no_setter() {
         checkpointsWithoutAPayload().forEach((name, position) -> {
             List<String> calls = new ArrayList<>();
