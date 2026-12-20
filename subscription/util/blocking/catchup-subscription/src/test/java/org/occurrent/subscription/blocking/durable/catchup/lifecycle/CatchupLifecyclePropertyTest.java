@@ -1,6 +1,6 @@
 package org.occurrent.subscription.blocking.durable.catchup.lifecycle;
 
-import net.jqwik.api.Disabled;
+import net.jqwik.api.Example;
 import net.jqwik.api.ForAll;
 import net.jqwik.api.Property;
 import net.jqwik.api.Provide;
@@ -70,6 +70,14 @@ class CatchupLifecyclePropertyTest {
     @Provide
     Arbitrary<List<LifecycleCall>> serialScripts() {
         return LifecycleScripts.serialScripts();
+    }
+
+    @Example
+    void a_start_true_that_throws_after_it_took_effect_resumes_a_subscription_the_live_model_holds_paused() {
+        assertSerialScriptGivesWhatTheReferenceModelGives(true, List.of(
+                LifecycleCall.of(LifecycleCall.Kind.SUBSCRIBE, "a"),
+                LifecycleCall.of(LifecycleCall.Kind.PAUSE, "a"),
+                new LifecycleCall(LifecycleCall.Kind.START_TRUE, null, LifecycleCall.StartFailure.AFTER_EFFECT)));
     }
 
     @Property(tries = 400)
@@ -176,7 +184,6 @@ class CatchupLifecyclePropertyTest {
         assertThat(CatchupLifecycleSpec.accepts(scenario, run.outcomes, run.timing(), run.observed, InterleavingRunner.IDS)).as(run.toString()).isTrue();
     }
 
-    @Disabled("#1772: a start(..) on a stopped model clears its stopped flag before the live model starts, so a subscribe and a pause made before then return ok though the start then fails before it took effect and the model stays stopped. Shrunk plain [[stop, start(false)!BEFORE_EFFECT], [subscribe(a), pause(a)]]")
     @Property(tries = 200)
     void mixed_calls_end_equal_to_some_serial_order(@ForAll("mixedScenarios") Scenario scenario) {
         Run run = InterleavingRunner.run(scenario, false);

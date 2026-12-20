@@ -153,14 +153,13 @@ class CatchupSubscriptionModelNestedStartRunsPendingTakeoverTest {
     }
 
     /**
-     * The takeover that the nested start runs once the model lock is free goes live before the outer start's resume after
-     * its turn reads the stored checkpoint. That resume finds the live delegate already running the subscription, and the
-     * outer start returns normally.
+     * The start at function stops the model and starts it again while the outer start runs. The outer start then resumes
+     * nothing, since a stop came after it began, and the nested start runs the takeover once.
      */
     @Test
     @Timeout(60)
-    void a_start_nested_in_a_start_at_function_whose_takeover_goes_live_before_the_outer_start_resumes_returns_and_runs_the_takeover_once() throws Exception {
-        // Given a subscription whose start at function stops the model and starts it, a takeover that is asked for and pending, a model that is stopped, and a resume after the outer start's turn that is held until the takeover went live
+    void a_start_nested_in_a_start_at_function_after_a_stop_runs_the_takeover_once_and_the_outer_start_resumes_nothing() throws Exception {
+        // Given a subscription whose start at function stops the model and starts it, a takeover that is asked for and pending, and a model that is stopped
         AtomicBoolean armed = new AtomicBoolean();
         catchup.subscribe(ID, null, StartAt.dynamic(() -> {
             if (armed.get() && nestedStartMade.compareAndSet(false, true)) {
@@ -171,10 +170,10 @@ class CatchupSubscriptionModelNestedStartRunsPendingTakeoverTest {
         }), action());
         awaitTheTakeoverAsked();
         catchup.stop();
-        CompletableFuture<Boolean> resumeHeldUntilTheTakeoverWentLive = new CompletableFuture<>();
+        List<String> readsByAResumeAfterAStartsTurn = new CopyOnWriteArrayList<>();
         storage.beforeEachRead = () -> {
-            if (Thread.currentThread().getName().startsWith("occurrent-catchup-start-resume") && !resumeHeldUntilTheTakeoverWentLive.isDone()) {
-                resumeHeldUntilTheTakeoverWentLive.complete(waitUpTo(15_000, () -> liveModel.isLive(ID)));
+            if (Thread.currentThread().getName().startsWith("occurrent-catchup-start-resume")) {
+                readsByAResumeAfterAStartsTurn.add(Thread.currentThread().getName());
             }
         };
         armed.set(true);
@@ -184,11 +183,10 @@ class CatchupSubscriptionModelNestedStartRunsPendingTakeoverTest {
         startOffTheTestThread(true);
 
         // Then
-        assertThat(resumeHeldUntilTheTakeoverWentLive).as("whether the takeover went live while the resume after the outer start's turn was held")
-                .succeedsWithin(Duration.ofSeconds(30)).isEqualTo(true);
         assertThatBothStartsReturnedWithoutThrowing();
-        assertThat(liveModel.resumesRefusedAsRunning).as("whether the outer start's resume was refused while the live delegate ran the subscription").containsExactly(true);
         assertThatTheTakeoverRanOnceAndReplayedTheLostHistory(writtenWhilePending);
+        assertThat(readsByAResumeAfterAStartsTurn).as("the reads of the stored position a resume after a start's turn made").isEmpty();
+        assertThat(liveModel.resumesRefusedAsRunning).as("the resumes the live model refused since it ran the subscription").isEmpty();
     }
 
     @Test
