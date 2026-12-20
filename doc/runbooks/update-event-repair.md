@@ -256,7 +256,8 @@ db.events.find({ $expr: { $isNumber: "$position" } }, { position: 1 }).sort({ po
 db.events_position.updateOne({ _id: "dcb" }, { $max: { position: NumberLong("<n>") } }, { upsert: true, writeConcern: { w: "majority" } })
 ```
 
-Then read the counter back at majority. It has to show at least `<n>` as an int64:
+Then read the counter back at majority. It has to show at least `<n>` as an int32 or an int64. A counter that was already an int32 at or above `<n>` stays an int32,
+which the stores accept:
 
 ```javascript
 db.events_position.find({ _id: "dcb" }).readConcern("majority")
@@ -396,20 +397,18 @@ The repair and the hand fixes in step 5 are written at the write concern your de
 a count below is not `0`, [the restart rule](#the-restart-rule) says what to do.
 
 ```javascript
-const validPosition = { $and: [
-  { $isNumber: "$position" },
+const validPosition = { $cond: [{ $isNumber: "$position" }, { $and: [
   { $gt: ["$position", 0] },
   { $lte: ["$position", NumberLong("9223372036854775807")] },
-  { $eq: ["$position", { $trunc: "$position" }] }] }
+  { $eq: ["$position", { $trunc: "$position" }] }] }, false] }
 const stripped = "\u0009\u000A\u000B\u000C\u000D\u001C\u001D\u001E\u001F\u0020\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2008\u2009\u200A\u2028\u2029\u205F\u3000"
-const lines = { $cond: [{ $eq: ["$dcbtags", ""] }, [], { $split: ["$dcbtags", "\n"] }] }
-const validTags = { $and: [
-  { $eq: [{ $type: "$dcbtags" }, "string"] },
-  { $isArray: "$dcbTags" },
+const lines = { $cond: [{ $eq: [{ $type: "$dcbtags" }, "string"] },
+  { $cond: [{ $eq: ["$dcbtags", ""] }, [], { $split: ["$dcbtags", "\n"] }] }, []] }
+const validTags = { $cond: [{ $and: [{ $eq: [{ $type: "$dcbtags" }, "string"] }, { $isArray: "$dcbTags" }] }, { $and: [
   { $allElementsTrue: [{ $map: { input: lines, as: "line", in: { $and: [
     { $ne: ["$$line", ""] },
     { $eq: ["$$line", { $trim: { input: "$$line", chars: stripped } }] }] } } }] },
-  { $setEquals: ["$dcbTags", lines] }] }
+  { $setEquals: ["$dcbTags", lines] }] }, false] }
 db.events.countDocuments({ position: { $exists: true }, $expr: { $not: [validPosition] } })
 db.events.countDocuments({ dcbtags: { $exists: true }, position: null })
 db.events.countDocuments({ dcbtags: { $exists: true }, $expr: { $not: [validTags] } })
@@ -454,7 +453,7 @@ only when all of these hold at once:
 
 1. The repair loop in step 5 is stable. Its last run reported no `POSITION_ABOVE_COUNTER` event at or below the counter
    you last read back, and you have restored no position by hand since that run.
-2. The counter read back at majority is an int64 at or above `<n>`, and `db.events_position.findOne({ _id: "dcb",
+2. The counter read back at majority is an int32 or an int64 at or above `<n>`, and `db.events_position.findOne({ _id: "dcb",
    position: { $type: ["int", "long"] } })` returns it.
 3. Every check in this step passes on a majority read: the four counts are `0`, the `find` returns a position no higher
    than the counter, and the counter document exists with a numeric `position`.
