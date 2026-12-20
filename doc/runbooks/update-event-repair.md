@@ -231,8 +231,13 @@ counter as `lastSequencePosition`, so a consumer may have recorded any such valu
 because the append that reserved them failed. Were the counter lowered below such a value, the next appends would
 take positions that consumer has already read past, and it would never see their events.
 
-Stop every application that writes to the store before you touch the counter, and keep them stopped until the
-read-back below has shown the raise. The raise is a write like any other. If the primary steps down before it reaches
+The counter has to end at or above the highest position any event holds, and a writer that starts while it is lower
+can reserve a position an event already holds, or one a consumer has read past. So the raise comes last. Stop every
+application that writes to the store before the first position repair in this step, and keep them stopped through
+every one of them: the hand fixes below, including each string position you restore, and the second run of the
+repair. Raise the counter only after the last of them, and start the writers only once the read-back below has shown
+the raise. A position repaired after the raise can sit above the counter, so if one is, run the commands below again
+before the writers start. The raise is a write like any other. If the primary steps down before it reaches
 a majority of the members, the new primary comes up without it and the old counter is back. A writer that started in
 between reserves positions below the ones a consumer has already read past, and that consumer never sees those
 events. Nothing in the database shows that it happened. Whether a failover can undo a write depends on its write
@@ -240,8 +245,9 @@ concern. MongoDB 5.0 and later default to `w: "majority"` on most replica sets, 
 set, and a connection string or a server default can change it, so do not rely on the default. Write the raise with
 `w: "majority"` yourself, as below.
 
-Turn a double or `Decimal128` counter into an int64, find the highest position an event holds, and raise the counter
-to at least `<n>`:
+After the last position repair, turn a double or `Decimal128` counter into an int64, find the highest position an
+event holds, and raise the counter to at least `<n>`. The `find` reads only numeric positions, so it sees a string
+position you restored by hand as the number it now is, and it cannot see one you have not restored yet:
 
 ```javascript
 db.events_position.updateOne({ _id: "dcb", position: { $type: ["double", "decimal"] } }, [{ $set: { position: { $toLong: { $ceil: { $max: ["$position", { $toDouble: "$position" }] } } } } }], { writeConcern: { w: "majority" } })
@@ -306,7 +312,8 @@ while the string is there. Set the position your own records say it had:
 db.events.updateOne({ _id: ObjectId("<_id>") }, { $set: { position: NumberLong("<position>") } }, { writeConcern: { w: "majority" } })
 ```
 
-Write this one and the other hand fixes in this step at `w: "majority"` too. A fix that a failover rolls back leaves
+Do this with the writers still stopped, and raise the counter afterwards, so that `<n>` covers the position you
+restore. Write this one and the other hand fixes in this step at `w: "majority"` too. A fix that a failover rolls back leaves
 the event as it was, and a check on the old primary can have passed before that. Step 6 reads at majority to catch it.
 
 Without such a record, leave the string in place and turn `requireRepairedEvents` off once you have accepted the
@@ -317,11 +324,11 @@ give it a position it never had. If it is the oldest event, a store without DCB 
 also turns position off for the whole collection at its next startup.
 
 **A position you set by hand has to be one the store could have assigned.** It has to be above zero, no other event
-may hold it, and it may not be above the store's position counter. The unique `position` index refuses a value
+may hold it, and it may not be above the store's position counter once you have raised it, which you do after the last such fix. The unique `position` index refuses a value
 another event holds, and a store with `requireRepairedEvents` on refuses to start over one at or below zero or above
 the counter. Without that setting only a later run of the repair reports a value at or below zero, and nothing
 reports one above the counter, since the repair does not look at an event again once its position is a positive
-integer and its tag array, if it had one, is back. Check both limits after the fix:
+integer and its tag array, if it had one, is back. Check both limits after the fix, and run the third query again after the counter raise:
 
 ```javascript
 db.events.find({ position: { $lte: 0 } })
@@ -352,7 +359,8 @@ you nothing, so record every position you set. Step 7 needs them from you.
 rejected update covered both fields together. Setting its position by hand makes it visible to position queries but not
 to DCB reads, and it silences the startup warning, which then tells you nothing. Removing its position does not bring it
 back to DCB reads either. `requireRepairedEvents` still refuses until the tag array is back. A second run rebuilds the
-tag array. A plain stream event has no tag array to rebuild, so the run does nothing for it and the position you
+tag array. Keep the writers stopped for this run as well, and raise the counter after it, so that nothing
+it writes can end above the counter. A plain stream event has no tag array to rebuild, so the run does nothing for it and the position you
 recorded above is the only record of it.
 
 ### 6. [you] Verify
@@ -417,7 +425,8 @@ on. With the setting off it logs no warning, so a quiet start there does not sho
 
 A store with `requireRepairedEvents` on runs these same checks when it starts and refuses while any of them finds an
 event or a counter it cannot use, so an event you left alone keeps it down. Fix the event by hand as step 5 describes, or turn the setting off
-once you have decided to live with it.
+once you have decided to live with it. A fix by hand here is a position repair like the others, so stop the writers
+again first and raise the counter after it, as step 5 describes.
 
 ### 7. [you] Recover consumers that read past a repaired position
 
