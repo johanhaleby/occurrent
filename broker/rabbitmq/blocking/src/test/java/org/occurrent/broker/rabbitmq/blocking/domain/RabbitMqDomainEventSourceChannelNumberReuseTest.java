@@ -46,6 +46,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
@@ -72,13 +73,14 @@ class RabbitMqDomainEventSourceChannelNumberReuseTest {
     private Channel adminChannel;
     private String exchange;
     private final AtomicInteger recoveries = new AtomicInteger();
+    private final AtomicLong recoveryDelayMillis = new AtomicLong(500);
 
     @BeforeEach
     void openConnectionAndScratchExchange() throws Exception {
         ConnectionFactory connectionFactory = new ConnectionFactory();
         connectionFactory.setUri(rabbitMQContainer.getAmqpUrl());
         connectionFactory.setAutomaticRecoveryEnabled(true);
-        connectionFactory.setNetworkRecoveryInterval(500);
+        connectionFactory.setRecoveryDelayHandler(attempt -> recoveryDelayMillis.get());
         connection = connectionFactory.newConnection();
         ((Recoverable) connection).addRecoveryListener(new RecoveryListener() {
             @Override
@@ -112,6 +114,65 @@ class RabbitMqDomainEventSourceChannelNumberReuseTest {
     @Test
     void a_channel_that_took_the_number_of_a_consume_channel_the_broker_closed_is_recovered_after_the_source_is_closed() throws Exception {
         assertThatAChannelThatTookTheNumberIsRecoveredAfter(RabbitMqDomainEventSource::close);
+    }
+
+    @Test
+    void a_channel_that_took_the_number_of_a_consume_channel_the_broker_closed_is_recovered_when_the_source_is_closed_after_the_connection_dropped_and_before_it_recovered() throws Exception {
+        recoveryDelayMillis.set(Duration.ofSeconds(8).toMillis());
+        String sourceQueue = quorumQueue();
+        String otherQueue = quorumQueue();
+        adminChannel.queueBind(sourceQueue, exchange, TestOrderPlaced.class.getName());
+
+        List<TestOrderPlaced> handled = new CopyOnWriteArrayList<>();
+        DomainEventFeed<TestOrderPlaced> feed = new DomainEventFeed<>(new InMemoryEventStore(), new TestOrderPlacedConverter(), TestOrderPlaced::orderId);
+        feed.register("proj", handled::add, Filter.type(TestOrderPlaced.class.getName()));
+        feed.goLive("proj");
+
+        RabbitMqDomainEventSource<TestOrderPlaced> source = RabbitMqDomainEventSource.builder(connection, feed, sourceQueue)
+                .declareTopology(false)
+                .pollInterval(Duration.ofMinutes(10))
+                .build();
+        try {
+            publishToSource("order-1");
+            await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> assertThat(handled).contains(new TestOrderPlaced("order-1")));
+
+            Channel consumeChannel = consumeChannelOf(source);
+            int consumeChannelNumber = consumeChannel.getChannelNumber();
+
+            consumeChannel.basicAck(Long.MAX_VALUE, false);
+            await().atMost(Duration.ofSeconds(15)).until(() -> !consumeChannel.isOpen());
+            assertThat(connection.isOpen()).as("the connection is still open after the channel error").isTrue();
+
+            Channel otherChannel = connection.createChannel();
+            assertThat(otherChannel.getChannelNumber())
+                    .as("the other channel must have reused the number of the consume channel the broker closed, or this test proves nothing")
+                    .isEqualTo(consumeChannelNumber);
+            List<String> receivedByOtherChannel = new CopyOnWriteArrayList<>();
+            otherChannel.basicConsume(otherQueue, true,
+                    (consumerTag, delivery) -> receivedByOtherChannel.add(new String(delivery.getBody(), StandardCharsets.UTF_8)),
+                    consumerTag -> { });
+
+            forceCloseAllConnectionsOrFail();
+            await().atMost(Duration.ofSeconds(15)).until(() -> !connection.isOpen());
+
+            source.close();
+
+            assertThat(connection.isOpen())
+                    .as("the connection is still down when the source is closed, or this test proves nothing")
+                    .isFalse();
+            assertThat(recoveries.get())
+                    .as("the connection has not recovered when the source is closed, or this test proves nothing")
+                    .isZero();
+
+            await().atMost(Duration.ofSeconds(40)).until(() -> recoveries.get() == 1 && connection.isOpen());
+
+            adminChannel.basicPublish("", otherQueue, null, "after-recovery".getBytes(StandardCharsets.UTF_8));
+            await().atMost(Duration.ofSeconds(20))
+                    .alias("the consumer of the channel that took the number of the closed consume channel receives a message published after the connection recovered")
+                    .untilAsserted(() -> assertThat(receivedByOtherChannel).containsExactly("after-recovery"));
+        } finally {
+            source.close();
+        }
     }
 
     private void assertThatAChannelThatTookTheNumberIsRecoveredAfter(SourceStop sourceStop) throws Exception {

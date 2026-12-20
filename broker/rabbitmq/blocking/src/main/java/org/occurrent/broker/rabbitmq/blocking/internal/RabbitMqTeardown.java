@@ -17,7 +17,7 @@
 package org.occurrent.broker.rabbitmq.blocking.internal;
 
 import com.rabbitmq.client.Channel;
-import com.rabbitmq.client.Connection;
+import com.rabbitmq.client.ShutdownSignalException;
 import org.jspecify.annotations.Nullable;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventSource;
 
@@ -119,19 +119,18 @@ public final class RabbitMqTeardown {
     }
 
     /**
-     * Closes {@code channel}, unless the broker already closed it while its connection is open, after a channel error
-     * say. The broker frees that channel number at once, so another channel can have opened with it, and the client's
+     * Closes {@code channel}, unless the broker closed it with a channel-level close, after a channel error say. The
+     * broker frees that channel number at once, so another channel can have opened with it, and the client's
      * {@code AutorecoveringChannel.close()} unregisters whatever channel holds the number from its recovery registry,
-     * even when the close throws. That channel would then not be recovered after the next connection loss. A channel
-     * that is closed because the connection is down is still closed, since no other channel can have taken its number
-     * then. The skipped channel stays in the registry until the connection is closed, an idle channel after a recovery.
+     * even when the close throws. That channel would then not be recovered after the next connection loss. The client
+     * keeps the first close reason a channel gets, so the decision holds after the connection later drops too. A channel
+     * closed by a connection loss, or by this application, is still closed, since no other channel can have taken its
+     * number then. The skipped channel stays in the registry until the connection is closed.
      */
     public static void closeUnlessBrokerClosed(Channel channel) throws IOException, TimeoutException {
-        if (!channel.isOpen()) {
-            Connection connection = channel.getConnection();
-            if (connection != null && connection.isOpen()) {
-                return;
-            }
+        ShutdownSignalException reason = channel.getCloseReason();
+        if (reason != null && !reason.isHardError() && !reason.isInitiatedByApplication()) {
+            return;
         }
         channel.close();
     }
