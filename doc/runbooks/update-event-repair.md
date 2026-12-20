@@ -221,9 +221,11 @@ counter at startup if they write positions or if `requireRepairedEvents` is on. 
 int32 or int64 at or above zero and cover the highest position stored as a number. The lookup excludes
 strings and arrays so a malformed field cannot hide a valid position.
 
-A store that writes positions refuses to start when the counter is at `Long.MAX_VALUE`. A running store at
-`Long.MAX_VALUE - 1` can write one more event. An attempt to append a batch of two throws
-`IllegalStateException` and leaves the counter and events unchanged.
+A store can start, read and replay its events with a valid counter at `Long.MAX_VALUE`. If a batch needs more
+positions than remain, the store throws `IllegalStateException` before it changes the counter or writes an event.
+
+A counter at `Long.MAX_VALUE - 1` has room for one more event. A batch of two fails and the last position remains
+available for a later append.
 
 A missing counter document counts as zero. A new collection can start with no counter, but an event
 collection renamed without its `_position` collection cannot start if it already holds positive positions.
@@ -374,10 +376,10 @@ since nothing in the document says what it was. Set the position your own record
 and it should be no higher than the `position` field of the counter document the `findOne` returns. That field has
 to be an int32 or an int64 at or above zero. mongosh prints an int32 and a double the same way, so
 `db.events_position.findOne({ _id: "dcb", $expr: { $in: [{ $type: "$position" }, ["int", "long"]] } })` is the check, and it returns
-nothing for any other type. A store that writes positions also needs the value to be below `Long.MAX_VALUE`. Without
-a counter document the stores read the counter as zero, so the `find` should then return nothing. Restart the
-application and confirm the startup warning is gone, unless step 5 left an event alone on purpose. A position still
-stored as a string, which every `POSITION_ALREADY_TAKEN` event you accepted has, brings that warning back on every
+nothing for any other type. Without a counter document the stores read the counter as zero, so the `find` should
+then return nothing. Restart the application and confirm the startup warning is gone, unless step 5 left an event
+alone on purpose. A position still stored as a string, which every `POSITION_ALREADY_TAKEN` event you accepted has,
+brings that warning back on every
 start of a store that writes position. A store that writes no position, one built with `withoutStreamPosition()` or
 one that turned position off over unpositioned history, runs the damage check only while `requireRepairedEvents` is
 on. With the setting off it logs no warning, so a quiet start there does not show that the damage is gone.

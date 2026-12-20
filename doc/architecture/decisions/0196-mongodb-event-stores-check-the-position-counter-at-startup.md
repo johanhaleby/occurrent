@@ -16,8 +16,8 @@ can also reserve a position an event already holds.
 
 `MongoEventStore`, `SpringMongoEventStore` and `ReactorMongoEventStore` check the counter whenever they write
 positions. At startup the counter must be a nonnegative integer stored as an int32 or int64. It must cover the
-highest stored numeric position and have room for at least one more. A missing counter counts as zero, so a new
-collection can start without one.
+highest stored numeric position. A missing counter counts as zero, so a new collection can start without one.
+A store can start and replay its events with a valid counter at `Long.MAX_VALUE`.
 
 MongoDB's numeric type query also matches arrays containing a number. The stores exclude arrays before
 sorting and taking the first result, so even an array like `[100]` cannot hide the event at position 2
@@ -25,9 +25,9 @@ from a check against a counter of 1. Positive infinity exceeds every counter the
 The stores read the highest position before the counter on the primary because writers reserve a
 position before storing the event.
 
-A counter at `Long.MAX_VALUE` has its own startup error. The reservation checks the remaining range in the same
-MongoDB operation that increments the counter. When that update matches nothing, the store tries to create the
-counter with the last position of the batch. The upsert matches only on `_id` and sets the position only on insert.
+The reservation checks the remaining range in the same MongoDB operation that increments the counter. When that
+update matches nothing, the store tries to create the counter with the last position of the batch. The upsert
+matches only on `_id` and sets the position only on insert.
 If the counter already exists or another writer creates it first, the store repeats the increment with the range check.
 If the batch cannot fit, the store throws `IllegalStateException` before it changes the counter or writes an event.
 

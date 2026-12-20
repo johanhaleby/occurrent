@@ -39,10 +39,12 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.occurrent.cloudevents.OccurrentCloudEventExtension;
+import org.occurrent.eventstore.api.PositionRange;
 import org.occurrent.eventstore.api.dcb.DcbCloudEvents;
 import org.occurrent.eventstore.api.dcb.Tag;
 import org.occurrent.eventstore.mongodb.dcb.internal.DcbDocumentMapper;
 import org.occurrent.eventstore.mongodb.dcb.internal.DcbMarkerModel;
+import org.occurrent.filter.Filter;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 import org.occurrent.testing.mongodb.OccurrentMongoFlush;
 import org.occurrent.testsupport.mongodb.MongoTestDatabase;
@@ -58,6 +60,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.mongodb.MongoDBContainer;
 
 import java.net.URI;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.function.Consumer;
@@ -69,6 +72,8 @@ import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatNoException;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.tuple;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.occurrent.eventstore.api.EventStoreCapability.DCB;
 import static org.occurrent.eventstore.api.EventStoreCapability.STREAM;
 
@@ -455,14 +460,31 @@ class MongoEventStoreDamagedEventWarningTest {
 
     @ParameterizedTest(name = "requireRepairedEvents = {0}")
     @ValueSource(booleans = {false, true})
-    void a_positioned_store_refuses_to_start_with_an_exhausted_position_counter(boolean requireRepairedEvents) {
-        giveThePositionCounter(DCB_COLLECTION, new StoredCounterShapes.Shape("the largest long", Long.MAX_VALUE, false));
+    void a_positioned_store_reopens_and_replays_its_last_position_at_an_exhausted_counter(boolean requireRepairedEvents) {
+        giveThePositionCounter(DCB_COLLECTION, new StoredCounterShapes.Shape("two below the largest long", Long.MAX_VALUE - 2, true));
+        UnaryOperator<EventStoreConfig.Builder> configure = builder -> builder.eventStoreCapabilities(STREAM, DCB)
+                .withStreamPosition().requireRepairedEvents(requireRepairedEvents);
+        MongoEventStore store = newDcbEventStore(configure);
+        CloudEvent previous = event("Previous");
+        CloudEvent last = event("Last");
+        store.write("stream:1", List.of(previous, last));
+        Document storedCounter = counterDocument(DCB_COLLECTION);
+        assertThat(storedCounter.get(DcbMarkerModel.COUNTER_POSITION)).isEqualTo(Long.MAX_VALUE);
 
-        assertThatThrownBy(() -> newDcbEventStore(builder -> builder.requireRepairedEvents(requireRepairedEvents)))
+        MongoEventStore reopened = assertDoesNotThrow(() -> newDcbEventStore(configure),
+                "A store must reopen at the last valid position so its events can be replayed");
+        try (Stream<CloudEvent> replay = reopened.readInPositionOrder(Filter.all(), PositionRange.fromBeginning())) {
+            assertThat(replay.toList()).extracting(CloudEvent::getId, OccurrentCloudEventExtension::getPosition)
+                    .containsExactly(tuple(previous.getId(), Long.MAX_VALUE - 1), tuple(last.getId(), Long.MAX_VALUE));
+        }
+
+        MongoCollection<Document> events = mongoClient.getDatabase(databaseName).getCollection(DCB_COLLECTION);
+        List<Document> storedEvents = events.find().into(new ArrayList<>());
+        assertThatThrownBy(() -> reopened.write("stream:1", List.of(event("Beyond"))))
                 .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("is exhausted at Long.MAX_VALUE")
-                .hasMessageContaining(DCB_COLLECTION)
-                .hasMessageContaining("update-event-repair.md");
+                .hasMessageContaining("too few positions left in the int64 range for a batch of size 1");
+        assertThat(events.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(storedEvents);
+        assertThat(counterDocument(DCB_COLLECTION)).isEqualTo(storedCounter);
     }
 
     @ParameterizedTest(name = "DCB append = {0}")
@@ -743,11 +765,13 @@ class MongoEventStoreDamagedEventWarningTest {
     }
 
     private long counter(String eventCollection) {
-        Document counter = requireNonNull(mongoClient.getDatabase(databaseName)
+        return ((Number) requireNonNull(counterDocument(eventCollection).get(DcbMarkerModel.COUNTER_POSITION))).longValue();
+    }
+
+    private Document counterDocument(String eventCollection) {
+        return requireNonNull(mongoClient.getDatabase(databaseName)
                 .getCollection(DcbMarkerModel.positionCollectionName(eventCollection))
                 .find(new Document("_id", DcbMarkerModel.POSITION_DOCUMENT_ID)).first());
-        // Spring increments by an int, so the counter is not always an int64
-        return ((Number) requireNonNull(counter.get(DcbMarkerModel.COUNTER_POSITION))).longValue();
     }
 
     private void makePositionAString() {

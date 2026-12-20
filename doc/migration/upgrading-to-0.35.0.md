@@ -140,8 +140,9 @@ other sections compile fine and behave differently, so read them first.
   stores and stream stores with positions on. They refuse an unreadable counter or one below the highest
   stored numeric position, including a missing counter when there are positioned events. If you copied or renamed
   an event collection without its `<events>_position` collection, repair the counter before starting the store.
-  A counter at `Long.MAX_VALUE` also prevents startup. A running store throws `IllegalStateException` if the
-  whole batch cannot fit. That leaves the counter and events unchanged. [Update-event repair runbook](../runbooks/update-event-repair.md#5-you-deal-with-what-could-not-be-repaired).
+  A store with a valid counter at `Long.MAX_VALUE` can start, read and replay its events. If a batch needs more
+  positions than remain, the store throws `IllegalStateException` before it changes the counter or writes an event.
+  [Update-event repair runbook](../runbooks/update-event-repair.md#5-you-deal-with-what-could-not-be-repaired).
 
 ### Subscriptions and catch-up
 

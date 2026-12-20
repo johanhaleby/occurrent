@@ -210,7 +210,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         // that happens are withoutStreamPosition() and the resolver turning position off over unpositioned
         // history, and an operator who asked to be refused meant both.
         if (writesPosition() || config.requireRepairedEvents) {
-            warnOrFailOnEventsDamagedByUpdateEvent(eventCollection, dcbPositionCollection, config.requireRepairedEvents, writesPosition());
+            warnOrFailOnEventsDamagedByUpdateEvent(eventCollection, dcbPositionCollection, config.requireRepairedEvents);
         }
         if (writesPosition()) {
             warnOrFailOnUnpositionedEvents(eventCollection, requireBackfilledPosition);
@@ -1496,13 +1496,13 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     // that writes positions, DCB or a stream store with positions on, refuses a counter that is missing, unreadable or
     // below the highest position whatever requireRepairedEvents says, since reads in position order stop at the counter
     // and the next append reserves a position an event already holds.
-    private static void warnOrFailOnEventsDamagedByUpdateEvent(MongoCollection<Document> eventCollection, MongoCollection<Document> positionCollection, boolean requireRepairedEvents, boolean writesPosition) {
+    private static void warnOrFailOnEventsDamagedByUpdateEvent(MongoCollection<Document> eventCollection, MongoCollection<Document> positionCollection, boolean requireRepairedEvents) {
         // A negative counter is refused whatever requireRepairedEvents says, the next append would lose its event.
         // With it set, wrongCounter below refuses it with the repair message.
         if (!requireRepairedEvents && UpdateEventDamage.negativeCounter(positionCollection.find(eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID)).first())) {
             throw UpdateEventRepairValidator.negativeCounter(eventCollection.getNamespace().getCollectionName());
         }
-        if (wrongCounter(eventCollection, positionCollection, writesPosition)) {
+        if (wrongCounter(eventCollection, positionCollection)) {
             throw requireRepairedEvents
                     ? UpdateEventRepairValidator.damagedEventsExist(eventCollection.getNamespace().getCollectionName())
                     : UpdateEventRepairValidator.counterBehindEvents(eventCollection.getNamespace().getCollectionName());
@@ -1524,7 +1524,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     // The highest position is read before the counter, which is what keeps an append in flight from looking like a
     // position above it. Both reads go to the primary, so the counter read is never older than the position read.
     // UpdateEventDamage.wrongCounter says why.
-    private static boolean wrongCounter(MongoCollection<Document> eventCollection, MongoCollection<Document> positionCollection, boolean writesPosition) {
+    private static boolean wrongCounter(MongoCollection<Document> eventCollection, MongoCollection<Document> positionCollection) {
         // A numeric array element can match the number filter and sort above a scalar position.
         Bson scalarPositions = and(UpdateEventDamage.positionIsANumber(),
                 not(type(OccurrentCloudEventExtension.POSITION, BsonType.ARRAY)));
@@ -1534,10 +1534,6 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
                 .projection(Projections.include(OccurrentCloudEventExtension.POSITION))
                 .first();
         Document counter = positionCollection.withReadPreference(ReadPreference.primary()).find(eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID)).first();
-        if (writesPosition && counter != null && Long.valueOf(Long.MAX_VALUE).equals(counter.get(DcbMarkerModel.COUNTER_POSITION))) {
-            throw new IllegalStateException("The position counter of the event collection '"
-                    + eventCollection.getNamespace().getCollectionName() + "' is exhausted at Long.MAX_VALUE. See doc/runbooks/update-event-repair.md.");
-        }
         // Positive infinity and numbers too large for a double exceed every valid counter.
         Object position = highestPositioned == null ? null : highestPositioned.get(OccurrentCloudEventExtension.POSITION);
         return (position instanceof Number number && number.doubleValue() == Double.POSITIVE_INFINITY)

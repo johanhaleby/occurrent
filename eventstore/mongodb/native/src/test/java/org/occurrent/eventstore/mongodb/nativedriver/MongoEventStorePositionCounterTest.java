@@ -50,21 +50,19 @@ import java.util.function.BiFunction;
 import java.util.function.Function;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.assertThatNoException;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.occurrent.eventstore.api.EventStoreCapability.STREAM;
 
 class MongoEventStorePositionCounterTest {
 
     @Test
-    void startup_reports_an_exhausted_counter_before_the_first_write() {
-        assertThatThrownBy(() -> store(Long.MAX_VALUE, (filter, options) -> {
+    void startup_accepts_an_exhausted_counter_without_reserving_positions() {
+        assertThatNoException().isThrownBy(() -> store(Long.MAX_VALUE, (filter, options) -> {
             throw new AssertionError("Startup must not reserve a position");
         }, creation -> {
             throw new AssertionError("Startup must not create the counter");
-        }))
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("is exhausted at Long.MAX_VALUE");
+        }));
     }
 
     @ParameterizedTest

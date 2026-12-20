@@ -1605,11 +1605,6 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
                         .map(Optional::of)
                         .defaultIfEmpty(Optional.empty())
                         .map(counter -> {
-                            if (writesPosition() && counter.map(doc -> doc.get(DcbMarkerModel.COUNTER_POSITION))
-                                    .filter(Long.valueOf(Long.MAX_VALUE)::equals).isPresent()) {
-                                throw new IllegalStateException("The position counter of the event collection '"
-                                        + eventStoreCollectionName + "' is exhausted at Long.MAX_VALUE. See doc/runbooks/update-event-repair.md.");
-                            }
                             // Positive infinity and numbers too large for a double exceed every valid counter.
                             Object position = highestPositioned.map(event -> event.get(OccurrentCloudEventExtension.POSITION)).orElse(null);
                             return (position instanceof Number number && number.doubleValue() == Double.POSITIVE_INFINITY)
