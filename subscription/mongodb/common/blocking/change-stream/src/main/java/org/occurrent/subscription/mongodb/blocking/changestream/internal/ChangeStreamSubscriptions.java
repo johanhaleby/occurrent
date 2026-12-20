@@ -304,7 +304,7 @@ public final class ChangeStreamSubscriptions {
     private void askForThePresentOnce(String subscriptionId, InternalSubscription internalSubscription) {
         PresentAtSubscribe present = internalSubscription.presentAtSubscribe;
         try {
-            present.askedOnce(() -> pinThePresentUnlessNoPosition(internalSubscription.currentStartAt, present),
+            present.askedOnce(() -> pinThePresentUnlessStopped(internalSubscription.currentStartAt, present, present::isCancelled),
                     e -> log.warn("Asking MongoDB where the present is for subscription {} failed with {}: {}. It isn't asked again, and its start is refused if its dynamic position resolves to the present.", subscriptionId, e.getClass().getName(), e.getMessage(), e));
         } catch (RuntimeException | Error e) {
             synchronized (monitor) {
@@ -443,10 +443,10 @@ public final class ChangeStreamSubscriptions {
     private void recordThePresent(String subscriptionId, AtomicReference<StartAt> currentStartAt, PresentAtSubscribe present, BooleanSupplier cancelled) {
         try {
             Predicate<Throwable> retried = RETRYABLE.and(__ -> !cancelled.getAsBoolean() && !Thread.currentThread().isInterrupted());
-            Supplier<@Nullable Void> pin = notMadeOnceStopped(() -> {
-                pinThePresentUnlessNoPosition(currentStartAt, present);
+            Supplier<@Nullable Void> pin = () -> {
+                pinThePresentUnlessStopped(currentStartAt, present, cancelled);
                 return null;
-            }, () -> cancelled.getAsBoolean() || shutdown);
+            };
             executeWithRetry(testedBeforeEachRetry(pin, retried), retried, retryStrategy).get();
         } catch (RuntimeException e) {
             if (cancelled.getAsBoolean() || shutdown || e instanceof MongoInterruptedException || Thread.currentThread().isInterrupted()) {
@@ -459,6 +459,16 @@ public final class ChangeStreamSubscriptions {
             log.error("Asking MongoDB where the present is for subscription {} failed with an error, so its change stream doesn't open.", subscriptionId, e);
             throw e;
         }
+    }
+
+    // The one attempt both registration paths make, the retry on the executor thread and the subscribe's own attempt on
+    // a paused or stopped model, so neither asks MongoDB once the subscription is cancelled or the model shut down.
+    // A cancel that comes after the test and before the command is sent still waits for that one command
+    private void pinThePresentUnlessStopped(AtomicReference<StartAt> currentStartAt, PresentAtSubscribe present, BooleanSupplier cancelled) {
+        notMadeOnceStopped(() -> {
+            pinThePresentUnlessNoPosition(currentStartAt, present);
+            return null;
+        }, () -> cancelled.getAsBoolean() || shutdown).get();
     }
 
     // Records the present for a dynamic position without evaluating it, so it's evaluated once, when the change stream
@@ -1600,7 +1610,7 @@ public final class ChangeStreamSubscriptions {
     // failed, a run at the position the subscription was made with is refused once that position needs the present. A
     // subscribe on a stopped model, or one held paused, asks once on its own thread and nobody asks after it.
     // Otherwise the first run that gets to it asks, with the retry strategy. A pause doesn't stop it.
-    private static final class PresentAtSubscribe {
+    static final class PresentAtSubscribe {
         private final StartAt subscribedAt;
         private final BiConsumer<PresentAtSubscribe, BooleanSupplier> question;
         private volatile @Nullable Checkpoint answer;
@@ -1639,6 +1649,10 @@ public final class ChangeStreamSubscriptions {
                 }
                 try {
                     attempt.run();
+                } catch (AttemptNotMade e) {
+                    // Cancelled or shut down before MongoDB was asked, which ends the question as a cancel does
+                    cancel();
+                    return;
                 } catch (RuntimeException e) {
                     if (!subscribedAt.isDynamic()) {
                         throw e;
