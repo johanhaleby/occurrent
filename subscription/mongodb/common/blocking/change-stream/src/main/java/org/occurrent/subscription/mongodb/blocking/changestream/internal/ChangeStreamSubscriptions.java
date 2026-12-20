@@ -673,7 +673,10 @@ public final class ChangeStreamSubscriptions {
                 // Only a catch-up's position before the cursor exists, since an action can throw this type too, as can
                 // the function with another position, and those restart like any other failure
                 refuseStart(subscriptionId, internalSubscription, unsupportedStartAt);
-            } else if (isChangeStreamHistoryLost(e)) {
+            } else if (e == raisedByCursor && isChangeStreamHistoryLost(e)) {
+                // Only what this opening's own cursor threw, since a 286 from a listener, an action or a checkpoint
+                // write says nothing about this change stream's history, and restarting at the present for it would
+                // skip events the oplog still holds. That one restarts below from the unchanged position.
                 // A loss reported as the change stream opens comes before the wait above, and a listener that takes
                 // the subscription over can call the action, as a catch-up replay does
                 if (!waitedForThePreviousRuns(subscriptionId, internalSubscription)) {
