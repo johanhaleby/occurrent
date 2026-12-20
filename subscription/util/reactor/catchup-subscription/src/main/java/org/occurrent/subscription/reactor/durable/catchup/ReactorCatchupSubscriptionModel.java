@@ -43,6 +43,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Stream;
 
@@ -357,15 +358,45 @@ public class ReactorCatchupSubscriptionModel implements CheckpointAwareSubscript
                 .map(SubscriptionModel.class::cast);
     }
 
+    // Calls call on every inner model, and afterAThrow on each inner model after one that threw, since an inner model
+    // left out keeps its own stopped state and its parked replays while the wrapped model they share goes on. Throws the
+    // first throwable, with each other distinct one suppressed on it. Any throwable, since an inner start rethrows a
+    // checked exception its wrapped start threw.
+    private void onEveryInnerModel(Consumer<SubscriptionModel> call, Consumer<SubscriptionModel> afterAThrow) {
+        Throwable failure = null;
+        for (SubscriptionModel inner : innerModels().toList()) {
+            try {
+                (failure == null ? call : afterAThrow).accept(inner);
+            } catch (Throwable e) {
+                failure = NamedCatchupSupport.withFailure(failure, e);
+            }
+        }
+        NamedCatchupSupport.rethrow(failure);
+    }
+
+    private void onEveryInnerModel(Consumer<SubscriptionModel> call) {
+        onEveryInnerModel(call, call);
+    }
+
+    // Once the start of a route threw, a later route doesn't start the wrapped model again, which would resume what the
+    // caller paused. It counts as started when the wrapped model runs, as the route that threw does. Adds the replays
+    // every route launches to launches rather than running them, since a replay can run its reader or action on this
+    // thread and block it before a later route has started.
+    private void startEveryInnerModel(boolean resumeSubscriptionsAutomatically, List<Runnable> launches) {
+        onEveryInnerModel(inner -> namedSupportOf(inner).startDeferringLaunches(resumeSubscriptionsAutomatically, launches),
+                inner -> namedSupportOf(inner).startAfterAnEarlierRouteThrew(resumeSubscriptionsAutomatically, launches));
+    }
+
     @Override
     public void stop() {
-        innerModels().forEach(SubscriptionModel::stop);
+        onEveryInnerModel(SubscriptionModel::stop);
     }
 
     @Override
     public void start(boolean resumeSubscriptionsAutomatically) {
         if (!resumeSubscriptionsAutomatically) {
-            innerModels().forEach(inner -> inner.start(false));
+            // A start(false) launches no replay
+            startEveryInnerModel(false, new ArrayList<>());
             return;
         }
         // Each route's wrapped start(true) reopens the ids of every route, so every route counts each of them as a start
@@ -373,15 +404,18 @@ public class ReactorCatchupSubscriptionModel implements CheckpointAwareSubscript
         List<NamedCatchupSupport> supports = namedSupports().toList();
         supports.forEach(NamedCatchupSupport::startBegins);
         Throwable startFailure = null;
+        List<Runnable> routeLaunches = new ArrayList<>();
         try {
             supports.forEach(NamedCatchupSupport::waitForStart);
-            innerModels().forEach(inner -> inner.start(true));
-        } catch (RuntimeException | Error e) {
+            startEveryInnerModel(true, routeLaunches);
+        } catch (Throwable e) {
+            // Any throwable, since an inner start rethrows a checked exception its wrapped start threw
             startFailure = e;
             throw e;
         } finally {
-            // Every count is lowered before any route decides, and every route decides before the first replay a decision
-            // launches, since a replay can run its reader on this thread and block it
+            // Every count is lowered before any route decides, and every route started and decided before the first
+            // replay runs, since a replay can run its reader on this thread and block it. The replays the routes launch
+            // run first, in route order, then the takeovers the decisions launch.
             List<NamedCatchupSupport> ended = new ArrayList<>();
             for (NamedCatchupSupport support : supports) {
                 if (support.startEnds()) {
@@ -389,7 +423,7 @@ public class ReactorCatchupSubscriptionModel implements CheckpointAwareSubscript
                 }
             }
             Throwable failure = startFailure;
-            List<Runnable> launches = new ArrayList<>();
+            List<Runnable> launches = new ArrayList<>(routeLaunches);
             for (NamedCatchupSupport support : ended) {
                 failure = support.decideAfterStart(failure, launches);
             }
@@ -535,6 +569,6 @@ public class ReactorCatchupSubscriptionModel implements CheckpointAwareSubscript
         // subscription it does not hold to the wrapped model.
         namedSupports().forEach(NamedCatchupSupport::beginShutdown);
         subscriptionOwners.clear();
-        innerModels().forEach(SubscriptionModel::shutdown);
+        onEveryInnerModel(SubscriptionModel::shutdown);
     }
 }
