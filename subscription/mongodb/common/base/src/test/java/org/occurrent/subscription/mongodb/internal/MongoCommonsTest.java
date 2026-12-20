@@ -41,6 +41,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
+import java.util.Map;
 import java.util.OptionalLong;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -114,48 +115,78 @@ class MongoCommonsTest {
     private static final BsonTimestamp OPERATION_TIME = new BsonTimestamp(1_700_000_000, 7);
     private static final StartAt RESUME_TOKEN_POSITION = StartAt.checkpoint(new MongoResumeTokenCheckpoint(new BsonDocument("_data", new BsonString("8263"))));
 
-    @Test
-    void a_resume_token_checkpoint_with_a_null_resume_token_is_a_position_that_is_handed_to_the_resume_token_setter_as_null() {
-        MongoCommons.DecodedStartPosition decoded = MongoCommons.decodeStartPosition(StartAt.checkpoint(new MongoResumeTokenCheckpoint(null)), CONTEXT);
-
-        List<String> calls = new ArrayList<>();
-        String result = decoded.applyTo("start", (t, token) -> {
-            calls.add("resumeToken=" + token);
-            return "applied";
-        }, (t, time) -> {
-            calls.add("operationTime=" + time);
-            return "wrong";
-        });
-
-        assertAll(
-                () -> assertThat(decoded.isEmpty()).as("opens at the present").isFalse(),
-                () -> assertThat(calls).containsExactly("resumeToken=null"),
-                () -> assertThat(result).isEqualTo("applied")
-        );
+    // Keyed by name, since the toString of a checkpoint with no operation time throws
+    private static Map<String, StartAt> checkpointsWithoutAPayload() {
+        return Map.of("resume token", StartAt.checkpoint(new MongoResumeTokenCheckpoint(null)), "operation time", StartAt.checkpoint(new MongoOperationTimeCheckpoint(null)));
     }
 
     @Test
-    void an_operation_time_checkpoint_with_a_null_operation_time_is_a_position_that_is_handed_to_the_operation_time_setter_as_null() {
-        MongoCommons.DecodedStartPosition decoded = MongoCommons.decodeStartPosition(StartAt.checkpoint(new MongoOperationTimeCheckpoint(null)), CONTEXT);
-
-        List<String> calls = new ArrayList<>();
-        String result = decoded.applyTo("start", (t, token) -> {
-            calls.add("resumeToken=" + token);
-            return "wrong";
-        }, (t, time) -> {
-            calls.add("operationTime=" + time);
-            return "applied";
-        });
-
-        assertAll(
-                () -> assertThat(decoded.isEmpty()).as("opens at the present").isFalse(),
-                () -> assertThat(calls).containsExactly("operationTime=null"),
-                () -> assertThat(result).isEqualTo("applied")
-        );
+    void a_checkpoint_whose_payload_is_null_is_a_missing_position() {
+        checkpointsWithoutAPayload().forEach((name, position) ->
+                assertThat(MongoCommons.isMissingPosition(position)).as("is missing for the " + name + " checkpoint").isTrue());
     }
 
     @Test
-    void a_start_position_that_sets_no_driver_position_is_empty_and_applies_nothing() {
+    void the_present_the_default_a_catchup_position_an_unrecognized_checkpoint_null_and_real_positions_are_not_a_missing_position() {
+        List<StartAt> positions = new ArrayList<>(List.of(StartAt.now(), StartAt.subscriptionModelDefault(), StartAt.checkpoint(GlobalCheckpoint.of(7)), StartAt.checkpoint(new StringBasedCheckpoint("unrecognized")),
+                RESUME_TOKEN_POSITION, StartAt.checkpoint(new MongoOperationTimeCheckpoint(OPERATION_TIME))));
+        positions.add(null);
+
+        for (StartAt position : positions) {
+            assertThat(MongoCommons.isMissingPosition(position)).as("is missing for " + position).isFalse();
+        }
+    }
+
+    @Test
+    void decoding_a_checkpoint_whose_payload_is_null_is_refused_instead_of_decoded_to_the_present() {
+        checkpointsWithoutAPayload().forEach((name, position) -> {
+            Throwable thrown = catchThrowable(() -> MongoCommons.decodeStartPosition(position, CONTEXT));
+
+            assertThat(thrown).as("decoding the " + name + " checkpoint").isInstanceOfSatisfying(UnsupportedStartAtException.class, e -> assertThat(e.startAt()).isSameAs(position));
+        });
+    }
+
+    @Test
+    void applying_a_checkpoint_whose_payload_is_null_is_refused_and_calls_no_setter() {
+        checkpointsWithoutAPayload().forEach((name, position) -> {
+            List<String> calls = new ArrayList<>();
+
+            Throwable thrown = catchThrowable(() -> MongoCommons.applyStartPosition("start", (t, token) -> {
+                calls.add("resumeToken=" + token);
+                return "wrong";
+            }, (t, time) -> {
+                calls.add("operationTime=" + time);
+                return "wrong";
+            }, position, CONTEXT));
+
+            assertAll(
+                    () -> assertThat(thrown).as("applying the " + name + " checkpoint").isInstanceOf(UnsupportedStartAtException.class),
+                    () -> assertThat(calls).as("setters called for the " + name + " checkpoint").isEmpty()
+            );
+        });
+    }
+
+    @Test
+    void checking_a_checkpoint_whose_payload_is_null_is_refused() {
+        checkpointsWithoutAPayload().forEach((name, position) ->
+                assertThatThrownBy(() -> MongoCommons.checkStartPosition(position, CONTEXT)).as("checking the " + name + " checkpoint").isInstanceOf(UnsupportedStartAtException.class));
+    }
+
+    @Test
+    void a_start_position_that_is_dynamic_is_not_refused_when_it_is_checked() {
+        StartAt dynamic = StartAt.dynamic(ctx -> StartAt.checkpoint(new MongoResumeTokenCheckpoint(null)));
+
+        assertThatCode(() -> MongoCommons.checkStartPosition(dynamic, CONTEXT)).doesNotThrowAnyException();
+    }
+
+    @Test
+    void not_after_refuses_a_checkpoint_whose_payload_is_null_when_there_is_a_refused_time() {
+        checkpointsWithoutAPayload().forEach((name, position) ->
+                assertThatThrownBy(() -> MongoCommons.notAfter(position, OPERATION_TIME, null)).as("not after for the " + name + " checkpoint").isInstanceOf(UnsupportedStartAtException.class));
+    }
+
+    @Test
+    void a_start_position_that_sets_no_driver_position_decodes_to_an_empty_position_and_applies_nothing() {
         List<StartAt> positions = new ArrayList<>(List.of(StartAt.now(), StartAt.subscriptionModelDefault(), StartAt.checkpoint(GlobalCheckpoint.of(7)), StartAt.checkpoint(new StringBasedCheckpoint("unrecognized"))));
         positions.add(null);
 
@@ -171,7 +202,8 @@ class MongoCommonsTest {
             });
 
             assertAll(
-                    () -> assertThat(decoded.isEmpty()).as("is empty for " + position).isTrue(),
+                    () -> assertThat(decoded.resumeToken()).as("resume token for " + position).isNull(),
+                    () -> assertThat(decoded.operationTime()).as("operation time for " + position).isNull(),
                     () -> assertThat(calls).as("setters called for " + position).isEmpty(),
                     () -> assertThat(result).isEqualTo("start")
             );
@@ -185,9 +217,7 @@ class MongoCommonsTest {
         MongoCommons.DecodedStartPosition withTime = MongoCommons.decodeStartPosition(StartAt.checkpoint(new MongoOperationTimeCheckpoint(OPERATION_TIME)), CONTEXT);
 
         assertAll(
-                () -> assertThat(withToken.isEmpty()).isFalse(),
                 () -> assertThat(withToken.<Object>applyTo("start", (t, applied) -> applied, (t, time) -> "wrong")).isEqualTo(token),
-                () -> assertThat(withTime.isEmpty()).isFalse(),
                 () -> assertThat(withTime.<Object>applyTo("start", (t, applied) -> "wrong", (t, time) -> time)).isEqualTo(OPERATION_TIME)
         );
     }

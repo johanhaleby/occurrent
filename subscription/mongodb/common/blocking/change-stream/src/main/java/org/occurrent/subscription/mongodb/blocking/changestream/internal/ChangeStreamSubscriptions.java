@@ -681,9 +681,11 @@ public final class ChangeStreamSubscriptions {
                 // Read by this run for a position a resume gave, or for a restart after a loss of history. Held paused,
                 // since a retry asks the same server and a run left neither running nor paused can't be resumed
                 heldPausedWithoutAPosition(subscriptionId, internalSubscription, noPosition);
-            } else if (cursor == null && e instanceof UnsupportedStartAtException unsupportedStartAt && MongoCommons.isCatchupPosition(unsupportedStartAt.startAt())) {
-                // Only a catch-up's position before the cursor exists, since an action can throw this type too, as can
-                // the function with another position, and those restart like any other failure
+            } else if (cursor == null && e instanceof UnsupportedStartAtException unsupportedStartAt
+                    && (MongoCommons.isCatchupPosition(unsupportedStartAt.startAt()) || MongoCommons.isMissingPosition(unsupportedStartAt.startAt()))) {
+                // Only a catch-up's position or a checkpoint that holds no position before the cursor exists, since an
+                // action can throw this type too, as can the function with another position, and those restart like
+                // any other failure.
                 refuseStart(subscriptionId, internalSubscription, unsupportedStartAt);
             } else if (e == raisedByCursor && isChangeStreamHistoryLost(e)) {
                 // Only what this opening's own cursor threw, since a 286 from a listener, an action or a checkpoint

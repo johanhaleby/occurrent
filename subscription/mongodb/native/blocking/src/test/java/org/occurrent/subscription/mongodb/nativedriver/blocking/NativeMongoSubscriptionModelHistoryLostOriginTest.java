@@ -41,6 +41,7 @@ import org.occurrent.retry.RetryStrategy;
 import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.CheckpointAwareCloudEvent;
 import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.UnsupportedStartAtException;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.mongodb.MongoOperationTimeCheckpoint;
 import org.occurrent.subscription.mongodb.MongoResumeTokenCheckpoint;
@@ -57,10 +58,12 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.awaitility.Awaitility.await;
 
 /**
@@ -164,43 +167,76 @@ class NativeMongoSubscriptionModelHistoryLostOriginTest {
     }
 
     @Test
-    void a_resume_token_checkpoint_with_a_null_resume_token_is_rejected_by_the_driver_instead_of_opening_the_change_stream_at_the_present() {
-        assertThatANullPayloadCheckpointNeverOpensTheChangeStreamAtThePresent(new MongoResumeTokenCheckpoint(null));
+    void a_resume_token_checkpoint_with_a_null_resume_token_is_refused_by_the_subscribe_call_without_opening_a_change_stream() {
+        assertThatAFixedCheckpointWithoutAPayloadIsRefusedByTheSubscribeCall(new MongoResumeTokenCheckpoint(null));
     }
 
     @Test
-    void an_operation_time_checkpoint_with_a_null_operation_time_is_rejected_by_the_driver_instead_of_opening_the_change_stream_at_the_present() {
-        assertThatANullPayloadCheckpointNeverOpensTheChangeStreamAtThePresent(new MongoOperationTimeCheckpoint(null));
+    void an_operation_time_checkpoint_with_a_null_operation_time_is_refused_by_the_subscribe_call_without_opening_a_change_stream() {
+        assertThatAFixedCheckpointWithoutAPayloadIsRefusedByTheSubscribeCall(new MongoOperationTimeCheckpoint(null));
     }
 
-    private void assertThatANullPayloadCheckpointNeverOpensTheChangeStreamAtThePresent(Checkpoint nullPayloadCheckpoint) {
+    @Test
+    void a_resume_token_checkpoint_with_a_null_resume_token_that_is_resolved_later_ends_the_start_with_a_refusal_the_waiter_gets_and_is_asked_once() {
+        assertThatADynamicCheckpointWithoutAPayloadEndsTheStartWithARefusalTheWaiterGets(new MongoResumeTokenCheckpoint(null));
+    }
+
+    @Test
+    void an_operation_time_checkpoint_with_a_null_operation_time_that_is_resolved_later_ends_the_start_with_a_refusal_the_waiter_gets_and_is_asked_once() {
+        assertThatADynamicCheckpointWithoutAPayloadEndsTheStartWithARefusalTheWaiterGets(new MongoOperationTimeCheckpoint(null));
+    }
+
+    private void assertThatAFixedCheckpointWithoutAPayloadIsRefusedByTheSubscribeCall(Checkpoint nullPayloadCheckpoint) {
         // Given an event written before the subscription starts, which only a position can reach
         List<String> delivered = new CopyOnWriteArrayList<>();
         write(event("a"));
         int openedBefore = commands.changeStreamsOpened().size();
+        StartAt startAt = StartAt.checkpoint(nullPayloadCheckpoint);
 
         // When the subscription starts from a checkpoint that has a null payload, and another event is written
-        Subscription subscription = null;
-        Throwable thrownByStart = null;
-        try {
-            subscription = subscriptionModel.subscribe(SUBSCRIPTION_ID, StartAt.checkpoint(nullPayloadCheckpoint), cloudEvent -> delivered.add(cloudEvent.getId()));
-        } catch (RuntimeException e) {
-            thrownByStart = e;
-        }
+        Throwable thrownByStart = catchThrowable(() -> subscriptionModel.subscribe(SUBSCRIPTION_ID, startAt, cloudEvent -> delivered.add(cloudEvent.getId())));
         write(event("b"));
-        letARetryLoopShowItself();
+        letTheStartSettle();
 
-        // Then no change stream was opened at the present, and no event was delivered as if the start position was the present
-        List<BsonDocument> opened = commands.changeStreamsOpened().subList(openedBefore, commands.changeStreamsOpened().size());
-        assertThat(opened).as("the change streams opened without a start position" + observations(delivered, openedBefore, thrownByStart)).noneSatisfy(stage -> assertThat(stage).doesNotContainKeys("startAfter", "startAtOperationTime"));
-        assertThat(delivered).as("the events delivered by a subscription that has no position" + observations(delivered, openedBefore, thrownByStart)).isEmpty();
-        if (subscription != null) {
-            assertThat(subscription.waitUntilStarted(Duration.ofMillis(200))).as("the subscription started" + observations(delivered, openedBefore, thrownByStart)).isFalse();
-        }
+        // Then the call is refused with the checkpoint, no change stream was opened, nothing was delivered and the id is not known
+        assertThat(thrownByStart).as("thrown by subscribe" + observations(delivered, openedBefore)).isExactlyInstanceOf(UnsupportedStartAtException.class);
+        assertThat(((UnsupportedStartAtException) thrownByStart).startAt()).isSameAs(startAt);
+        assertThat(commands.changeStreamsOpened().subList(openedBefore, commands.changeStreamsOpened().size())).as("the change streams opened" + observations(delivered, openedBefore)).isEmpty();
+        assertThat(delivered).as("the events delivered" + observations(delivered, openedBefore)).isEmpty();
+        assertThat(subscriptionModel.subscriptionIds()).as("the subscriptions known").doesNotContain(SUBSCRIPTION_ID);
+        assertThat(subscriptionModel.isRunning(SUBSCRIPTION_ID)).as("running").isFalse();
     }
 
-    private String observations(List<String> delivered, int openedBefore, Throwable thrownByStart) {
-        return observations(delivered, openedBefore) + "\nthrown by subscribe: " + thrownByStart;
+    private void assertThatADynamicCheckpointWithoutAPayloadEndsTheStartWithARefusalTheWaiterGets(Checkpoint nullPayloadCheckpoint) {
+        // Given an event written before the subscription starts, which only a position can reach
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        write(event("a"));
+        int openedBefore = commands.changeStreamsOpened().size();
+        StartAt answered = StartAt.checkpoint(nullPayloadCheckpoint);
+        AtomicInteger asked = new AtomicInteger();
+
+        // When the subscription starts from a position that is resolved later, and answers a checkpoint that has a null payload
+        Subscription subscription = subscriptionModel.subscribe(SUBSCRIPTION_ID, StartAt.dynamic(ctx -> {
+            asked.incrementAndGet();
+            return answered;
+        }), cloudEvent -> delivered.add(cloudEvent.getId()));
+        Throwable thrownToTheWaiter = catchThrowable(() -> subscription.waitUntilStarted(Duration.ofSeconds(30)));
+        write(event("b"));
+        letTheStartSettle();
+
+        // Then the waiter gets the refusal, no change stream was opened, the start was not repeated and the subscription is gone
+        assertThat(thrownToTheWaiter).as("thrown to the waiter" + observations(delivered, openedBefore)).isExactlyInstanceOf(UnsupportedStartAtException.class);
+        assertThat(((UnsupportedStartAtException) thrownToTheWaiter).startAt()).isSameAs(answered);
+        assertThat(commands.changeStreamsOpened().subList(openedBefore, commands.changeStreamsOpened().size())).as("the change streams opened" + observations(delivered, openedBefore)).isEmpty();
+        assertThat(delivered).as("the events delivered" + observations(delivered, openedBefore)).isEmpty();
+        assertThat(asked).as("times the position was asked").hasValue(1);
+        assertThat(subscriptionModel.isRunning(SUBSCRIPTION_ID)).as("running").isFalse();
+        assertThat(subscriptionModel.subscriptionIds()).as("the subscriptions known").doesNotContain(SUBSCRIPTION_ID);
+    }
+
+    // Gives a start that is refused time to show a retry of it, which the 50 ms retry strategy would make several of
+    private static void letTheStartSettle() {
+        await().pollDelay(Duration.ofMillis(750)).atMost(Duration.ofSeconds(5)).until(() -> true);
     }
 
     @Test

@@ -607,7 +607,12 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         List<Document> pipeline = changeStreamPipeline(filter);
         // Decoded here for the same reason, since a custom checkpoint's asString is the caller's code and runs outside
         // the Mono that opens the cursor
-        MongoCommons.DecodedStartPosition decodedPosition = MongoCommons.decodeStartPosition(position, new SubscriptionModelContext(ReactorMongoSubscriptionModel.class));
+        final MongoCommons.DecodedStartPosition decodedPosition;
+        try {
+            decodedPosition = MongoCommons.decodeStartPosition(position, new SubscriptionModelContext(ReactorMongoSubscriptionModel.class));
+        } catch (UnsupportedStartAtException e) {
+            throw refusedOrItself(e);
+        }
         final Mono<ChangeStreamPublisher<Document>> changeStream;
         try {
             changeStream = changeStreamAt(decodedPosition, pipeline);
@@ -778,7 +783,12 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         }).<CloudEvent>flatMapMany(openingPosition -> {
             // builder::resumeAt maps to the driver's startAtOperationTime here rather than to a resume token,
             // and that includes an operation stamped at exactly the given time.
-            ChangeStreamOptionsBuilder builder = MongoCommons.applyStartPosition(ChangeStreamOptions.builder(), ChangeStreamOptionsBuilder::startAfter, ChangeStreamOptionsBuilder::resumeAt, openingPosition, subscriptionModelContext);
+            final ChangeStreamOptionsBuilder builder;
+            try {
+                builder = MongoCommons.applyStartPosition(ChangeStreamOptions.builder(), ChangeStreamOptionsBuilder::startAfter, ChangeStreamOptionsBuilder::resumeAt, openingPosition, subscriptionModelContext);
+            } catch (UnsupportedStartAtException e) {
+                throw refusedOrItself(e);
+            }
             // As stages, so ReactiveMongoOperations.changeStream maps no filter value while creating the change stream
             List<Document> pipeline = changeStreamPipeline(filter);
             final ChangeStreamOptions changeStreamOptions = pipeline.isEmpty() ? builder.build() : builder.filter(pipeline.toArray(Document[]::new)).build();
@@ -966,11 +976,15 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         try {
             return position.get(context);
         } catch (UnsupportedStartAtException e) {
-            if (MongoCommons.isCatchupPosition(e.startAt())) {
-                throw new StartPositionRefused(e);
-            }
-            throw e;
+            throw refusedOrItself(e);
         }
+    }
+
+    // A catch-up's position, and a checkpoint that holds no position, stop the subscription instead of going round the
+    // retry. Neither opens a change stream. Any other refusal is thrown as it is, since a listener or an action can
+    // throw the same type, and that one restarts
+    private static RuntimeException refusedOrItself(UnsupportedStartAtException e) {
+        return MongoCommons.isCatchupPosition(e.startAt()) || MongoCommons.isMissingPosition(e.startAt()) ? new StartPositionRefused(e) : e;
     }
 
     // ChangeStreamHistoryLost (286) restarts from StartAt.now() only when configured to. Everything else
@@ -1720,8 +1734,8 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         }
     }
 
-    // Only ever on its way from asked, or from a resume token MongoDB refused with no time to read, to the retry that
-    // stops on it, and the subscriber gets the refusal
+    // Only ever on its way from refusedOrItself, or from a resume token MongoDB refused with no time to read, to the retry
+    // that stops on it, and the subscriber gets the refusal
     private static final class StartPositionRefused extends RuntimeException {
         private final UnsupportedStartAtException refusal;
 
