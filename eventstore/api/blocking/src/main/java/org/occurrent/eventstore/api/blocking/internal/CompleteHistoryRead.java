@@ -48,15 +48,30 @@ public final class CompleteHistoryRead {
 
     /**
      * Runs {@code read} with the mark set, and returns its stream with the mark set around every call into it.
-     * Closing the returned stream closes the stream {@code read} returned.
+     * Closing the returned stream closes the stream {@code read} returned. If building the returned stream fails after
+     * {@code read} returned its stream, that stream is closed under the mark and the original failure is rethrown,
+     * with any failure from the close added as suppressed, since no caller ever receives a stream to close.
      */
     public Stream<CloudEvent> around(Supplier<Stream<CloudEvent>> read) {
         Stream<CloudEvent> stream = marked(read);
-        Spliterator<CloudEvent> spliterator = marked(stream::spliterator);
-        return StreamSupport.stream(new Marked(spliterator), false).onClose(() -> marked(() -> {
+        try {
+            Spliterator<CloudEvent> spliterator = marked(stream::spliterator);
+            return StreamSupport.stream(new Marked(spliterator), false).onClose(() -> closeSource(stream));
+        } catch (Throwable failure) {
+            try {
+                closeSource(stream);
+            } catch (Throwable closeFailure) {
+                failure.addSuppressed(closeFailure);
+            }
+            throw failure;
+        }
+    }
+
+    private void closeSource(Stream<CloudEvent> stream) {
+        marked(() -> {
             stream.close();
             return null;
-        }));
+        });
     }
 
     private <T> T marked(Supplier<T> call) {
