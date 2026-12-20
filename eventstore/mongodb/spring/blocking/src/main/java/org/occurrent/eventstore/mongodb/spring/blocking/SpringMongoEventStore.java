@@ -253,25 +253,35 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
 
         rejectDcbTaggedEvents(events);
 
-        // Reserve the position block outside the transaction, like DCB does (see reservePositions), so the shared
-        // counter does not become a transaction write-write conflict. The block is reused across retries, and a write
-        // that never commits abandons it, so positions may have gaps. Reserve only when the store writes position and
-        // there is at least one event.
-        final long firstReservedPosition;
-        if (writesPosition() && !events.isEmpty()) {
-            firstReservedPosition = reservePositions(events.size());
-        } else {
-            firstReservedPosition = 0;
-        }
-        // Minted once, outside the retry, and reused across attempts like the reserved position block. Absent when
-        // there is nothing to stamp it on, so a call that persists no events reports no append id (ADR 132, decision 4).
+        // Minted once, outside the retry, and reused across attempts. Absent when there is nothing to stamp it on, so a
+        // call that persists no events reports no append id (ADR 132, decision 4).
         final Optional<AppendId> appendId = events.isEmpty() ? Optional.empty() : Optional.of(AppendId.mint());
 
-        TransactionCallback<StreamVersionDiff> writeLogic = transactionStatus -> {
-            long currentStreamVersion = currentStreamVersion(streamId);
+        // Reserved before the transaction reads anything, so the counter update never waits for a second connection
+        // while the transaction holds the first one, which a load-balanced client pins to the transaction
+        boolean reservesPositions = writesPosition() && !events.isEmpty();
+        LongSupplier reservePositions = () -> reservesPositions ? reservePositions(events.size()) : 0;
+        boolean joinsATransaction = joinsATransaction();
+
+        Function<Long, TransactionCallback<StreamVersionDiff>> writeLogic = reservedPosition -> transactionStatus -> {
+            Document latestEvent = latestEventOfStream(streamId);
+            long currentStreamVersion = latestEvent == null ? 0 : latestEvent.getLong(STREAM_VERSION);
 
             if (!isFulfilled(currentStreamVersion, writeCondition)) {
                 throw new WriteConditionNotFulfilledException(streamId, currentStreamVersion, writeCondition);
+            }
+
+            // A write that committed between the reservation and the stream version read can hold higher positions,
+            // and writing below it would put this stream's versions out of position order. Joined to a caller's
+            // transaction there is no retry, so the block is replaced in place. An attempt that never commits leaves a
+            // gap in the positions.
+            long firstReservedPosition = reservedPosition;
+            Long latestPosition = latestEvent == null || !reservesPositions ? null : positionOf(latestEvent);
+            while (latestPosition != null && firstReservedPosition <= latestPosition) {
+                if (!joinsATransaction) {
+                    throw new ReservedPositionsBelowStreamException();
+                }
+                firstReservedPosition = reservePositions.getAsLong();
             }
 
             List<Document> cloudEventDocuments = convertCloudEventsToDocuments(streamId, events.stream(), currentStreamVersion);
@@ -279,8 +289,6 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
             final long newStreamVersion;
             if (!cloudEventDocuments.isEmpty()) {
                 if (writesPosition()) {
-                    // Stamp the positions reserved outside the transaction (above), the same way DCB does, so stream
-                    // and DCB events share one sequence.
                     long position = firstReservedPosition;
                     for (Document document : cloudEventDocuments) {
                         PositionDocumentMapper.addPosition(document, position);
@@ -305,8 +313,8 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         // WriteConditionNotFulfilledException marks it rollback-only, so a further attempt would participate in a
         // transaction whose inner commit is a no-op and could report a success the caller cannot keep. See ADR 0074.
         StreamVersionDiff streamVersion = recordingAWriteInABoundSession(() -> retryOnlyWhenThisStoreOwnsTheTransaction(
-                RetryStrategy.retry().retryIf(e -> e instanceof WriteConditionNotFulfilledException && writeCondition.isAnyStreamVersion()),
-                () -> transactionTemplate.execute(writeLogic)));
+                RetryStrategy.retry().retryIf(e -> e instanceof ReservedPositionsBelowStreamException || (e instanceof WriteConditionNotFulfilledException && writeCondition.isAnyStreamVersion())),
+                () -> transactionTemplate.execute(writeLogic.apply(reservePositions.getAsLong()))));
         return new WriteResult(streamId, streamVersion.oldStreamVersion, streamVersion.newStreamVersion, appendId);
     }
 
@@ -923,9 +931,12 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
      * outside any transaction and doesn't need it. See ADR 0074.
      */
     private <T> T retryOnlyWhenThisStoreOwnsTheTransaction(RetryStrategy retry, Supplier<T> action) {
-        boolean joinsATransaction = TransactionSynchronizationManager.isActualTransactionActive()
+        return joinsATransaction() ? action.get() : retry.execute(action);
+    }
+
+    private boolean joinsATransaction() {
+        return TransactionSynchronizationManager.isActualTransactionActive()
                 || TransactionSynchronizationManager.getResource(mongoTemplate.getMongoDatabaseFactory()) != null;
-        return joinsATransaction ? action.get() : retry.execute(action);
     }
 
     private void requireUsableToken(@Nullable DcbAppendCondition condition) {
@@ -1466,6 +1477,28 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
             currentStreamVersion = documentWithLatestStreamVersion.getLong(STREAM_VERSION);
         }
         return currentStreamVersion;
+    }
+
+    private @Nullable Document latestEventOfStream(String streamId) {
+        Query query = readOptions.apply(streamIdEqualTo(streamId));
+        query.fields().include(STREAM_VERSION, OccurrentCloudEventExtension.POSITION);
+        return mongoTemplate.findOne(queryOptions.apply(query.with(Sort.by(DESC, STREAM_VERSION)).limit(1)), Document.class, eventStoreCollectionName);
+    }
+
+    // Absent on an event written before the store wrote positions
+    private static @Nullable Long positionOf(Document document) {
+        Object position = document.get(OccurrentCloudEventExtension.POSITION);
+        if (position instanceof Number number) {
+            return number.longValue();
+        }
+        return position instanceof String string ? Long.parseLong(string) : null;
+    }
+
+    // Thrown inside the transaction, so it rolls back and the write retries with a new block
+    private static final class ReservedPositionsBelowStreamException extends RuntimeException {
+        ReservedPositionsBelowStreamException() {
+            super("The reserved positions are below the latest event of the stream", null, false, false);
+        }
     }
 
     private Stream<Document> readCloudEvents(Query query, int skip, int limit, SortBy sortBy) {
