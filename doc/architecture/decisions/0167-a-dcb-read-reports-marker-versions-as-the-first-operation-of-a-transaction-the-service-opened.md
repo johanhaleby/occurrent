@@ -85,12 +85,14 @@ the caller's opens no transaction, so the service doesn't set `firstOperationOfT
 synchronization. An append in the same synchronization joins it, and the synchronization commits or rolls it back
 when the executor returns. A plain command has read that way since 0.34.0, so a failing handler undoes its append.
 
-`SpringMongoEventStore` binds a snapshot transaction to the synchronization for a read when synchronization is
-active, no transaction is, no session is bound for the store's database factory yet, and the read sets
-`confirmsAppendBeforeSaving` or asks for no versions. It binds only when the store's database factory is exactly a
-`SimpleMongoClientDatabaseFactory`, and refuses the read with an `IllegalStateException` otherwise. The transaction
-reads at one point in time as the refusal above defines it. The read is its first operation and reports versions from
-it, and an append in the scope joins it.
+`SpringMongoEventStore` binds a snapshot transaction to the synchronization for a decision read when synchronization
+is active, no transaction is, no session is bound for the store's database factory yet, and the read sets
+`confirmsAppendBeforeSaving` or asks for no versions. A replay bounded by `upToPosition` that asks for no versions is
+not a decision read and binds nothing. An append after it joins no transaction of the read's. A decision read binds
+only when the store's database factory is exactly a `SimpleMongoClientDatabaseFactory`, and the store refuses the
+read with an `IllegalStateException` otherwise. The transaction reads at one point in time as the refusal above
+defines it. The read is its first operation and reports versions from it, and an append in the scope joins the
+transaction a read bound.
 
 An executor that opened a transaction is a different case. A transaction is active there, so the store doesn't bind
 a snapshot transaction, and the service marks the read `firstOperationOfTransaction` in the executor's transaction.
