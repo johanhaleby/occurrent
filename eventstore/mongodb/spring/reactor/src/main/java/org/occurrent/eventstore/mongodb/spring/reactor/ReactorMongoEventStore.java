@@ -1548,12 +1548,13 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
                         .then(warnOrFailOnDamagedEvents(eventStoreCollectionName, mongoTemplate, damaged)));
     }
 
-    // A DCB store refuses a counter that is missing, unreadable or below the highest position, since DCB reads stop at
-    // the counter and the next append reserves a position an event already holds. With requireRepairedEvents set
-    // warnOrFailOnDamagedEvents asks the same question. A string position can hide the highest position, so this can
-    // miss a wrong counter but never refuses a right one.
+    // A store that writes positions, DCB or a stream store with positions on, refuses a counter that is missing,
+    // unreadable or below the highest position, since reads in position order stop at the counter and the next append
+    // reserves a position an event already holds. With requireRepairedEvents set warnOrFailOnDamagedEvents asks the
+    // same question. A string position can hide the highest position, so this can miss a wrong counter but never
+    // refuses a right one.
     private Mono<Void> failOnCounterBehindEvents(String eventStoreCollectionName, ReactiveMongoTemplate mongoTemplate) {
-        if (requireRepairedEvents || !eventStoreCapabilities.contains(DCB)) {
+        if (requireRepairedEvents || !writesPosition()) {
             return Mono.empty();
         }
         return wrongCounter(eventStoreCollectionName, mongoTemplate)

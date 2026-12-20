@@ -401,13 +401,53 @@ class SpringMongoEventStoreDamagedEventWarningTest {
     }
 
     @Test
-    void a_stream_only_store_starts_over_events_whose_position_counter_document_is_missing() {
+    void a_positioned_stream_store_refuses_to_start_over_events_whose_position_counter_document_is_missing() {
+        newEventStore().write("stream:1", List.of(event("Defined"), event("Renamed")));
+        deleteThePositionCounter(EVENT_COLLECTION);
+
+        assertThatThrownBy(this::newEventStore)
+                .as("a store that writes positions must not start over a counter missing from a collection holding positions, since reads in position order stop at the counter and the next append reserves a position an event already holds")
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("update-event-repair.md")
+                .hasMessageContaining("'" + EVENT_COLLECTION + "'");
+    }
+
+    @Test
+    void a_positioned_stream_store_refuses_to_start_over_a_position_counter_below_the_highest_position() {
+        newEventStore().write("stream:1", List.of(event("Defined"), event("Renamed"), event("Archived")));
+        giveThePositionCounter(EVENT_COLLECTION, new StoredCounterShapes.Shape("the long 1", 1L, false));
+
+        assertThatThrownBy(this::newEventStore)
+                .as("a counter of 1 hides the events at positions 2 and 3 from every read in position order")
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("update-event-repair.md")
+                .hasMessageContaining("'" + EVENT_COLLECTION + "'");
+    }
+
+    @Test
+    void a_positioned_stream_store_restarts_over_a_position_counter_equal_to_the_highest_position() {
+        newEventStore().write("stream:1", List.of(event("Defined"), event("Renamed"), event("Archived")));
+
+        assertThatNoException()
+                .as("a healthy store must start again over its own events")
+                .isThrownBy(this::newEventStore);
+    }
+
+    @Test
+    void a_positioned_stream_store_starts_over_an_empty_collection_without_a_position_counter() {
+        assertThatNoException()
+                .as("every store starts like this, with no event and no counter")
+                .isThrownBy(this::newEventStore);
+    }
+
+    @Test
+    void a_stream_store_without_position_starts_over_events_whose_position_counter_document_is_missing() {
         newEventStore().write("stream:1", List.of(event("Defined"), event("Renamed")));
         deleteThePositionCounter(EVENT_COLLECTION);
 
         assertThatNoException()
-                .as("only DCB reads stop at the counter, so a store without DCB has nothing to hide")
-                .isThrownBy(this::newEventStore);
+                .as("a store that writes no position never reserves one, so the missing counter hides nothing it will write over")
+                .isThrownBy(() -> newEventStore(EventStoreConfig.Builder::withoutStreamPosition));
     }
 
     @Test

@@ -424,8 +424,8 @@ class ReactorMongoEventStoreDcbTagsIndexWarningTest {
         return mongoClient.getDatabase(databaseName).getCollection(EVENT_COLLECTION);
     }
 
-    // The counter is there too, as it is in every collection a store has written to, since a DCB store refuses to
-    // start over a position the counter does not cover.
+    // The counter is there too, as it is in every collection a store has written to, since a store that writes
+    // positions refuses to start over a position the counter does not cover.
     private static void insertPositionedStreamEvent(MongoDatabase database) {
         Mono.from(database.getCollection(EVENT_COLLECTION).insertOne(new Document("id", UUID.randomUUID().toString())
                 .append("source", SOURCE.toString())

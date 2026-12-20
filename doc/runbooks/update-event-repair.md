@@ -216,10 +216,11 @@ db.events.updateOne({ _id: ObjectId("<_id>") }, { $unset: { dcbTags: "" } })
 If you cannot tell what the tags were, the tool has nothing to rebuild the tag array from, so turn
 `requireRepairedEvents` off rather than guess.
 
-**A missing or unreadable position counter keeps the store refusing.** A DCB store refuses to start on it whatever
-`requireRepairedEvents` says, and a store without DCB does only with `requireRepairedEvents`. Every store reads a missing
-counter document as zero, so DCB reads and reads in position order return nothing and the next append reserves a
-position an event already holds. An event collection renamed without its `_position` collection is in that state.
+**A missing or unreadable position counter keeps the store refusing.** A store that writes positions, a DCB
+store or a stream store with stream positions on, refuses to start on it whatever `requireRepairedEvents` says, and a
+store that writes no position does only with `requireRepairedEvents`. Every store reads a missing counter document as
+zero, so DCB reads and reads in position order return nothing and the next append reserves a position an event
+already holds. An event collection renamed without its `_position` collection is in that state.
 Every writer stores the counter as an int32 or an int64 at or above zero, and a counter that is anything else keeps
 the store refusing too.
 
