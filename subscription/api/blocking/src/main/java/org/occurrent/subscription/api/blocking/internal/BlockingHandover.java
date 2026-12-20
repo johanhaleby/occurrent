@@ -2184,7 +2184,14 @@ public final class BlockingHandover<T, K> {
     // drain of the catch-up holding live off, or, on a live handover, delivers it here under the key this attempt still
     // holds, before this attempt's own failure is thrown.
     private void deliverOutsideLock(T payload, K key) {
+        deliverOutsideLock(payload, key, false);
+    }
+
+    // An owed retry's failure is recorded in the lock section that releases its key and wakes the waiters, so no
+    // offer reserves the key and no catch-up takes the replay turn before the handover is failed.
+    private void deliverOutsideLock(T payload, K key, boolean owedRetry) {
         boolean succeeded = false;
+        @Nullable Throwable failure = null;
         try {
             enterOwnCall();
             try {
@@ -2197,9 +2204,15 @@ public final class BlockingHandover<T, K> {
             } finally {
                 exitOwnCall();
             }
+        } catch (Throwable e) {
+            failure = e;
+            throw e;
         } finally {
             T owed;
             synchronized (lock) {
+                if (owedRetry && !succeeded) {
+                    recordFailureOfDrainUnderLock(failure);
+                }
                 owed = owedByInFlight.remove(key);
                 if (succeeded) {
                     deliveredIds.add(key);
@@ -2223,15 +2236,11 @@ public final class BlockingHandover<T, K> {
 
     // Runs while the handover is live, on the thread whose own attempt at the key failed, which still holds the key in
     // inFlight. Nothing offers the payload again, so a failure here fails the handover the way a drain's failure
-    // does, and what replaces it replays the payload from the store.
+    // does, and what replaces it replays the payload from the store. The failure is recorded before the key is released.
     private void deliverOwed(T owed, K key) {
         try {
-            deliverOutsideLock(owed, key);
+            deliverOutsideLock(owed, key, true);
         } catch (Throwable e) {
-            synchronized (lock) {
-                recordFailureOfDrainUnderLock(e);
-                lock.notifyAll();
-            }
             log.error("The {} failed to apply a payload it had already reported handled, after another delivery of "
                     + "the same payload failed. It refuses every later payload.", describe(), e);
         }
