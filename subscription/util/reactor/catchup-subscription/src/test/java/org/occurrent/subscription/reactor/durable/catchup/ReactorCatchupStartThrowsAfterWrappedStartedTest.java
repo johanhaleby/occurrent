@@ -22,12 +22,23 @@ import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
+import org.occurrent.cloudevents.OccurrentCloudEventExtension;
 import org.occurrent.eventstore.api.PositionRange;
+import org.occurrent.eventstore.api.dcb.DcbAppendCondition;
+import org.occurrent.eventstore.api.dcb.DcbAppendResult;
+import org.occurrent.eventstore.api.dcb.DcbConsistencyToken;
+import org.occurrent.eventstore.api.dcb.DcbCriteria;
+import org.occurrent.eventstore.api.dcb.DcbEventStream;
+import org.occurrent.eventstore.api.dcb.DcbReadOptions;
+import org.occurrent.eventstore.api.dcb.reactor.DcbEventStore;
+import org.occurrent.eventstore.api.dcb.reactor.internal.DcbCatchupReadScope;
+import org.occurrent.eventstore.api.dcb.reactor.internal.DcbCatchupReads;
 import org.occurrent.eventstore.api.reactor.PositionOrderedReader;
 import org.occurrent.eventstore.api.reactor.internal.CatchupReadScope;
 import org.occurrent.eventstore.api.reactor.internal.CatchupReads;
 import org.occurrent.filter.Filter;
 import org.occurrent.subscription.Checkpoint;
+import org.occurrent.subscription.DcbSubscriptionFilter;
 import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StreamSubscriptionFilter;
@@ -53,11 +64,13 @@ import java.util.function.Function;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.awaitility.Awaitility.await;
+import static org.junit.jupiter.api.Assertions.assertAll;
 
 @DisplayNameGeneration(ReplaceUnderscores.class)
 class ReactorCatchupStartThrowsAfterWrappedStartedTest {
 
     private static final String START_FAILED = "start failed";
+    private static final String STOP_FAILED = "stop failed";
 
     @Test
     void a_start_true_whose_wrapped_model_throws_after_it_started_runs_the_replay_that_stop_cut_short_again() {
@@ -101,6 +114,66 @@ class ReactorCatchupStartThrowsAfterWrappedStartedTest {
         await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
                 assertThat(action.delivered).as("history events the action received, the second one being the replay run again").containsExactly("e1", "e1"));
         assertThat(action.calls).as("calls of the action, the first one being the call stop cut short").hasValue(2);
+    }
+
+    @Test
+    void a_composite_start_true_whose_stream_route_throws_after_the_wrapped_model_started_still_runs_the_dcb_replay_that_stop_cut_short_again() {
+        // Given a stream replay and a DCB replay that stop cut short while their actions handled the first event, which then returned
+        WrappedModel wrapped = new WrappedModel();
+        ReactorCatchupSubscriptionModel catchup = new ReactorCatchupSubscriptionModel(wrapped, new OneEventReader(), new OneEventDcbStore(), DcbCriteria.all(), Filter.all(), 100, 100);
+        HoldsTheFirstEvent streamAction = new HoldsTheFirstEvent();
+        HoldsTheFirstEvent dcbAction = new HoldsTheFirstEvent();
+        catchup.subscribe("s", StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), streamAction);
+        catchup.subscribe("d", DcbSubscriptionFilter.filter(DcbCriteria.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), dcbAction);
+        await().atMost(Duration.ofSeconds(5)).until(() -> streamAction.calls.get() == 1 && dcbAction.calls.get() == 1);
+        catchup.stop();
+        streamAction.release();
+        dcbAction.release();
+        // And a first wrapped start, which the stream route makes, that throws after it set the wrapped model running
+        wrapped.failingStart = 1;
+
+        // When the model is started, resuming every subscription, and no other life-cycle call follows
+        Throwable start = catchThrowable(() -> catchup.start(true));
+
+        // Then the start throws what the wrapped start threw, the model runs, and both replays run again
+        assertThat(start).as("what the start throws").isExactlyInstanceOf(IllegalStateException.class).hasMessage(START_FAILED);
+        assertAll(
+                () -> assertThat(catchup.isRunning()).as("isRunning() of the model, after a start that threw from its stream route").isTrue(),
+                () -> assertThat(catchup.isPaused("s")).as("isPaused(s), the stream replay").isFalse(),
+                () -> assertThat(catchup.isPaused("d")).as("isPaused(d), the DCB replay, which the stream route's throw must not leave parked").isFalse());
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> {
+            assertThat(streamAction.delivered).as("history events the stream action received, the second one being the replay run again").containsExactly("e1", "e1");
+            assertThat(dcbAction.delivered).as("history events the DCB action received, the second one being the replay run again").containsExactly("e1", "e1");
+        });
+        assertThat(streamAction.calls).as("calls of the stream action, the first one being the call stop cut short").hasValue(2);
+        assertThat(dcbAction.calls).as("calls of the DCB action, the first one being the call stop cut short").hasValue(2);
+    }
+
+    @Test
+    void a_composite_stop_whose_stream_route_throws_still_parks_the_dcb_replay() {
+        // Given a stream replay and a DCB replay, each in the call of its action on the first event
+        WrappedModel wrapped = new WrappedModel();
+        ReactorCatchupSubscriptionModel catchup = new ReactorCatchupSubscriptionModel(wrapped, new OneEventReader(), new OneEventDcbStore(), DcbCriteria.all(), Filter.all(), 100, 100);
+        HoldsTheFirstEvent streamAction = new HoldsTheFirstEvent();
+        HoldsTheFirstEvent dcbAction = new HoldsTheFirstEvent();
+        catchup.subscribe("s", StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), streamAction);
+        catchup.subscribe("d", DcbSubscriptionFilter.filter(DcbCriteria.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), dcbAction);
+        await().atMost(Duration.ofSeconds(5)).until(() -> streamAction.calls.get() == 1 && dcbAction.calls.get() == 1);
+        // And a first wrapped stop, which the stream route makes, that throws
+        wrapped.failingStop = 1;
+
+        // When the model is stopped
+        Throwable stop = catchThrowable(catchup::stop);
+
+        // Then the stop throws what the wrapped stop threw, and both replays are parked
+        assertThat(stop).as("what the stop throws").isExactlyInstanceOf(IllegalStateException.class).hasMessage(STOP_FAILED);
+        assertAll(
+                () -> assertThat(catchup.isPaused("s")).as("isPaused(s), the stream replay").isTrue(),
+                () -> assertThat(catchup.isRunning("s")).as("isRunning(s), the stream replay").isFalse(),
+                () -> assertThat(catchup.isPaused("d")).as("isPaused(d), the DCB replay, which the stream route's throw must not leave running").isTrue(),
+                () -> assertThat(catchup.isRunning("d")).as("isRunning(d), the DCB replay").isFalse());
+        streamAction.release();
+        dcbAction.release();
     }
 
     // The first call holds until released or cancelled, every later call completes at once
@@ -147,12 +220,41 @@ class ReactorCatchupStartThrowsAfterWrappedStartedTest {
         }
     }
 
+    private static final class OneEventDcbStore implements DcbEventStore, DcbCatchupReads {
+        @Override
+        public Mono<DcbCatchupReadScope> openDcbCatchupReadScope(@Nullable String notBefore) {
+            return DcbCatchupReads.unscoped(this).openDcbCatchupReadScope(notBefore);
+        }
+
+        @Override
+        public Mono<DcbEventStream> read(DcbCriteria criteria, DcbReadOptions options) {
+            long from = options.positionRange().afterPosition().orElse(0L) + 1;
+            long to = Math.min(options.positionRange().upToPosition().orElse(1L), 1L);
+            List<CloudEvent> events = from > to ? List.of() : List.of(OccurrentCloudEventExtension.withPosition(
+                    CloudEventBuilder.v1().withId("e1").withSource(URI.create("urn:test")).withType("type").build(), 1L));
+            return Mono.just(new DcbEventStream(events, 1, DcbConsistencyToken.of(criteria, 1)));
+        }
+
+        @Override
+        public Mono<DcbAppendResult> append(List<CloudEvent> events) {
+            return Mono.error(new AssertionError("nothing is appended"));
+        }
+
+        @Override
+        public Mono<DcbAppendResult> append(List<CloudEvent> events, DcbAppendCondition condition) {
+            return Mono.error(new AssertionError("nothing is appended"));
+        }
+    }
+
     private static final class WrappedModel implements CheckpointAwareSubscriptionModel, SubscriptionModel {
         final Set<String> subscribed = ConcurrentHashMap.newKeySet();
         final Set<String> paused = ConcurrentHashMap.newKeySet();
         final AtomicInteger starts = new AtomicInteger();
+        final AtomicInteger stops = new AtomicInteger();
         // Which start call throws after setting this model running, counting from 1, or none when 0
         volatile int failingStart = 0;
+        // Which stop call throws after pausing every subscription, counting from 1, or none when 0
+        volatile int failingStop = 0;
         volatile boolean running = true;
 
         @Override
@@ -190,6 +292,9 @@ class ReactorCatchupStartThrowsAfterWrappedStartedTest {
         public void stop() {
             running = false;
             paused.addAll(subscribed);
+            if (stops.incrementAndGet() == failingStop) {
+                throw new IllegalStateException(STOP_FAILED);
+            }
         }
 
         @Override
