@@ -50,7 +50,7 @@ public final class CompleteHistoryRead {
      * Runs {@code read} with the mark set, and returns its stream with the mark set around every call into it.
      * Closing the returned stream closes the stream {@code read} returned. If building the returned stream fails after
      * {@code read} returned its stream, that stream is closed under the mark and the original failure is rethrown,
-     * with any failure from the close added as suppressed, since no caller ever receives a stream to close.
+     * with any failure from the close added as suppressed unless it is the same instance, since no caller ever receives a stream to close.
      */
     public Stream<CloudEvent> around(Supplier<Stream<CloudEvent>> read) {
         Stream<CloudEvent> stream = marked(read);
@@ -61,7 +61,10 @@ public final class CompleteHistoryRead {
             try {
                 closeSource(stream);
             } catch (Throwable closeFailure) {
-                failure.addSuppressed(closeFailure);
+                // addSuppressed throws IllegalArgumentException for the failure itself, and an override can throw one cached exception from both calls
+                if (closeFailure != failure) {
+                    failure.addSuppressed(closeFailure);
+                }
             }
             throw failure;
         }

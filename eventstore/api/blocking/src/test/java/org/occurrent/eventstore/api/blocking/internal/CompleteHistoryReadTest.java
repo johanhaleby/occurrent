@@ -93,6 +93,25 @@ class CompleteHistoryReadTest {
             assertThat(markedWhenClosed).containsExactly(true);
             assertThat(completeHistoryRead.isActive()).isFalse();
         }
+
+        @Test
+        void rethrows_the_original_failure_without_suppressing_it_when_closing_the_source_stream_throws_the_same_instance() {
+            // Given
+            IllegalArgumentException sharedFailure = new IllegalArgumentException("shared");
+            Stream<CloudEvent> source = StreamSupport.stream(new CharacteristicsThrowing(sharedFailure), false)
+                    .onClose(() -> {
+                        markedWhenClosed.add(completeHistoryRead.isActive());
+                        throw sharedFailure;
+                    });
+
+            // When
+            Throwable failure = catchThrowable(() -> completeHistoryRead.around(() -> source));
+
+            // Then
+            assertThat(failure).isSameAs(sharedFailure).hasNoSuppressedExceptions();
+            assertThat(markedWhenClosed).containsExactly(true);
+            assertThat(completeHistoryRead.isActive()).isFalse();
+        }
     }
 
     @Test
