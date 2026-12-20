@@ -23,6 +23,7 @@ import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.Delivery;
 import com.rabbitmq.client.ShutdownSignalException;
+import com.rabbitmq.client.impl.recovery.AutorecoveringConnection;
 import com.rabbitmq.client.impl.recovery.AutorecoveringChannel;
 import io.cloudevents.CloudEvent;
 import org.jspecify.annotations.Nullable;
@@ -221,8 +222,8 @@ import static java.util.Objects.requireNonNull;
  * This source also stops for good on its next poll, also when it holds no delivery, when its channel is closed and
  * nothing reopens it. The broker closes the channel after a delivery outlived the broker's {@code consumer_timeout},
  * say, and nothing reopens the client's own channel of a connection without automatic recovery. On a channel that
- * wraps the client's own and isn't {@code Recoverable}, a connection close that amqp-client's default
- * recovery-triggering condition accepts doesn't stop this source, whether or not anything underneath recovers, since a
+ * wraps the client's own and isn't {@code Recoverable}, a connection close that the recovery
+ * condition accepts doesn't stop this source, whether or not anything underneath recovers, since a
  * recovery may reopen the channel. If nothing reopens it, this source stays up and consumes nothing. This source logs
  * a warning when it's built on such a channel.
  * <p>
@@ -240,11 +241,12 @@ import static java.util.Objects.requireNonNull;
  * not stop the mapping or the handler, and RabbitMQ, which put the message back on the queue when the channel closed,
  * delivers it again too.
  * <p>
- * This source judges recovery by amqp-client's default recovery-triggering condition, since the client doesn't expose
- * the one a connection was built with. On a connection whose {@code ConnectionFactory} was given a condition of its own
- * with {@code setConnectionRecoveryTriggeringCondition}, this source stays up and consumes nothing after a close that
- * condition rejects and the default accepts. <a href="https://github.com/johanhaleby/occurrent/issues/1353">#1353</a>
- * proposes letting you give this source that condition.
+ * This source tests a close of its connection against the recovery condition its builder was given with
+ * {@code recoveryCondition}, and against amqp-client's default recovery-triggering condition when it was given none.
+ * The client doesn't expose the condition a connection was built with. On a connection whose {@code ConnectionFactory}
+ * got its own with {@code setConnectionRecoveryTriggeringCondition}, pass the same predicate to the builder. Without
+ * it, this source counts a close that condition rejects as a dropped connection, waits for a recovery that never
+ * comes, and consumes nothing.
  */
 public final class RabbitMqCloudEventSource implements AutoCloseable {
 
@@ -455,7 +457,7 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
         consumerRecovery.attachTo(builder.connection, consumeChannel);
         if (failureAction.mayHideRecovery()) {
             log.warn("The channel of the source on queue \"{}\" is a {}, which is neither Recoverable nor the client's own "
-                    + "channel, so after a connection close that amqp-client's default recovery-triggering condition "
+                    + "channel, so after a connection close that the recovery condition "
                     + "accepts, the source can't tell whether a recovery is going to reopen the channel. Such a close doesn't "
                     + "stop the source, and a dropped connection while it acknowledges or holds a delivery does. When the "
                     + "connection isn't the AutorecoveringConnection itself either, the source stops consuming after a "
@@ -1101,6 +1103,7 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
         private boolean declareTopology = true;
         private DeliveryFailurePolicy deliveryFailurePolicy = DeliveryFailurePolicy.REDELIVER;
         private @Nullable RabbitMqDestination parkingDestination;
+        private Predicate<ShutdownSignalException> recoveryCondition = AutorecoveringConnection.DEFAULT_CONNECTION_RECOVERY_TRIGGERING_CONDITION;
         private Duration pollInterval = Duration.ofSeconds(1);
         private int prefetchCount = 1;
         private Predicate<String> readinessSource = subscriptionId -> true;
@@ -1198,6 +1201,22 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
          */
         public Builder parkingDestination(RabbitMqDestination parkingDestination) {
             this.parkingDestination = requireNonNull(parkingDestination, "parkingDestination cannot be null");
+            return this;
+        }
+
+        /**
+         * Tells this source whether the client recovers the {@code Connection} from a close, the same
+         * {@code Predicate<ShutdownSignalException>} a {@code ConnectionFactory} takes in
+         * {@code setConnectionRecoveryTriggeringCondition}. amqp-client's default condition by default, which
+         * recovers from every close the application didn't start. The client doesn't expose the condition a
+         * {@code Connection} was built with, so an application that set its own on the {@code ConnectionFactory}
+         * passes the same one here. Without it, this source counts a close the application's condition rejects as a
+         * dropped connection, waits for a recovery that never comes, and consumes nothing. With it, this source stops
+         * for good on such a close, as it does when a connection has no automatic recovery. Only a close of the whole
+         * connection is tested against it, a close of the channel alone is never recovered.
+         */
+        public Builder recoveryCondition(Predicate<ShutdownSignalException> recoveryCondition) {
+            this.recoveryCondition = requireNonNull(recoveryCondition, "recoveryCondition cannot be null");
             return this;
         }
 
@@ -1433,7 +1452,7 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
             RabbitMqAdmissionGate gate = RabbitMqAdmissionGate.pending();
             try {
                 RabbitMqSourceListenerCalls listenerCalls = new RabbitMqSourceListenerCalls(listener, queue, log);
-                failureAction = RabbitMqDeliveryFailureAction.create(connection, channel, deliveryFailurePolicy, parkingDestination, log, listenerCalls);
+                failureAction = RabbitMqDeliveryFailureAction.create(connection, channel, deliveryFailurePolicy, parkingDestination, log, listenerCalls, recoveryCondition);
                 scheduler = pollScheduler == null ? defaultPollScheduler(queue) : pollScheduler.get();
                 RabbitMqDeliveryFence fence = RabbitMqDeliveryFence.forChannel(channel);
                 source = new RabbitMqCloudEventSource(model, channel, queue, prefetchCount,
