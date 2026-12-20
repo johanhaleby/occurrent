@@ -304,7 +304,7 @@ public final class ChangeStreamSubscriptions {
     private void askForThePresentOnce(String subscriptionId, InternalSubscription internalSubscription) {
         PresentAtSubscribe present = internalSubscription.presentAtSubscribe;
         try {
-            present.askedOnce(() -> pinThePresentUnlessNoPosition(internalSubscription.currentStartAt, present),
+            present.askedOnce(() -> pinThePresentUnlessStopped(internalSubscription.currentStartAt, present, present::isCancelled),
                     e -> log.warn("Asking MongoDB where the present is for subscription {} failed with {}: {}. It isn't asked again, and its start is refused if its dynamic position resolves to the present.", subscriptionId, e.getClass().getName(), e.getMessage(), e));
         } catch (RuntimeException | Error e) {
             synchronized (monitor) {
@@ -415,6 +415,18 @@ public final class ChangeStreamSubscriptions {
         };
     }
 
+    // Tests stopped before every attempt, the first one too, since a cancel can come after the question started and
+    // before its first attempt. An attempt not made throws AttemptNotMade, which the retry rethrows without reporting
+    // it as a failure
+    static <T extends @Nullable Object> Supplier<T> notMadeOnceStopped(Supplier<T> attempt, BooleanSupplier stopped) {
+        return () -> {
+            if (stopped.getAsBoolean()) {
+                throw new AttemptNotMade("The subscription was cancelled or the model shut down before MongoDB was asked where the present is");
+            }
+            return attempt.get();
+        };
+    }
+
     /**
      * Throws when the model can't open a change stream at {@code startAt}.
      */
@@ -432,7 +444,7 @@ public final class ChangeStreamSubscriptions {
         try {
             Predicate<Throwable> retried = RETRYABLE.and(__ -> !cancelled.getAsBoolean() && !Thread.currentThread().isInterrupted());
             Supplier<@Nullable Void> pin = () -> {
-                pinThePresentUnlessNoPosition(currentStartAt, present);
+                pinThePresentUnlessStopped(currentStartAt, present, cancelled);
                 return null;
             };
             executeWithRetry(testedBeforeEachRetry(pin, retried), retried, retryStrategy).get();
@@ -447,6 +459,16 @@ public final class ChangeStreamSubscriptions {
             log.error("Asking MongoDB where the present is for subscription {} failed with an error, so its change stream doesn't open.", subscriptionId, e);
             throw e;
         }
+    }
+
+    // The one attempt both registration paths make, the retry on the executor thread and the subscribe's own attempt on
+    // a paused or stopped model, so neither asks MongoDB once the subscription is cancelled or the model shut down.
+    // A cancel that comes after the test and before the command is sent still waits for that one command
+    private void pinThePresentUnlessStopped(AtomicReference<StartAt> currentStartAt, PresentAtSubscribe present, BooleanSupplier cancelled) {
+        notMadeOnceStopped(() -> {
+            pinThePresentUnlessNoPosition(currentStartAt, present);
+            return null;
+        }, () -> cancelled.getAsBoolean() || shutdown).get();
     }
 
     // Records the present for a dynamic position without evaluating it, so it's evaluated once, when the change stream
@@ -748,12 +770,14 @@ public final class ChangeStreamSubscriptions {
     // finds the failure waits for that update to end before it throws, as failureOf(..) says, so the id is free by
     // then also for a run that had started, whose waiters were released already. The start refusal listeners are told
     // last, and only when this run was still in the map. Logged at debug level before the update, and at error level
-    // only once it refused this run
+    // only once it refused this run. A cancel or a shutdown marks the question for the present inside the update for
+    // the id, so a run refused for a give-up that mark caused finds the run gone or the mark set, and the cancel owns
+    // the run
     private void refuseStart(String subscriptionId, InternalSubscription internalSubscription, UnsupportedStartAtException refusal) {
         log.debug("Cannot open the change stream of subscription {} at its start position.", subscriptionId, refusal);
         AtomicBoolean refused = new AtomicBoolean();
         held.computeIfPresent(subscriptionId, (__, current) -> {
-            if (current.paused() || current.run() != internalSubscription) {
+            if (current.paused() || current.run() != internalSubscription || internalSubscription.presentAtSubscribe.isCancelled()) {
                 return current;
             }
             internalSubscription.recordFailureToStart(refusal);
@@ -1149,10 +1173,19 @@ public final class ChangeStreamSubscriptions {
         return false;
     }
 
+    // The cancel is marked on the question for the present in the same map update that removes the registration, so a
+    // run that finds the mark and gives up on the present finds no run to refuse once refuseStart(..) gets the update
+    // for the id. A subscribe whose attempt tests the mark asks MongoDB nothing. The cursor closes after the update
     public void cancelSubscription(String subscriptionId) {
-        Held removed = held.remove(subscriptionId);
-        if (removed != null) {
-            removed.run().cancel(subscriptionId);
+        AtomicReference<@Nullable Held> removed = new AtomicReference<>();
+        held.computeIfPresent(subscriptionId, (__, current) -> {
+            current.run().presentAtSubscribe.cancelStarted();
+            removed.set(current);
+            return null;
+        });
+        Held cancelled = removed.get();
+        if (cancelled != null) {
+            cancelled.run().cancel(subscriptionId);
         }
     }
 
@@ -1167,8 +1200,14 @@ public final class ChangeStreamSubscriptions {
             running = false;
             // Every waiter is released before the first close, since a close waits for the server, and one that stalls
             // or throws would keep the waiters of the subscriptions after it. Before the flag too, since a Spring
-            // handle that sees the flag stops waiting and answers false unless the cancel is already recorded
-            held.forEach((subscriptionId, current) -> current.run().publishCancel(subscriptionId));
+            // handle that sees the flag stops waiting and answers false unless the cancel is already recorded. Inside the
+            // update for the id, so refuseStart(..) either refused the run before or finds the cancel published
+            for (String subscriptionId : held.keySet()) {
+                held.computeIfPresent(subscriptionId, (__, current) -> {
+                    current.run().publishCancel(subscriptionId);
+                    return current;
+                });
+            }
             shutdown = true;
             for (String subscriptionId : idsThatAre(false)) {
                 try {
@@ -1588,7 +1627,7 @@ public final class ChangeStreamSubscriptions {
     // failed, a run at the position the subscription was made with is refused once that position needs the present. A
     // subscribe on a stopped model, or one held paused, asks once on its own thread and nobody asks after it.
     // Otherwise the first run that gets to it asks, with the retry strategy. A pause doesn't stop it.
-    private static final class PresentAtSubscribe {
+    static final class PresentAtSubscribe {
         private final StartAt subscribedAt;
         private final BiConsumer<PresentAtSubscribe, BooleanSupplier> question;
         private volatile @Nullable Checkpoint answer;
@@ -1627,6 +1666,10 @@ public final class ChangeStreamSubscriptions {
                 }
                 try {
                     attempt.run();
+                } catch (AttemptNotMade e) {
+                    // Cancelled or shut down before MongoDB was asked, which ends the question as a cancel does
+                    cancel();
+                    return;
                 } catch (RuntimeException e) {
                     if (!subscribedAt.isDynamic()) {
                         throw e;
@@ -1683,9 +1726,16 @@ public final class ChangeStreamSubscriptions {
         // Without an interrupt, since the question runs on an executor thread that a later task reuses, and some
         // executors don't clear the interrupt between tasks
         void cancel() {
-            cancelled = true;
+            cancelStarted();
             asking.cancel(false);
             readOfThePresent.close();
+        }
+
+        // Set as a cancel or a shutdown starts, inside the map update for the id and before any cursor closes, so an
+        // attempt that tests it from then on asks MongoDB nothing and refuseStart(..) refuses no run for the give-up it
+        // causes. The question itself is cancelled by cancel()
+        void cancelStarted() {
+            cancelled = true;
         }
 
         // Asks here when nobody has yet, and otherwise waits for the answer, so the change stream never opens later
@@ -2368,8 +2418,10 @@ public final class ChangeStreamSubscriptions {
 
         // Marks the run closed under the lock started() shares, then releases the waiters no run answered. It never
         // waits for the server, so a shutdown runs it for every subscription before it closes any. A second call changes
-        // nothing
+        // nothing. The question for the present is marked first, so a subscribe that reaches its attempt from here on
+        // asks MongoDB nothing
         void publishCancel(String subscriptionId) {
+            presentAtSubscribe.cancelStarted();
             lock.lock();
             try {
                 cancelled = true;
