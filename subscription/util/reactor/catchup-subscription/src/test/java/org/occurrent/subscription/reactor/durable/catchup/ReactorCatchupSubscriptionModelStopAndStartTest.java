@@ -86,19 +86,20 @@ class ReactorCatchupSubscriptionModelStopAndStartTest {
     }
 
     @Test
-    void a_start_that_throws_after_the_stream_catch_up_started_keeps_isRunning_false_and_a_dcb_subscription_paused() {
+    void a_start_whose_dcb_catch_up_start_throws_once_the_wrapped_model_runs_still_starts_every_route_and_a_dcb_subscription_runs() {
         WrappedModel wrapped = new WrappedModel();
         DcbStoreThatNeverAnswers dcbStore = new DcbStoreThatNeverAnswers();
         ReactorCatchupSubscriptionModel catchup = new ReactorCatchupSubscriptionModel(wrapped, new OneEventReader(), dcbStore, DcbCriteria.all(), Filter.all(), 100, 100);
         catchup.stop();
-        // The stream catch-up starts the wrapped model first, the DCB catch-up's start then throws
+        // The stream catch-up starts the wrapped model first, the DCB catch-up's start then throws once the wrapped model
+        // runs, so the DCB route counts as started, and the agnostic route still starts after the throw
         wrapped.failingStart = 2;
 
         assertThatThrownBy(() -> catchup.start(false)).hasMessage(WrappedModel.START_FAILED);
 
-        assertThat(catchup.isRunning()).as("isRunning() after a start(false) that the DCB catch-up's start threw from").isFalse();
+        assertThat(catchup.isRunning()).as("isRunning() after a start(false) that the DCB catch-up's start threw from").isTrue();
         catchup.subscribe("d", DcbSubscriptionFilter.filter(DcbCriteria.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), cloudEvent -> Mono.empty());
-        assertThat(catchup.isPaused("d")).isTrue();
+        assertThat(catchup.isPaused("d")).as("isPaused(d) in the DCB route that counts as started").isFalse();
     }
 
     @Test
