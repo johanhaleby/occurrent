@@ -35,6 +35,7 @@ import org.occurrent.eventstore.mongodb.nativedriver.MongoEventStore;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 import org.occurrent.retry.RetryStrategy;
 import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.blocking.durable.DurableSubscriptionModel;
 import org.occurrent.subscription.mongodb.nativedriver.blocking.NativeMongoCheckpointStorage;
 import org.occurrent.subscription.mongodb.nativedriver.blocking.NativeMongoSubscriptionModel;
@@ -57,7 +58,6 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
 
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.SECONDS;
@@ -79,8 +79,9 @@ class StreamCatchupStartResumingALiveRunThatGaveUpMongoTest {
 
     private final AtomicBoolean changeStreamsFail = new AtomicBoolean();
     private final List<Throwable> thrownOnTheDispatcher = new CopyOnWriteArrayList<>();
-    private final AtomicReference<Thread> startThread = new AtomicReference<>();
+    private final AtomicBoolean replaceTheRunAtTheStartupCheck = new AtomicBoolean();
     private final AtomicBoolean replacementMade = new AtomicBoolean();
+    private final CountDownLatch replacementInstalled = new CountDownLatch(1);
     private final AtomicBoolean changeStreamsHeld = new AtomicBoolean();
     private final CountDownLatch changeStreamsReleased = new CountDownLatch(1);
     private final String subscriptionId = UUID.randomUUID().toString();
@@ -106,23 +107,37 @@ class StreamCatchupStartResumingALiveRunThatGaveUpMongoTest {
         eventStore = new MongoEventStore(mongoClient, databaseName, collectionName, eventStoreConfig);
         dispatcher = Executors.newCachedThreadPool(runnable -> {
             Thread thread = new Thread(runnable);
-            thread.setUncaughtExceptionHandler((t, throwable) -> thrownOnTheDispatcher.add(throwable));
+            thread.setUncaughtExceptionHandler((t, throwable) -> {
+                if (replaceTheRunAtTheStartupCheck.get()) {
+                    try {
+                        replacementInstalled.await(10, SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                thrownOnTheDispatcher.add(throwable);
+            });
             return thread;
         });
         liveDelegate = new NativeMongoSubscriptionModel(database, collectionRefusingChangeStreamsWhileFlagged(database.getCollection(collectionName)),
                 TimeRepresentation.RFC_3339_STRING, dispatcher,
                 NativeMongoSubscriptionModelConfig.withConfig().retryStrategy(RetryStrategy.fixed(Duration.ofMillis(100)).maxAttempts(2))) {
             @Override
-            public boolean isRunning(String id) {
-                if (Thread.currentThread() == startThread.get() && changeStreamsFail.get() && !thrownOnTheDispatcher.isEmpty() && replacementMade.compareAndSet(false, true)) {
-                    CompletableFuture.runAsync(() -> {
-                        changeStreamsFail.set(false);
-                        changeStreamsHeld.set(true);
-                        pauseSubscription(id);
-                        resumeSubscription(id);
-                    }).orTimeout(10, SECONDS).join();
+            public boolean hasStoppedOpening(String id, Subscription resumed) {
+                if (replaceTheRunAtTheStartupCheck.get() && replacementMade.compareAndSet(false, true)) {
+                    try {
+                        await("the run start(true) waits for gave up opening its change stream").atMost(10, SECONDS).until(() -> super.hasStoppedOpening(id, resumed));
+                        CompletableFuture.runAsync(() -> {
+                            changeStreamsFail.set(false);
+                            changeStreamsHeld.set(true);
+                            pauseSubscription(id);
+                            resumeSubscription(id);
+                        }).orTimeout(10, SECONDS).join();
+                    } finally {
+                        replacementInstalled.countDown();
+                    }
                 }
-                return super.isRunning(id);
+                return super.hasStoppedOpening(id, resumed);
             }
         };
         catchup = new StreamCatchupSubscriptionModel(liveDelegate, eventStore, new CatchupSubscriptionModelConfig(100));
@@ -130,6 +145,7 @@ class StreamCatchupStartResumingALiveRunThatGaveUpMongoTest {
 
     @AfterEach
     void shutdown() {
+        replacementInstalled.countDown();
         changeStreamsReleased.countDown();
         if (catchup != null) {
             catchup.shutdown();
@@ -168,16 +184,17 @@ class StreamCatchupStartResumingALiveRunThatGaveUpMongoTest {
         catchup.stop();
         changeStreamsFail.set(true);
 
-        // When start(true) waits for the run the live delegate resumed, which gave up opening its change stream, and another thread pauses
-        // and resumes the subscription on the live delegate before the wait asks again, the replacement run not yet having opened its
-        CompletableFuture<Void> start = CompletableFuture.runAsync(() -> {
-            startThread.set(Thread.currentThread());
-            catchup.start(true);
-        });
+        // When the startup wait evaluates the run the live delegate resumed, the subscription is paused and resumed on the live delegate once
+        // that run gave up opening its change stream, the replacement run not yet having opened its. The dispatcher records the give-up only
+        // after the replacement is installed, so the run signals it stopped before its exception is recorded
+        replaceTheRunAtTheStartupCheck.set(true);
+        CompletableFuture<Void> start = CompletableFuture.runAsync(() -> catchup.start(true));
 
         // Then
         assertThat(start).as("start(true) once the run it waited for was replaced while the replacement run has not opened").succeedsWithin(Duration.ofSeconds(10));
         assertThat(replacementMade).as("the subscription was paused and resumed after the give-up").isTrue();
+        await("the live delegate gives up opening the change stream").atMost(10, SECONDS)
+                .untilAsserted(() -> assertThat(thrownOnTheDispatcher).singleElement(THROWABLE).isInstanceOf(MongoTimeoutException.class));
         assertThat(catchup.isRunning(subscriptionId)).as("running with the replacement run").isTrue();
     }
 
@@ -191,16 +208,17 @@ class StreamCatchupStartResumingALiveRunThatGaveUpMongoTest {
         catchup.stop();
         changeStreamsFail.set(true);
 
-        // When start(true) waits for the run the durable model resumed, which gave up opening its change stream, and another thread pauses
-        // and resumes the subscription on the model under the durable one before the wait asks again, the replacement run not yet having opened its
-        CompletableFuture<Void> start = CompletableFuture.runAsync(() -> {
-            startThread.set(Thread.currentThread());
-            catchup.start(true);
-        });
+        // When the startup wait evaluates the run the durable model resumed, the subscription is paused and resumed on the model under the durable
+        // one once that run gave up opening its change stream, the replacement run not yet having opened its. The dispatcher records the
+        // give-up only after the replacement is installed, so the run signals it stopped before its exception is recorded
+        replaceTheRunAtTheStartupCheck.set(true);
+        CompletableFuture<Void> start = CompletableFuture.runAsync(() -> catchup.start(true));
 
         // Then
         assertThat(start).as("start(true) once the run it waited for behind a durable model was replaced while the replacement run has not opened").succeedsWithin(Duration.ofSeconds(10));
         assertThat(replacementMade).as("the subscription was paused and resumed after the give-up").isTrue();
+        await("the live delegate gives up opening the change stream").atMost(10, SECONDS)
+                .untilAsserted(() -> assertThat(thrownOnTheDispatcher).singleElement(THROWABLE).isInstanceOf(MongoTimeoutException.class));
         assertThat(catchup.isRunning(subscriptionId)).as("running with the replacement run").isTrue();
     }
 
