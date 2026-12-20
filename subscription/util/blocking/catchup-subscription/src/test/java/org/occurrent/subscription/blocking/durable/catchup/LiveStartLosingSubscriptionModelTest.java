@@ -57,10 +57,7 @@ import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.awaitility.Awaitility.await;
 
 /**
- * Each test makes two calls of the catch-up module's live-start fixture on one subscription at the same time, a resume
- * and a subscribe, two resumes, or a cancel and a pause, or lets a pause or a cancel take the place of an open in flight.
- * It reaches the interleaving with latches and the state of a thread, and asserts that a run that is no longer current
- * when it would publish changes nothing, and what the subscription shows afterwards.
+ * Tests how the live-start fixture handles overlapping subscription calls and what happens when an open fails.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 class LiveStartLosingSubscriptionModelTest {
@@ -223,8 +220,7 @@ class LiveStartLosingSubscriptionModelTest {
     }
 
     /**
-     * A cancel can take a subscription the start snapshotted before the start claims it, since a callback runs outside
-     * the lock. The start skips it, as ChangeStreamSubscriptions.start does, and still starts the other subscription.
+     * A cancel can remove a paused subscription before the start claims it. The start skips it and opens the other subscription.
      */
     @Test
     @Timeout(60)
@@ -234,12 +230,12 @@ class LiveStartLosingSubscriptionModelTest {
         String second = "second-subscription";
         InMemorySubscriptionModel delegate = new InMemorySubscriptionModel();
         LiveStartLosingSubscriptionModel model = new LiveStartLosingSubscriptionModel(delegate, true, true, () -> {
-        });
+        }).losingEveryOpen();
         try {
             model.addHistoryLossListener(new Answering(() -> HistoryLossHandling.takeOver(() -> {
             })));
             model.subscribe(first, null, StartAt.checkpoint(HELD_AT), action());
-            model.subscribe(second, null, StartAt.checkpoint(HELD_AT), action());
+            model.subscribe(second, null, StartAt.checkpoint(GlobalCheckpoint.of(3)), action());
             await().atMost(15, TimeUnit.SECONDS).until(() -> model.isPaused(first) && model.isPaused(second));
             // And each is held paused, by a pause that took the place of a positioned open, at a position that is still resumable
             model.neverLosingAnOpen();
@@ -281,6 +277,44 @@ class LiveStartLosingSubscriptionModelTest {
             assertThat(model.isRunning(cancelledId)).as("whether the cancelled subscription reads running").isFalse();
             assertThat(model.isPaused(survivor)).as("whether the subscription the start resumed reads paused").isFalse();
             assertThat(model.isRunning(survivor)).as("whether the subscription the start resumed reads running").isTrue();
+        } finally {
+            delegate.shutdown();
+        }
+    }
+
+    @Test
+    void start_reports_synchronous_open_failures_and_still_opens_the_remaining_paused_subscription() {
+        InMemorySubscriptionModel delegate = new InMemorySubscriptionModel();
+        LiveStartLosingSubscriptionModel model = new LiveStartLosingSubscriptionModel(delegate, true, true, () -> {
+        }).neverLosingAnOpen();
+        List<String> subscriptionIds = List.of("first-subscription", "second-subscription", "third-subscription");
+        try {
+            for (String subscriptionId : subscriptionIds) {
+                AtomicBoolean pauseOnFirstOpen = new AtomicBoolean(true);
+                model.subscribe(subscriptionId, null, StartAt.dynamic(() -> {
+                    if (pauseOnFirstOpen.getAndSet(false)) {
+                        model.pauseSubscription(subscriptionId);
+                    }
+                    return StartAt.now();
+                }), action());
+                assertThat(model.isPaused(subscriptionId)).as("whether %s is held paused", subscriptionId).isTrue();
+            }
+            model.startResumingWhereItWasHeldOnceThisReturns(() -> {
+            });
+            IllegalStateException firstFailure = new IllegalStateException("First open failed");
+            IllegalStateException secondFailure = new IllegalStateException("Second open failed");
+            model.beforeTheNextResumedOpen(() -> {
+                model.beforeTheNextResumedOpen(() -> {
+                    throw secondFailure;
+                });
+                throw firstFailure;
+            });
+
+            Throwable failure = catchThrowable(() -> model.start(true));
+
+            assertThat(failure).as("what start reported").hasCause(firstFailure);
+            assertThat(failure.getSuppressed()).containsExactly(secondFailure);
+            assertThat(subscriptionIds).filteredOn(model::isLive).hasSize(1);
         } finally {
             delegate.shutdown();
         }
