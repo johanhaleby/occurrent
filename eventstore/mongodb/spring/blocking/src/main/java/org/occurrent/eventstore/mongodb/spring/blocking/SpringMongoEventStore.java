@@ -48,6 +48,8 @@ import org.occurrent.eventstore.api.WriteCondition.StreamVersionWriteCondition;
 import org.occurrent.eventstore.api.blocking.*;
 import org.occurrent.eventstore.api.blocking.internal.CatchupReadScope;
 import org.occurrent.eventstore.api.blocking.internal.CatchupReads;
+import org.occurrent.eventstore.api.blocking.internal.CompleteHistoryRead;
+import org.occurrent.eventstore.api.blocking.internal.CompleteHistoryReads;
 import org.occurrent.eventstore.api.dcb.*;
 import org.occurrent.eventstore.api.dcb.internal.DcbCatchupReadScope;
 import org.occurrent.eventstore.api.dcb.internal.DcbCatchupReads;
@@ -154,7 +156,7 @@ import static org.springframework.data.mongodb.core.query.Criteria.where;
  * The store answers {@link DcbAppendConfirmation} with a majority read on the primary that joins no session.
  */
 @NullMarked
-public class SpringMongoEventStore implements EventStore, EventStoreOperations, EventStoreQueries, ReadEventStreamWithFilter, DcbEventStore, PositionOrderedReader, DcbAppendConfirmation, CatchupReads, DcbCatchupReads {
+public class SpringMongoEventStore implements EventStore, EventStoreOperations, EventStoreQueries, ReadEventStreamWithFilter, DcbEventStore, PositionOrderedReader, CompleteHistoryReads, DcbAppendConfirmation, CatchupReads, DcbCatchupReads {
 
     private static final Logger log = LoggerFactory.getLogger(SpringMongoEventStore.class);
 
@@ -174,6 +176,8 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
     private final TimeRepresentation timeRepresentation;
     private final TransactionTemplate transactionTemplate;
     private final Function<Query, Query> queryOptions;
+    // Marks, on the calling thread, a readInPositionOrder made for readCompleteInPositionOrder
+    private final CompleteHistoryRead completeHistoryRead = new CompleteHistoryRead();
     private final Function<Query, Query> readOptions;
     private final Set<EventStoreCapability> eventStoreCapabilities;
     private final DcbStreamIdGenerator dcbStreamIdGenerator;
@@ -503,6 +507,10 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         copy.setAllowDiskUse(meta.getAllowDiskUse());
         meta.getFlags().stream().filter(flag -> flag != Meta.CursorOption.PARTIAL).forEach(copy::addFlag);
         query.setMeta(copy);
+        // A query that returns its own meta from getMeta() ignores the copy, and the read would still allow partial results
+        if (query.getMeta().getFlags().contains(Meta.CursorOption.PARTIAL)) {
+            throw new IllegalStateException("A catch-up history read cannot allow partial results, but the query options return a Query whose meta still does");
+        }
         return query;
     }
 
@@ -1272,7 +1280,20 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
     @Override
     public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
         requirePosition();
-        return readInPositionOrder(filter, range, this::currentPosition, mongoTemplate, queryOptions);
+        return readInPositionOrder(filter, range, this::currentPosition, mongoTemplate,
+                completeHistoryRead.isActive() ? query -> withoutPartialResults(queryOptions.apply(query)) : queryOptions);
+    }
+
+    /**
+     * Internal. Reads like {@link #readInPositionOrder(Filter, PositionRange)} with partial results turned off, see
+     * {@link CompleteHistoryReads}. It goes through {@link #readInPositionOrder(Filter, PositionRange)} itself, so a
+     * subclass that overrides that method decides what the read returns, as it does for any other caller. Partial
+     * results are turned off for the reads the override makes on the calling thread, while it runs or while its stream
+     * is traversed. A read the override makes on another thread gets the store's own options.
+     */
+    @Override
+    public Stream<CloudEvent> readCompleteInPositionOrder(Filter filter, PositionRange range) {
+        return completeHistoryRead.around(() -> readInPositionOrder(filter, range));
     }
 
     // The head, the template and the query options are passed in so a catch-up read scope can read through its own
