@@ -1589,12 +1589,23 @@ final class NamedCatchupSupport {
 
     void start(boolean resumeSubscriptionsAutomatically) {
         if (managesNamedSubscriptions()) {
-            startUnlessShutdown(resumeSubscriptionsAutomatically);
+            startUnlessShutdown(resumeSubscriptionsAutomatically, null);
         }
     }
 
-    // False when this model was shut down, which starts nothing
-    private boolean startUnlessShutdown(boolean resumeSubscriptionsAutomatically) {
+    // A start of one route of a model that runs several routes over one wrapped model. Adds the replays this start
+    // launches to launches instead of running them, so the model runs them once every route has started, since a replay
+    // can run its reader or action on this thread and block it before a later route clears its stopped flag and claims
+    // its parked replays.
+    void startDeferringLaunches(boolean resumeSubscriptionsAutomatically, List<Runnable> launches) {
+        if (managesNamedSubscriptions()) {
+            startUnlessShutdown(resumeSubscriptionsAutomatically, launches);
+        }
+    }
+
+    // False when this model was shut down, which starts nothing. Runs the launches here when deferred is null, and adds
+    // them to deferred otherwise.
+    private boolean startUnlessShutdown(boolean resumeSubscriptionsAutomatically, @Nullable List<Runnable> deferred) {
         SubscriptionModel delegate = requireNamed();
         // Each pause asked for before this start, which it clears only once the wrapped start returned
         List<HeldPause> held = new ArrayList<>();
@@ -1658,11 +1669,18 @@ final class NamedCatchupSupport {
             // Once every pause and proposal is decided and every launch claimed. A woken handover goes on on
             // boundedElastic, so it doesn't wait for a replay launched below, and no launch waits for it. The launches
             // run on this thread, one after the other, as in 0.34.0, so a replay whose reader or action blocks this
-            // thread holds the launch of the next one.
+            // thread holds the launch of the next one. Deferred, the model of several routes runs them the same way once
+            // every route has started.
             woken.forEach(Sinks.Empty::tryEmitEmpty);
             // The wrapped start's own exception stays the one this start throws, with the others suppressed on it
             Throwable failure = startFailure == null || decisionFailure == null ? startFailure : withFailure(startFailure, decisionFailure);
-            rethrow(launchAll(launches, failure == null ? decisionFailure : failure));
+            failure = failure == null ? decisionFailure : failure;
+            if (deferred == null) {
+                failure = launchAll(launches, failure);
+            } else {
+                deferred.addAll(launches);
+            }
+            rethrow(failure);
         }
         return true;
     }
@@ -1694,8 +1712,9 @@ final class NamedCatchupSupport {
     // the start of an earlier route threw. Doesn't start the wrapped model again, since a second wrapped start(true)
     // would resume the subscriptions paused in the wrapped model and the pauses this route holds. When the wrapped
     // model runs, this route counts as started and, for start(true), launches the parked replays whose pause isn't set,
-    // as its own start would after a wrapped start that threw. Does nothing once this model was shut down.
-    void startAfterAnEarlierRouteThrew(boolean resumeSubscriptionsAutomatically) {
+    // as its own start would after a wrapped start that threw, adding them to launches for the model to run once every
+    // route has started. Does nothing once this model was shut down.
+    void startAfterAnEarlierRouteThrew(boolean resumeSubscriptionsAutomatically, List<Runnable> launches) {
         if (!managesNamedSubscriptions()) {
             return;
         }
@@ -1707,9 +1726,7 @@ final class NamedCatchupSupport {
             stopped = false;
         }
         if (resumeSubscriptionsAutomatically) {
-            List<Runnable> launches = new ArrayList<>();
             claimLaunchesAfterStart(Collections.emptySet(), launches);
-            rethrow(launchAll(launches, null));
         }
     }
 
@@ -1957,7 +1974,7 @@ final class NamedCatchupSupport {
         refuseIfHistoryLost(subscriptionId);
         // Resuming one subscription starts a stopped model without resuming the others, as the life-cycle contract
         // says, whether its replay is parked or it has handed over. A start that throws resumes nothing.
-        if (stopped && isPaused(subscriptionId) && !startUnlessShutdown(false)) {
+        if (stopped && isPaused(subscriptionId) && !startUnlessShutdown(false, null)) {
             throw shutDownRefusal("resume", subscriptionId);
         }
         Resumed resumed = underIdLock(subscriptionId, () -> resumeHoldingIdLock(subscriptionId));

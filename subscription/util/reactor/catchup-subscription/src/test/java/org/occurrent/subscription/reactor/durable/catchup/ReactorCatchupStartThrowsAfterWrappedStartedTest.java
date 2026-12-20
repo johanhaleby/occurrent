@@ -37,6 +37,7 @@ import org.occurrent.eventstore.api.reactor.PositionOrderedReader;
 import org.occurrent.eventstore.api.reactor.internal.CatchupReadScope;
 import org.occurrent.eventstore.api.reactor.internal.CatchupReads;
 import org.occurrent.filter.Filter;
+import org.occurrent.subscription.AgnosticSubscriptionFilter;
 import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.DcbSubscriptionFilter;
 import org.occurrent.subscription.GlobalCheckpoint;
@@ -57,7 +58,10 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 
@@ -176,6 +180,89 @@ class ReactorCatchupStartThrowsAfterWrappedStartedTest {
         dcbAction.release();
     }
 
+    @Test
+    void a_composite_start_true_whose_stream_route_throws_after_the_wrapped_model_started_starts_the_agnostic_route_while_the_dcb_replay_blocks_the_calling_thread() throws Exception {
+        // Given a DCB replay and an agnostic replay that stop cut short while their actions handled the first event, which then returned
+        WrappedModel wrapped = new WrappedModel();
+        OneEventDcbStore dcbStore = new OneEventDcbStore();
+        ReactorCatchupSubscriptionModel catchup = new ReactorCatchupSubscriptionModel(wrapped, new OneEventReader(), dcbStore, DcbCriteria.all(), Filter.all(), 100, 100);
+        HoldsTheFirstEvent dcbAction = new HoldsTheFirstEvent();
+        HoldsTheFirstEvent agnosticAction = new HoldsTheFirstEvent();
+        catchup.subscribe("d", DcbSubscriptionFilter.filter(DcbCriteria.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), dcbAction);
+        catchup.subscribe("a", AgnosticSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), agnosticAction);
+        await().atMost(Duration.ofSeconds(5)).until(() -> dcbAction.calls.get() == 1 && agnosticAction.calls.get() == 1);
+        catchup.stop();
+        dcbAction.release();
+        agnosticAction.release();
+        // And a first wrapped start, which the stream route makes, that throws after it set the wrapped model running
+        wrapped.failingStart = 1;
+        // And a DCB read that blocks the thread the model is started on
+        StartOnItsOwnThread start = new StartOnItsOwnThread(catchup);
+        dcbStore.reads.blockReadsOn(start.thread);
+        try {
+            // When the model is started, resuming every subscription, and the DCB replay it launches blocks that thread
+            start.begin();
+            await().atMost(Duration.ofSeconds(5)).until(dcbStore.reads::hasBlockedARead);
+
+            // Then the DCB and agnostic routes have started and claimed their replays, though the thread is blocked
+            assertAll(
+                    () -> assertThat(catchup.isRunning("d")).as("isRunning(d), the DCB replay that blocks the thread").isTrue(),
+                    () -> assertThat(catchup.isRunning("a")).as("isRunning(a), the agnostic replay that waits for the blocked thread").isTrue());
+        } finally {
+            dcbStore.reads.release();
+        }
+
+        // And once the thread is released, the start throws what the wrapped start threw and the agnostic replay runs again
+        assertThat(start.awaitOutcome()).as("what the start throws").isExactlyInstanceOf(IllegalStateException.class).hasMessage(START_FAILED);
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> {
+            assertThat(dcbAction.delivered).as("history events the DCB action received, the second one being the replay run again").containsExactly("e1", "e1");
+            assertThat(agnosticAction.delivered).as("history events the agnostic action received, the second one being the replay run again").containsExactly("e1", "e1");
+        });
+    }
+
+    @Test
+    void a_composite_start_true_starts_the_dcb_and_agnostic_routes_while_the_stream_replay_blocks_the_calling_thread() throws Exception {
+        // Given a stream replay, a DCB replay and an agnostic replay that stop cut short while their actions handled the first event, which then returned
+        WrappedModel wrapped = new WrappedModel();
+        OneEventReader reader = new OneEventReader();
+        ReactorCatchupSubscriptionModel catchup = new ReactorCatchupSubscriptionModel(wrapped, reader, new OneEventDcbStore(), DcbCriteria.all(), Filter.all(), 100, 100);
+        HoldsTheFirstEvent streamAction = new HoldsTheFirstEvent();
+        HoldsTheFirstEvent dcbAction = new HoldsTheFirstEvent();
+        HoldsTheFirstEvent agnosticAction = new HoldsTheFirstEvent();
+        catchup.subscribe("s", StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), streamAction);
+        catchup.subscribe("d", DcbSubscriptionFilter.filter(DcbCriteria.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), dcbAction);
+        catchup.subscribe("a", AgnosticSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), agnosticAction);
+        await().atMost(Duration.ofSeconds(5)).until(() -> streamAction.calls.get() == 1 && dcbAction.calls.get() == 1 && agnosticAction.calls.get() == 1);
+        catchup.stop();
+        streamAction.release();
+        dcbAction.release();
+        agnosticAction.release();
+        // And a stream read that blocks the thread the model is started on
+        StartOnItsOwnThread start = new StartOnItsOwnThread(catchup);
+        reader.reads.blockReadsOn(start.thread);
+        try {
+            // When the model is started, resuming every subscription, and the stream replay it launches blocks that thread
+            start.begin();
+            await().atMost(Duration.ofSeconds(5)).until(reader.reads::hasBlockedARead);
+
+            // Then the stream, DCB and agnostic routes have started and claimed their replays, though the thread is blocked
+            assertAll(
+                    () -> assertThat(catchup.isRunning("s")).as("isRunning(s), the stream replay that blocks the thread").isTrue(),
+                    () -> assertThat(catchup.isRunning("d")).as("isRunning(d), the DCB replay that waits for the blocked thread").isTrue(),
+                    () -> assertThat(catchup.isRunning("a")).as("isRunning(a), the agnostic replay that waits for the blocked thread").isTrue());
+        } finally {
+            reader.reads.release();
+        }
+
+        // And once the thread is released, the start returns and every replay runs again
+        assertThat(start.awaitOutcome()).as("what the start throws").isNull();
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> {
+            assertThat(streamAction.delivered).as("history events the stream action received, the second one being the replay run again").containsExactly("e1", "e1");
+            assertThat(dcbAction.delivered).as("history events the DCB action received, the second one being the replay run again").containsExactly("e1", "e1");
+            assertThat(agnosticAction.delivered).as("history events the agnostic action received, the second one being the replay run again").containsExactly("e1", "e1");
+        });
+    }
+
     // The first call holds until released or cancelled, every later call completes at once
     private static final class HoldsTheFirstEvent implements Function<CloudEvent, Mono<Void>> {
         final AtomicInteger calls = new AtomicInteger();
@@ -196,7 +283,69 @@ class ReactorCatchupStartThrowsAfterWrappedStartedTest {
         }
     }
 
+    // Blocks every read made on one chosen thread until released, and lets the reads of every other thread through
+    private static final class BlocksReadsOnOneThread {
+        private final CountDownLatch entered = new CountDownLatch(1);
+        private final CountDownLatch released = new CountDownLatch(1);
+        private volatile @Nullable Thread blockedThread;
+
+        void blockReadsOn(Thread thread) {
+            blockedThread = thread;
+        }
+
+        void passRead() {
+            if (Thread.currentThread() != blockedThread) {
+                return;
+            }
+            entered.countDown();
+            try {
+                if (!released.await(30, TimeUnit.SECONDS)) {
+                    throw new AssertionError("the blocked read was never released");
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError("the blocked read was interrupted", e);
+            }
+        }
+
+        boolean hasBlockedARead() {
+            return entered.getCount() == 0;
+        }
+
+        void release() {
+            released.countDown();
+        }
+    }
+
+    // Runs start(true) of the model on a thread of its own, so a test can look at the model while the start blocks
+    private static final class StartOnItsOwnThread {
+        final Thread thread;
+        private final CompletableFuture<@Nullable Throwable> thrown = new CompletableFuture<>();
+
+        StartOnItsOwnThread(ReactorCatchupSubscriptionModel catchup) {
+            thread = new Thread(() -> {
+                try {
+                    catchup.start(true);
+                    thrown.complete(null);
+                } catch (Throwable e) {
+                    thrown.complete(e);
+                }
+            }, "start-caller");
+        }
+
+        void begin() {
+            thread.start();
+        }
+
+        // What the start threw, or null when it returned
+        @Nullable Throwable awaitOutcome() throws Exception {
+            return thrown.get(10, TimeUnit.SECONDS);
+        }
+    }
+
     private static final class OneEventReader implements PositionOrderedReader, CatchupReads {
+        final BlocksReadsOnOneThread reads = new BlocksReadsOnOneThread();
+
         @Override
         public Mono<CatchupReadScope> openCatchupReadScope(@Nullable String notBefore) {
             return CatchupReads.unscoped(this).openCatchupReadScope(notBefore);
@@ -204,6 +353,7 @@ class ReactorCatchupStartThrowsAfterWrappedStartedTest {
 
         @Override
         public Flux<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
+            reads.passRead();
             long from = range.afterPosition().orElse(0L) + 1;
             long to = Math.min(range.upToPosition().orElse(1L), 1L);
             return from > to ? Flux.empty() : Flux.just(CloudEventBuilder.v1().withId("e1").withSource(URI.create("urn:test")).withType("type").build());
@@ -221,6 +371,8 @@ class ReactorCatchupStartThrowsAfterWrappedStartedTest {
     }
 
     private static final class OneEventDcbStore implements DcbEventStore, DcbCatchupReads {
+        final BlocksReadsOnOneThread reads = new BlocksReadsOnOneThread();
+
         @Override
         public Mono<DcbCatchupReadScope> openDcbCatchupReadScope(@Nullable String notBefore) {
             return DcbCatchupReads.unscoped(this).openDcbCatchupReadScope(notBefore);
@@ -228,6 +380,7 @@ class ReactorCatchupStartThrowsAfterWrappedStartedTest {
 
         @Override
         public Mono<DcbEventStream> read(DcbCriteria criteria, DcbReadOptions options) {
+            reads.passRead();
             long from = options.positionRange().afterPosition().orElse(0L) + 1;
             long to = Math.min(options.positionRange().upToPosition().orElse(1L), 1L);
             List<CloudEvent> events = from > to ? List.of() : List.of(OccurrentCloudEventExtension.withPosition(
