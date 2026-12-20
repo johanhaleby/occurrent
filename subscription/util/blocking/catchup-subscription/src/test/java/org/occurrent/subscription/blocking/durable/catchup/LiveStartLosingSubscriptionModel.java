@@ -36,11 +36,13 @@ import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -207,7 +209,7 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
     }
 
     // The next start(true) resumes subscriptions at their held positions once this hook returns. It skips an id only
-    // if it's no longer paused when claimed. It attempts every id before reporting failures on the calling thread.
+    // if it's no longer paused when claimed. It waits for every open it launches and names each failed id if it throws.
     LiveStartLosingSubscriptionModel startResumingWhereItWasHeldOnceThisReturns(Runnable beforeTheStartResumes) {
         this.startResumesWhereItWasHeldOnceThisReturns = beforeTheStartResumes;
         return this;
@@ -240,6 +242,7 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
     private static final class Opening {
         private final Held from;
         private final OpenHandle handle;
+        private boolean wentLive;
         // What a resume subscribed in the delegate once it was accepted, null for the open of a subscribe
         private final @Nullable Gate gate;
         // Where the first takeover holds the subscription while its hook runs, so a pause meanwhile holds it there.
@@ -254,6 +257,11 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
             this.from = from;
             this.handle = handle;
             this.gate = gate;
+        }
+
+        private void markLive() {
+            wentLive = true;
+            handle.opened.countDown();
         }
     }
 
@@ -325,30 +333,25 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
             }
             opening.put(subscriptionId, open);
         }
-        openAccepted(subscriptionId, open, () -> open(subscriptionId, open, filter, startAt, action, handle));
+        openAccepted(subscriptionId, open, () -> open(subscriptionId, open, filter, startAt, action), null);
         return handle;
     }
 
     @Override
     public Subscription resumeSubscription(String subscriptionId, StartAt startAt) {
         return resume(subscriptionId, held -> startAt, () -> {
-        }, ResumeMode.AT_POSITION).orElseThrow();
-    }
-
-    private enum ResumeMode {
-        AT_POSITION,
-        WITHOUT_POSITION,
-        AUTOMATIC
+        }, false, null).orElseThrow();
     }
 
     // An empty result means an automatic resume found no paused subscription to claim.
-    private Optional<Subscription> resume(String subscriptionId, Function<Held, StartAt> startAt, Runnable beforeTheOpen, ResumeMode mode) {
+    private Optional<Subscription> resume(String subscriptionId, Function<Held, StartAt> startAt, Runnable beforeTheOpen,
+                                          boolean withoutAPosition, @Nullable CompletableFuture<@Nullable Throwable> automaticOpen) {
         resumeCalls.incrementAndGet();
         Opening open;
         synchronized (opening) {
             Held held = paused.remove(subscriptionId);
             if (held == null) {
-                if (mode == ResumeMode.AUTOMATIC) {
+                if (automaticOpen != null) {
                     return Optional.empty();
                 }
                 if (isRunning(subscriptionId)) {
@@ -356,7 +359,7 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
                     resumesRefusedAsRunning.add(isLive(subscriptionId));
                     throw new SubscriptionAlreadyRunningException(subscriptionId);
                 }
-                if (mode == ResumeMode.WITHOUT_POSITION && delegate.isPaused(subscriptionId)) {
+                if (withoutAPosition && delegate.isPaused(subscriptionId)) {
                     resumedInTheDelegate.add(subscriptionId);
                     return Optional.of(delegate.resumeSubscription(subscriptionId));
                 }
@@ -390,12 +393,13 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
         openAccepted(subscriptionId, open, () -> {
             beforeTheOpen.run();
             beforeThisResumedOpen.run();
-            open(subscriptionId, open, from.filter(), from.heldAt(), from.action(), open.handle);
-        });
+            open(subscriptionId, open, from.filter(), from.heldAt(), from.action());
+        }, automaticOpen);
         return Optional.of(open.handle);
     }
 
-    private void openAccepted(String subscriptionId, Opening open, Runnable opens) {
+    private void openAccepted(String subscriptionId, Opening open, Runnable opens,
+                              @Nullable CompletableFuture<@Nullable Throwable> automaticOpen) {
         Runnable openThenDropFromOpening = () -> {
             try {
                 opens.run();
@@ -407,10 +411,21 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
                 afterThisOpen.run();
             }
         };
+        Runnable task = automaticOpen == null ? openThenDropFromOpening : () -> {
+            try {
+                openThenDropFromOpening.run();
+                if (!open.wentLive) {
+                    throw new IllegalStateException("Subscription " + subscriptionId + " did not go live");
+                }
+                automaticOpen.complete(null);
+            } catch (Throwable failure) {
+                automaticOpen.complete(failure);
+            }
+        };
         if (opensOnTheCallingThread) {
-            openThenDropFromOpening.run();
+            task.run();
         } else {
-            Thread.ofVirtual().name("live-start-losing-open-" + subscriptionId).start(openThenDropFromOpening);
+            Thread.ofVirtual().name("live-start-losing-open-" + subscriptionId).start(task);
         }
     }
 
@@ -459,7 +474,7 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
         return whileStillCurrent(subscriptionId, open, () -> true) != null;
     }
 
-    private void open(String subscriptionId, Opening open, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action, OpenHandle handle) {
+    private void open(String subscriptionId, Opening open, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
         if (firstOpen.compareAndSet(true, false)) {
             beforeTheFirstOpen.run();
         }
@@ -509,7 +524,7 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
                 openedAt.add(position.checkpoint);
             }
             goesLive(subscriptionId, open, filter, action);
-            handle.opened.countDown();
+            open.markLive();
         });
     }
 
@@ -612,7 +627,7 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
             whileStillCurrent(subscriptionId, open, () -> {
                 if (opening.remove(subscriptionId, open)) {
                     goesLiveFromThePresent(subscriptionId, open);
-                    open.handle.opened.countDown();
+                    open.markLive();
                 } else {
                     // A pause took the restart's place, so the subscription is held paused at the present it restarts from
                     Held held = paused.get(subscriptionId);
@@ -683,18 +698,31 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
             delegate.start(resumeSubscriptionsAutomatically);
             subscriptionsToResume = resumesWhereHeld ? Set.copyOf(paused.keySet()) : Set.of();
         }
-        List<Throwable> failures = new ArrayList<>();
+        Map<String, CompletableFuture<@Nullable Throwable>> automaticOpens = new LinkedHashMap<>();
         for (String subscriptionId : subscriptionsToResume) {
+            CompletableFuture<@Nullable Throwable> completion = new CompletableFuture<>();
+            automaticOpens.put(subscriptionId, completion);
             try {
-                resume(subscriptionId, Held::heldAt, () -> {
-                }, ResumeMode.AUTOMATIC);
+                Optional<Subscription> resumed = resume(subscriptionId, Held::heldAt, () -> {
+                }, false, completion);
+                if (resumed.isEmpty()) {
+                    completion.complete(null);
+                }
             } catch (Throwable failure) {
-                failures.add(failure);
+                completion.complete(failure);
             }
         }
+        Map<String, Throwable> failures = new LinkedHashMap<>();
+        automaticOpens.forEach((subscriptionId, completion) -> {
+            Throwable failure = completion.join();
+            if (failure != null) {
+                failures.put(subscriptionId, failure);
+            }
+        });
         if (!failures.isEmpty()) {
-            IllegalStateException failure = new IllegalStateException("Failed to open subscriptions during start", failures.getFirst());
-            failures.subList(1, failures.size()).forEach(failure::addSuppressed);
+            List<Throwable> causes = new ArrayList<>(failures.values());
+            IllegalStateException failure = new IllegalStateException("Start failed to open subscriptions " + failures.keySet(), causes.getFirst());
+            causes.subList(1, causes.size()).forEach(failure::addSuppressed);
             throw failure;
         }
     }
@@ -725,9 +753,9 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
         Runnable beforeTheResumedOpen = resumesWhereItWasHeldOnceThisReturns;
         if (beforeTheResumedOpen == null) {
             return resume(subscriptionId, held -> StartAt.now(), () -> {
-            }, ResumeMode.WITHOUT_POSITION).orElseThrow();
+            }, true, null).orElseThrow();
         }
-        return resume(subscriptionId, Held::heldAt, beforeTheResumedOpen, ResumeMode.WITHOUT_POSITION).orElseThrow();
+        return resume(subscriptionId, Held::heldAt, beforeTheResumedOpen, true, null).orElseThrow();
     }
 
     @Override
