@@ -70,7 +70,8 @@ import static org.awaitility.Awaitility.await;
  * A cancel, or a shutdown of a model that holds the subscription paused, releases the callers of {@code waitUntilStarted()}
  * of a subscription that has not started before it closes the cursor of the read of the present, since that close waits
  * for the server and the callers must not. The read is held in {@code tryNext()} and its close is held until the test lets
- * it return. A shutdown does so for every subscription before it closes any, so a close that stalls, or a
+ * it return. A subscription that a {@code stop()} paused while its read of the present was in flight is held paused with
+ * that read still open, since only a cancel closes it. A shutdown does so for every subscription before it closes any, so a close that stalls, or a
  * {@code cancelSubscription(..)} that throws, doesn't keep the callers of the subscriptions after it. A shutdown whose
  * {@code cancelSubscription(..)} throws still closes every run, cancels the question of a paused subscription for the
  * present, shuts the executor down and forgets every subscription, and then throws the failures.
@@ -94,6 +95,7 @@ class NativeMongoSubscriptionModelCancelReleasesWaitersBeforeCloseTest {
     private volatile RuntimeException failureEveryCancelThrows;
     // One entry for each read of the present that is held, in the order they were opened, set once its cursor is closed
     private final List<AtomicBoolean> readsOfThePresentThatWereClosed = new CopyOnWriteArrayList<>();
+    private final List<String> holdsThatTimedOut = new CopyOnWriteArrayList<>();
     private final AtomicInteger questionsForThePresent = new AtomicInteger();
     private final CountDownLatch theBusyThreadIsBusy = new CountDownLatch(1);
     private final CountDownLatch theBusyThreadMayReturn = new CountDownLatch(1);
@@ -142,6 +144,7 @@ class NativeMongoSubscriptionModelCancelReleasesWaitersBeforeCloseTest {
         subscriptionExecutor.shutdownNow();
         twoThreads.shutdownNow();
         mongoClient.close();
+        assertThat(holdsThatTimedOut).as("holds of the read of the present that ran out of time instead of being let go by the test").isEmpty();
     }
 
     @Test
@@ -161,12 +164,12 @@ class NativeMongoSubscriptionModelCancelReleasesWaitersBeforeCloseTest {
     }
 
     @Test
-    void cancelling_a_subscription_that_a_stopped_model_holds_paused_releases_its_waiting_caller_before_the_close_of_the_read_of_the_present_returns() throws Exception {
+    void cancelling_a_subscription_that_a_stop_paused_while_it_reads_the_present_releases_its_waiting_caller_before_the_close_of_the_read_of_the_present_returns() throws Exception {
         // Given
         String subscriptionId = UUID.randomUUID().toString();
-        model.stop();
         Subscription subscribed = subscribeWhileTheModelReadsThePresent(subscriptionId);
         Waiter waiter = startWaiting(subscribed);
+        model.stop();
 
         // When
         Future<?> cancel = threads.submit(() -> model.cancelSubscription(subscriptionId));
@@ -178,12 +181,12 @@ class NativeMongoSubscriptionModelCancelReleasesWaitersBeforeCloseTest {
     }
 
     @Test
-    void shutting_down_a_model_that_holds_a_subscription_paused_releases_its_waiting_caller_before_the_close_of_the_read_of_the_present_returns() throws Exception {
+    void shutting_down_a_model_that_holds_a_subscription_a_stop_paused_while_it_reads_the_present_releases_its_waiting_caller_before_the_close_of_the_read_of_the_present_returns() throws Exception {
         // Given
         String subscriptionId = UUID.randomUUID().toString();
-        model.stop();
         Subscription subscribed = subscribeWhileTheModelReadsThePresent(subscriptionId);
         Waiter waiter = startWaiting(subscribed);
+        model.stop();
 
         // When
         Future<?> shutdown = threads.submit(model::shutdown);
@@ -401,7 +404,13 @@ class NativeMongoSubscriptionModelCancelReleasesWaitersBeforeCloseTest {
     }
 
     private void assertThatTheWaiterWasReleasedWhileTheCloseIsHeld(Waiter waiter, Future<?> closing, String whatCloses) throws InterruptedException {
-        assertThat(closingTheReadOfThePresent.await(10, TimeUnit.SECONDS)).as(whatCloses + " reaching the close of the read of the present").isTrue();
+        try {
+            // Ends at once when what closes is done without having reached the close, rather than after the wait
+            await().atMost(10, TimeUnit.SECONDS).until(() -> closingTheReadOfThePresent.getCount() == 0 || closing.isDone());
+        } catch (ConditionTimeoutException neitherReachedTheCloseNorDone) {
+            // Reported by the assertion below
+        }
+        assertThat(closingTheReadOfThePresent.getCount()).as(whatCloses + " reaching the close of the read of the present, done: " + closing.isDone()).isZero();
         assertThatTheWaiterWasReleased(waiter, "the close of the read of the present is held by " + whatCloses);
         assertThat(closing.isDone()).as(whatCloses + " finished although the close of the read of the present is held, so the test did not hold the close").isFalse();
     }
@@ -453,14 +462,21 @@ class NativeMongoSubscriptionModelCancelReleasesWaitersBeforeCloseTest {
         return (MongoChangeStreamCursor<?>) Proxy.newProxyInstance(MongoChangeStreamCursor.class.getClassLoader(), new Class<?>[]{MongoChangeStreamCursor.class}, (proxy, method, args) -> {
             if (method.getName().equals("tryNext")) {
                 readingThePresent.release();
-                readOfThePresentMayReturn.await(30, TimeUnit.SECONDS);
+                recordIfTheHoldTimedOut("tryNext()", readOfThePresentMayReturn.await(30, TimeUnit.SECONDS));
             } else if (method.getName().equals("close")) {
                 closed.set(true);
                 closingTheReadOfThePresent.countDown();
-                closeOfTheReadMayReturn.await(30, TimeUnit.SECONDS);
+                recordIfTheHoldTimedOut("close()", closeOfTheReadMayReturn.await(30, TimeUnit.SECONDS));
             }
             return invoke(cursor, method, args);
         });
+    }
+
+    // A hold that ends by its time running out was never let go by the test, and returning as if it had been would hide that
+    private void recordIfTheHoldTimedOut(String heldCall, boolean letGoByTheTest) {
+        if (!letGoByTheTest) {
+            holdsThatTimedOut.add(heldCall);
+        }
     }
 
     private static Object invoke(Object target, java.lang.reflect.Method method, Object[] args) throws Throwable {
