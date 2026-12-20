@@ -156,6 +156,11 @@ The serial result of each call, as one step on that state:
 | `start(false)` | any | model running, nothing resumed |
 | `start(true)` | any | model running, parked replays and paused subscriptions run again |
 
+If a cancel is in progress when `start(true)` lists subscriptions to resume, the start includes that id in case the
+subscription stays paused after a failed cancel. For an id the catch-up doesn't hold, the wrapped model must still hold it paused
+for an explicit resume to count it as already running. A resume of an absent id throws
+`UnknownSubscriptionException`, including while the start finishes after the wrapped model threw.
+
 Four more rows decide what a failure means:
 
 * A `start(..)` whose wrapped model throws before it started leaves the model stopped, as if the call never happened.

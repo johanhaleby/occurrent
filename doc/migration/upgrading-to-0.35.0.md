@@ -5002,6 +5002,9 @@ against all three. A `start(..)`, `stop()` or `resumeSubscription(id)` called fr
 live call of the same model returns at once and takes effect on another thread once the action has returned. See
 [ADR 177](../architecture/decisions/0177-a-lifecycle-call-takes-effect-at-one-instant-as-in-some-serial-order.md).
 
+A `resumeSubscription(id)` of an unknown or successfully cancelled id throws
+`UnknownSubscriptionException` while a concurrent `start(true)` finishes too.
+
 ### Who is affected
 
 Code that stops, starts or resumes a blocking catch-up model's subscriptions from the action of one of its

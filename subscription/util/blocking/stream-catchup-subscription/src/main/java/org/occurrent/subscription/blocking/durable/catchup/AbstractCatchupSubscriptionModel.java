@@ -2069,12 +2069,19 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * {@code start(true)} still owes the subscription the resume it left until after its turn, see {@link OwedResume},
      * unless a {@link #stop()} began since that turn. The subscription counts as resumed by that start from its turn on,
      * as a pause made then finds, so this resume finds it running and changes nothing, and the start resumes it.
-     * Asked in the resume's turn, and no start's turn can owe a resume meanwhile.
+     * A start also queues a resume for a cancel that is still in progress, in case the cancel fails and leaves the
+     * subscription paused. For an id with no catch-up record, check whether the live delegate still holds it paused
+     * once the claim is free. The cancel can have succeeded since the start queued the resume.
      */
     void refuseWhileAStartOwesTheResume(String subscriptionId) {
         OwedResume owed = owedResumes.get(subscriptionId);
-        if (owed != null && owed.stillOwed(this) && !owed.droppedByAStop(this)) {
-            throw new SubscriptionAlreadyRunningException(subscriptionId);
+        if (owed == null) {
+            return;
+        }
+        try (Claim ignored = claim(subscriptionId)) {
+            if (owed.stillOwed(this) && !owed.droppedByAStop(this) && (owed.made != null || liveDelegateIsPaused(subscriptionId))) {
+                throw new SubscriptionAlreadyRunningException(subscriptionId);
+            }
         }
     }
 

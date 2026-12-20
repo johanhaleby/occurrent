@@ -10,6 +10,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.UnknownSubscriptionException;
 import org.occurrent.subscription.api.blocking.SubscriptionModel;
 import org.occurrent.subscription.blocking.durable.DurableSubscriptionModel;
 import org.occurrent.subscription.blocking.durable.catchup.CatchupSubscriptionModel;
@@ -28,10 +29,13 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.awaitility.Awaitility.await;
 import static org.occurrent.subscription.blocking.durable.catchup.CheckpointStorageConfig.useCheckpointStorage;
 import static org.occurrent.subscription.blocking.durable.catchup.lifecycle.GatedHistory.cloudEvent;
+import static org.occurrent.subscription.blocking.durable.catchup.lifecycle.OwedResumeDispatcherFixture.daemonExecutor;
+import static org.occurrent.subscription.blocking.durable.catchup.lifecycle.OwedResumeDispatcherFixture.onAnOwedResumeThread;
 
 /**
  * A start(true) whose live model throws after it started leaves the model running and throws what the live model threw.
@@ -52,7 +56,10 @@ class CatchupLifecycleStartThatThrowsTest {
     private SubscriptionModel model;
 
     private SubscriptionModel modelOf(boolean composite) {
-        DurableSubscriptionModel durable = new DurableSubscriptionModel(live, storage);
+        return modelOf(composite, new DurableSubscriptionModel(live, storage));
+    }
+
+    private SubscriptionModel modelOf(boolean composite, DurableSubscriptionModel durable) {
         CatchupSubscriptionModelConfig config = new CatchupSubscriptionModelConfig(100, useCheckpointStorage(storage));
         model = composite ? new CatchupSubscriptionModel(durable, history, config) : new StreamCatchupSubscriptionModel(durable, history, config);
         return model;
@@ -191,6 +198,62 @@ class CatchupLifecycleStartThatThrowsTest {
         Throwable thrown = catchThrowable(() -> start.get(BOUND.toSeconds(), TimeUnit.SECONDS));
         assertThat(thrown).as("what the start threw").isInstanceOf(ExecutionException.class);
         assertThat(thrown.getCause()).as("what start(true) threw").isSameAs(failure);
+    }
+
+    @ParameterizedTest(name = "when the model is a composite: {0}")
+    @ValueSource(booleans = {false, true})
+    void a_resume_of_an_unknown_id_throws_unknown_subscription_while_a_failed_start_finishes(boolean composite) throws Exception {
+        CountDownLatch cancelEntered = new CountDownLatch(1);
+        CountDownLatch cancelMayFinish = new CountDownLatch(1);
+        CountDownLatch startResumeEntered = new CountDownLatch(1);
+        CountDownLatch startResumeMayFinish = new CountDownLatch(1);
+        SubscriptionModel model = modelOf(composite, new DurableSubscriptionModel(live, storage) {
+            @Override
+            public void cancelSubscription(String subscriptionId) {
+                cancelEntered.countDown();
+                awaitLatch(cancelMayFinish);
+                super.cancelSubscription(subscriptionId);
+            }
+
+            @Override
+            public PreparedResume prepareResume(String subscriptionId) {
+                if (onAnOwedResumeThread()) {
+                    startResumeEntered.countDown();
+                    awaitLatch(startResumeMayFinish);
+                }
+                return super.prepareResume(subscriptionId);
+            }
+        });
+        InjectedStartFailure failure = new InjectedStartFailure("start failed after taking effect");
+        live.failNextStart.set(new FailNextStart(StartFailure.AFTER_EFFECT, failure));
+
+        try {
+            CompletableFuture<Void> cancel = CompletableFuture.runAsync(() -> model.cancelSubscription(A), daemonExecutor("cancel-of-a"));
+            awaitLatch(cancelEntered);
+            CompletableFuture<Void> start = CompletableFuture.runAsync(() -> model.start(true), daemonExecutor("start-of-the-model"));
+            awaitLatch(startResumeEntered);
+
+            cancelMayFinish.countDown();
+            assertThat(cancel).succeedsWithin(BOUND);
+            assertThat(start).isNotDone();
+            assertThatThrownBy(() -> model.resumeSubscription(A)).isInstanceOf(UnknownSubscriptionException.class);
+
+            startResumeMayFinish.countDown();
+            assertThat(start).failsWithin(BOUND).withThrowableOfType(ExecutionException.class).havingCause().isSameAs(failure);
+            assertThat(model.isRunning()).isTrue();
+        } finally {
+            cancelMayFinish.countDown();
+            startResumeMayFinish.countDown();
+        }
+    }
+
+    private static void awaitLatch(CountDownLatch latch) {
+        try {
+            assertThat(latch.await(BOUND.toSeconds(), TimeUnit.SECONDS)).isTrue();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+        }
     }
 
     private void givenHandedOverAndStored(SubscriptionModel model) {
