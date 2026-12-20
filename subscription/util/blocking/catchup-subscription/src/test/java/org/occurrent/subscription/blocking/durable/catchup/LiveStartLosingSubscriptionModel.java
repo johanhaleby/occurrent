@@ -46,7 +46,9 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
@@ -82,6 +84,8 @@ import java.util.function.Supplier;
  * resume.
  */
 final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscriptionModel, HistoryLossReportingSubscriptions, RepositionableSubscriptions {
+
+    private static final Duration AUTOMATIC_OPEN_TIMEOUT = Duration.ofSeconds(15);
 
     private final InMemorySubscriptionModel delegate;
     private final boolean restartSubscriptionsOnHistoryLost;
@@ -208,8 +212,9 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
         return this;
     }
 
-    // The next start(true) resumes subscriptions at their held positions once this hook returns. It skips an id only
-    // if it's no longer paused when claimed. It waits for every open it launches and names each failed id if it throws.
+    // The next start(true) resumes subscriptions at their held positions once this hook returns. It skips IDs that
+    // are no longer paused when claimed and waits up to 15 seconds for the whole batch. If the wait times out or is
+    // interrupted, it reports unfinished IDs and completed failures while the opens continue.
     LiveStartLosingSubscriptionModel startResumingWhereItWasHeldOnceThisReturns(Runnable beforeTheStartResumes) {
         this.startResumesWhereItWasHeldOnceThisReturns = beforeTheStartResumes;
         return this;
@@ -698,10 +703,15 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
             delegate.start(resumeSubscriptionsAutomatically);
             subscriptionsToResume = resumesWhereHeld ? Set.copyOf(paused.keySet()) : Set.of();
         }
+        if (subscriptionsToResume.isEmpty()) {
+            return;
+        }
         Map<String, CompletableFuture<@Nullable Throwable>> automaticOpens = new LinkedHashMap<>();
-        for (String subscriptionId : subscriptionsToResume) {
-            CompletableFuture<@Nullable Throwable> completion = new CompletableFuture<>();
-            automaticOpens.put(subscriptionId, completion);
+        subscriptionsToResume.forEach(id -> automaticOpens.put(id, new CompletableFuture<>()));
+        CompletableFuture<Void> allOpens = CompletableFuture.allOf(automaticOpens.values().toArray(CompletableFuture<?>[]::new));
+        long deadline = System.nanoTime() + AUTOMATIC_OPEN_TIMEOUT.toNanos();
+        // A hook can block even when the fixture opens subscriptions one at a time.
+        Thread.ofVirtual().name("live-start-losing-automatic-opens").start(() -> automaticOpens.forEach((subscriptionId, completion) -> {
             try {
                 Optional<Subscription> resumed = resume(subscriptionId, Held::heldAt, () -> {
                 }, false, completion);
@@ -711,14 +721,42 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
             } catch (Throwable failure) {
                 completion.complete(failure);
             }
+        }));
+        Throwable waitFailure = null;
+        try {
+            allOpens.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            waitFailure = interrupted;
+        } catch (TimeoutException timedOut) {
+            waitFailure = timedOut;
+        } catch (ExecutionException impossible) {
+            throw new AssertionError("Automatic opens record failures as results", impossible);
         }
+
+        reportAutomaticOpenFailures(automaticOpens, waitFailure);
+    }
+
+    private void reportAutomaticOpenFailures(Map<String, CompletableFuture<@Nullable Throwable>> automaticOpens, @Nullable Throwable waitFailure) {
+        List<String> unfinished = new ArrayList<>();
         Map<String, Throwable> failures = new LinkedHashMap<>();
         automaticOpens.forEach((subscriptionId, completion) -> {
-            Throwable failure = completion.join();
-            if (failure != null) {
-                failures.put(subscriptionId, failure);
+            if (!completion.isDone()) {
+                unfinished.add(subscriptionId);
+            } else {
+                Throwable failure = completion.getNow(null);
+                if (failure != null) {
+                    failures.put(subscriptionId, failure);
+                }
             }
         });
+        if (waitFailure != null) {
+            String reason = waitFailure instanceof InterruptedException ? "was interrupted" : "timed out";
+            IllegalStateException failure = new IllegalStateException("Start " + reason + " waiting for automatic opens. Unfinished subscriptions "
+                    + unfinished + ". Failed subscriptions " + failures.keySet(), waitFailure);
+            failures.values().forEach(failure::addSuppressed);
+            throw failure;
+        }
         if (!failures.isEmpty()) {
             List<Throwable> causes = new ArrayList<>(failures.values());
             IllegalStateException failure = new IllegalStateException("Start failed to open subscriptions " + failures.keySet(), causes.getFirst());

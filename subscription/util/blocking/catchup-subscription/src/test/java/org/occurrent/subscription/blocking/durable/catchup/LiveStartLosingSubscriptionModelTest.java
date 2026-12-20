@@ -42,9 +42,11 @@ import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -363,6 +365,118 @@ class LiveStartLosingSubscriptionModelTest {
                     .singleElement().satisfies(id -> assertThat(failure).hasMessageContaining(id));
         } finally {
             delegate.shutdown();
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    void start_interrupted_during_an_automatic_open_reports_the_unfinished_subscription_and_the_completed_failure() throws Exception {
+        String stuckId = "stuck-subscription";
+        String failedId = "failed-subscription";
+        InMemorySubscriptionModel delegate = new InMemorySubscriptionModel();
+        LiveStartLosingSubscriptionModel model = new LiveStartLosingSubscriptionModel(delegate, true, false, () -> {
+        }).neverLosingAnOpen();
+        CountDownLatch releaseOpen = new CountDownLatch(1);
+        CompletableFuture<Thread> stuckOpen = new CompletableFuture<>();
+        CompletableFuture<Thread> failedOpen = new CompletableFuture<>();
+        IllegalStateException openFailed = new IllegalStateException("Resumed open failed");
+        AtomicReference<@Nullable Throwable> reported = new AtomicReference<>();
+        AtomicBoolean interrupted = new AtomicBoolean();
+        Thread starter = Thread.ofVirtual().unstarted(() -> {
+            reported.set(catchThrowable(() -> model.start(true)));
+            interrupted.set(Thread.currentThread().isInterrupted());
+        });
+        try {
+            subscribePausedOnFirstOpen(model, stuckId, () -> holdAutomaticOpen(stuckOpen, releaseOpen));
+            subscribePausedOnFirstOpen(model, failedId, () -> {
+                failedOpen.complete(Thread.currentThread());
+                throw openFailed;
+            });
+            model.startResumingWhereItWasHeldOnceThisReturns(() -> {
+            });
+            starter.start();
+            stuckOpen.get(5, TimeUnit.SECONDS);
+            assertThat(failedOpen.get(5, TimeUnit.SECONDS).join(Duration.ofSeconds(5)))
+                    .as("whether the failed open finished").isTrue();
+
+            starter.interrupt();
+
+            assertThat(starter.join(Duration.ofSeconds(2))).as("whether start exited while the open was held").isTrue();
+            assertThat(reported.get()).isInstanceOf(IllegalStateException.class)
+                    .hasCauseInstanceOf(InterruptedException.class)
+                    .hasMessageContaining("Unfinished subscriptions [" + stuckId + "]")
+                    .hasMessageContaining("Failed subscriptions [" + failedId + "]");
+            assertThat(reported.get().getSuppressed()).containsExactly(openFailed);
+            assertThat(interrupted).isTrue();
+        } finally {
+            releaseOpen.countDown();
+            starter.join(Duration.ofSeconds(5));
+            Thread open = stuckOpen.getNow(null);
+            if (open != null) {
+                open.join(Duration.ofSeconds(5));
+            }
+            delegate.shutdown();
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    void start_times_out_while_an_ordered_automatic_open_is_held_and_reports_its_subscription() throws Exception {
+        String stuckId = "stuck-subscription";
+        InMemorySubscriptionModel delegate = new InMemorySubscriptionModel();
+        LiveStartLosingSubscriptionModel model = new LiveStartLosingSubscriptionModel(delegate, true, true, () -> {
+        }).neverLosingAnOpen();
+        CountDownLatch releaseOpen = new CountDownLatch(1);
+        CompletableFuture<Thread> stuckOpen = new CompletableFuture<>();
+        AtomicReference<@Nullable Throwable> reported = new AtomicReference<>();
+        Thread starter = Thread.ofVirtual().unstarted(() -> reported.set(catchThrowable(() -> model.start(true))));
+        try {
+            subscribePausedOnFirstOpen(model, stuckId, () -> holdAutomaticOpen(stuckOpen, releaseOpen));
+            model.startResumingWhereItWasHeldOnceThisReturns(() -> {
+            });
+            starter.start();
+            Thread open = stuckOpen.get(5, TimeUnit.SECONDS);
+
+            try {
+                assertThat(starter.join(Duration.ofSeconds(20))).as("whether start timed out while the open was held").isTrue();
+                assertThat(reported.get()).isInstanceOf(IllegalStateException.class)
+                        .hasCauseInstanceOf(TimeoutException.class)
+                        .hasMessageContaining("Unfinished subscriptions [" + stuckId + "]")
+                        .hasMessageContaining("Failed subscriptions []");
+            } finally {
+                releaseOpen.countDown();
+                open.join(Duration.ofSeconds(5));
+            }
+            assertThat(model.isLive(stuckId)).as("whether the open reached live after the start timed out").isTrue();
+        } finally {
+            releaseOpen.countDown();
+            delegate.shutdown();
+        }
+    }
+
+    private void subscribePausedOnFirstOpen(LiveStartLosingSubscriptionModel model, String id, Runnable beforeReopen) throws InterruptedException {
+        CountDownLatch initialOpenEnded = new CountDownLatch(1);
+        AtomicBoolean firstOpen = new AtomicBoolean(true);
+        model.afterTheNextOpenEnds(initialOpenEnded::countDown);
+        model.subscribe(id, null, StartAt.dynamic(() -> {
+            if (firstOpen.getAndSet(false)) {
+                model.pauseSubscription(id);
+            } else {
+                beforeReopen.run();
+            }
+            return StartAt.now();
+        }), action());
+        assertThat(initialOpenEnded.await(5, TimeUnit.SECONDS)).as("whether the initial open of %s ended", id).isTrue();
+        assertThat(model.isPaused(id)).as("whether %s is held paused", id).isTrue();
+    }
+
+    private static void holdAutomaticOpen(CompletableFuture<Thread> open, CountDownLatch release) {
+        open.complete(Thread.currentThread());
+        try {
+            release.await();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("The automatic open was interrupted", interrupted);
         }
     }
 
