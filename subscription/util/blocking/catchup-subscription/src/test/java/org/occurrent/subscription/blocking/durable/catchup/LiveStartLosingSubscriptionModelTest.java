@@ -156,6 +156,89 @@ class LiveStartLosingSubscriptionModelTest {
     }
 
     /**
+     * A resume without a position, asked to resume where the subscription is held, delivers what the delegate held back
+     * for the positioned open a pause took the place of, instead of dropping it by starting at the present.
+     */
+    @Test
+    @Timeout(60)
+    void a_resume_without_a_position_where_the_subscription_is_held_delivers_what_was_held_back_for_the_open_a_pause_took_the_place_of() throws Exception {
+        // Given a subscription a pause took the place of a positioned open of, and an event written while it is held paused
+        liveModel.resumingWhereItWasHeldOnceThisReturns(() -> {
+        });
+        holdThePositionedOpenPaused();
+        String written = write();
+
+        // When it is resumed without a position
+        Subscription resumed = liveModel.resumeSubscription(ID);
+
+        // Then the event written while it was held paused is delivered once
+        assertThat(resumed.waitUntilStarted(Duration.ofSeconds(15))).as("whether the handle of the resume started").isTrue();
+        await().atMost(15, TimeUnit.SECONDS).untilAsserted(() -> assertThat(received).as("the events the resumed subscription got").contains(written));
+        assertThat(received.stream().filter(written::equals).count()).as("how often the event written while it was held paused was delivered, got " + received).isEqualTo(1);
+    }
+
+    /**
+     * A start that resumes automatically, asked to resume where a subscription is held, sends it through resume, so
+     * what the delegate held back for it is delivered and its gate doesn't stay closed.
+     */
+    @Test
+    @Timeout(60)
+    void a_start_that_resumes_where_the_subscription_is_held_delivers_what_was_held_back_for_the_open_a_pause_took_the_place_of() throws Exception {
+        // Given a subscription a pause took the place of a positioned open of, and an event written while it is held paused
+        liveModel.startResumingWhereItWasHeldOnceThisReturns(() -> {
+        });
+        holdThePositionedOpenPaused();
+        String written = write();
+
+        // When the model is started and resumes subscriptions automatically
+        liveModel.start(true);
+
+        // Then the subscription runs and the event written while it was held paused is delivered once
+        await().atMost(15, TimeUnit.SECONDS).untilAsserted(() -> assertThat(received).as("the events the resumed subscription got").contains(written));
+        assertThat(liveModel.isPaused(ID)).as("whether the subscription reads paused after the start").isFalse();
+        assertThat(received.stream().filter(written::equals).count()).as("how often the event written while it was held paused was delivered, got " + received).isEqualTo(1);
+    }
+
+    /**
+     * A resume without a position of a subscription the delegate holds paused resumes it in the delegate, as the stream
+     * catch-up copy of the fixture does, instead of reporting that it isn't paused.
+     */
+    @Test
+    @Timeout(60)
+    void a_resume_without_a_position_resumes_in_the_delegate_a_subscription_the_delegate_holds_paused() throws Exception {
+        // Given a subscription that went live in the delegate and was paused there
+        String delegateId = "delegate-subscription";
+        liveModel.subscribe(delegateId, null, StartAt.now(), action()).waitUntilStarted(Duration.ofSeconds(15));
+        liveModel.pauseSubscription(delegateId);
+        assertThat(inMemory.isPaused(delegateId)).as("whether the delegate holds the subscription paused").isTrue();
+
+        // When it is resumed without a position
+        Throwable threw = catchThrowable(() -> liveModel.resumeSubscription(delegateId));
+
+        // Then it is resumed in the delegate, and delivers what is written afterwards
+        assertThat(threw).as("what the resume without a position threw").isNull();
+        assertThat(liveModel.resumedInTheDelegate).as("the subscriptions resumed in the delegate").containsExactly(delegateId);
+        String written = write();
+        await().atMost(15, TimeUnit.SECONDS).untilAsserted(() -> assertThat(received).as("the events the resumed subscription got").contains(written));
+    }
+
+    private void holdThePositionedOpenPaused() throws InterruptedException {
+        CountDownLatch openEnded = new CountDownLatch(1);
+        CountDownLatch openHeld = new CountDownLatch(1);
+        liveModel.beforeTheNextResumedOpen(() -> {
+            openHeld.countDown();
+            holdUntil(letTheOpenGo);
+        });
+        liveModel.afterTheNextOpenEnds(openEnded::countDown);
+        liveModel.resumeSubscription(ID, StartAt.checkpoint(RESUMED_AT));
+        assertThat(openHeld.await(15, TimeUnit.SECONDS)).as("whether the open of the resume is in flight").isTrue();
+        liveModel.pauseSubscription(ID);
+        letTheOpenGo.countDown();
+        assertThat(openEnded.await(15, TimeUnit.SECONDS)).as("whether the open the pause took the place of ended").isTrue();
+        assertThat(liveModel.isPaused(ID)).as("whether the subscription is held paused").isTrue();
+    }
+
+    /**
      * A pause made after a cancel, while the takeover of a lost position is still held, has nothing to hold. The
      * subscription is gone, so the pause reports it unknown instead of bringing it back as paused.
      */

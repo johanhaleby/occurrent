@@ -260,12 +260,13 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
 
     // Each subscription a start resumed at the lost position loses it, as a MongoDB subscription model reports it once
     // the change stream it opens there fails. The open stays current while the listeners are asked, so a pause or a cancel
-    // meanwhile takes its place and the loss changes nothing, as for any other open
+    // meanwhile takes its place and the loss changes nothing, as for any other open. Each open is reported once, so
+    // reports from two threads notify the listeners once
     void losesWhatAStartResumedAt(Checkpoint lostFrom) {
         List<Map.Entry<String, Opening>> resumedThere;
         synchronized (opening) {
             resumedThere = opening.entrySet().stream()
-                    .filter(entry -> entry.getValue().resumedByAStart && entry.getValue().from.heldAt() instanceof StartAtCheckpoint at && at.checkpoint.equals(lostFrom))
+                    .filter(entry -> entry.getValue().resumedByAStart && entry.getValue().from.heldAt() instanceof StartAtCheckpoint at && at.checkpoint.equals(lostFrom) && entry.getValue().reported.compareAndSet(false, true))
                     .map(entry -> Map.entry(entry.getKey(), entry.getValue()))
                     .toList();
         }
@@ -324,6 +325,8 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
         private final @Nullable Gate gate;
         // Made by start(true) where the subscription was held, and open until the test reports the loss of that position
         private final boolean resumedByAStart;
+        // Claimed under the lock by the first report of a loss of the position this open resumed at
+        private final AtomicBoolean reported = new AtomicBoolean();
         // Where the first takeover holds the subscription while its hook runs, so a pause meanwhile holds it there.
         // Set and cleared only while this open is current, so a later pause finds nothing once a pause or a cancel
         // took its place
@@ -684,24 +687,22 @@ final class LiveStartLosingSubscriptionModel implements CheckpointAwareSubscript
         }
         if (restartSubscriptionsOnHistoryLost) {
             // Once no listener took the subscription over, a pause doesn't stop the restart, as ChangeStreamSubscriptions
-            // asks for the present and tells the listeners while the run is paused. A resume or a cancel does
-            Checkpoint present = whileStillCurrent(subscriptionId, open, () -> {
-                Checkpoint restartedFrom = new StringBasedCheckpoint("present-" + liveStartsRead.incrementAndGet());
-                restartedFromThePresent.add(restartedFrom);
-                return restartedFrom;
-            });
-            if (present == null) {
-                return;
-            }
-            // DurableSubscriptionModel asks this under the per-id lock its resume and cancel hold too, so it stores
-            // nothing for a restart that a resume or a cancel took the place of after the check above.
-            // ChangeStreamSubscriptions passes the same check
+            // asks for the present and tells every listener while the run is paused, and a resume or a cancel that came
+            // meanwhile doesn't stop it either. The listeners ask isCurrent themselves
+            Checkpoint present = new StringBasedCheckpoint("present-" + liveStartsRead.incrementAndGet());
+            // DurableSubscriptionModel asks isCurrent under the per-id lock its resume and cancel hold too, so it stores
+            // nothing for a restart that a resume or a cancel took the place of
             for (HistoryLossListener listener : listeners) {
                 listener.restartingAfterHistoryLoss(subscriptionId, present, () -> isStillCurrent(subscriptionId, open));
             }
+            // Stricter than production, which restarts the change stream at the present it told the listeners, so an event
+            // written while a listener stores its checkpoint is delivered there. Here the delegate subscribes at its own
+            // present once the listeners are told, and that event is dropped. A subscribe in the delegate before the
+            // listeners would take the id a resumed open's gate holds there
             // A restart a pause stopped stays held paused at the present, where a resume at the position it holds starts,
             // as ChangeStreamSubscriptions moves a run that no resume replaced to the position it restarts from
             whileStillCurrent(subscriptionId, open, () -> {
+                restartedFromThePresent.add(present);
                 if (opening.remove(subscriptionId, open)) {
                     goesLiveFromThePresent(subscriptionId, open);
                     open.handle.opened.countDown();
