@@ -59,12 +59,14 @@ import org.slf4j.Logger;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.WeakHashMap;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -175,6 +177,9 @@ public final class ChangeStreamSubscriptions {
     // Each subscription's run and whether it is paused, in one entry, so a pause or a resume changes it in one write.
     // isRunning(..) and isPaused(..) read it without the model's monitor and find the subscription running or paused
     private final ConcurrentMap<String, Held> held = new ConcurrentHashMap<>();
+    // The run each handle a resume returned stands for, so hasStoppedOpening(..) answers for that run rather than for
+    // whichever run the subscription has now. Weak, so an entry goes once nobody holds its handle
+    private final Map<Subscription, InternalSubscription> resumedRuns = Collections.synchronizedMap(new WeakHashMap<>());
     private final List<HistoryLossListener> historyLossListeners = new CopyOnWriteArrayList<>();
     private final List<QuietPositionListener> quietPositionListeners = new CopyOnWriteArrayList<>();
     private final List<StartRefusalListener> startRefusalListeners = new CopyOnWriteArrayList<>();
@@ -1263,11 +1268,16 @@ public final class ChangeStreamSubscriptions {
         return !shutdown && runningRun(subscriptionId) != null;
     }
 
-    // The retry strategy of the running run gave up opening its change stream, and the run stays running until a pause
-    // and a resume
-    public boolean hasStoppedRetrying(String subscriptionId) {
-        InternalSubscription run = shutdown ? null : runningRun(subscriptionId);
-        return run != null && run.hasStoppedRestarting();
+    // The run a resume returned this handle for opens nothing more without another resume. A pause, a resume, a cancel
+    // or a shutdown ended it, or its retry strategy gave up, which leaves it running until a pause and a resume. Asked
+    // of a handle no resume returned, it answers for the running run, true once its retry strategy gave up
+    public boolean hasStoppedOpening(String subscriptionId, Subscription resumed) {
+        @Nullable InternalSubscription running = shutdown ? null : runningRun(subscriptionId);
+        @Nullable InternalSubscription run = resumedRuns.get(resumed);
+        if (run == null) {
+            return running != null && running.hasStoppedRestarting();
+        }
+        return running != run || run.hasStoppedRestarting();
     }
 
     // Reads the one entry of the id without the model's monitor, so it waits for no pause, resume, start or stop
@@ -1371,7 +1381,9 @@ public final class ChangeStreamSubscriptions {
             throw e;
         }
 
-        return model.subscription(subscriptionId, resumed.startedLatch, failureOf(subscriptionId, resumed));
+        Subscription handle = model.subscription(subscriptionId, resumed.startedLatch, failureOf(subscriptionId, resumed));
+        resumedRuns.put(handle, resumed);
+        return handle;
     }
 
     // Replaces the position the subscription has read to with repositionTo, or keeps it when repositionTo is a

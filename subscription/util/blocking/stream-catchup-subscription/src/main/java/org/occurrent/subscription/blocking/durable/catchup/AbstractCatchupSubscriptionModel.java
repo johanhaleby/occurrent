@@ -1663,15 +1663,17 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         // the live delegate then runs the subscription from another open than the one this handle answers for, as a
         // MongoDB delegate's own start(true) stops waiting once the run it resumed is no longer the running one. A run
         // whose retry strategy gave up stays running and never opens without a pause and a resume, so that ends the wait
-        // too, as it does for a MongoDB delegate's own start(true). Asked once more then, since a refused handle throws
-        // its refusal by the time the live delegate no longer runs it
+        // too, as it does for a MongoDB delegate's own start(true). That delegate is asked about the run it returned this
+        // handle for, since a pause and a resume of the id on another thread replace that run, and the wait then ends
+        // as the delegate's own does rather than lasting until the new run opens or gives up. Asked once more then,
+        // since a refused handle throws its refusal by the time the live delegate no longer runs it
         private void waitUntilStartedOrNoLongerRunning(SubscriptionModel liveDelegate, String subscriptionId, LiveResume liveResume) {
             Subscription resumed = liveResume.subscription();
             @Nullable HandedOver atTheResume = liveResume.handedOverAtTheResume();
-            @Nullable RetryExhaustingSubscriptions retries = RetryExhaustingSubscriptions.findIn(liveDelegate).orElse(null);
+            @Nullable RetryExhaustingSubscriptions runs = RetryExhaustingSubscriptions.findIn(liveDelegate).orElse(null);
             while (!resumed.waitUntilStarted(Duration.ofMillis(100))) {
                 if (shutDownSince(model, shutdownsBegunBefore) || !liveDelegate.isRunning(subscriptionId) || handedOver.get(subscriptionId) != atTheResume
-                        || retries != null && retries.hasStoppedRetrying(subscriptionId)
+                        || runs != null && runs.hasStoppedOpening(subscriptionId, resumed)
                         || atTheResume != null && (atTheResume.takeOverAsked().get() || atTheResume.takingOver().get())) {
                     resumed.waitUntilStarted(Duration.ZERO);
                     return;

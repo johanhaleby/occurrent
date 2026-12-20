@@ -17,6 +17,7 @@
 
 package org.occurrent.subscription.api.blocking.internal;
 
+import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.api.blocking.SubscriptionModelCapability;
 import org.occurrent.subscription.api.blocking.SubscriptionModelWrapper;
 
@@ -31,13 +32,17 @@ import java.util.Optional;
 public interface RetryExhaustingSubscriptions {
 
     /**
-     * Whether the retry strategy gave up on the run this model has running for {@code subscriptionId}. It answers
-     * {@code false} when the model doesn't run the subscription, and for a run that still retries.
+     * Whether the run that a resume of this model returned {@code resumed} for opens nothing more without another
+     * resume. A pause, a resume, a cancel or a shutdown ended it, or its retry strategy gave up on it. Since a resume
+     * replaces the run, this answers for that run, not for the one that replaced it. For a handle no resume of this
+     * model returned, it answers for the run the model has running for {@code subscriptionId}, {@code true} once its
+     * retry strategy gave up and {@code false} when the model doesn't run the subscription.
      *
-     * @param subscriptionId The subscription to ask about.
-     * @return {@code true} once the running run of the subscription has stopped retrying.
+     * @param subscriptionId The subscription {@code resumed} is a handle of.
+     * @param resumed        The handle a resume returned.
+     * @return {@code true} once the run {@code resumed} stands for can no longer open.
      */
-    boolean hasStoppedRetrying(String subscriptionId);
+    boolean hasStoppedOpening(String subscriptionId, Subscription resumed);
 
     /**
      * Finds the model behind {@code subscriptionModel} that implements this interface, unwrapping a

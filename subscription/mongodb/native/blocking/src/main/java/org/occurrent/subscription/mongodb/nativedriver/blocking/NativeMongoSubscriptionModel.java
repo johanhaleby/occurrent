@@ -550,8 +550,8 @@ public class NativeMongoSubscriptionModel implements CheckpointAwareSubscription
     }
 
     @Override
-    public boolean hasStoppedRetrying(String subscriptionId) {
-        return subscriptions.hasStoppedRetrying(subscriptionId);
+    public boolean hasStoppedOpening(String subscriptionId, Subscription resumed) {
+        return subscriptions.hasStoppedOpening(subscriptionId, resumed);
     }
 
     /**
