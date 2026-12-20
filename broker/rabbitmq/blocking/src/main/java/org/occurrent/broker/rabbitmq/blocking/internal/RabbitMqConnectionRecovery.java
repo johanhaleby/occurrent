@@ -15,21 +15,47 @@
  */
 package org.occurrent.broker.rabbitmq.blocking.internal;
 
+import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.ShutdownListener;
 import com.rabbitmq.client.ShutdownSignalException;
+import com.rabbitmq.client.impl.nio.SocketChannelFrameHandler;
 import com.rabbitmq.client.impl.recovery.RecoveryAwareAMQConnection;
+import org.jspecify.annotations.Nullable;
 
 import java.util.Map;
 import java.util.WeakHashMap;
 
 final class RabbitMqConnectionRecovery implements ShutdownListener {
     // The channel or a pending delivery keeps a closed delegate alive for as long as it can report that close.
-    private final Map<RecoveryAwareAMQConnection, Boolean> finished = new WeakHashMap<>();
+    private final Map<RecoveryAwareAMQConnection, ShutdownProgress> progress = new WeakHashMap<>();
+    private volatile @Nullable Thread registeringOn;
+
+    private enum ShutdownProgress {
+        AWAITING_NOTIFICATION, NOTIFIED, RECOVERY_FINISHED
+    }
+
+    void watch(Connection connection) {
+        registeringOn = Thread.currentThread();
+        try {
+            connection.addShutdownListener(this);
+        } finally {
+            registeringOn = null;
+        }
+    }
 
     @Override
-    public synchronized void shutdownCompleted(ShutdownSignalException close) {
+    public synchronized void shutdownCompleted(@Nullable ShutdownSignalException close) {
+        observeChannelShutdown(close);
+        // Adding a listener to an already closed connection calls it immediately on the registering thread.
+        if (close != null && Thread.currentThread() != registeringOn && close.isHardError()
+                && close.getReference() instanceof RecoveryAwareAMQConnection delegate) {
+            progress.replace(delegate, ShutdownProgress.AWAITING_NOTIFICATION, ShutdownProgress.NOTIFIED);
+        }
+    }
+
+    synchronized void observeChannelShutdown(@Nullable ShutdownSignalException close) {
         if (close != null && close.isHardError() && close.getReference() instanceof RecoveryAwareAMQConnection delegate
-                && finished.putIfAbsent(delegate, false) == null) {
+                && progress.putIfAbsent(delegate, ShutdownProgress.AWAITING_NOTIFICATION) == null) {
             // amqp-client runs shutdown listeners before its recovery listeners. Its own recovery listener
             // is already registered and runs recovery to completion before this callback runs.
             delegate.addRecoveryCanBeginListener(signal -> recoveryFinished(delegate));
@@ -37,10 +63,16 @@ final class RabbitMqConnectionRecovery implements ShutdownListener {
     }
 
     synchronized boolean finished(ShutdownSignalException close) {
-        return Boolean.TRUE.equals(finished.get(close.getReference()));
+        return progress.get(close.getReference()) == ShutdownProgress.RECOVERY_FINISHED;
+    }
+
+    synchronized boolean awaitingNioShutdown(ShutdownSignalException close) {
+        return close.isHardError() && close.getReference() instanceof RecoveryAwareAMQConnection delegate
+                && delegate.getFrameHandler() instanceof SocketChannelFrameHandler
+                && progress.getOrDefault(delegate, ShutdownProgress.AWAITING_NOTIFICATION) == ShutdownProgress.AWAITING_NOTIFICATION;
     }
 
     private synchronized void recoveryFinished(RecoveryAwareAMQConnection delegate) {
-        finished.put(delegate, true);
+        progress.put(delegate, ShutdownProgress.RECOVERY_FINISHED);
     }
 }

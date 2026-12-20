@@ -949,8 +949,9 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
     /**
      * Whether this source still works. {@link RabbitMqSourceStatus#CLOSED} once {@link #close()} has started,
      * {@link RabbitMqSourceStatus#STOPPED} once the source has stopped for good on its own, and
-     * {@link RabbitMqSourceStatus#OPEN} otherwise. {@code OPEN} includes a source waiting for its subscription to
-     * start or to be ready, and one whose connection is down, which {@link #isConnected()} tells.
+     * {@link RabbitMqSourceStatus#AWAITING_SHUTDOWN} while a closed NIO channel is waiting for the client to report
+     * shutdown of its connection. {@link RabbitMqSourceStatus#OPEN} includes a source waiting for
+     * its subscription to start or be ready or for the client to finish recovery.
      * A channel that closed for good stops the source on its next poll, so this can say {@code OPEN} for up to
      * one {@link Builder#pollInterval(Duration)} after it.
      */
@@ -960,7 +961,10 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
         if (closed) {
             return RabbitMqSourceStatus.CLOSED;
         }
-        return stopped ? RabbitMqSourceStatus.STOPPED : RabbitMqSourceStatus.OPEN;
+        if (stopped) {
+            return RabbitMqSourceStatus.STOPPED;
+        }
+        return failureAction.awaitingNioShutdown() ? RabbitMqSourceStatus.AWAITING_SHUTDOWN : RabbitMqSourceStatus.OPEN;
     }
 
     /**

@@ -319,7 +319,7 @@ public final class RabbitMqDeliveryFailureAction implements AutoCloseable {
 
     public void watchConnectionShutdowns() {
         if (connection != null) {
-            connection.addShutdownListener(connectionRecovery);
+            connectionRecovery.watch(connection);
         }
     }
 
@@ -330,7 +330,12 @@ public final class RabbitMqDeliveryFailureAction implements AutoCloseable {
     }
 
     public void observeChannelShutdown(ShutdownSignalException close) {
-        connectionRecovery.shutdownCompleted(close);
+        connectionRecovery.observeChannelShutdown(close);
+    }
+
+    public boolean awaitingNioShutdown() {
+        ShutdownSignalException close = consumeChannel.getCloseReason();
+        return close != null && connectionRecovery.awaitingNioShutdown(close) && consumeChannel.getCloseReason() == close;
     }
 
     public @Nullable ShutdownSignalException closeAfterRecoveryEnded() {

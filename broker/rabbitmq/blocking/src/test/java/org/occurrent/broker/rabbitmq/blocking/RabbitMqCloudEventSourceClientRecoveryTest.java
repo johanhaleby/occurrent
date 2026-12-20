@@ -49,7 +49,17 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 
-class RabbitMqCloudEventSourceClientRecoveryTest {
+class RabbitMqCloudEventSourceClientRecoveryTest extends AbstractRabbitMqSourceNioShutdownTest {
+
+    @Override
+    protected Source buildSource(Connection connection, ScheduledExecutorService scheduler) {
+        var model = new PushSubscriptionModel(DataFieldReader.refusing());
+        var source = RabbitMqCloudEventSource.builder(connection, model, "test-queue")
+                .declareTopology(false)
+                .pollScheduler(() -> scheduler)
+                .build();
+        return new Source(source::status, source);
+    }
 
     @Test
     void a_wrapped_connection_keeps_its_source_open_when_the_client_grants_one_delegate_recovery() throws Exception {

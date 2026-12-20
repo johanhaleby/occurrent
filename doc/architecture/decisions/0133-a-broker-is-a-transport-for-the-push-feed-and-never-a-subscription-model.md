@@ -22,7 +22,8 @@ part of this design.
 
 Amended by [ADR 153](0153-a-rabbitmq-source-registers-a-new-consumer-when-a-recovery-leaves-it-without-one.md). A
 RabbitMQ source registers a new consumer when a recovery on the client's own connection leaves it without one.
-The source follows the client's connection recovery decision.
+The source follows the client's connection recovery decision and reports when it is still waiting for the NIO
+connection shutdown notification.
 
 Corrected by [ADR 159](0159-six-passages-in-released-adrs-do-not-describe-the-code.md). The default
 `destinationsFor(SubscriptionFilter)` answers every `SubscriptionFilter` other than an `AgnosticSubscriptionFilter` or

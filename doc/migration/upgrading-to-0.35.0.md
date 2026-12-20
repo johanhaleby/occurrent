@@ -2270,6 +2270,14 @@ without reopening its channel. Closing or aborting the outer connection leaves t
 condition accepts the shutdown. Connection decorators must forward shutdown listener registration and the client's
 shutdown signals.
 
+When an automatically recovering NIO connection closes its channel, `status()` reports `AWAITING_SHUTDOWN` while
+the source waits for the client's connection shutdown notification. Once the client sends it, the source can report
+`OPEN` during recovery for as long as recovery takes.
+
+If the shutdown executor rejects the task, the source stays in `AWAITING_SHUTDOWN`. Check the executor configured
+with `NioParams.setConnectionShutdownExecutor`, or the NIO executor if the client uses that for shutdown. After
+fixing the executor, restart the application so it opens a new connection and builds its sources again.
+
 ## The reactive `executeAndReturnState` emits a non-null state
 
 `executeAndReturnState` on `ReactiveSnapshotDeciderApplicationService` and `ReactiveSnapshotDcbDeciderApplicationService`

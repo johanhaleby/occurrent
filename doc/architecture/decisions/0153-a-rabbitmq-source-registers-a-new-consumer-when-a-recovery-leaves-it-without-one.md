@@ -196,6 +196,14 @@ Calling `close()` or `abort()` on the outer connection leaves the channel closed
 The same callback covers both cases. Calling the predicate from the source could spend the only recovery a
 stateful predicate allows before the client asks it.
 
+With NIO, the broker can close the channel before `NioLoop` submits the connection shutdown task. If the executor
+rejects the task, the client closes the socket and never calls the connection shutdown or recovery listeners. The
+source then keeps reporting `AWAITING_SHUTDOWN` while its channel stays closed.
+
+A queued task can also leave the source waiting. The connection shutdown listener runs before the client starts
+recovery, so `status()` can report `OPEN` once the listener runs, however long that recovery takes. Registering a
+listener on an already closed delegate can call it immediately, so that call does not count as a notification.
+
 ## Consequences
 
 A source on a connection with topology recovery turned off consumes again after a recovery. The delivery that was in
