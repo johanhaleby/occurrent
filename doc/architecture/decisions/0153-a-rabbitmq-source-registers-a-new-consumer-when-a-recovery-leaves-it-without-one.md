@@ -204,6 +204,15 @@ A queued task can also leave the source waiting. The connection shutdown listene
 recovery, so `status()` can report `OPEN` once the listener runs, however long that recovery takes. Registering a
 listener on an already closed delegate can call it immediately, so that call does not count as a notification.
 
+Both builders take a connection the application has already opened. Source health reflects the shutdown and recovery
+information the client exposes. In amqp-client 5.37.0, `ConsumerWorkService` can leave delivery callbacks queued on
+an open channel when the shared executor rejects a worker's next task. A rejected NIO shutdown task after an I/O
+error or a missed heartbeat can also leave the channel open because the client has yet to record the close.
+
+Every executor the application supplies to the client must accept tasks while the connection is in use. This includes
+the shared consumer executor, shutdown executor, the NIO I/O and connection shutdown executors, topology recovery
+executor, heartbeat executor, and any Netty event loop. Use the client's defaults unless you need your own executors.
+
 ## Consequences
 
 A source on a connection with topology recovery turned off consumes again after a recovery. The delivery that was in

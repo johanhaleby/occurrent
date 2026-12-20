@@ -17,14 +17,13 @@
 package org.occurrent.broker.rabbitmq.blocking;
 
 /**
- * Whether a {@link RabbitMqCloudEventSource} or a {@code RabbitMqDomainEventSource} still works, as its
- * {@code status()} method reports it.
+ * The state of a {@link RabbitMqCloudEventSource} or a {@code RabbitMqDomainEventSource}, based on its lifecycle
+ * and the shutdown and recovery information from the RabbitMQ client.
  */
 public enum RabbitMqSourceStatus {
 
     /**
-     * The source can consume when its subscription is ready and its channel is open. This also covers a source
-     * waiting for the RabbitMQ client to finish an automatic recovery.
+     * The source is running or waiting for subscription readiness or client recovery.
      */
     OPEN,
 

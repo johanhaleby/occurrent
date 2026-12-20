@@ -420,6 +420,15 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
     }
 
     /**
+     * Creates a builder for a source on the supplied connection. Source health reflects the shutdown and recovery information
+     * the RabbitMQ client exposes.
+     * <p>
+     * Every executor you supply when configuring or opening the connection must accept tasks while the connection
+     * is in use. This includes the shared consumer executor, shutdown executor, the NIO I/O and connection shutdown
+     * executors, topology recovery executor, heartbeat executor, and any Netty event loop. If an executor rejects a
+     * task, the client can leave deliveries waiting with the channel still open. Use the client's defaults unless
+     * you need your own executors.
+     *
      * @param connection     The connection this source creates its own {@link Channel} on for consuming, declaring
      *                       topology, and acknowledging.
      * @param model          The live model this source feeds. Never a {@link CatchupThenPushSubscriptionModel}, see
@@ -947,7 +956,8 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
     }
 
     /**
-     * Whether this source still works. {@link RabbitMqSourceStatus#CLOSED} once {@link #close()} has started,
+     * The source's state based on its lifecycle and the shutdown and recovery information from the RabbitMQ client.
+     * {@link RabbitMqSourceStatus#CLOSED} once {@link #close()} has started,
      * {@link RabbitMqSourceStatus#STOPPED} once the source has stopped for good on its own, and
      * {@link RabbitMqSourceStatus#AWAITING_SHUTDOWN} while a closed NIO channel is waiting for the client to report
      * shutdown of its connection. {@link RabbitMqSourceStatus#OPEN} includes a source waiting for

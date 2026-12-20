@@ -2274,9 +2274,17 @@ When an automatically recovering NIO connection closes its channel, `status()` r
 the source waits for the client's connection shutdown notification. Once the client sends it, the source can report
 `OPEN` during recovery for as long as recovery takes.
 
-If the shutdown executor rejects the task, the source stays in `AWAITING_SHUTDOWN`. Check the executor configured
-with `NioParams.setConnectionShutdownExecutor`, or the NIO executor if the client uses that for shutdown. After
-fixing the executor, restart the application so it opens a new connection and builds its sources again.
+Source health reflects the shutdown and recovery information the RabbitMQ client exposes. If an executor rejects
+a task, the client can leave deliveries waiting on an open channel and the source can still report `OPEN`.
+
+Every executor you supply when configuring or opening the connection must accept tasks while the connection is in use.
+This includes the shared consumer executor, shutdown executor, the NIO I/O and connection shutdown executors,
+topology recovery executor, heartbeat executor, and any Netty event loop. Use the client's defaults unless you need
+your own executors.
+
+If a source stays in `AWAITING_SHUTDOWN`, check whether the NIO connection shutdown executor rejected the task.
+Check the NIO I/O executor if you haven't set a separate NIO connection shutdown executor. If you find a rejection,
+fix the executor and restart the application so it opens a new connection and builds its sources again.
 
 ## The reactive `executeAndReturnState` emits a non-null state
 
