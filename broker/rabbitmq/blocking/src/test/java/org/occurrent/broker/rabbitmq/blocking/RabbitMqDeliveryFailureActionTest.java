@@ -56,6 +56,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 
 /**
@@ -340,8 +341,10 @@ class RabbitMqDeliveryFailureActionTest {
         assertAll(
                 () -> assertThat(rejecting.isLostToConnectionRecovery(connectionDropped)).as("rejected close, shutdown").isFalse(),
                 () -> assertThat(rejecting.isLostToConnectionRecovery(new AlreadyClosedException(connectionDropped))).as("rejected close, already closed").isFalse(),
-                () -> assertThat(accepting.isLostToConnectionRecovery(connectionClosedByApplication)).as("accepted close the default rejects").isTrue(),
-                () -> assertThat(accepting.isLostToConnectionRecovery(new AlreadyClosedException(connectionClosedByApplication))).as("accepted close the default rejects, already closed").isTrue(),
+                () -> assertThat(accepting.isLostToConnectionRecovery(connectionDropped)).as("accepted close, shutdown").isTrue(),
+                () -> assertThat(accepting.isLostToConnectionRecovery(new AlreadyClosedException(connectionDropped))).as("accepted close, already closed").isTrue(),
+                () -> assertThat(accepting.isLostToConnectionRecovery(connectionClosedByApplication)).as("close the application started, whatever the condition says").isFalse(),
+                () -> assertThat(accepting.isLostToConnectionRecovery(new AlreadyClosedException(connectionClosedByApplication))).as("close the application started, already closed").isFalse(),
                 () -> assertThat(accepting.isLostToConnectionRecovery(new ShutdownSignalException(false, false, null, null))).as("channel close is never recovered").isFalse(),
                 () -> assertThat(rejecting.isLostToConnectionRecovery(new RabbitMqSourceException("ack failed", new IOException("broken pipe")))).as("an I/O failure is not a close the condition judges").isTrue());
     }
@@ -353,6 +356,51 @@ class RabbitMqDeliveryFailureActionTest {
         assertAll(
                 () -> assertThat(defaulted.isLostToConnectionRecovery(new ShutdownSignalException(true, false, null, null))).isTrue(),
                 () -> assertThat(defaulted.isLostToConnectionRecovery(new ShutdownSignalException(true, true, null, null))).isFalse());
+    }
+
+    /**
+     * The client never recovers from a close or an abort the application called on the connection, whatever its
+     * recovery triggering condition says, so a source that waited for a recovery would sit idle for ever.
+     */
+    @Test
+    void a_connection_close_the_application_started_is_closed_for_good_and_not_lost_to_recovery_even_when_the_condition_accepts_every_close() {
+        ShutdownSignalException closedByApplication = new ShutdownSignalException(true, true, null, mock(Connection.class));
+        RabbitMqDeliveryFailureAction action = actionOn(recoverable(), close -> true);
+
+        assertAll(
+                () -> assertThat(action.isClosedForGood(closedByApplication)).as("closed for good").isTrue(),
+                () -> assertThat(action.isLostToConnectionRecovery(closedByApplication)).as("lost to recovery").isFalse());
+    }
+
+    /**
+     * The shutdown listener sees the close itself and an acknowledgement that raced it sees an
+     * {@code AlreadyClosedException} the client built from it. Both are one close, so a condition that tells the two
+     * kinds of exception apart must give both the same answer.
+     */
+    @Test
+    void a_close_and_the_AlreadyClosedException_of_an_acknowledgement_that_raced_it_get_the_same_answer_when_the_close_arrives_first() {
+        ShutdownSignalException original = new ShutdownSignalException(true, false, null, mock(Connection.class));
+        Channel channel = recoverable();
+        when(channel.getCloseReason()).thenReturn(original);
+        RabbitMqDeliveryFailureAction action = actionOn(channel, close -> !(close instanceof AlreadyClosedException));
+
+        assertAll(
+                () -> assertThat(action.isClosedForGood(original)).as("closed for good, the close").isFalse(),
+                () -> assertThat(action.isLostToConnectionRecovery(original)).as("lost to recovery, the close").isTrue(),
+                () -> assertThat(action.isLostToConnectionRecovery(new AlreadyClosedException(original))).as("lost to recovery, the acknowledgement").isTrue());
+    }
+
+    @Test
+    void a_close_and_the_AlreadyClosedException_of_an_acknowledgement_that_raced_it_get_the_same_answer_when_the_exception_arrives_first() {
+        ShutdownSignalException original = new ShutdownSignalException(true, false, null, mock(Connection.class));
+        Channel channel = recoverable();
+        when(channel.getCloseReason()).thenReturn(original);
+        RabbitMqDeliveryFailureAction action = actionOn(channel, close -> !(close instanceof AlreadyClosedException));
+
+        assertAll(
+                () -> assertThat(action.isLostToConnectionRecovery(new AlreadyClosedException(original))).as("lost to recovery, the acknowledgement").isTrue(),
+                () -> assertThat(action.isLostToConnectionRecovery(original)).as("lost to recovery, the close").isTrue(),
+                () -> assertThat(action.isClosedForGood(original)).as("closed for good, the close").isFalse());
     }
 
     @ParameterizedTest

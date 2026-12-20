@@ -2263,7 +2263,9 @@ The source tests a close of its connection against the recovery condition you gi
 `recoveryCondition`, and against amqp-client's default recovery-triggering condition when you give none. The client
 doesn't expose the condition a connection was built with, so if you give a `ConnectionFactory` a condition of your own
 with `setConnectionRecoveryTriggeringCondition`, pass the same predicate to the builder. Without it, the source counts a
-close your condition rejects as a dropped connection, waits for a recovery that never comes, and consumes nothing.
+close your condition rejects as a dropped connection, waits for a recovery that never comes, and consumes nothing. A
+close or an abort your application started stops the source whatever the condition says, since the client doesn't
+recover from a close or an abort of the connection.
 
 Two log lines of the delivery failure policy have new text, and a search or an alert on the old one stops matching.
 

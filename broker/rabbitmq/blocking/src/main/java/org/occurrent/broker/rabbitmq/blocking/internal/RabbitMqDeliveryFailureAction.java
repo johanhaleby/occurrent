@@ -25,6 +25,7 @@ import org.occurrent.broker.rabbitmq.blocking.RabbitMqPublishTimeoutException;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqSourceException;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqUnroutableEventException;
 import com.rabbitmq.client.AMQP.BasicProperties;
+import com.rabbitmq.client.AlreadyClosedException;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.Recoverable;
@@ -43,6 +44,7 @@ import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
 
@@ -91,6 +93,7 @@ public final class RabbitMqDeliveryFailureAction implements AutoCloseable {
     private final Logger log;
     private final RabbitMqSourceListenerCalls listener;
     private final Predicate<ShutdownSignalException> recoveryCondition;
+    private final AtomicReference<@Nullable Classified> classified = new AtomicReference<>();
 
     /**
      * Calls no listener. See
@@ -327,7 +330,13 @@ public final class RabbitMqDeliveryFailureAction implements AutoCloseable {
      * A close is judged by the recovery condition this action was given, which should be the one the
      * {@code ConnectionFactory} was given with {@code setConnectionRecoveryTriggeringCondition}, since the client
      * doesn't expose it. Without one it is amqp-client's default recovery triggering condition, which recovers from
-     * every connection close the application didn't start, and from a close after a missed heartbeat.
+     * every connection close the application didn't start, and from a close after a missed heartbeat. A close or an
+     * abort the application started is never accepted, whatever the condition says, since the client doesn't recover
+     * from a close or an abort called on the {@code AutorecoveringConnection}. An exception handler that closes the
+     * connection underneath starts one too, and the source stops for it even when a permissive condition lets the
+     * client recover. The condition is asked once per close, about the close itself rather than the
+     * {@code AlreadyClosedException} an acknowledgement on the closed channel throws, and every later failure from the
+     * same close gets that answer.
      */
     public boolean isLostToConnectionRecovery(Throwable failure) {
         if (!(consumeChannel instanceof Recoverable)) {
@@ -366,8 +375,41 @@ public final class RabbitMqDeliveryFailureAction implements AutoCloseable {
         return !(consumeChannel instanceof Recoverable) && !(consumeChannel instanceof AMQChannel);
     }
 
+    // Asks the recovery condition once per close, so the shutdown listener and an acknowledgement that failed on the
+    // same close always get the same answer. A connection or channel closes once, so the object a close refers to tells
+    // two signals of one close apart from those of the next. The client rejects an acknowledgement on a closed channel
+    // with an AlreadyClosedException copied from the close, and the condition is asked about that close rather than the
+    // copy whenever the channel still has it.
     private boolean isRecoveredFrom(ShutdownSignalException close) {
-        return close.isHardError() && recoveryCondition.test(close);
+        ShutdownSignalException original = originalOf(close);
+        Classified last = classified.get();
+        if (last != null && isSameClose(last.close(), original)) {
+            return last.recovered();
+        }
+        boolean recovered = isRecoverable(original);
+        return classified.updateAndGet(current -> current != null && isSameClose(current.close(), original)
+                ? current : new Classified(original, recovered)).recovered();
+    }
+
+    // AutorecoveringConnection never recovers from its own close or abort, whatever its recovery triggering condition
+    // says, and the signal of one can't be told apart from any other close the application started
+    private boolean isRecoverable(ShutdownSignalException close) {
+        return close.isHardError() && !close.isInitiatedByApplication() && recoveryCondition.test(close);
+    }
+
+    private ShutdownSignalException originalOf(ShutdownSignalException close) {
+        if (!(close instanceof AlreadyClosedException)) {
+            return close;
+        }
+        ShutdownSignalException closeReason = consumeChannel.getCloseReason();
+        return closeReason != null && isSameClose(closeReason, close) ? closeReason : close;
+    }
+
+    private static boolean isSameClose(ShutdownSignalException a, ShutdownSignalException b) {
+        return a == b || a.isHardError() == b.isHardError() && a.getReference() != null && a.getReference() == b.getReference();
+    }
+
+    private record Classified(ShutdownSignalException close, boolean recovered) {
     }
 
     /**

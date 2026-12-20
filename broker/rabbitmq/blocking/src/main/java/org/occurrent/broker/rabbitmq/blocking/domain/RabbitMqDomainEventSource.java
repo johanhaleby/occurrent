@@ -1259,7 +1259,9 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
          * passes the same one here. Without it, this source counts a close the application's condition rejects as a
          * dropped connection, waits for a recovery that never comes, and consumes nothing. With it, this source stops
          * for good on such a close, as it does when a connection has no automatic recovery. Only a close of the whole
-         * connection is tested against it, a close of the channel alone is never recovered.
+         * connection is tested against it, a close of the channel alone is never recovered. A close or an abort the
+         * application started stops this source whatever the condition says, since the client doesn't recover from a
+         * close or an abort of the {@code Connection}.
          */
         public Builder<E> recoveryCondition(Predicate<ShutdownSignalException> recoveryCondition) {
             this.recoveryCondition = requireNonNull(recoveryCondition, "recoveryCondition cannot be null");

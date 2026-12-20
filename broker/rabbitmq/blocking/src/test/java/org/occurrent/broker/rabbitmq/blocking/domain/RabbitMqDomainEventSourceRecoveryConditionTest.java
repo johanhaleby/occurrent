@@ -65,6 +65,7 @@ class RabbitMqDomainEventSourceRecoveryConditionTest {
     private static final RabbitMQContainer rabbitMQContainer = new RabbitMQContainer("rabbitmq:" + rabbitMqVersion());
 
     private static final Predicate<ShutdownSignalException> REJECTS_EVERY_CLOSE = close -> false;
+    private static final Predicate<ShutdownSignalException> ACCEPTS_EVERY_CLOSE = close -> true;
 
     private Connection adminConnection;
     private Connection sourceConnection;
@@ -115,6 +116,38 @@ class RabbitMqDomainEventSourceRecoveryConditionTest {
     }
 
     @Test
+    void a_source_given_a_recovery_condition_that_accepts_every_close_stops_for_good_when_the_application_closes_its_connection() throws Exception {
+        sourceConnection = acceptingEveryCloseConnection();
+
+        try (RabbitMqDomainEventSource<TestOrderPlaced> source = sourceOn(sourceConnection, new CopyOnWriteArrayList<>())
+                .recoveryCondition(ACCEPTS_EVERY_CLOSE)
+                .build()) {
+            sourceConnection.close();
+
+            awaitStatus(source, RabbitMqSourceStatus.STOPPED);
+            assertThat(source.status())
+                    .as("a close the application started is never recovered, whatever the condition says")
+                    .isEqualTo(RabbitMqSourceStatus.STOPPED);
+        }
+    }
+
+    @Test
+    void a_source_given_a_recovery_condition_that_accepts_every_close_stops_for_good_when_the_application_aborts_its_connection() throws Exception {
+        sourceConnection = acceptingEveryCloseConnection();
+
+        try (RabbitMqDomainEventSource<TestOrderPlaced> source = sourceOn(sourceConnection, new CopyOnWriteArrayList<>())
+                .recoveryCondition(ACCEPTS_EVERY_CLOSE)
+                .build()) {
+            sourceConnection.abort();
+
+            awaitStatus(source, RabbitMqSourceStatus.STOPPED);
+            assertThat(source.status())
+                    .as("an abort the application started is never recovered, whatever the condition says")
+                    .isEqualTo(RabbitMqSourceStatus.STOPPED);
+        }
+    }
+
+    @Test
     void a_source_given_no_recovery_condition_stays_up_and_consumes_again_after_the_connection_recovers() throws Exception {
         sourceConnection = newConnectionFactory().newConnection();
         List<TestOrderPlaced> handled = new CopyOnWriteArrayList<>();
@@ -132,6 +165,12 @@ class RabbitMqDomainEventSourceRecoveryConditionTest {
                     .containsExactly(new TestOrderPlaced("order-1"), new TestOrderPlaced("order-2")));
             assertThat(source.status()).isEqualTo(RabbitMqSourceStatus.OPEN);
         }
+    }
+
+    private static Connection acceptingEveryCloseConnection() throws Exception {
+        ConnectionFactory connectionFactory = newConnectionFactory();
+        connectionFactory.setConnectionRecoveryTriggeringCondition(ACCEPTS_EVERY_CLOSE);
+        return connectionFactory.newConnection();
     }
 
     private RabbitMqDomainEventSource.Builder<TestOrderPlaced> sourceOn(Connection connection, List<TestOrderPlaced> handled) {
