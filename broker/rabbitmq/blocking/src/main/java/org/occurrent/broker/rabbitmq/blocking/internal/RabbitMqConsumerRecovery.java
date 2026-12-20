@@ -16,13 +16,14 @@
 
 package org.occurrent.broker.rabbitmq.blocking.internal;
 
-import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventSource;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.ChannelContinuationTimeoutException;
 import com.rabbitmq.client.Connection;
+import com.rabbitmq.client.Consumer;
 import com.rabbitmq.client.Recoverable;
 import com.rabbitmq.client.RecoveryListener;
 import com.rabbitmq.client.ShutdownSignalException;
+import com.rabbitmq.client.impl.recovery.AutorecoveringChannel;
 import com.rabbitmq.client.impl.recovery.AutorecoveringConnection;
 import com.rabbitmq.client.impl.recovery.ConsumerRecoveryListener;
 import com.rabbitmq.client.impl.recovery.RecordedConsumer;
@@ -74,7 +75,8 @@ public final class RabbitMqConsumerRecovery {
     private final Logger log;
     private final LongSupplier nanoTime;
     private final Object lock = new Object();
-    private boolean detached;
+    private volatile boolean detached;
+    // Kept through detach so channel teardown can forget a retired registration too.
     private @Nullable Registration registration;
     // Set while consume calls basicConsume, which runs with no lock held, and the cancels brokerCancelled received
     // meanwhile. Under lock.
@@ -166,7 +168,6 @@ public final class RabbitMqConsumerRecovery {
         Runnable toRun;
         synchronized (lock) {
             detached = true;
-            registration = null;
             toRun = removal;
             removal = null;
         }
@@ -176,23 +177,60 @@ public final class RabbitMqConsumerRecovery {
     }
 
     /**
-     * Registers the source's consumer by calling {@code basicConsume}, and holds the tag it returns. Does nothing while
-     * a recovery runs, and while another call to this method is still registering.
+     * Registers on the current channel. On the client's own recovering channel, keeps the delegate that accepted the
+     * tag with its topology record.
+     */
+    public String register(Channel channel, Consumer callback) throws IOException {
+        Registration current;
+        synchronized (lock) {
+            current = registration;
+        }
+        if (!(channel instanceof AutorecoveringChannel recovering) || current == null || current.channel != channel) {
+            return channel.basicConsume(queue, false, callback);
+        }
+
+        // The wrapper would record the tag without knowing which delegate accepted it.
+        Channel delegate = recovering.getDelegate();
+        String tag = delegate.basicConsume(queue, false, callback);
+        synchronized (lock) {
+            if (!detached) {
+                current.connection.getRecordedConsumers().put(tag, new SourceConsumer(recovering, delegate, tag, callback));
+            }
+        }
+        return tag;
+    }
+
+    /**
+     * Removes the source's consumer records before the channel close can wait for the broker.
+     */
+    public void forgetConsumer(Channel channel) {
+        String tag = consumerTag.getAndSet(null);
+        if (channel instanceof AutorecoveringChannel recovering) {
+            Registration current;
+            synchronized (lock) {
+                current = registration;
+            }
+            if (current != null && current.channel == channel) {
+                // Registration on a delegate does not add the tag to the wrapper's close list.
+                current.recordedOnChannel().forEach(recovering::deleteRecordedConsumer);
+            } else if (tag != null) {
+                recovering.deleteRecordedConsumer(tag);
+            }
+        }
+    }
+
+    /**
+     * Registers the source's consumer and holds its tag. Does nothing during recovery, after detach or while another
+     * registration is pending.
      * <p>
-     * No lock is held across {@code basicConsume}. The call waits for the broker's answer, and a recovery's start
-     * can't wait for it: when the connection drops the client may fail to signal the call, which then waits for the
-     * RPC timeout, ten minutes by default and forever with none, and every channel of the connection waits with it.
-     * The call is instead bound to the recovery count it started under. When a recovery started or ended before it
-     * returned, the call may have run on the old channel, or on the new one before the client registered its own
-     * record of the consumer on it, and the tag it returns can't be trusted. It is retired rather than held, along with
-     * every consumer the client records on the channel that the source doesn't know, and the poll's next tick cancels
-     * them and registers a consumer on the recovered channel. A call that throws holds nothing, as before.
+     * The channel call runs outside the recovery lock. If recovery starts or ends during registration, the next poll
+     * cancels the returned tag and any other consumer that recovery registered for this source.
      */
     public void consume(Consume basicConsume) throws IOException {
         requireNonNull(basicConsume, "basicConsume cannot be null");
         long startedUnder;
         synchronized (lock) {
-            if (consuming || isRecovering() || consumerTag.get() != null || !retired.isEmpty()) {
+            if (detached || consuming || isRecovering() || consumerTag.get() != null || !retired.isEmpty()) {
                 return;
             }
             cancelledWhileConsuming.clear();
@@ -210,6 +248,9 @@ public final class RabbitMqConsumerRecovery {
         }
         synchronized (lock) {
             consuming = false;
+            if (detached) {
+                return;
+            }
             if (recoveryCount != startedUnder) {
                 retired.add(tag);
                 retireUnknownRecordedConsumers();
@@ -469,6 +510,47 @@ public final class RabbitMqConsumerRecovery {
     @FunctionalInterface
     public interface Consume {
         String consume() throws IOException;
+    }
+
+    private final class SourceConsumer extends RecordedConsumer {
+        private final Consumer callback;
+        private Channel attemptedOn;
+        private boolean registered;
+
+        private SourceConsumer(AutorecoveringChannel channel, Channel delegate, String tag, Consumer callback) {
+            super(channel, queue);
+            consumerTag(tag).consumer(callback);
+            this.callback = callback;
+            this.attemptedOn = delegate;
+            this.registered = true;
+        }
+
+        @Override
+        public String recover() throws IOException {
+            Channel delegate;
+            String tag;
+            synchronized (this) {
+                tag = getConsumerTag();
+                delegate = getDelegateChannel();
+                if (detached || (delegate == attemptedOn && registered)) {
+                    return tag;
+                }
+                if (delegate == attemptedOn) {
+                    // A replay without a confirmed reply may already have registered this tag.
+                    throw new IOException("Registration of consumer \"" + tag + "\" was already attempted on this channel");
+                }
+                attemptedOn = delegate;
+                registered = false;
+            }
+            String recoveredTag = delegate.basicConsume(getQueue(), false, tag, false, false, null, callback);
+            synchronized (this) {
+                if (attemptedOn == delegate) {
+                    consumerTag(recoveredTag);
+                    registered = true;
+                }
+            }
+            return recoveredTag;
+        }
     }
 
     private final class Registration implements RecoveryListener, ConsumerRecoveryListener {

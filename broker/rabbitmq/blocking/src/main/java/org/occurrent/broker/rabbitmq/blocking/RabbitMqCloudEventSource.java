@@ -23,7 +23,6 @@ import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.Delivery;
 import com.rabbitmq.client.ShutdownSignalException;
-import com.rabbitmq.client.impl.recovery.AutorecoveringChannel;
 import io.cloudevents.CloudEvent;
 import org.jspecify.annotations.Nullable;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
@@ -536,7 +535,7 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
                     return;
                 }
                 consumerRecovery.consume(() -> {
-                    String registered = consumeChannel.basicConsume(queue, false, heldWindow.consumer(this::handleCancel));
+                    String registered = consumerRecovery.register(consumeChannel, heldWindow.consumer(this::handleCancel));
                     heldWindow.registered(registered);
                     return registered;
                 });
@@ -928,10 +927,7 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
     }
 
     private void forgetConsumer() {
-        String tag = consumerTag.getAndSet(null);
-        if (tag != null && consumeChannel instanceof AutorecoveringChannel recovering) {
-            recovering.deleteRecordedConsumer(tag);
-        }
+        consumerRecovery.forgetConsumer(consumeChannel);
     }
 
     // Best effort, mirroring close()'s own channel teardown. The channel is going away either way, and an

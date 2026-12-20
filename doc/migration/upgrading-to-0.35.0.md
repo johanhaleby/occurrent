@@ -2233,6 +2233,11 @@ Nothing in your code changes. If you restart the source after a recovery, or tur
 the source consuming, you can stop doing that. With topology recovery on, the source keeps the consumer the client
 registered and starts no second one.
 
+On the Java client's own recovering connection and channel, topology recovery also checks whether a source
+registration that overlapped the recovery already installed its tag on the recovered channel. In 0.34.0 the client
+could send that tag twice and RabbitMQ could close the connection with 530.
+[Issue #1354](https://github.com/johanhaleby/occurrent/issues/1354) describes the connection close.
+
 A source now stops, with a line at `error`, in three cases where 0.34.0 kept it running. Closing its channel puts the
 delivery back on the queue.
 
