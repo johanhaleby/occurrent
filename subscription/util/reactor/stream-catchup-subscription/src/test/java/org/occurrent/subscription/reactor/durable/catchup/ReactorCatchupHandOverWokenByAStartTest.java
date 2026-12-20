@@ -201,7 +201,7 @@ class ReactorCatchupHandOverWokenByAStartTest {
     }
 
     @Test
-    void a_pause_of_a_held_pause_returns_while_the_handover_it_woke_blocks_in_the_wrapped_subscribe_on_bounded_elastic() throws InterruptedException {
+    void a_pause_of_a_held_pause_returns_while_the_start_runs_and_the_handover_it_woke_subscribes_on_bounded_elastic_once_the_start_ended() throws InterruptedException {
         // Given a paused replay that finishes inside a wrapped start that waits, so the start holds its pause
         OneSubscription given = new OneSubscription();
         CountDownLatch startInside = new CountDownLatch(1);
@@ -233,12 +233,20 @@ class ReactorCatchupHandOverWokenByAStartTest {
 
             // When the caller pauses the subscription again while the start holds its pause
             pause.start();
-            awaitLatch(subscribeBlocked, "the handover of " + HELD + " never subscribed");
             pause.join(DEADLINE.toMillis());
 
-            // Then the pause returned while the handover it woke blocks in the wrapped subscribe on boundedElastic
+            // Then the pause returns while the start still runs, and the handover it woke waits for the start to end
+            boolean pauseRunningWhileTheStartRuns = pause.isAlive();
+            boolean subscribedWhileTheStartRuns = subscribeBlocked.getCount() == 0;
+
+            // And once the start ended the handover blocks in the wrapped subscribe on boundedElastic
+            releaseStart.countDown();
+            awaitLatch(subscribeBlocked, "the handover of " + HELD + " never subscribed");
+            start.join(DEADLINE.toMillis());
             assertAll(
-                    () -> assertThat(pause.isAlive()).as("pauseSubscription(" + HELD + ") still running while the wrapped subscribe of its handover blocks").isFalse(),
+                    () -> assertThat(pauseRunningWhileTheStartRuns).as("pauseSubscription(" + HELD + ") still running while the start runs").isFalse(),
+                    () -> assertThat(subscribedWhileTheStartRuns).as("whether the handover of " + HELD + " subscribed while the start runs").isFalse(),
+                    () -> assertThat(start.isAlive()).as("start still running while the wrapped subscribe of the handover blocks").isFalse(),
                     () -> assertThat(requireNonNull(subscribeThread.get()).getName()).as("the thread the handover of " + HELD + " subscribes on")
                             .startsWith("boundedElastic"),
                     () -> assertThat(subscribeReturned.get()).as("the wrapped subscribe returned").isFalse()
