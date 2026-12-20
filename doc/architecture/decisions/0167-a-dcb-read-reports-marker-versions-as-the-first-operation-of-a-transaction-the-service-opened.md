@@ -83,18 +83,21 @@ no transaction is, no session is bound for the store's database factory yet, and
 read is then the first operation of the session transaction it binds, and it reports versions from it. Anywhere but
 a replica set the store reads in a transaction of its own, as ADR 148 describes, and then binds the session transaction
 through `MongoDatabaseUtils` or `ReactiveMongoDatabaseUtils`. An append in the scope joins it there too, so a failing
-handler undoes the append. When a session
-is already bound, for example by an earlier read in the same scope, a read with `confirmsAppendBeforeSaving` reads
-through the template in that session and reports no versions, or is refused after saved versions, as inside a
-transaction. So does a read without it once a Spring store on the same database factory has written in that session,
-which the store records against the bound session. A read on a session of its own wouldn't see those writes, and an append checked against its token
-could fail its condition on them. A read without the mark in a bound session the store hasn't written in reads in a
-transaction of its own, as ADR 148 describes. An append that then joins the session checks its condition at the
-session's snapshot, which is older than the read's when another writer committed in between. The condition then fails,
-where a read in the session would have led to a write conflict instead. That rests on nothing else writing event or marker documents through the
-template in that session.
+handler undoes the append.
 
-With no session bound yet, or one the store hasn't written in, a read without `confirmsAppendBeforeSaving` takes ADR 148's path in that scope. That covers the `@Snapshot` view and a
+When a session is already bound, for example by an earlier read in the same scope, a DCB read through the template
+runs in that session, with or without `confirmsAppendBeforeSaving`. Unless it is marked `firstOperationOfTransaction`,
+it reports no versions there, and a read after saved versions is refused, as inside a transaction. Until [#1681](https://github.com/johanhaleby/occurrent/pull/1681) a read
+without the mark in a bound session the store hadn't written in ran in a transaction of its own, on a newer snapshot
+than the session's, and an append that joined the session could then fail its condition where the real cause was a
+write conflict ([#1466](https://github.com/johanhaleby/occurrent/issues/1466)).
+
+The read and an append that joins the session now use the same snapshot. When another writer appends on the same tag
+between them, the append's check finds the markers the read saw, and its increment of the shared marker fails with a
+MongoDB write conflict that has the `TransientTransactionError` label. A token that is older than the matching append,
+for example one from a read before the scope, still fails the condition with `DcbAppendConditionNotFulfilledException`.
+
+With no session bound yet, a read without `confirmsAppendBeforeSaving` takes ADR 148's path in that scope. That covers the `@Snapshot` view and a
 read of the caller's in a method on `PROPAGATION_SUPPORTS`. Their versions come from a read-only transaction committed
 at majority, and they may save at them. Where such a read gets no versions instead, for example after its own
 transaction fails, it reads on a session of its own and binds nothing either.
@@ -104,7 +107,7 @@ committed when the read returns, at the session's default read concern.
 In a scope of the caller's with no transaction, an executor that opens none takes part in that scope's
 synchronization and doesn't start it, so the service doesn't mark the read. A session the read bound there would
 stay bound until the caller's scope ends, after `execute` has returned. With no session bound for the store's database factory, a decider there reads in a
-transaction of the store's own, as ADR 148 describes, and its append runs in a transaction of the store's own too, which the store retries on a conflict, and doesn't join the caller's scope. With a session bound there that the store hasn't written in, the decider still reads in a transaction of the store's own, and its append joins that session.
+transaction of the store's own, as ADR 148 describes, and its append runs in a transaction of the store's own too, which the store retries on a conflict, and doesn't join the caller's scope. With a session bound there, the decider reads in that session and gets no versions, and its append joins that session.
 
 The Spring stores retry a write only in a transaction they own. A session bound for their database factory counts as
 one they don't, so a write in it that conflicts fails at once instead of being retried in the transaction the
@@ -190,8 +193,7 @@ transaction the executor joined.
   opens none outside a scope of the caller's.
 - In a scope of the caller's with no transaction, on an executor that opens none, with no session bound, a snapshot
   decider reads in a transaction of the store's own and its append doesn't join the caller's scope. With a session
-  bound there, it reads in a transaction of the store's own until the store writes in that session, and then reads in
-  that session and gets no versions.
+  bound there, it reads in that session and gets no versions, and its append joins that session.
 - On a sharded cluster such a read runs in a read-only transaction of the store's own beside the executor's
   transaction, so a command whose read the service marks uses a second session there.
 - On a replica set the versions of such a read come from the executor's transaction, not from a read-only transaction committed at
