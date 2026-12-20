@@ -1490,11 +1490,9 @@ public class SpringMongoSubscriptionModelTest {
                 subscriptionModel.cancelSubscription(subscriptionId);
                 holdsTheRefusal.release.countDown();
 
-                // Then the handle of the subscribe doesn't throw the refusal and has not started
-                AtomicBoolean startedInTime = new AtomicBoolean(true);
-                Throwable thrown = catchThrowable(() -> startedInTime.set(first.waitUntilStarted(Duration.ofMillis(500))));
-                assertThat(thrown).isNull();
-                assertThat(startedInTime).isFalse();
+                // Then the handle of the subscribe doesn't throw the refusal, and says it was cancelled before it started
+                Throwable thrown = catchThrowable(() -> first.waitUntilStarted(Duration.ofMillis(500)));
+                assertThat(thrown).isInstanceOf(IllegalStateException.class).hasMessageContaining("cancelled before it started");
 
                 // And nothing is registered under the id, which can be used again
                 assertAll(
@@ -2495,25 +2493,27 @@ public class SpringMongoSubscriptionModelTest {
 
         @Timeout(value = 30, unit = SECONDS)
         @Test
-        void start_returns_and_every_subscription_delivers_once_mongodb_can_be_reached() {
+        void subscribe_at_now_on_a_stopped_model_throws_while_mongodb_cannot_be_reached_and_every_id_subscribed_again_once_it_can_delivers_after_start() {
             // Given
             SpringMongoSubscriptionModel notAutoStarted = new SpringMongoSubscriptionModel(mongoTemplateSpy, withConfig(eventCollectionName, timeRepresentation).autoStartup(false));
             try {
                 unreachable.set(true);
                 CopyOnWriteArrayList<CloudEvent> first = new CopyOnWriteArrayList<>();
                 CopyOnWriteArrayList<CloudEvent> second = new CopyOnWriteArrayList<>();
-                Throwable thrownBySubscribe = catchThrowable(() -> {
-                    notAutoStarted.subscribe("first", StartAt.now(), first::add);
-                    notAutoStarted.subscribe("second", StartAt.now(), second::add);
-                });
+                Throwable thrownByTheFirstSubscribe = catchThrowable(() -> notAutoStarted.subscribe("first", StartAt.now(), first::add));
+                Throwable thrownByTheSecondSubscribe = catchThrowable(() -> notAutoStarted.subscribe("second", StartAt.now(), second::add));
 
                 // When
-                CompletableFuture<Void> start = CompletableFuture.runAsync(() -> notAutoStarted.start(true));
-                await().atMost(FIVE_SECONDS).until(() -> refusedOperationTimeRequests.get() > 0 || start.isDone());
                 unreachable.set(false);
+                Throwable thrownBySubscribingTheFirstAgain = catchThrowable(() -> notAutoStarted.subscribe("first", StartAt.now(), first::add));
+                Throwable thrownBySubscribingTheSecondAgain = catchThrowable(() -> notAutoStarted.subscribe("second", StartAt.now(), second::add));
+                CompletableFuture<Void> start = CompletableFuture.runAsync(() -> notAutoStarted.start(true));
 
                 // Then
-                assertThat(thrownBySubscribe).isNull();
+                assertThat(thrownByTheFirstSubscribe).as("thrown by the first subscribe while MongoDB cannot be reached").isInstanceOf(DataAccessResourceFailureException.class);
+                assertThat(thrownByTheSecondSubscribe).as("thrown by the second subscribe while MongoDB cannot be reached").isInstanceOf(DataAccessResourceFailureException.class);
+                assertThat(thrownBySubscribingTheFirstAgain).as("thrown by subscribing the first id again once MongoDB can be reached").isNull();
+                assertThat(thrownBySubscribingTheSecondAgain).as("thrown by subscribing the second id again once MongoDB can be reached").isNull();
                 assertThat(start).succeedsWithin(Duration.ofSeconds(20));
                 NameDefined writtenOnceReachable = new NameDefined(UUID.randomUUID().toString(), LocalDateTime.now(), "name", "name1");
                 mongoEventStore.write("1", 0, serialize(writtenOnceReachable));
@@ -2558,35 +2558,34 @@ public class SpringMongoSubscriptionModelTest {
 
         @Timeout(value = 30, unit = SECONDS)
         @Test
-        void start_returns_once_restarting_a_subscription_gives_up_and_a_pause_and_resume_starts_it_again() {
+        void start_throws_once_the_attempt_at_the_present_of_a_dynamic_position_that_resolves_to_the_present_failed_and_the_id_can_be_subscribed_again() {
             // Given
-            SpringMongoSubscriptionModel givesUpAfterTwoAttempts = new SpringMongoSubscriptionModel(mongoTemplateSpy, withConfig(eventCollectionName, timeRepresentation)
+            SpringMongoSubscriptionModel stoppedModel = new SpringMongoSubscriptionModel(mongoTemplateSpy, withConfig(eventCollectionName, timeRepresentation)
                     .autoStartup(false).retryStrategy(RetryStrategy.fixed(Duration.ofMillis(100)).maxAttempts(2)));
             try {
                 unreachable.set(true);
                 CopyOnWriteArrayList<CloudEvent> state = new CopyOnWriteArrayList<>();
-                givesUpAfterTwoAttempts.subscribe("gives-up", StartAt.now(), state::add);
+                stoppedModel.subscribe("gives-up", StartAt.dynamic(StartAt::now), state::add);
 
                 // When
-                CompletableFuture<Void> start = CompletableFuture.runAsync(() -> givesUpAfterTwoAttempts.start(true));
+                CompletableFuture<Void> start = CompletableFuture.runAsync(() -> stoppedModel.start(true));
 
                 // Then
-                assertThat(start).succeedsWithin(Duration.ofSeconds(10));
-                assertThat(givesUpAfterTwoAttempts.isRunning("gives-up")).isTrue();
+                assertThat(start).failsWithin(Duration.ofSeconds(10)).withThrowableOfType(ExecutionException.class).havingCause().isInstanceOf(UnsupportedStartAtException.class);
+                assertThat(stoppedModel.subscriptionIds()).doesNotContain("gives-up");
                 unreachable.set(false);
-                givesUpAfterTwoAttempts.pauseSubscription("gives-up");
-                assertThat(givesUpAfterTwoAttempts.resumeSubscription("gives-up").waitUntilStarted(Duration.ofSeconds(10))).isTrue();
+                assertThat(stoppedModel.subscribe("gives-up", StartAt.now(), state::add).waitUntilStarted(Duration.ofSeconds(10))).isTrue();
                 NameDefined writtenOnceResumed = new NameDefined(UUID.randomUUID().toString(), LocalDateTime.now(), "name", "name1");
                 mongoEventStore.write("1", 0, serialize(writtenOnceResumed));
                 await().atMost(10, SECONDS).untilAsserted(() -> assertThat(state).extracting(CloudEvent::getId).contains(writtenOnceResumed.eventId()));
             } finally {
-                givesUpAfterTwoAttempts.shutdown();
+                stoppedModel.shutdown();
             }
         }
 
         @Timeout(value = 30, unit = SECONDS)
         @Test
-        void start_returns_when_a_give_up_from_before_a_pause_ends_after_the_subscription_is_resumed() throws InterruptedException {
+        void start_throws_the_refusal_when_a_give_up_from_before_a_pause_ends_after_the_subscription_is_resumed() throws InterruptedException {
             // Given
             SpringMongoSubscriptionModel givesUpAfterOneAttempt = new SpringMongoSubscriptionModel(mongoTemplateSpy, withConfig(eventCollectionName, timeRepresentation)
                     .retryStrategy(RetryStrategy.fixed(Duration.ofMillis(10)).maxAttempts(1)));
@@ -2606,7 +2605,8 @@ public class SpringMongoSubscriptionModelTest {
                 holdsTheFirstGiveUp.release.countDown();
 
                 // Then
-                assertThat(start).succeedsWithin(Duration.ofSeconds(10));
+                assertThat(start).failsWithin(Duration.ofSeconds(10)).withThrowableOfType(ExecutionException.class).havingCause().isInstanceOf(UnsupportedStartAtException.class);
+                assertThat(givesUpAfterOneAttempt.subscriptionIds()).doesNotContain("gives-up");
             } finally {
                 holdsTheFirstGiveUp.release.countDown();
                 modelLogger.detachAppender(holdsTheFirstGiveUp);
@@ -2616,7 +2616,7 @@ public class SpringMongoSubscriptionModelTest {
 
         @Timeout(value = 60, unit = SECONDS)
         @Test
-        void start_returns_and_the_subscription_delivers_after_pauses_and_resumes_race_restarts_that_give_up() throws InterruptedException {
+        void start_returns_or_throws_the_refusal_and_the_subscription_delivers_after_pauses_and_resumes_race_restarts_that_give_up() throws InterruptedException {
             // Given
             SpringMongoSubscriptionModel givesUpAfterThreeAttempts = new SpringMongoSubscriptionModel(mongoTemplateSpy, withConfig(eventCollectionName, timeRepresentation)
                     .retryStrategy(RetryStrategy.fixed(Duration.ofMillis(5)).maxAttempts(3)));
@@ -2627,26 +2627,34 @@ public class SpringMongoSubscriptionModelTest {
                 CopyOnWriteArrayList<CloudEvent> state = new CopyOnWriteArrayList<>();
                 givesUpAfterThreeAttempts.subscribe("racing", StartAt.now(), state::add);
 
-                // When
+                // When: a give-up of the question for the present refuses the subscription and frees its id, which ends the race
                 long end = System.nanoTime() + SECONDS.toNanos(5);
-                while (System.nanoTime() < end) {
+                while (System.nanoTime() < end && givesUpAfterThreeAttempts.subscriptionIds().contains("racing")) {
                     Thread.sleep(random.nextInt(20));
-                    givesUpAfterThreeAttempts.pauseSubscription("racing");
-                    if (random.nextBoolean()) {
-                        givesUpAfterThreeAttempts.resumeSubscription("racing");
-                    } else {
-                        givesUpAfterThreeAttempts.resumeSubscription("racing", StartAt.now());
-                    }
+                    boolean resumeAtNow = random.nextBoolean();
+                    Throwable thrown = catchThrowable(() -> {
+                        givesUpAfterThreeAttempts.pauseSubscription("racing");
+                        if (resumeAtNow) {
+                            givesUpAfterThreeAttempts.resumeSubscription("racing", StartAt.now());
+                        } else {
+                            givesUpAfterThreeAttempts.resumeSubscription("racing");
+                        }
+                    });
+                    assertThat(thrown).describedAs("thrown by a pause and a resume with seed %d", seed).satisfiesAnyOf(
+                            t -> assertThat(t).isNull(), t -> assertThat(t).isInstanceOf(UnknownSubscriptionException.class));
                     if (random.nextInt(10) == 0) {
                         givesUpAfterThreeAttempts.stop();
-                        assertThat(CompletableFuture.runAsync(() -> givesUpAfterThreeAttempts.start(true))).describedAs("start with seed %d", seed).succeedsWithin(Duration.ofSeconds(10));
+                        assertStartReturnsOrThrowsTheRefusal(givesUpAfterThreeAttempts, seed);
                     }
                 }
                 unreachable.set(false);
                 givesUpAfterThreeAttempts.stop();
+                assertStartReturnsOrThrowsTheRefusal(givesUpAfterThreeAttempts, seed);
+                if (!givesUpAfterThreeAttempts.subscriptionIds().contains("racing")) {
+                    assertThat(givesUpAfterThreeAttempts.subscribe("racing", StartAt.now(), state::add).waitUntilStarted(Duration.ofSeconds(10))).describedAs("subscribed again with seed %d", seed).isTrue();
+                }
 
                 // Then
-                assertThat(CompletableFuture.runAsync(() -> givesUpAfterThreeAttempts.start(true))).describedAs("start with seed %d", seed).succeedsWithin(Duration.ofSeconds(10));
                 assertThat(givesUpAfterThreeAttempts.isRunning("racing")).isTrue();
                 NameDefined writtenOnceReachable = new NameDefined(UUID.randomUUID().toString(), LocalDateTime.now(), "name", "name1");
                 mongoEventStore.write("1", 0, serialize(writtenOnceReachable));
@@ -2654,6 +2662,12 @@ public class SpringMongoSubscriptionModelTest {
             } finally {
                 givesUpAfterThreeAttempts.shutdown();
             }
+        }
+
+        private static void assertStartReturnsOrThrowsTheRefusal(SpringMongoSubscriptionModel model, long seed) {
+            CompletableFuture<Void> start = CompletableFuture.runAsync(() -> model.start(true));
+            assertThat(catchThrowable(() -> start.get(10, SECONDS))).describedAs("thrown by start with seed %d", seed).satisfiesAnyOf(
+                    t -> assertThat(t).isNull(), t -> assertThat(t).isInstanceOf(ExecutionException.class).hasCauseInstanceOf(UnsupportedStartAtException.class));
         }
 
     }

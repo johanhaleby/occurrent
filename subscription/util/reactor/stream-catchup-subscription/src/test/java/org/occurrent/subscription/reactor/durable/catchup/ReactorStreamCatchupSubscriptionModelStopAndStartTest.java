@@ -18,6 +18,7 @@ package org.occurrent.subscription.reactor.durable.catchup;
 
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
+import org.awaitility.Awaitility;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
@@ -34,6 +35,7 @@ import reactor.core.publisher.Mono;
 import reactor.core.publisher.MonoSink;
 import reactor.core.publisher.Sinks;
 
+import java.io.IOException;
 import java.net.URI;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -50,6 +52,7 @@ import java.util.stream.LongStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 
 /**
  * A subscription whose replay {@code stop()} interrupted, or that was made while the model was stopped, is paused
@@ -356,7 +359,8 @@ class ReactorStreamCatchupSubscriptionModelStopAndStartTest {
 
         assertThat(catchup.isPaused(SUBSCRIPTION_ID)).as("isPaused(sub) after start(true)").isFalse();
         assertThat(catchup.isRunning(SUBSCRIPTION_ID)).as("isRunning(sub) after start(true)").isTrue();
-        assertThat(wrapped.subscribeCalls).containsExactly(SUBSCRIPTION_ID);
+        // The start wakes the handover, which subscribes on boundedElastic
+        Awaitility.await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(wrapped.subscribeCalls).containsExactly(SUBSCRIPTION_ID));
         assertThat(delivered).containsExactly("e1", "e2", "e3");
     }
 
@@ -391,7 +395,7 @@ class ReactorStreamCatchupSubscriptionModelStopAndStartTest {
     }
 
     @Test
-    void a_start_that_throws_once_the_wrapped_model_runs_keeps_isRunning_false_and_a_new_subscription_paused() {
+    void a_start_that_throws_once_the_wrapped_model_runs_leaves_isRunning_true_and_a_new_subscription_running() {
         WrappedModel wrapped = new WrappedModel();
         GatedReader reader = new GatedReader();
         reader.release();
@@ -406,10 +410,65 @@ class ReactorStreamCatchupSubscriptionModelStopAndStartTest {
 
         assertThatThrownBy(() -> catchup.start(true)).hasMessage(WrappedModel.START_FAILED);
 
-        assertThat(catchup.isRunning()).as("isRunning() after a start(true) that threw once the wrapped model ran").isFalse();
+        assertThat(catchup.isRunning()).as("isRunning() after a start(true) that threw once the wrapped model ran").isTrue();
         subscribe(catchup, delivered);
-        assertThat(catchup.isPaused(SUBSCRIPTION_ID)).isTrue();
-        assertThat(delivered).isEmpty();
+        assertThat(catchup.isPaused(SUBSCRIPTION_ID)).isFalse();
+        Awaitility.await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(wrapped.subscribeCalls).containsExactly(SUBSCRIPTION_ID));
+        assertThat(wrapped.subscribedWhileStopped).isEmpty();
+        assertThat(delivered).containsExactly("e1", "e2", "e3");
+    }
+
+    @Test
+    void a_start_whose_wrapped_model_throws_once_it_runs_relaunches_a_replay_stop_cut_short_and_keeps_one_paused_before_the_start_parked_until_a_resume() {
+        verifiesAStartThatThrowsOnceTheWrappedModelRuns(new IllegalStateException(WrappedModel.START_FAILED));
+    }
+
+    @Test
+    void a_start_whose_wrapped_model_throws_a_checked_exception_once_it_runs_throws_that_exception_and_treats_the_replays_as_for_an_unchecked_one() {
+        verifiesAStartThatThrowsOnceTheWrappedModelRuns(new IOException(WrappedModel.START_FAILED));
+    }
+
+    private static void verifiesAStartThatThrowsOnceTheWrappedModelRuns(Throwable failure) {
+        // Given two replays that stop cut short, one of them paused before the stop
+        WrappedModel wrapped = new WrappedModel();
+        GatedReader reader = new GatedReader();
+        ReactorStreamCatchupSubscriptionModel catchup = new ReactorStreamCatchupSubscriptionModel(wrapped, reader);
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        subscribe(catchup, "paused", delivered);
+        subscribe(catchup, "running", delivered);
+        catchup.pauseSubscription("paused");
+        catchup.stop();
+        reader.release();
+        // And a wrapped start that throws once the wrapped model runs
+        wrapped.afterRunningInStart = () -> {
+            wrapped.afterRunningInStart = () -> {
+            };
+            ReactorStreamCatchupSubscriptionModelStopAndStartTest.<RuntimeException>throwSneakily(failure);
+        };
+
+        // When the model is started, resuming every subscription
+        Throwable start = catchThrowable(() -> catchup.start(true));
+
+        // Then the start throws what the wrapped start threw, the replay that was not paused runs again and hands over,
+        // and the paused one stays parked with nothing handed to the wrapped model
+        assertThat(start).as("what the start throws").isSameAs(failure);
+        Awaitility.await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(wrapped.subscribeCalls).as("handovers after the start").contains("running"));
+        assertThat(catchup.isRunning()).as("isRunning() after the start").isTrue();
+        assertThat(catchup.isRunning("running")).as("isRunning(running) after the start").isTrue();
+        assertThat(catchup.isPaused("paused")).as("isPaused(paused) after the start").isTrue();
+        assertThat(wrapped.subscribeCalls).as("handovers after the start").containsExactly("running");
+        assertThat(delivered).as("events the actions received after the start").containsExactly("running:e1", "running:e2", "running:e3");
+
+        // And a resume runs the paused replay
+        catchup.resumeSubscription("paused");
+        Awaitility.await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(wrapped.subscribeCalls).as("handovers after the resume").containsExactlyInAnyOrder("running", "paused"));
+        assertThat(catchup.isPaused("paused")).as("isPaused(paused) after the resume").isFalse();
+        assertThat(delivered).as("events the actions received after the resume").containsExactly("running:e1", "running:e2", "running:e3", "paused:e1", "paused:e2", "paused:e3");
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T extends Throwable> void throwSneakily(Throwable failure) throws T {
+        throw (T) failure;
     }
 
     /**

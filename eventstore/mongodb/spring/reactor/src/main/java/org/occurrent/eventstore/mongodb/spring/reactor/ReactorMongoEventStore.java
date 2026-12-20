@@ -193,7 +193,13 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
     // retries were not enough: 64 writers appending 20 unconditional events each to one stream lost 7 of 1280 writes.
     static final Retry ANY_STREAM_VERSION_CONFLICT_RETRY = Retry.backoff(320, Duration.ofMillis(10))
             .maxBackoff(Duration.ofMillis(500))
-            .filter(throwable -> throwable instanceof WriteConditionNotFulfilledException)
+            .filter(throwable -> throwable instanceof WriteConditionNotFulfilledException || throwable instanceof ReservedPositionsBelowStreamException)
+            .onRetryExhaustedThrow((spec, signal) -> signal.failure());
+
+    // A write with any condition retries a block that came out below the stream, see write(..)
+    private static final Retry RESERVED_POSITIONS_BELOW_STREAM_RETRY = Retry.backoff(320, Duration.ofMillis(10))
+            .maxBackoff(Duration.ofMillis(500))
+            .filter(throwable -> throwable instanceof ReservedPositionsBelowStreamException)
             .onRetryExhaustedThrow((spec, signal) -> signal.failure());
 
     private static final Object TRANSACTION_CONTEXT_HOLDER_KEY = TransactionContextManager.getOrCreateContextHolder()
@@ -272,45 +278,52 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
             throw new IllegalArgumentException(WriteCondition.class.getSimpleName() + " cannot be null");
         }
 
-        // Collect the events first so the count is known before the transaction, then reserve the position block
-        // outside the transaction, like DCB does (see reservePositions), so the shared counter does not become a
-        // transaction write-write conflict. The block is reused if the transaction retries, and a write that never
-        // commits abandons it, so positions may have gaps. Reserve only when the store writes position and there is
-        // at least one event.
+        // Collect the events first so the count is known before the position block is reserved
         return events.collectList().flatMap(cachedEvents -> {
             if (cachedEvents.stream().anyMatch(DcbCloudEvents::isDcbEvent)) {
                 return Mono.error(dcbTaggedEventOnStreamWriteError());
             }
-            Mono<Long> firstReservedPosition = writesPosition() && !cachedEvents.isEmpty()
-                    ? reservePositions(cachedEvents.size())
-                    : Mono.just(0L);
-            // A pure local computation, not a store round trip like the position reservation above, so it is minted
-            // directly rather than wrapped in a Mono. Absent when there is nothing to stamp it on, so a call that
-            // persists no events reports no append id (ADR 132, decision 4).
+            // A pure local computation, not a store round trip like the position reservation, so it is minted directly
+            // rather than wrapped in a Mono. Absent when there is nothing to stamp it on, so a call that persists no
+            // events reports no append id (ADR 132, decision 4).
             Optional<AppendId> appendId = cachedEvents.isEmpty() ? Optional.empty() : Optional.of(AppendId.mint());
-            return firstReservedPosition.flatMap(reservedPosition -> {
-                Mono<StreamVersionDiff> operation = currentStreamVersion(streamId)
-                        .flatMap(currentStreamVersion -> validateWriteCondition(streamId, writeCondition, currentStreamVersion))
-                        .flatMap(currentStreamVersion -> {
-                            Flux<Document> documentFlux = convertEventsToMongoDocuments(streamId, Flux.fromIterable(cachedEvents), currentStreamVersion);
-                            Mono<StreamVersionDiff> streamVersionDiffFlux = documentFlux.collectList().flatMap(documents -> {
-                                List<Document> stampedDocuments = stampAppendId(stampStreamPositions(documents, reservedPosition), appendId);
-                                final long newStreamVersion;
-                                if (stampedDocuments.isEmpty()) {
-                                    newStreamVersion = currentStreamVersion;
-                                } else {
-                                    newStreamVersion = stampedDocuments.getLast().getLong(STREAM_VERSION);
-                                }
-                                return insertAll(streamId, currentStreamVersion, writeCondition, stampedDocuments)
-                                        .then(Mono.just(StreamVersionDiff.of(currentStreamVersion, newStreamVersion)));
-                            });
-                            return streamVersionDiffFlux.switchIfEmpty(Mono.just(StreamVersionDiff.of(currentStreamVersion, currentStreamVersion)));
+            // Reserved before the transaction reads anything, so the counter update never waits for a second connection
+            // while the transaction holds the first one, which a load-balanced client pins to the transaction
+            boolean reservesPositions = writesPosition() && !cachedEvents.isEmpty();
+            Mono<Long> reserve = reservesPositions ? Mono.defer(() -> reservePositions(cachedEvents.size())) : Mono.just(0L);
+            return joinsATransaction().flatMap(joinsATransaction -> {
+                Function<Long, Mono<StreamVersionDiff>> operation = reservedPosition -> latestEventOfStream(streamId)
+                        .map(Optional::of)
+                        .defaultIfEmpty(Optional.empty())
+                        .flatMap(latestEvent -> {
+                            long latestStreamVersion = latestEvent.map(document -> document.getLong(STREAM_VERSION)).orElse(0L);
+                            // A write that committed between the reservation and the stream version read can hold
+                            // higher positions, and writing below it would put this stream's versions out of position
+                            // order. Joined to a caller's transaction there is no retry, so the block is replaced in
+                            // place. An attempt that never commits leaves a gap in the positions.
+                            Long latestPosition = reservesPositions ? latestEvent.map(ReactorMongoEventStore::positionOf).orElse(null) : null;
+                            return validateWriteCondition(streamId, writeCondition, latestStreamVersion)
+                                    .flatMap(currentStreamVersion -> positionsAbove(latestPosition, reservedPosition, joinsATransaction, reserve)
+                                            .flatMap(firstReservedPosition -> {
+                                                Flux<Document> documentFlux = convertEventsToMongoDocuments(streamId, Flux.fromIterable(cachedEvents), currentStreamVersion);
+                                                Mono<StreamVersionDiff> streamVersionDiffFlux = documentFlux.collectList().flatMap(documents -> {
+                                                    List<Document> stampedDocuments = stampAppendId(stampStreamPositions(documents, firstReservedPosition), appendId);
+                                                    final long newStreamVersion;
+                                                    if (stampedDocuments.isEmpty()) {
+                                                        newStreamVersion = currentStreamVersion;
+                                                    } else {
+                                                        newStreamVersion = stampedDocuments.getLast().getLong(STREAM_VERSION);
+                                                    }
+                                                    return insertAll(streamId, currentStreamVersion, writeCondition, stampedDocuments)
+                                                            .then(Mono.just(StreamVersionDiff.of(currentStreamVersion, newStreamVersion)));
+                                                });
+                                                return streamVersionDiffFlux.switchIfEmpty(Mono.just(StreamVersionDiff.of(currentStreamVersion, currentStreamVersion)));
+                                            }));
                         });
 
-                Mono<StreamVersionDiff> transaction = transactionalOperator.transactional(operation);
-                if (writeCondition.isAnyStreamVersion()) {
-                    transaction = retryOnlyWhenThisStoreOwnsTheTransaction(transaction, ANY_STREAM_VERSION_CONFLICT_RETRY);
-                }
+                Mono<StreamVersionDiff> transaction = reserve.flatMap(reservedPosition -> transactionalOperator.transactional(operation.apply(reservedPosition)));
+                transaction = retryOnlyWhenThisStoreOwnsTheTransaction(transaction,
+                        writeCondition.isAnyStreamVersion() ? ANY_STREAM_VERSION_CONFLICT_RETRY : RESERVED_POSITIONS_BELOW_STREAM_RETRY);
                 return transaction
                         .map(streamVersionDiff -> new WriteResult(streamId, streamVersionDiff.oldStreamVersion, streamVersionDiff.newStreamVersion, appendId));
             });
@@ -508,6 +521,30 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         } catch (ReflectiveOperationException e) {
             throw new IllegalStateException("The event store cannot verify that the MongoDB template uses the Spring transaction's session.", e);
         }
+    }
+
+    // A partial cursor can omit an entire shard, and a catch-up replay would then move past events it never read.
+    // The query gets a copy of its meta without the flag, since the query options may have set a meta that other
+    // queries share.
+    private static Query withoutPartialResults(Query query) {
+        Meta meta = query.getMeta();
+        if (!meta.getFlags().contains(Meta.CursorOption.PARTIAL)) {
+            return query;
+        }
+        Meta copy = new Meta();
+        if (meta.hasMaxTime()) {
+            copy.setMaxTimeMsec(meta.getRequiredMaxTimeMsec());
+        }
+        if (meta.hasComment()) {
+            copy.setComment(meta.getRequiredComment());
+        }
+        if (meta.getCursorBatchSize() != null) {
+            copy.setCursorBatchSize(meta.getCursorBatchSize());
+        }
+        copy.setAllowDiskUse(meta.getAllowDiskUse());
+        meta.getFlags().stream().filter(flag -> flag != Meta.CursorOption.PARTIAL).forEach(copy::addFlag);
+        query.setMeta(copy);
+        return query;
     }
 
     // Markers, the counter and the events run in order on one session. Only a caller's own writes can be above
@@ -1114,7 +1151,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         }
 
         private Query majority(Query query) {
-            return queryOptions.apply(query).withReadConcern(ReadConcern.MAJORITY);
+            return withoutPartialResults(queryOptions.apply(query)).withReadConcern(ReadConcern.MAJORITY);
         }
 
         @Override
@@ -1272,6 +1309,39 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         return mongoTemplate.findOne(queryOptions.apply(query.with(Sort.by(DESC, STREAM_VERSION)).limit(1)), Document.class, eventStoreCollectionName)
                 .map(documentWithLatestStreamVersion -> documentWithLatestStreamVersion.getLong(STREAM_VERSION))
                 .switchIfEmpty(Mono.just(0L));
+    }
+
+    private Mono<Document> latestEventOfStream(String streamId) {
+        Query query = readOptions.apply(streamIdEqualTo(streamId));
+        query.fields().include(STREAM_VERSION, OccurrentCloudEventExtension.POSITION);
+        return mongoTemplate.findOne(queryOptions.apply(query.with(Sort.by(DESC, STREAM_VERSION)).limit(1)), Document.class, eventStoreCollectionName);
+    }
+
+    // Absent on an event written before the store wrote positions
+    private static @Nullable Long positionOf(Document document) {
+        Object position = document.get(OccurrentCloudEventExtension.POSITION);
+        if (position instanceof Number number) {
+            return number.longValue();
+        }
+        return position instanceof String string ? Long.parseLong(string) : null;
+    }
+
+    // replaceInPlace reserves again inside the transaction, otherwise the attempt fails so its retry reserves a new block
+    private static Mono<Long> positionsAbove(@Nullable Long latestPosition, long reservedPosition, boolean replaceInPlace, Mono<Long> reserve) {
+        if (latestPosition == null || reservedPosition > latestPosition) {
+            return Mono.just(reservedPosition);
+        }
+        if (!replaceInPlace) {
+            return Mono.error(new ReservedPositionsBelowStreamException());
+        }
+        return reserve.flatMap(next -> positionsAbove(latestPosition, next, true, reserve));
+    }
+
+    // Signalled inside the transaction, so it aborts and the write retries with a new block
+    private static final class ReservedPositionsBelowStreamException extends RuntimeException {
+        ReservedPositionsBelowStreamException() {
+            super("The reserved positions are below the latest event of the stream", null, false, false);
+        }
     }
 
     private Flux<Document> insertAll(String streamId, long streamVersion, WriteCondition writeCondition, Collection<Document> documents) {
@@ -1469,6 +1539,15 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
     // store and a position above the counter, a missing one counting as zero, at the cost of a collection scan.
     private Mono<Void> warnOrFailOnEventsDamagedByUpdateEvent(String eventStoreCollectionName, ReactiveMongoTemplate mongoTemplate) {
         Bson damaged = requireRepairedEvents ? UpdateEventDamage.wrongPositionOrTagIndex() : UpdateEventDamage.positionStoredAsString();
+        // A negative counter is refused whatever requireRepairedEvents says, the next append would lose its event.
+        return mongoTemplate.findById(DcbMarkerModel.POSITION_DOCUMENT_ID, Document.class, dcbPositionCollectionName)
+                // With requireRepairedEvents set, wrongCounter below refuses it with the repair message.
+                .filter(counter -> !requireRepairedEvents && UpdateEventDamage.negativeCounter(counter))
+                .flatMap(negative -> Mono.<Void>error(UpdateEventRepairValidator.negativeCounter(eventStoreCollectionName)))
+                .switchIfEmpty(warnOrFailOnDamagedEvents(eventStoreCollectionName, mongoTemplate, damaged));
+    }
+
+    private Mono<Void> warnOrFailOnDamagedEvents(String eventStoreCollectionName, ReactiveMongoTemplate mongoTemplate, Bson damaged) {
         return mongoTemplate.execute(eventStoreCollectionName, collection ->
                         collection.find(damaged).limit(1).projection(Projections.include(ID)).first()).hasElements()
                 .flatMap(hasDamagedEvents -> hasDamagedEvents || !requireRepairedEvents ? Mono.just(hasDamagedEvents) : wrongCounter(eventStoreCollectionName, mongoTemplate))

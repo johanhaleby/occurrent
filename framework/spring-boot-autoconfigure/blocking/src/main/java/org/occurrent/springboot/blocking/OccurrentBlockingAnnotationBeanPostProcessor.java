@@ -1053,6 +1053,11 @@ class OccurrentBlockingAnnotationBeanPostProcessor implements BeanPostProcessor,
         return feedType != null && DomainEventFeed.class.isAssignableFrom(feedType);
     }
 
+    // Test hook, so a test can reach ProjectionAnnotationRegistrar.handoffTestHook.
+    ProjectionAnnotationRegistrar projectionRegistrarForTest() {
+        return projectionRegistrar;
+    }
+
     @Override
     public void destroy() {
         // In a finally so a saga that fails to close still leaves no projection replay running.

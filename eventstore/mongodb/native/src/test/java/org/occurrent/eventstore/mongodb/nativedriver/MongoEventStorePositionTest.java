@@ -16,6 +16,10 @@
 
 package org.occurrent.eventstore.mongodb.nativedriver;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.mongodb.ConnectionString;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
@@ -32,10 +36,14 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.occurrent.cloudevents.OccurrentCloudEventExtension;
 import org.occurrent.eventstore.api.WriteCondition;
+import org.occurrent.eventstore.api.dcb.DcbCloudEvents;
+import org.occurrent.eventstore.api.dcb.DcbCriteria;
+import org.occurrent.eventstore.api.dcb.Tag;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 import org.occurrent.testing.mongodb.OccurrentMongoFlush;
 import org.occurrent.testsupport.mongodb.MongoTestDatabase;
 import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
+import org.slf4j.LoggerFactory;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.mongodb.MongoDBContainer;
@@ -69,16 +77,25 @@ class MongoEventStorePositionTest {
 
     private MongoClient mongoClient;
     private String databaseName;
+    private ListAppender<ILoggingEvent> logAppender;
+    private Logger storeLogger;
 
     @BeforeEach
-    void create_mongo_client() {
+    void create_mongo_client_and_capture_the_store_log() {
         ConnectionString connectionString = new ConnectionString(mongoDBContainer.getReplicaSetUrl() + ".position");
         mongoClient = MongoClients.create(connectionString);
         databaseName = requireNonNull(connectionString.getDatabase());
+
+        logAppender = new ListAppender<>();
+        logAppender.start();
+        storeLogger = (Logger) LoggerFactory.getLogger(MongoEventStore.class);
+        storeLogger.addAppender(logAppender);
     }
 
     @AfterEach
-    void close_mongo_client() {
+    void close_mongo_client_and_release_the_log() {
+        storeLogger.detachAppender(logAppender);
+        logAppender.stop();
         mongoClient.close();
     }
 
@@ -131,6 +148,51 @@ class MongoEventStorePositionTest {
     }
 
     @Test
+    void startup_guard_warns_and_starts_a_stream_only_store_with_stream_position_over_an_unpositioned_event() {
+        seedUnpositionedEvent(EVENT_COLLECTION);
+
+        MongoEventStore eventStore = newEventStore(eventStoreConfig(STREAM).withStreamPosition().build());
+
+        assertThat(eventStore.writesPosition()).isTrue();
+        assertThat(warnings()).anySatisfy(message -> assertThat(message).contains("position-ordered reads and position-based catch-up skip"));
+    }
+
+    @Test
+    void startup_guard_refuses_to_start_a_dcb_store_over_an_unpositioned_event_by_default() {
+        seedUnpositionedEvent(EVENT_COLLECTION);
+
+        assertThatThrownBy(() -> newEventStore(eventStoreConfig(STREAM, DCB).build()))
+                .isExactlyInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("configured to require backfilled positions")
+                .hasMessageContaining("requireBackfilledPosition(false)");
+    }
+
+    @Test
+    void startup_guard_warns_and_starts_a_dcb_store_over_an_unpositioned_event_when_require_backfilled_position_is_turned_off() {
+        seedUnpositionedEvent(EVENT_COLLECTION);
+
+        MongoEventStore eventStore = newEventStore(eventStoreConfig(STREAM, DCB).requireBackfilledPosition(false).build());
+
+        assertThat(eventStore.writesPosition()).isTrue();
+        assertThat(warnings()).anySatisfy(message -> assertThat(message).contains("position-ordered reads and position-based catch-up skip"));
+    }
+
+    @Test
+    void a_dcb_store_and_a_stream_only_store_on_separate_collections_both_start_when_only_the_stream_collection_holds_an_unpositioned_event() {
+        seedUnpositionedEvent("stream_events");
+
+        MongoEventStore streamStore = newEventStore("stream_events", eventStoreConfig(STREAM).withStreamPosition().build());
+        MongoEventStore dcbStore = newEventStore("dcb_events", eventStoreConfig(STREAM, DCB).build());
+
+        CloudEvent appended = taggedEvent("DcbEvent");
+        dcbStore.append(List.of(appended));
+
+        assertThat(streamStore.writesPosition()).isTrue();
+        assertThat(warnings()).anySatisfy(message -> assertThat(message).contains("'stream_events'"));
+        assertThat(dcbStore.read(DcbCriteria.all()).events().stream().map(CloudEvent::getId)).containsExactly(appended.getId());
+    }
+
+    @Test
     void startup_guard_does_not_fire_when_all_existing_events_are_already_positioned() {
         MongoEventStore eventStore = newEventStore(eventStoreConfig(STREAM).withStreamPosition().build());
         eventStore.write("stream:1", WriteCondition.anyStreamVersion(), List.of(event("PositionedEvent")));
@@ -172,7 +234,27 @@ class MongoEventStorePositionTest {
     }
 
     private MongoEventStore newEventStore(EventStoreConfig config) {
-        return new MongoEventStore(mongoClient, databaseName, EVENT_COLLECTION, config);
+        return newEventStore(EVENT_COLLECTION, config);
+    }
+
+    private MongoEventStore newEventStore(String collectionName, EventStoreConfig config) {
+        return new MongoEventStore(mongoClient, databaseName, collectionName, config);
+    }
+
+    private void seedUnpositionedEvent(String collectionName) {
+        newEventStore(collectionName, eventStoreConfig(STREAM).withoutStreamPosition().build())
+                .write("stream:1", WriteCondition.anyStreamVersion(), List.of(event("PreExistingEvent")));
+    }
+
+    private List<String> warnings() {
+        return logAppender.list.stream()
+                .filter(event -> event.getLevel() == Level.WARN)
+                .map(ILoggingEvent::getFormattedMessage)
+                .toList();
+    }
+
+    private static CloudEvent taggedEvent(String type) {
+        return DcbCloudEvents.withTags(event(type), List.of(Tag.parse("name:1")));
     }
 
     private List<String> indexNames() {

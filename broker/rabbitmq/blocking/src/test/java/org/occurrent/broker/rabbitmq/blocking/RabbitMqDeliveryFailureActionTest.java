@@ -97,7 +97,7 @@ class RabbitMqDeliveryFailureActionTest {
         RabbitMqDeliveryFailureAction action = new RabbitMqDeliveryFailureAction(consumeChannel, DeliveryFailurePolicy.PARK,
                 parkingPublisher, parkingDestination, LoggerFactory.getLogger(getClass()));
 
-        RabbitMqHeldWindow.Outcome outcome = action.apply(42L, new BasicProperties(), new byte[0]);
+        RabbitMqHeldWindow.Outcome outcome = action.apply(42L, new BasicProperties(), new byte[0], () -> true);
 
         assertThat(outcome).isEqualTo(RabbitMqHeldWindow.Outcome.FAILED);
         verify(consumeChannel, never()).basicNack(anyLong(), anyBoolean(), anyBoolean());
@@ -118,7 +118,7 @@ class RabbitMqDeliveryFailureActionTest {
         RabbitMqDeliveryFailureAction action = new RabbitMqDeliveryFailureAction(consumeChannel, DeliveryFailurePolicy.PARK,
                 parkingPublisher, parkingDestination, LoggerFactory.getLogger(getClass()));
 
-        RabbitMqHeldWindow.Outcome outcome = action.apply(42L, new BasicProperties(), new byte[0]);
+        RabbitMqHeldWindow.Outcome outcome = action.apply(42L, new BasicProperties(), new byte[0], () -> true);
 
         assertThat(outcome).isEqualTo(RabbitMqHeldWindow.Outcome.UNCERTAIN);
         verify(consumeChannel, never()).basicNack(anyLong(), anyBoolean(), anyBoolean());
@@ -139,7 +139,7 @@ class RabbitMqDeliveryFailureActionTest {
         RabbitMqDeliveryFailureAction action = new RabbitMqDeliveryFailureAction(consumeChannel, DeliveryFailurePolicy.PARK,
                 parkingPublisher, parkingDestination, log);
 
-        assertThatThrownBy(() -> action.apply(42L, new BasicProperties(), new byte[0]))
+        assertThatThrownBy(() -> action.apply(42L, new BasicProperties(), new byte[0], () -> true))
                 .isInstanceOf(RabbitMqSourceException.class);
 
         verifyNoInteractions(log);
@@ -161,7 +161,7 @@ class RabbitMqDeliveryFailureActionTest {
                 parkingPublisher, parkingDestination, log);
 
         // When
-        action.apply(42L, new BasicProperties(), new byte[0]);
+        action.apply(42L, new BasicProperties(), new byte[0], () -> true);
 
         // Then
         assertThat(logged.list).singleElement().satisfies(event -> assertAll(
@@ -229,7 +229,7 @@ class RabbitMqDeliveryFailureActionTest {
         RabbitMqDeliveryFailureAction action = new RabbitMqDeliveryFailureAction(consumeChannel, DeliveryFailurePolicy.PARK,
                 parkingPublisher, parkingDestination, LoggerFactory.getLogger(getClass()));
 
-        action.apply(42L, originalProperties, originalBody);
+        action.apply(42L, originalProperties, originalBody, () -> true);
 
         verify(parkingPublisher).publish("exchange", "routingKey", originalProperties, originalBody);
     }
@@ -252,7 +252,7 @@ class RabbitMqDeliveryFailureActionTest {
         RabbitMqDeliveryFailureAction action = new RabbitMqDeliveryFailureAction(consumeChannel, DeliveryFailurePolicy.PARK,
                 parkingPublisher, parkingDestination, LoggerFactory.getLogger(getClass()));
 
-        action.apply(42L, originalProperties, originalBody);
+        action.apply(42L, originalProperties, originalBody, () -> true);
 
         ArgumentCaptor<BasicProperties> parkedPropertiesCaptor = ArgumentCaptor.forClass(BasicProperties.class);
         verify(parkingPublisher).publish(eq("exchange"), eq("routingKey"), parkedPropertiesCaptor.capture(), eq(originalBody));
@@ -281,7 +281,7 @@ class RabbitMqDeliveryFailureActionTest {
         RabbitMqDeliveryFailureAction action = new RabbitMqDeliveryFailureAction(consumeChannel, DeliveryFailurePolicy.PARK,
                 parkingPublisher, parkingDestination, LoggerFactory.getLogger(getClass()));
 
-        action.apply(42L, originalProperties, originalBody);
+        action.apply(42L, originalProperties, originalBody, () -> true);
 
         ArgumentCaptor<BasicProperties> parkedPropertiesCaptor = ArgumentCaptor.forClass(BasicProperties.class);
         verify(parkingPublisher).publish(eq("exchange"), eq("routingKey"), parkedPropertiesCaptor.capture(), eq(originalBody));

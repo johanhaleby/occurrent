@@ -189,6 +189,7 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
         subscriptionModel = modelOver(new ReactiveMongoTemplate(subscriberClient, databaseName), configuration());
         Logger logger = (Logger) LoggerFactory.getLogger(ReactorMongoSubscriptionModel.class);
         logger.setLevel(Level.INFO);
+        modelLog.list = new CopyOnWriteArrayList<>();
         modelLog.start();
         logger.addAppender(modelLog);
     }
@@ -721,11 +722,13 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
                 .allSatisfy(reopen -> assertThat(CommandLog.changeStreamField(reopen, "startAtOperationTime")).isNotNull()));
         subscriptionModel.pauseSubscription(subscriptionId);
         // The history is lost at the next reopen, which is the one of the resume
-        FailPoint.failNext(mongoClient, SUBSCRIBER_APPLICATION_NAME, "aggregate", new Document("errorCode", 286));
+        // Not failNext, since an aggregate the paused run already sent can reach the server after this and use up the one failure
+        FailPoint.failing(mongoClient, SUBSCRIBER_APPLICATION_NAME, "aggregate", "alwaysOn", new Document("errorCode", 286));
         subscriptionModel.resumeSubscription(subscriptionId, StartAt.dynamic(ctx -> StartAt.checkpoint(GlobalCheckpoint.of(7))));
 
         // Then the listener is asked with the resume token the subscription opened at, and takes the subscription over
         await().atMost(10, SECONDS).untilAsserted(() -> assertThat(asked).containsExactly(subscriptionId + "@" + ofAnotherCollection.asString()));
+        FailPoint.off(mongoClient);
         await().atMost(10, SECONDS).untilAsserted(() -> assertThat(subscriptionModel.isPaused(subscriptionId)).isTrue());
     }
 
@@ -755,11 +758,13 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
                 .allSatisfy(reopen -> assertThat(CommandLog.changeStreamField(reopen, "startAtOperationTime")).isNotNull()));
         subscriptionModel.pauseSubscription(subscriptionId);
         // The history is lost at the next reopen, which is the one of the resume
-        FailPoint.failNext(mongoClient, SUBSCRIBER_APPLICATION_NAME, "aggregate", new Document("errorCode", 286));
+        // Not failNext, since an aggregate the paused run already sent can reach the server after this and use up the one failure
+        FailPoint.failing(mongoClient, SUBSCRIBER_APPLICATION_NAME, "aggregate", "alwaysOn", new Document("errorCode", 286));
         subscriptionModel.resumeSubscription(subscriptionId, StartAt.checkpoint(timeAsString));
 
         // Then the listener is asked with the checkpoint the resume opened at, not the token, since a resume at a position of its own opens at that position
         await().atMost(10, SECONDS).untilAsserted(() -> assertThat(asked).containsExactly(subscriptionId + "@" + timeAsString.asString()));
+        FailPoint.off(mongoClient);
         await().atMost(10, SECONDS).untilAsserted(() -> assertThat(subscriptionModel.isPaused(subscriptionId)).isTrue());
     }
 
@@ -856,7 +861,7 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
     }
 
     @Test
-    void a_pause_after_the_server_cannot_find_the_first_answer_of_a_dynamic_position_leaves_the_resumed_run_to_ask_it_again_and_open_where_it_answers() throws InterruptedException {
+    void a_pause_after_the_server_cannot_find_the_first_answer_of_a_dynamic_position_leaves_the_resumed_run_to_ask_it_again_and_open_no_later_than_the_refused_token() throws InterruptedException {
         // Given a model that has fallen back to the change stream of Spring, an event written after the time of a token of
         // another collection, and a dynamic position that answers that token first and a position after the event when asked again
         useTheChangeStreamOfSpring();
@@ -889,10 +894,53 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
         NameDefined later = nameDefined();
         write(later);
 
-        // Then the resumed run asks the position again and opens after the first event, so only the later one is delivered
+        // Then the resumed run asks the position again, and since its answer is after the refused token it opens at the time inside the token, so the first event is delivered too
         await().atMost(15, SECONDS).until(() -> delivered.contains(later.eventId()));
-        assertThat(delivered).as("events delivered by the resumed run, which opens where the position answered when asked again").containsExactly(later.eventId());
+        assertThat(delivered).as("events delivered by the resumed run, which opens at the time inside the refused token when the position answers a later one").containsExactly(written.eventId(), later.eventId());
         assertThat(answers).as("times the dynamic position was asked, by the run the pause closed and by the resumed run").hasValue(2);
+    }
+
+    @Test
+    void a_dynamic_position_answering_a_later_position_the_second_time_still_delivers_the_event_when_the_server_refuses_the_first_answer_before_the_cursor_exists() {
+        // Given an event written after the time of a token of another collection, and a dynamic position that answers that token first
+        // and a position well after the event when asked again
+        Checkpoint ofAnotherCollection = tokenOfAnotherCollection();
+        NameDefined written = nameDefined();
+        write(written);
+        BsonTimestamp wellAfterTheEvent = new BsonTimestamp(MongoCommons.clusterTimeOf(ofAnotherCollection).getTime() + 3600, 0);
+        AtomicInteger answers = new AtomicInteger();
+        StartAt startAt = StartAt.dynamic(ctx -> StartAt.checkpoint(answers.incrementAndGet() == 1 ? ofAnotherCollection : new MongoOperationTimeCheckpoint(wellAfterTheEvent)));
+        CopyOnWriteArrayList<String> delivered = new CopyOnWriteArrayList<>();
+
+        // When the server refuses the first aggregate with 280, so the refusal comes before the driver has a cursor
+        FailPoint.failNext(mongoClient, SUBSCRIBER_APPLICATION_NAME, "aggregate", new Document("errorCode", 280));
+        subscriptionModel.subscribe("refused-before-the-cursor-exists", startAt, event -> Mono.fromRunnable(() -> delivered.add(event.getId())));
+
+        // Then the retry opens no later than the time inside the refused token, so the event is delivered
+        await().atMost(15, SECONDS).until(() -> delivered.contains(written.eventId()));
+        assertThat(delivered).as("events delivered after the server refused the token before a cursor existed").containsExactly(written.eventId());
+        assertThat(answers.get()).as("times the dynamic position was asked, by the refused opening and by the retry").isGreaterThanOrEqualTo(2);
+    }
+
+    @Test
+    void a_dynamic_position_answering_a_later_position_the_second_time_still_delivers_the_event_when_the_server_refuses_the_first_answer_on_a_getmore_of_the_cursor() {
+        // Given an event written after the time of a token of another collection, and a dynamic position that answers that token first
+        // and a position well after the event when asked again
+        Checkpoint ofAnotherCollection = tokenOfAnotherCollection();
+        NameDefined written = nameDefined();
+        write(written);
+        BsonTimestamp wellAfterTheEvent = new BsonTimestamp(MongoCommons.clusterTimeOf(ofAnotherCollection).getTime() + 3600, 0);
+        AtomicInteger answers = new AtomicInteger();
+        StartAt startAt = StartAt.dynamic(ctx -> StartAt.checkpoint(answers.incrementAndGet() == 1 ? ofAnotherCollection : new MongoOperationTimeCheckpoint(wellAfterTheEvent)));
+        CopyOnWriteArrayList<String> delivered = new CopyOnWriteArrayList<>();
+
+        // When the server refuses the first getMore with 280, after the cursor has opened
+        FailPoint.failNext(mongoClient, SUBSCRIBER_APPLICATION_NAME, "getMore", new Document("errorCode", 280));
+        subscriptionModel.subscribe("refused-after-the-cursor-opened", startAt, event -> Mono.fromRunnable(() -> delivered.add(event.getId())));
+
+        // Then the retry opens no later than the time inside the refused token, so the event is delivered
+        await().atMost(15, SECONDS).until(() -> delivered.contains(written.eventId()));
+        assertThat(delivered).as("events delivered after the server refused the token on a getMore").containsExactly(written.eventId());
     }
 
     @Test

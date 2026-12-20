@@ -212,8 +212,8 @@ class ReactorStreamCatchupSubscriptionModelAfterShutdownTest {
         model.stop();
         model.subscribe("parked", FILTER, StartAt.checkpoint(GlobalCheckpoint.of(0)), cloudEvent -> Mono.empty());
 
-        // The first read clears the pauses asked for during a replay, the second unparks the parked subscriptions
-        hook.afterValues(2, model.namedSubscriptions::beginShutdown);
+        // The read the start makes itself to go through the parked subscriptions
+        hook.afterTheReadIn("claimLaunchesAfterStart",model.namedSubscriptions::beginShutdown);
         model.start(true);
         model.shutdown();
 
@@ -262,16 +262,14 @@ class ReactorStreamCatchupSubscriptionModelAfterShutdownTest {
         }
     }
 
-    // Takes the place of the map of catch-ups in flight and runs a hook right after the nth read of it, or right after
-    // the first read of it that a given method of the catch-up makes itself. That puts the hook between a call reading a
+    // Takes the place of the map of catch-ups in flight and runs a hook right after the nth get of it, or right after
+    // the first get or values() read of it that a given method of the catch-up makes itself. That puts the hook between a call reading a
     // catch-up and acting on it, which no thread schedule reaches every time. Naming the method keeps the hook in place
     // when a read is added elsewhere in the call.
     @SuppressWarnings({"rawtypes", "unchecked"})
     private static final class CatchingUpHook extends ConcurrentHashMap {
         private final AtomicInteger getsLeft = new AtomicInteger();
-        private final AtomicInteger valuesLeft = new AtomicInteger();
         private final AtomicReference<@Nullable Runnable> afterGet = new AtomicReference<>();
-        private final AtomicReference<@Nullable Runnable> afterValues = new AtomicReference<>();
         private final AtomicReference<@Nullable String> readIn = new AtomicReference<>();
         private final AtomicReference<@Nullable Runnable> afterRead = new AtomicReference<>();
 
@@ -297,24 +295,23 @@ class ReactorStreamCatchupSubscriptionModelAfterShutdownTest {
             afterRead.set(hook);
         }
 
-        void afterValues(int nth, Runnable hook) {
-            valuesLeft.set(nth);
-            afterValues.set(hook);
-        }
-
         @Override
         public Object get(Object key) {
             Object value = super.get(key);
             runOnNth(getsLeft, afterGet);
+            runIfReadInTheNamedMethod();
+            return value;
+        }
+
+        private void runIfReadInTheNamedMethod() {
             if (afterRead.get() != null && calledFrom(readIn.get())) {
                 readIn.set(null);
                 requireNonNull(afterRead.getAndSet(null)).run();
             }
-            return value;
         }
 
         private static boolean calledFrom(@Nullable String method) {
-            return StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE).walk(frames -> frames.skip(2).findFirst())
+            return StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE).walk(frames -> frames.skip(3).findFirst())
                     .filter(caller -> caller.getDeclaringClass() == NamedCatchupSupport.class && caller.getMethodName().equals(method))
                     .isPresent();
         }
@@ -322,7 +319,7 @@ class ReactorStreamCatchupSubscriptionModelAfterShutdownTest {
         @Override
         public Collection values() {
             Collection values = super.values();
-            runOnNth(valuesLeft, afterValues);
+            runIfReadInTheNamedMethod();
             return values;
         }
 

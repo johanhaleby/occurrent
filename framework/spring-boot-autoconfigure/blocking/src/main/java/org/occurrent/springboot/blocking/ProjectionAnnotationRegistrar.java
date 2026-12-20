@@ -136,6 +136,30 @@ class ProjectionAnnotationRegistrar {
     // the replay is running: a stop that lands before the thread gets scheduled would otherwise be cleared by the
     // catch-up itself and the replay would run into a closing store.
     private volatile boolean closing = false;
+    // Test hook, never set in production. A test blocks in it to hold one thread at a point where an entry of
+    // backgroundCatchUps is about to leave the queue, and runs close() meanwhile.
+    volatile Consumer<Handoff> handoffTestHook = handoff -> {
+    };
+
+    // The points the test hook is called at, see handoffTestHook.
+    enum Handoff {
+        // close(), after it set closing and withdrew the keys it holds, before it stops anything.
+        CLOSE_AFTER_TRANSITION,
+        // close(), after it set closing and before it drains backgroundCatchUps.
+        CLOSE_BEFORE_DRAIN,
+        // A feed's register(), after it has built the registration and before it takes the lock that publishes it.
+        BEFORE_PUBLICATION,
+        // registeredForCatchUp and registerLiveOnly, after the feed is registered, before the caller starts anything.
+        FEED_REGISTERED,
+        // A start that queued its entry, before it reads closing or hands the entry over.
+        START_QUEUED,
+        // A start that did not defer, after its placeholder would have left the queue and before the work that
+        // replaces it is registered.
+        START_BEFORE_REPLACEMENT,
+        // An entry that is about to be stopped by the thread that added it, before the stop.
+        ENTRY_BEFORE_STOP
+    }
+
     // A live-only feed registration can outlive the registrar and keeps a reference to this flag.
     private final AtomicBoolean liveOnlyContextOpen = new AtomicBoolean(true);
 
@@ -154,7 +178,9 @@ class ProjectionAnnotationRegistrar {
     private @Nullable ScheduledExecutorService recordingPollScheduler;
     private @Nullable ExecutorService recordingTickExecutor;
 
-    private record DomainFeedCatchUp(String id, DomainEventFeed<?> feed, boolean waitUntilStarted) {
+    // registration is the entry registeredForCatchUp queued when it registered the feed, handed to the start that
+    // follows, see startDomainFeedCatchUp.
+    private record DomainFeedCatchUp(String id, DomainEventFeed<?> feed, boolean waitUntilStarted, BackgroundCatchUp registration) {
     }
 
     private record BackgroundCatchUp(Future<?> task, Runnable stop, @Nullable Thread skipJoinOnClose) {
@@ -194,6 +220,10 @@ class ProjectionAnnotationRegistrar {
             closing = true;
             activationsToCancel = List.copyOf(liveOnlyActivations);
             liveOnlyActivations.clear();
+            // Withdrawn in the same step as closing is set, so no catch-up of a registration this registrar made is let
+            // in once closing is set, see registeredForCatchUp. A registration published later is withdrawn by its gate.
+            domainFeedRegistrations.forEach(CatchUpWanted::withdraw);
+            activationsToCancel.forEach(CatchUpWanted::withdraw);
             pollSchedulerToClose = recordingPollScheduler;
             if (pollSchedulerToClose != null) {
                 pollSchedulerToClose.shutdownNow();
@@ -203,8 +233,8 @@ class ProjectionAnnotationRegistrar {
                 tickExecutorToClose.shutdownNow();
             }
         }
-        // Before anything is stopped, see registeredForCatchUp
-        domainFeedRegistrations.forEach(CatchUpWanted::withdraw);
+        handoffTestHook.accept(Handoff.CLOSE_AFTER_TRANSITION);
+        // Before anything is stopped
         activationsToCancel.forEach(LiveOnlyFeedActivation::cancel);
         awaitTermination(pollSchedulerToClose);
         awaitTermination(tickExecutorToClose);
@@ -218,6 +248,7 @@ class ProjectionAnnotationRegistrar {
         // Drained by polling before anything is stopped, so an entry added while this runs is either taken here or
         // left in the queue, never cleared without being stopped and waited for. Everything is stopped before
         // anything is waited for, which is why they come out into a list first rather than one at a time.
+        handoffTestHook.accept(Handoff.CLOSE_BEFORE_DRAIN);
         List<BackgroundCatchUp> draining = new ArrayList<>();
         BackgroundCatchUp polled;
         while ((polled = backgroundCatchUps.poll()) != null) {
@@ -273,35 +304,81 @@ class ProjectionAnnotationRegistrar {
     // for after the withdrawal returns at once too. One the application started before it is the application's to stop.
     // close() waits only for the catch-ups it runs itself, and stops another only by stopping one of its own on the
     // same feed.
-    private <E> boolean registeredForCatchUp(DomainEventFeed<E> feed, String id, MaterializedView<E> view, Filter replayFilter) {
-        Object key = new Object();
+    // Registering puts the feed into buffering mode, so a delivery can wait in acceptAndWait from then on, and only a
+    // stop of the feed releases it. The entry close() stops it with is therefore queued before register() runs, under
+    // the same lock as the closing check, and the caller hands it to the start that follows, see
+    // startDomainFeedCatchUp. A feed with no registration ignores a stop, so the key is a PublicationGate. close() sets
+    // closing and withdraws every key it holds in one step under recordingLock, so once closing is set no catch-up of a
+    // registration it holds a key for is let in. The feed publishes the registration through the gate, under that lock.
+    // If closing is set the gate has the registration withdrawn and stopped before it is visible, so no thread sees one
+    // that a catch-up could still run on. Otherwise close() runs after the registration is visible and withdraws it with
+    // the others. The entry stops the feed only if this registration was published, since a register() that throws
+    // because the application registered a projection already must not stop that one.
+    // Answers the queued entry, or null when the context was closing before anything was queued.
+    private <E> @Nullable BackgroundCatchUp registeredForCatchUp(DomainEventFeed<E> feed, String id, MaterializedView<E> view, Filter replayFilter) {
+        PublicationGate gate = new PublicationGate();
+        FutureTask<Void> notRun = new FutureTask<>(() -> null);
+        notRun.cancel(false);
+        BackgroundCatchUp registration = new BackgroundCatchUp(notRun, () -> {
+            if (gate.published) {
+                feed.stopCatchUp();
+            }
+        });
         synchronized (recordingLock) {
             if (closing) {
-                return false;
+                return null;
             }
-            domainFeedRegistrations.add(key);
+            domainFeedRegistrations.add(gate);
+            backgroundCatchUps.add(registration);
         }
         boolean registered = false;
         try {
-            CatchUpWanted.registerAs(key, () -> feed.register(id, view, replayFilter));
+            CatchUpWanted.registerAs(gate, () -> feed.register(id, view, replayFilter));
             registered = true;
         } finally {
             if (!registered) {
-                domainFeedRegistrations.remove(key);
+                domainFeedRegistrations.remove(gate);
+                backgroundCatchUps.remove(registration);
             }
         }
-        return true;
+        handoffTestHook.accept(Handoff.FEED_REGISTERED);
+        return registration;
     }
 
-    // Take one entry out of a queue close() drains and stop it. Stopping happens whether or not the removal found
-    // it, because close() may have taken and stopped it before this registration activated anything, and an
+    // The key of one register() call on a DomainEventFeed, see registeredForCatchUp and registerLiveOnly. The feed
+    // publishes its registration through publish, which holds recordingLock, the lock close() sets closing under, and
+    // refuses first if closing is set.
+    private final class PublicationGate implements CatchUpWanted.PublicationGuard {
+        private volatile boolean published = false;
+
+        @Override
+        public void publish(Runnable publish, Runnable refuse) {
+            handoffTestHook.accept(Handoff.BEFORE_PUBLICATION);
+            synchronized (recordingLock) {
+                if (closing) {
+                    refuse.run();
+                }
+                publish.run();
+                published = true;
+            }
+        }
+    }
+
+    // Stop one entry of a queue close() drains, then take it out. Stopping happens whether or not close() already took
+    // the entry, because close() may have taken and stopped it before this registration activated anything, and an
     // activation after that shutdown starts a replay nothing is left to stop. Every stop here is safe to call twice.
+    // The entry stays in the queue until the stop has returned. Taking it out first lets a close() that drains find
+    // nothing to stop, and return while a delivery on that feed still waits for this activation.
     //
     // Named rather than inlined because https://github.com/johanhaleby/occurrent/issues/987 needs this same undo of
     // a single activation if it compensates rather than validating everything up front.
-    private static <T> void removeThenStop(Queue<T> entries, T entry, Consumer<T> stop) {
-        entries.remove(entry);
-        stop.accept(entry);
+    private <T> void stopThenRemove(Queue<T> entries, T entry, Consumer<T> stop) {
+        try {
+            handoffTestHook.accept(Handoff.ENTRY_BEFORE_STOP);
+            stop.accept(entry);
+        } finally {
+            entries.remove(entry);
+        }
     }
 
     // Run a catch-up on the calling thread, tracked exactly as a background one is, so close() can stop it and wait
@@ -315,14 +392,22 @@ class ProjectionAnnotationRegistrar {
     }
 
     private boolean runTrackedOnThisThread(Runnable work, Runnable stop, @Nullable Thread skipJoinOnClose) {
+        return runTrackedOnThisThread(work, stop, skipJoinOnClose, null);
+    }
+
+    // replaced is the entry the new one takes over from, removed once the new one is queued, see startDomainFeedCatchUp.
+    private boolean runTrackedOnThisThread(Runnable work, Runnable stop, @Nullable Thread skipJoinOnClose, @Nullable BackgroundCatchUp replaced) {
         FutureTask<Void> task = new FutureTask<>(() -> {
             work.run();
             return null;
         });
         BackgroundCatchUp tracked = new BackgroundCatchUp(task, stop, skipJoinOnClose);
         backgroundCatchUps.add(tracked);
+        if (replaced != null) {
+            backgroundCatchUps.remove(replaced);
+        }
         if (closing) {
-            removeThenStop(backgroundCatchUps, tracked, entry -> entry.stop().run());
+            stopThenRemove(backgroundCatchUps, tracked, entry -> entry.stop().run());
             // Cancelled rather than left unstarted, because a close() that drained this entry between the add and
             // this read is already waiting on it and would otherwise sit out the whole shutdown budget for a task
             // nothing is going to run. Cancelling releases that wait at once.
@@ -361,7 +446,7 @@ class ProjectionAnnotationRegistrar {
             return false;
         }
         if (catchupModel instanceof CatchupThenPushSubscriptionModel model) {
-            removeThenStop(pushModels, model, CatchupThenPushSubscriptionModel::shutdown);
+            stopThenRemove(pushModels, model, CatchupThenPushSubscriptionModel::shutdown);
         } else if (subscribable instanceof CancellableSubscriptions cancellable) {
             cancellable.cancelSubscription(id);
         }
@@ -374,24 +459,84 @@ class ProjectionAnnotationRegistrar {
         DomainFeedCatchUp polled;
         // Poll until empty, never iterate then clear, since an entry added between those two is dropped.
         while ((polled = domainFeedsToCatchUp.poll()) != null) {
-            startDomainFeedCatchUp(polled.feed(), polled.id(), polled.waitUntilStarted(), polled.feed()::catchUpAll);
+            startDomainFeedCatchUp(polled.feed(), polled.id(), polled.waitUntilStarted(), polled.feed()::catchUpAll, polled.registration());
         }
     }
 
-    private boolean startDomainFeedCatchUp(DomainEventFeed<?> feed, String id, boolean waitUntilStarted, Runnable catchUp) {
+    // registration is the entry registeredForCatchUp queued, taken out once this start's own entry is queued.
+    private boolean startDomainFeedCatchUp(DomainEventFeed<?> feed, String id, boolean waitUntilStarted, Runnable catchUp, BackgroundCatchUp registration) {
         Runnable backgroundReplay = recordingProgress(id, retryingAfterInterruptedFailure(id, feed, catchUp));
-        if (deferDomainFeedActivation(feed, id, () -> runTrackedOnThisThread(backgroundReplay, feed::stopCatchUp))) {
+        // Tracked from the moment the start is queued, not when it runs. A start requested from inside another
+        // handler waits for that handler to return, which can be after close(), and a delivery waiting on this feed
+        // is released only by the stop close() sends. See https://github.com/johanhaleby/occurrent/issues/1685.
+        AtomicBoolean claimed = new AtomicBoolean();
+        FutureTask<Void> queuedTask = new FutureTask<>(() -> {
+            backgroundReplay.run();
+            return null;
+        });
+        BackgroundCatchUp queued = new BackgroundCatchUp(queuedTask, () -> {
+            feed.stopCatchUp();
+            // A start that has not run never will, and a close() waiting on it need not sit out its budget.
+            if (claimed.compareAndSet(false, true)) {
+                queuedTask.cancel(false);
+            }
+        });
+        backgroundCatchUps.add(queued);
+        backgroundCatchUps.remove(registration);
+        boolean deferred;
+        try {
+            deferred = deferDomainFeedActivation(feed, id, () -> {
+                try {
+                    if (!closing && claimed.compareAndSet(false, true)) {
+                        queuedTask.run();
+                        try {
+                            queuedTask.get();
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new IllegalStateException(e);
+                        } catch (ExecutionException e) {
+                            switch (e.getCause()) {
+                                case RuntimeException runtime -> throw runtime;
+                                case Error error -> throw error;
+                                case null, default -> throw new IllegalStateException(e.getCause());
+                            }
+                        }
+                    }
+                } finally {
+                    // An activation that does not run leaves its entry for close() to stop. If close() has not
+                    // drained yet it must still find the entry until the feed is stopped.
+                    stopThenRemove(backgroundCatchUps, queued, entry -> {
+                        if (queuedTask.isCancelled() || !queuedTask.isDone()) {
+                            entry.stop().run();
+                        }
+                    });
+                }
+            });
+        } catch (RuntimeException | Error e) {
+            // Nothing was queued, deferActivation throws before it adds the activation, so no delivery waits on it.
+            backgroundCatchUps.remove(queued);
+            throw e;
+        }
+        handoffTestHook.accept(Handoff.START_QUEUED);
+        if (deferred) {
+            if (closing) {
+                // close() may have drained before the add above, so stop what it could not see.
+                stopThenRemove(backgroundCatchUps, queued, entry -> entry.stop().run());
+            }
             return true;
         }
+        // The placeholder stays in the queue until the work that replaces it is, so a close() that drains in between
+        // finds something to stop. The replacements refuse on closing and stop the feed themselves.
+        handoffTestHook.accept(Handoff.START_BEFORE_REPLACEMENT);
         if (waitUntilStarted && BackgroundStartup.waitsForCatchUp("@Projection", id, feed.isLiveFeedReady())) {
-            return runTrackedOnThisThread(recordingProgress(id, catchUp), feed::stopCatchUp);
+            return runTrackedOnThisThread(recordingProgress(id, catchUp), feed::stopCatchUp, null, queued);
         }
-        return runInBackground("occurrent-domain-feed-catchup", id, backgroundReplay, feed::stopCatchUp, true);
+        return runInBackground("occurrent-domain-feed-catchup", id, backgroundReplay, feed::stopCatchUp, true, queued);
     }
 
     private <E> @Nullable LiveOnlyFeedActivation registerLiveOnly(DomainEventFeed<E> feed, String id,
                                                                    MaterializedView<E> view, Filter replayFilter) {
-        LiveOnlyFeedActivation activation = new LiveOnlyFeedActivation(liveOnlyContextOpen::get);
+        LiveOnlyFeedActivation activation = new LiveOnlyFeedActivation(liveOnlyContextOpen::get, new PublicationGate());
         synchronized (recordingLock) {
             if (closing) {
                 return null;
@@ -400,6 +545,7 @@ class ProjectionAnnotationRegistrar {
         }
         try {
             CatchUpWanted.registerAs(activation, () -> feed.register(id, view, replayFilter));
+            handoffTestHook.accept(Handoff.FEED_REGISTERED);
             return activation;
         } catch (Throwable failure) {
             forgetLiveOnly(activation);
@@ -410,6 +556,17 @@ class ProjectionAnnotationRegistrar {
     private void forgetLiveOnly(LiveOnlyFeedActivation activation) {
         synchronized (recordingLock) {
             liveOnlyActivations.remove(activation);
+        }
+    }
+
+    // A live-only start that finished has nothing for close() to cancel, but its registration stays on the feed and the
+    // application can still ask it for a catch-up, so close() must withdraw its key like any other. Moved under the same
+    // lock close() reads both collections under, so close() has it in one of them or already withdrew it.
+    private void retireLiveOnly(LiveOnlyFeedActivation activation) {
+        synchronized (recordingLock) {
+            if (liveOnlyActivations.remove(activation) && !closing) {
+                domainFeedRegistrations.add(activation);
+            }
         }
     }
 
@@ -429,7 +586,7 @@ class ProjectionAnnotationRegistrar {
             try {
                 return runTrackedOnThisThread(activation, registered::cancel, Thread.currentThread());
             } finally {
-                forgetLiveOnly(registered);
+                retireLiveOnly(registered);
             }
         };
         return deferDomainFeedActivation(feed, id, start::getAsBoolean) || start.getAsBoolean();
@@ -455,6 +612,11 @@ class ProjectionAnnotationRegistrar {
     // A domainFeed failure is logged here with the state it puts the feed in. A push model logs its own catch-up
     // failure with what recovers the subscription, so for one of those this logs only that the catch-up failed.
     private boolean runInBackground(String threadName, String id, Runnable work, Runnable stop, boolean domainFeed) {
+        return runInBackground(threadName, id, work, stop, domainFeed, null);
+    }
+
+    // replaced is the entry the new one takes over from, removed once the new one is queued, see startDomainFeedCatchUp.
+    private boolean runInBackground(String threadName, String id, Runnable work, Runnable stop, boolean domainFeed, @Nullable BackgroundCatchUp replaced) {
         FutureTask<Void> task = new FutureTask<>(() -> {
             try {
                 // Read again here, and not only before the thread was started, because stopCatchUp() only takes effect
@@ -497,8 +659,11 @@ class ProjectionAnnotationRegistrar {
         // before the add.
         BackgroundCatchUp tracked = new BackgroundCatchUp(task, stop);
         backgroundCatchUps.add(tracked);
+        if (replaced != null) {
+            backgroundCatchUps.remove(replaced);
+        }
         if (closing) {
-            removeThenStop(backgroundCatchUps, tracked, entry -> entry.stop().run());
+            stopThenRemove(backgroundCatchUps, tracked, entry -> entry.stop().run());
             // Cancelled for the same reason runTrackedOnThisThread cancels, a close() that drained this entry
             // between the add and this read waiting out the shutdown budget on a task no thread was ever started for.
             task.cancel(false);
@@ -984,8 +1149,9 @@ class ProjectionAnnotationRegistrar {
         if (SubscriptionAnnotations.subscriptionsStartOnTheirOwn(applicationContext)) {
             if (catchesUp) {
                 // Refused once close() has begun, as a manual start is, see registeredForCatchUp
-                if (registeredForCatchUp(feed, id, materializedView, eventFilter)) {
-                    domainFeedsToCatchUp.add(new DomainFeedCatchUp(id, feed, waitUntilStarted));
+                BackgroundCatchUp registration = registeredForCatchUp(feed, id, materializedView, eventFilter);
+                if (registration != null) {
+                    domainFeedsToCatchUp.add(new DomainFeedCatchUp(id, feed, waitUntilStarted, registration));
                 }
             } else {
                 LiveOnlyFeedActivation activation = registerLiveOnly(feed, id, materializedView, eventFilter);
@@ -1012,10 +1178,11 @@ class ProjectionAnnotationRegistrar {
                     return activation != null && goLive(feed, id, activation);
                 }
                 // Checked again before the registration, see registeredForCatchUp
-                if (!registeredForCatchUp(feed, id, materializedView, eventFilter)) {
+                BackgroundCatchUp registration = registeredForCatchUp(feed, id, materializedView, eventFilter);
+                if (registration == null) {
                     return false;
                 }
-                return startDomainFeedCatchUp(feed, id, waitUntilStarted, () -> feed.catchUp(id));
+                return startDomainFeedCatchUp(feed, id, waitUntilStarted, () -> feed.catchUp(id), registration);
             });
         }
     }

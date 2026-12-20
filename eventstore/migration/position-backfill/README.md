@@ -5,7 +5,7 @@ event store can turn stream position on without losing sight of its old events.
 
 Maven coordinates: `org.occurrent:occurrent-eventstore-mongodb-position-backfill`.
 
-Upgrading to 0.30.0? Start with the [upgrade guide](../../../doc/migration/upgrading-to-0.30.0.md) and the [operational runbook](../../../doc/runbooks/position-backfill.md), which place this tool in the full upgrade sequence (create the index, seed, deploy, backfill, verify).
+Upgrading to 0.30.0? Start with the [upgrade guide](../../../doc/migration/upgrading-to-0.30.0.md) and the [operational runbook](../../../doc/runbooks/position-backfill.md), which place this tool in the full upgrade sequence (create the index, stop the application, backfill, verify, deploy).
 
 **If this application ever called `EventStoreOperations.updateEvent` while running Occurrent 0.33.0 or earlier, read
 [the `updateEvent` repair runbook](../../../doc/runbooks/update-event-repair.md) before you run this tool.** That
@@ -27,38 +27,42 @@ deployment gets `position` on every event from the start and needs no backfill.
 
 ## What this tool does
 
-The tool does exactly two things, and nothing else. Both connect straight to MongoDB and both are safe to run more
-than once.
+The tool does three things. All of them connect straight to MongoDB and all of them are safe to run more than once.
 
-- **Seed the counter** (`seedCounter()`). Raises the shared position counter above the current event count plus a
-  slack margin, so positions written by the running application land above every position the backfill will assign
-  to the old events. The two never collide. It reuses the store's own counter, so a running store and this tool
-  share one sequence.
-- **Backfill** (`run()`). First seeds the counter (a no-op if you already did it), then sets `position` on every
-  event that does not have one, walking the collection in `_id` order in batches. It reuses the store's own
-  position mapper, so a backfilled event looks exactly like one a running store writes.
+- **Backfill** (`run()`). Seeds the shared position counter above the current event count plus a slack margin, then
+  sets `position` on every event that does not have one, walking the collection in `_id` order in batches. It reuses
+  the store's own counter and position mapper, so a backfilled event looks exactly like one a running store writes.
+- **Put streams back in order** (the end of `run()`). `_id` order is not always stream version order, and an event
+  written after the position-writing deploy gets a lower position than older events of its stream that the backfill
+  reaches later. So `run()` ends by giving every stream whose positions don't ascend by stream version its own
+  positions back, sorted, in version order, in one transaction per stream. The counter and the set of positions in
+  use stay the same. The same transaction records the stream in the `<events>_position_backfill_reordered_streams`
+  collection, one document per stream with the times of its first and latest repair and a repair count, so the
+  record survives a run that dies right after a repair. Events with DCB tags are never reordered, because DCB orders them by position.
+- **Check stream order** (`checkStreamOrder()`). Logs a WARN for every stream whose positions don't ascend by stream
+  version, without changing anything. It returns a `StreamOrderCheck` with how many streams are out of order and how
+  many the record of reordered streams holds.
+
+`seedCounter()` runs the seed on its own. `run()` calls it first, so you don't need it in the sequence below.
 
 `run()` is:
 
-- **Idempotent.** It only touches events that are missing `position`, so running it twice is safe. A second run
-  positions nothing.
+- **Idempotent.** It only gives a position to events that are missing one, and it leaves a stream that is already in
+  order as it is, so running it twice is safe. A second run positions nothing and reorders nothing, and the record
+  of reordered streams keeps what the first run wrote.
 - **Resumable.** It records the last processed `_id` in a checkpoint document (`_id: "positionBackfill"` in the
   `<events>_position_backfill_checkpoint` collection). If the process is killed, running it again continues from
   where it stopped. On successful completion the checkpoint document is removed, so a finished backfill leaves no
   state behind.
 - **Throttled.** You can make it sleep between batches so it does not compete with production traffic.
 
-Everything the tool does is the two calls above. The steps in the next section around them are things you do, not
-things the tool does.
+Everything the tool does is the calls above. The steps in the next section around them are things you do, not things
+the tool does.
 
 ## The upgrade sequence
 
 Enabling position on an existing store is a deliberate, ordered process. Steps marked **[you]** are manual and
 mandatory. Steps marked **[tool]** are calls into the Java program described above (see "How to run" below).
-
-One thing to know first: a store will not turn position on by itself for a collection that still has un-backfilled
-events. That is a safety guard, so bumping the Occurrent version on a large existing store does not silently build
-the position index over the whole collection at startup. It means you turn position on deliberately, in this order.
 
 1. **[you] Create the `position` index** as a rolling or background index, before the store runs with position on,
    so startup does not build it over the whole collection.
@@ -70,60 +74,82 @@ the position index over the whole collection at startup. It means you turn posit
    On MongoDB Atlas (or any replica set) this builds as a rolling index that does not block writes. Replace
    `events` with your event collection name.
 
-2. **[tool] Seed the counter**, before you deploy, so the positions the running application writes land above the
-   ones the backfill gives the old events.
+2. **[you] Stop the application**, every instance of it, whichever Occurrent version it runs. Nothing reads or writes
+   the collection again until step 4 passes.
+
+3. **[tool] Run the backfill** to position every old event and put every stream back in stream version order.
 
    ```java
-   MongoDatabase database = mongoClient.getDatabase("my-database");
-   PositionBackfill backfill = new PositionBackfill(database, "events", PositionBackfillOptions.defaults());
-   backfill.seedCounter();
-   ```
-
-3. **[you] Deploy the new version with stream position enabled explicitly** (`EventStoreConfig.Builder.withStreamPosition()`
-   or `occurrent.event-store.stream.position=true`). Explicit is required on an existing store, otherwise the guard
-   above keeps position off because the history is not backfilled yet. From here new events get a `position`.
-   Catch-up stays on the older time-based path until step 5 confirms full coverage, so nothing is missed meanwhile.
-
-4. **[tool] Run the backfill** to position every remaining old event.
-
-   ```java
+   PositionBackfill backfill = new PositionBackfill(mongoClient, "my-database", "events", PositionBackfillOptions.defaults());
    backfill.run();
    ```
 
-5. **[you] Check that every event has a position.**
+4. **[you] Check that every event has a position and every stream is in order.**
 
    ```javascript
    db.events.countDocuments({ position: { $exists: false } })
    ```
 
-   This should return `0`.
+   ```java
+   StreamOrderCheck check = backfill.checkStreamOrder();
+   ```
 
-6. **Done.** Position-based catch-up is now safe for this collection. The store switches to it on its own.
+   The count and `check.streamsOutOfOrder()` should both be `0`. `check.streamsReordered()` is the number of streams
+   in the record of reordered streams.
 
-If you can take a short write freeze, there is a simpler variant: stop writes, run the backfill first, then deploy
-with position left on its default. Once every event has a position the guard passes on its own, so you do not need
-the explicit setting in step 3. The runbook covers this.
+5. **[you] Deploy the new version and start it.** Every event has a position now, so the store keeps stream position
+   on by itself and you don't need `EventStoreConfig.Builder.withStreamPosition()`. If
+   [When a consumer has to be rebuilt](../../../doc/runbooks/position-backfill.md#when-a-consumer-has-to-be-rebuilt)
+   in the runbook lists a consumer, rebuild it as
+   [Rebuilding the consumers](../../../doc/runbooks/position-backfill.md#rebuilding-the-consumers) describes. That
+   section says which of its steps come before the start and which after. The counts in step 4 don't decide whether a
+   consumer is listed.
+
+**The rule is that the application stays stopped until step 4 passes.** A consumer that reads by position while
+events are unpositioned can checkpoint above events the backfill has not written yet, and never read them. That covers
+catch-up subscriptions on a store that writes position, DCB projections and every DCB command handler. A write made by
+the version that writes position, before the backfill is done, can get a lower position than older events of its
+stream, so a replay by position delivers its stream out of order until `run()` puts it back. A DCB store refuses to
+start while events are unpositioned. The
+[runbook](../../../doc/runbooks/position-backfill.md#the-rule-the-application-stays-stopped-until-step-4-passes) has
+the details.
+
+A collection backfilled by Occurrent 0.34.0 or earlier can already have streams out of order. Run `checkStreamOrder()`
+to find out. `streamsOutOfOrder()` is the number of streams whose positions still don't ascend by stream version, and
+more than `0` means stopping the application and running `run()`. `streamsReordered()` is the number of streams in the
+record of reordered streams.
+[The runbook's repair steps](../../../doc/runbooks/position-backfill.md#a-collection-backfilled-before-0350) have the
+whole sequence,
+[When a consumer has to be rebuilt](../../../doc/runbooks/position-backfill.md#when-a-consumer-has-to-be-rebuilt) says
+which consumers to rebuild whatever the counts are,
+[Rebuilding the consumers](../../../doc/runbooks/position-backfill.md#rebuilding-the-consumers) says how, and
+[The record of reordered streams](../../../doc/runbooks/position-backfill.md#the-record-of-reordered-streams) says how
+to read the collection. No recovery step drops it, and dropping it is optional cleanup.
 
 ## How to run the module
 
-Steps 2 and 4 above are calls into this module. You can run them from your own code or as a standalone command.
+Step 3 and the order check in step 4 are calls into this module. You can run them from your own code, and `run()` also
+as a standalone command.
 
 ### From Java
 
-Use the constructor to control batching and throttling. Call `seedCounter()` for step 2 and `run()` for step 4:
+Use the constructor to control batching and throttling. Call `run()` for step 3 and `checkStreamOrder()` for step 4:
 
 ```java
 try (MongoClient mongoClient = MongoClients.create("mongodb://localhost:27017")) {
-    MongoDatabase database = mongoClient.getDatabase("my-database");
-
     PositionBackfillOptions options = PositionBackfillOptions.defaults()
             .withBatchSize(1000)
             .withThrottleMillis(200);
 
-    PositionBackfill backfill = new PositionBackfill(database, "events", options);
+    PositionBackfill backfill = new PositionBackfill(mongoClient, "my-database", "events", options);
     backfill.run();
+    StreamOrderCheck check = backfill.checkStreamOrder();
 }
 ```
+
+Pass the `MongoClient`, since `run()` opens a transaction with it for every stream it puts back in order. A
+`PositionBackfill` built from a `MongoDatabase` has no client, so its `run()` throws an `IllegalStateException` when a
+stream is out of order.
 
 ### As a standalone command
 
@@ -141,9 +167,9 @@ java -jar eventstore/migration/position-backfill/target/eventstore-mongodb-posit
   "mongodb://localhost:27017" my-database events
 ```
 
-The command runs `run()` with the default options, which seeds the counter and backfills in one go. If you want to
-seed before deploying (step 2) separately, call `seedCounter()` from Java as shown above. For a large collection,
-run this as a long-lived job (a Kubernetes Job or a one-off ECS task) rather than a script on your laptop.
+The command runs `run()` with the default options, which seeds the counter, backfills and puts every stream back in
+order in one go. For the order check in step 4, call `checkStreamOrder()` from Java as shown above. For a large
+collection, run this as a long-lived job (a Kubernetes Job or a one-off ECS task) rather than a script on your laptop.
 
 ## Options
 

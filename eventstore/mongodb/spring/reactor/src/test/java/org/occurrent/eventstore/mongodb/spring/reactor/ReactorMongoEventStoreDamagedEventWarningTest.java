@@ -290,6 +290,20 @@ class ReactorMongoEventStoreDamagedEventWarningTest {
     }
 
     @Test
+    void a_store_refuses_to_start_over_a_negative_position_counter_even_when_it_is_not_told_to_require_repaired_events() {
+        try (com.mongodb.client.MongoClient blockingClient = MongoClients.create(mongoDBContainer.getReplicaSetUrl())) {
+            StoredCounterShapes.give(blockingClient.getDatabase(databaseName).getCollection(DcbMarkerModel.positionCollectionName(EVENT_COLLECTION)),
+                    DcbMarkerModel.POSITION_DOCUMENT_ID, DcbMarkerModel.COUNTER_POSITION, new StoredCounterShapes.Shape("the long -2", -2L, false));
+        }
+
+        assertThatThrownBy(this::newEventStore)
+                .as("the next append would store an event at a position a replay from position 0 never returns, whatever the collection holds and whether or not requireRepairedEvents is set")
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("position counter")
+                .hasMessageContaining("is below 0");
+    }
+
+    @Test
     void a_store_told_to_require_repaired_events_refuses_even_when_it_writes_no_position() {
         newEventStore().write("stream:1", Flux.just(event("Defined"))).block();
         makePositionAString();

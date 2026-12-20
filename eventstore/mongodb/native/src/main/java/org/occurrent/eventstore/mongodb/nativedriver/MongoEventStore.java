@@ -34,6 +34,8 @@ import org.occurrent.eventstore.api.*;
 import org.occurrent.eventstore.api.blocking.*;
 import org.occurrent.eventstore.api.blocking.internal.CatchupReadScope;
 import org.occurrent.eventstore.api.blocking.internal.CatchupReads;
+import org.occurrent.eventstore.api.blocking.internal.CompleteHistoryRead;
+import org.occurrent.eventstore.api.blocking.internal.CompleteHistoryReads;
 import org.occurrent.eventstore.api.dcb.*;
 import org.occurrent.eventstore.api.dcb.Tag;
 import org.occurrent.eventstore.api.dcb.internal.DcbCatchupReadScope;
@@ -70,6 +72,7 @@ import java.net.URI;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
@@ -121,7 +124,7 @@ import static org.occurrent.functionalsupport.internal.FunctionalSupport.mapWith
  * a mongos. The store answers {@link DcbAppendConfirmation} with a majority read on the primary that joins no session.
  */
 @NullMarked
-public class MongoEventStore implements EventStore, EventStoreOperations, EventStoreQueries, ReadEventStreamWithFilter, DcbEventStore, PositionOrderedReader, DcbAppendConfirmation, CatchupReads, DcbCatchupReads {
+public class MongoEventStore implements EventStore, EventStoreOperations, EventStoreQueries, ReadEventStreamWithFilter, DcbEventStore, PositionOrderedReader, CompleteHistoryReads, DcbAppendConfirmation, CatchupReads, DcbCatchupReads {
     private static final Logger log = LoggerFactory.getLogger(MongoEventStore.class);
     private static final String ID = "_id";
     private static final String NATURAL = "$natural";
@@ -134,6 +137,8 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     private final TimeRepresentation timeRepresentation;
     private final TransactionOptions transactionOptions;
     private final Function<FindIterable<Document>, FindIterable<Document>> queryOptions;
+    // Marks, on the calling thread, a readInPositionOrder made for readCompleteInPositionOrder
+    private final CompleteHistoryRead completeHistoryRead = new CompleteHistoryRead();
     private final Set<EventStoreCapability> eventStoreCapabilities;
     private final DcbStreamIdGenerator dcbStreamIdGenerator;
     private final boolean streamPositionEnabled;
@@ -271,6 +276,27 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         return currentStreamVersion;
     }
 
+    private @Nullable Document latestEventOfStream(String streamId, ClientSession clientSession) {
+        FindIterable<Document> documents = eventCollection.find(clientSession, streamIdEqualTo(streamId));
+        return queryOptions.apply(documents.sort(descending(STREAM_VERSION)).limit(1).projection(Projections.include(STREAM_VERSION, OccurrentCloudEventExtension.POSITION))).first();
+    }
+
+    // Absent on an event written before the store wrote positions
+    private static @Nullable Long positionOf(Document document) {
+        Object position = document.get(OccurrentCloudEventExtension.POSITION);
+        if (position instanceof Number number) {
+            return number.longValue();
+        }
+        return position instanceof String string ? Long.parseLong(string) : null;
+    }
+
+    // Thrown inside the transaction, so it aborts and the write retries with a new block
+    private static final class ReservedPositionsBelowStreamException extends RuntimeException {
+        ReservedPositionsBelowStreamException() {
+            super("The reserved positions are below the latest event of the stream", null, false, false);
+        }
+    }
+
     // Find events, joining the transaction an external executor opened on this thread when one is bound (see
     // ClientSessionHolder). With no ambient session this is a plain, non-transactional find, exactly as before.
     private FindIterable<Document> findEvents(Bson query) {
@@ -293,11 +319,12 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     }
 
     private Stream<Document> readCloudEvents(Bson query, int skip, int limit, SortBy sortBy) {
-        return readCloudEvents(query, skip, limit, sortBy, this::findEvents);
+        return readCloudEvents(query, skip, limit, sortBy, this::findEvents, queryOptions);
     }
 
-    // The find is passed in so a catch-up read scope can read the same way through its own session
-    private Stream<Document> readCloudEvents(Bson query, int skip, int limit, SortBy sortBy, Function<Bson, FindIterable<Document>> find) {
+    // The find and the query options are passed in so a catch-up read scope can read the same way through its own session
+    private Stream<Document> readCloudEvents(Bson query, int skip, int limit, SortBy sortBy, Function<Bson, FindIterable<Document>> find,
+                                             Function<FindIterable<Document>, FindIterable<Document>> readQueryOptions) {
         final FindIterable<Document> documentsWithoutSkipAndLimit = find.apply(query);
 
         final FindIterable<Document> documentsWithSkipAndLimit;
@@ -317,7 +344,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
 
         // Built from the FindIterable's own cursor, with onClose wired to it, so closing the returned Stream (a
         // Kotlin `.use { }` included) releases the MongoCursor instead of leaving it open server-side.
-        MongoCursor<Document> cursor = queryOptions.apply(documentsWithSkipAndLimitAndSort).iterator();
+        MongoCursor<Document> cursor = readQueryOptions.apply(documentsWithSkipAndLimitAndSort).iterator();
         return StreamSupport.stream(Spliterators.spliteratorUnknownSize(cursor, Spliterator.ORDERED | Spliterator.NONNULL), false)
                 .onClose(cursor::close);
     }
@@ -336,53 +363,64 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
 
         rejectDcbTaggedEvents(events);
 
-        // Reserve the position block outside the transaction, like DCB does (see reservePositions), so the shared
-        // counter does not become a transaction write-write conflict. The block is reused across retries, and a write
-        // that never commits abandons it, so positions may have gaps. Reserve only when the store writes position and
-        // there is at least one event.
-        final long firstReservedPosition;
-        if (streamPositionEnabled && !events.isEmpty()) {
-            firstReservedPosition = reservePositions(events.size());
-        } else {
-            firstReservedPosition = 0;
-        }
-        // Minted once, outside the retry, and reused across attempts like the reserved position block. Absent when
-        // there is nothing to stamp it on, so a call that persists no events reports no append id (ADR 132, decision 4).
+        // Minted once, outside the retry, and reused across attempts. Absent when there is nothing to stamp it on, so a
+        // call that persists no events reports no append id (ADR 132, decision 4).
         final Optional<AppendId> appendId = events.isEmpty() ? Optional.empty() : Optional.of(AppendId.mint());
+
+        // Reserved before the session is used, so the counter update never waits for a second connection while a
+        // transaction holds the first one, which a load-balanced client pins to the transaction
+        LongSupplier reservePositions = () -> streamPositionEnabled && !events.isEmpty() ? reservePositions(events.size()) : 0;
 
         ClientSession ambientSession = ClientSessionHolder.get();
         if (ambientSession != null && ambientSession.hasActiveTransaction()) {
             // Join the transaction an external executor opened on this thread. The executor owns the session and its
             // commit/abort, so run the write body once directly on the ambient session, without opening a session,
-            // starting a transaction, or retrying here.
-            StreamVersionDiff streamVersionDiff = writeInSession(ambientSession, streamId, writeCondition, events, firstReservedPosition, appendId);
+            // starting a transaction, or retrying here. A block below the stream is replaced in place instead.
+            StreamVersionDiff streamVersionDiff = writeInSession(ambientSession, streamId, writeCondition, events, reservePositions.getAsLong(), reservePositions, appendId);
             return new WriteResult(streamId, streamVersionDiff.oldStreamVersion, streamVersionDiff.newStreamVersion, appendId);
         }
 
         // A bound session with no transaction gets one of its own, so a failed batch stores none of its events
-        Function<ClientSession, WriteResult> writeInTransaction = clientSession -> {
-            StreamVersionDiff streamVersionDiff = clientSession.withTransaction(() -> writeInSession(clientSession, streamId, writeCondition, events, firstReservedPosition, appendId), transactionOptions);
+        BiFunction<ClientSession, Long, WriteResult> writeInTransaction = (clientSession, firstReservedPosition) -> {
+            StreamVersionDiff streamVersionDiff = clientSession.withTransaction(() -> writeInSession(clientSession, streamId, writeCondition, events, firstReservedPosition, null, appendId), transactionOptions);
             return new WriteResult(streamId, streamVersionDiff.oldStreamVersion, streamVersionDiff.newStreamVersion, appendId);
         };
         Supplier<WriteResult> writeEvents = () -> {
+            long firstReservedPosition = reservePositions.getAsLong();
             if (ambientSession != null) {
-                return writeInTransaction.apply(ambientSession);
+                return writeInTransaction.apply(ambientSession, firstReservedPosition);
             }
             try (ClientSession clientSession = mongoClient.startSession()) {
-                return writeInTransaction.apply(clientSession);
+                return writeInTransaction.apply(clientSession, firstReservedPosition);
             }
         };
 
-        return RetryStrategy.retry().retryIf(e -> e instanceof WriteConditionNotFulfilledException && writeCondition.isAnyStreamVersion()).execute(writeEvents);
+        return RetryStrategy.retry()
+                .retryIf(e -> e instanceof ReservedPositionsBelowStreamException || (e instanceof WriteConditionNotFulfilledException && writeCondition.isAnyStreamVersion()))
+                .execute(writeEvents);
     }
 
-    private StreamVersionDiff writeInSession(ClientSession clientSession, String streamId, WriteCondition writeCondition, List<CloudEvent> events, long firstReservedPosition, Optional<AppendId> appendId) {
-        long currentStreamVersion = currentStreamVersion(streamId, clientSession);
+    // reserveAgain replaces a block below the stream in place, and without it the attempt fails so its retry reserves a new block
+    private StreamVersionDiff writeInSession(ClientSession clientSession, String streamId, WriteCondition writeCondition, List<CloudEvent> events, long reservedPosition,
+                                             @Nullable LongSupplier reserveAgain, Optional<AppendId> appendId) {
+        Document latestEvent = latestEventOfStream(streamId, clientSession);
+        long currentStreamVersion = latestEvent == null ? 0 : latestEvent.getLong(STREAM_VERSION);
 
         if (!isFulfilled(currentStreamVersion, writeCondition)) {
             throw new WriteConditionNotFulfilledException(streamId, currentStreamVersion, writeCondition);
         }
 
+        // A write that committed between the reservation and the stream version read can hold higher positions, and
+        // writing below it would put this stream's versions out of position order. An attempt that never commits leaves
+        // a gap in the positions.
+        long firstReservedPosition = reservedPosition;
+        Long latestPosition = latestEvent == null || !streamPositionEnabled || events.isEmpty() ? null : positionOf(latestEvent);
+        while (latestPosition != null && firstReservedPosition <= latestPosition) {
+            if (reserveAgain == null) {
+                throw new ReservedPositionsBelowStreamException();
+            }
+            firstReservedPosition = reserveAgain.getAsLong();
+        }
         List<Document> cloudEventDocuments = convertCloudEventsToDocuments(streamId, events.stream(), currentStreamVersion, firstReservedPosition, appendId);
 
         if (cloudEventDocuments.isEmpty()) {
@@ -401,8 +439,8 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     private List<Document> convertCloudEventsToDocuments(String streamId, Stream<CloudEvent> cloudEvents, long currentStreamVersion, long firstReservedPosition, Optional<AppendId> appendId) {
         List<Document> documents = mapWithIndex(cloudEvents, currentStreamVersion, pair -> convertToDocument(timeRepresentation, streamId, pair.t1, pair.t2)).toList();
         if (streamPositionEnabled && !documents.isEmpty()) {
-            // Stamp the positions reserved outside the transaction (see write(...)). They may have gaps, like the DCB
-            // write path.
+            // Stamp the positions reserved outside the transaction (see write(...)). They may have gaps, like the
+            // DCB write path.
             long position = firstReservedPosition;
             for (Document document : documents) {
                 PositionDocumentMapper.addPosition(document, position);
@@ -478,10 +516,10 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         if (options.upToPosition().isPresent()) {
             if (deployment == MongoDeployment.MONGOS) {
                 try (ClientSession session = mongoClient.startSession(ClientSessionOptions.builder().causallyConsistent(true).build())) {
-                    return readPositionWindow(criteria, options, session, () -> currentPosition(session), filter -> eventCollection.find(session, filter));
+                    return readPositionWindow(criteria, options, session, () -> currentPosition(session), filter -> eventCollection.find(session, filter), queryOptions);
                 }
             }
-            return readPositionWindow(criteria, options, null, this::currentPosition, eventCollection::find);
+            return readPositionWindow(criteria, options, null, this::currentPosition, eventCollection::find, queryOptions);
         }
         try (ClientSession session = startDecisionReadSession()) {
             session.startTransaction(markerVersionsTransactionOptions);
@@ -492,15 +530,17 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     }
 
     private DcbEventStream readPositionWindow(DcbCriteria criteria, DcbReadOptions options, @Nullable ClientSession session,
-                                              LongSupplier currentPosition, Function<Bson, FindIterable<Document>> find) {
+                                              LongSupplier currentPosition, Function<Bson, FindIterable<Document>> find,
+                                              Function<FindIterable<Document>, FindIterable<Document>> readQueryOptions) {
         DcbConsistencyToken token = consistencyToken(session, criteria);
         long head = currentPosition.getAsLong();
         long upperBound = Math.min(head, options.upToPosition().orElse(head));
         Bson query = toDcbBsonQuery(criteria, options.afterPosition().orElse(0), upperBound);
-        return DcbTokenProvenance.replayOnly(new DcbEventStream(readDcbEvents(options, query, find, true), head, token));
+        return DcbTokenProvenance.replayOnly(new DcbEventStream(readDcbEvents(options, query, find, readQueryOptions, true), head, token));
     }
 
-    private List<CloudEvent> readDcbEvents(DcbReadOptions options, Bson query, Function<Bson, FindIterable<Document>> find, boolean replay) {
+    private List<CloudEvent> readDcbEvents(DcbReadOptions options, Bson query, Function<Bson, FindIterable<Document>> find,
+                                           Function<FindIterable<Document>, FindIterable<Document>> readQueryOptions, boolean replay) {
         boolean fetchDescending = options.direction() == DcbReadOptions.Direction.BACKWARD;
         FindIterable<Document> documents = find.apply(query)
                 .sort(fetchDescending ? descending(OccurrentCloudEventExtension.POSITION) : ascending(OccurrentCloudEventExtension.POSITION));
@@ -510,7 +550,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         if (options.limit().isPresent()) {
             documents = documents.limit(options.limit().getAsInt());
         }
-        FindIterable<Document> configured = queryOptions.apply(documents);
+        FindIterable<Document> configured = readQueryOptions.apply(documents);
         if (!replay) {
             if (configured != documents) {
                 throw new IllegalStateException("DCB query options must return the supplied cursor so it reads in the snapshot transaction");
@@ -609,7 +649,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         Bson query = afterVersions
                 .map(saved -> toDcbBsonQuery(criteria, 0, upperBound, item -> DcbMarkerVersionsDocuments.afterVersionsFilter(item, markers, saved)))
                 .orElseGet(() -> toDcbBsonQuery(criteria, options.afterPosition().orElse(0), upperBound));
-        List<CloudEvent> events = readDcbEvents(options, query, filter -> eventCollection.withReadPreference(ReadPreference.primary()).find(session, filter), false);
+        List<CloudEvent> events = readDcbEvents(options, query, filter -> eventCollection.withReadPreference(ReadPreference.primary()).find(session, filter), queryOptions, false);
         Optional<DcbMarkerVersions> versions = reportVersions && DcbMarkerVersionsSupport.mayReportVersions(options)
                 ? DcbMarkerVersionsSupport.versionsOf(criteria, markerKeys, observed)
                 : Optional.empty();
@@ -667,11 +707,30 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     @Override
     public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
         requirePosition();
-        return readInPositionOrder(filter, range, this::currentPosition, this::findEvents);
+        return readInPositionOrder(filter, range, this::currentPosition, this::findEvents,
+                completeHistoryRead.isActive() ? this::withoutPartialResults : queryOptions);
     }
 
-    // The head and the find are passed in so a catch-up read scope can read both through its own session
-    private Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range, LongSupplier currentPosition, Function<Bson, FindIterable<Document>> find) {
+    /**
+     * Internal. Reads like {@link #readInPositionOrder(Filter, PositionRange)} with partial results turned off, see
+     * {@link CompleteHistoryReads}. It goes through {@link #readInPositionOrder(Filter, PositionRange)} itself, so a
+     * subclass that overrides that method decides what the read returns, as it does for any other caller. Partial
+     * results are turned off for the reads the override makes on the calling thread, while it runs or while its stream
+     * is traversed. A read the override makes on another thread gets the store's own options.
+     */
+    @Override
+    public Stream<CloudEvent> readCompleteInPositionOrder(Filter filter, PositionRange range) {
+        return completeHistoryRead.around(() -> readInPositionOrder(filter, range));
+    }
+
+    // A partial cursor can omit an entire shard, and a catch-up replay would then move past events it never read
+    private FindIterable<Document> withoutPartialResults(FindIterable<Document> documents) {
+        return queryOptions.apply(documents).partial(false);
+    }
+
+    // The head, the find and the query options are passed in so a catch-up read scope can read through its own session
+    private Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range, LongSupplier currentPosition, Function<Bson, FindIterable<Document>> find,
+                                                   Function<FindIterable<Document>, FindIterable<Document>> readQueryOptions) {
         requireNonNull(filter, "Filter cannot be null");
         requireNonNull(range, "Range cannot be null");
 
@@ -684,7 +743,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         Bson query = and(positionFilter, filterBson);
 
         FindIterable<Document> documents = find.apply(query).sort(ascending(OccurrentCloudEventExtension.POSITION));
-        return StreamSupport.stream(queryOptions.apply(documents).spliterator(), false)
+        return StreamSupport.stream(readQueryOptions.apply(documents).spliterator(), false)
                 .map(document -> DcbDocumentMapper.toCloudEvent(timeRepresentation, document));
     }
 
@@ -1201,7 +1260,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         @Override
         public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
             requirePosition();
-            return MongoEventStore.this.readInPositionOrder(filter, range, this::currentPosition, this::findEvents);
+            return MongoEventStore.this.readInPositionOrder(filter, range, this::currentPosition, this::findEvents, this::complete);
         }
 
         @Override
@@ -1209,7 +1268,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
             requireStreamCapability();
             requireNonNull(filter, "Filter cannot be null");
             Bson query = FilterToBsonFilterConverter.convertFilterToBsonFilter(timeRepresentation, filter);
-            return readCloudEvents(query, skip, limit, sortBy, this::findEvents)
+            return readCloudEvents(query, skip, limit, sortBy, this::findEvents, this::complete)
                     .map(document -> DcbDocumentMapper.toCloudEvent(timeRepresentation, document));
         }
 
@@ -1218,11 +1277,15 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
             requireDcbCapability();
             requireNonNull(criteria, "Criteria cannot be null");
             DcbCatchupReadScope.requirePositionRange(options);
-            return readPositionWindow(criteria, options, session, this::currentPosition, this::findEvents);
+            return readPositionWindow(criteria, options, session, this::currentPosition, this::findEvents, this::complete);
         }
 
         private FindIterable<Document> findEvents(Bson query) {
             return events.find(session, query);
+        }
+
+        private FindIterable<Document> complete(FindIterable<Document> documents) {
+            return withoutPartialResults(documents);
         }
 
         @Override
@@ -1413,6 +1476,11 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     // positive integer, every event whose tag fields are not what an append writes, a counter no writer would
     // store and a position above the counter, a missing one counting as zero, at the cost of a collection scan.
     private static void warnOrFailOnEventsDamagedByUpdateEvent(MongoCollection<Document> eventCollection, MongoCollection<Document> positionCollection, boolean requireRepairedEvents) {
+        // A negative counter is refused whatever requireRepairedEvents says, the next append would lose its event.
+        // With it set, wrongCounter below refuses it with the repair message.
+        if (!requireRepairedEvents && UpdateEventDamage.negativeCounter(positionCollection.find(eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID)).first())) {
+            throw UpdateEventRepairValidator.negativeCounter(eventCollection.getNamespace().getCollectionName());
+        }
         Bson damaged = requireRepairedEvents ? UpdateEventDamage.wrongPositionOrTagIndex() : UpdateEventDamage.positionStoredAsString();
         // Whether one exists, not what is in it. Without the projection this pulls a whole stored event, payload and
         // all, into the startup path of an affected store.

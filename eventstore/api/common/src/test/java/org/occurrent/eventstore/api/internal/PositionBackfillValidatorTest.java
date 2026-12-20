@@ -88,6 +88,15 @@ class PositionBackfillValidatorTest {
     }
 
     @Test
+    void the_failure_message_names_the_runbook_and_the_call_that_turns_the_requirement_off() {
+        String failure = PositionBackfillValidator.unpositionedEventsExist(COLLECTION).getMessage();
+
+        assertThat(failure)
+                .contains(RUNBOOK)
+                .contains("requireBackfilledPosition(false)");
+    }
+
+    @Test
     void the_warning_message_explains_what_is_silently_skipped_instead_of_claiming_a_requirement() {
         String warning = PositionBackfillValidator.unpositionedEventsMessage(COLLECTION);
 

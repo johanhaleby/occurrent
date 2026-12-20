@@ -227,11 +227,13 @@ class SagaRunnerTest {
             write(orderId, new PaymentReserved(UUID.randomUUID().toString(), orderId));
 
             await().untilAsserted(() -> assertThat(issued).containsExactly(new ShipOrder(orderId)));
-            SagaEnvelope<OrderState> envelope = SagaEnvelopes.of(stateStore, null).find(orderId).orElseThrow();
-            assertAll(
-                    () -> assertThat(envelope.status()).isEqualTo(SagaStatus.COMPLETED),
-                    () -> assertThat(envelope.timers()).isEmpty()
-            );
+            await().untilAsserted(() -> {
+                SagaEnvelope<OrderState> envelope = SagaEnvelopes.of(stateStore, null).find(orderId).orElseThrow();
+                assertAll(
+                        () -> assertThat(envelope.status()).isEqualTo(SagaStatus.COMPLETED),
+                        () -> assertThat(envelope.timers()).isEmpty()
+                );
+            });
         }
     }
 
@@ -468,12 +470,14 @@ class SagaRunnerTest {
             write(orderId, new OrderPlaced(UUID.randomUUID().toString(), orderId));
 
             await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> assertThat(issued).containsExactly(new CancelOrder(orderId)));
-            SagaEnvelope<OrderState> envelope = SagaEnvelopes.of(stateStore, null).find(orderId).orElseThrow();
-            assertAll(
-                    () -> assertThat(envelope.status()).isEqualTo(SagaStatus.COMPLETED),
-                    () -> assertThat(envelope.state()).isEqualTo(new Cancelled(orderId)),
-                    () -> assertThat(envelope.timers()).isEmpty()
-            );
+            await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
+                SagaEnvelope<OrderState> envelope = SagaEnvelopes.of(stateStore, null).find(orderId).orElseThrow();
+                assertAll(
+                        () -> assertThat(envelope.status()).isEqualTo(SagaStatus.COMPLETED),
+                        () -> assertThat(envelope.state()).isEqualTo(new Cancelled(orderId)),
+                        () -> assertThat(envelope.timers()).isEmpty()
+                );
+            });
         }
     }
 
@@ -720,16 +724,18 @@ class SagaRunnerTest {
             write(orderId, new PaymentReserved(UUID.randomUUID().toString(), orderId));
 
             await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> assertThat(issued).containsExactly(new ShipOrder(orderId)));
-            SagaEnvelope<OrderState> envelope = SagaEnvelopes.of(stateStore, null).find(orderId).orElseThrow();
-            assertAll(
-                    () -> assertThat(shipAttempts.get()).isGreaterThanOrEqualTo(2),
-                    () -> assertThat(envelope.status()).isEqualTo(SagaStatus.COMPLETED),
-                    // Three saves: OrderPlaced, then the failed PaymentReserved, then its successful redelivery. With quarantine
-                    // off the failed attempt still lists its stream version as pending, which is one save, and the pending
-                    // record is no failure, so failure() below stays null.
-                    () -> assertThat(envelope.version()).isEqualTo(3),
-                    () -> assertThat(envelope.failure()).isNull()
-            );
+            await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
+                SagaEnvelope<OrderState> envelope = SagaEnvelopes.of(stateStore, null).find(orderId).orElseThrow();
+                assertAll(
+                        () -> assertThat(shipAttempts.get()).isGreaterThanOrEqualTo(2),
+                        () -> assertThat(envelope.status()).isEqualTo(SagaStatus.COMPLETED),
+                        // Three saves: OrderPlaced, then the failed PaymentReserved, then its successful redelivery. With quarantine
+                        // off the failed attempt still lists its stream version as pending, which is one save, and the pending
+                        // record is no failure, so failure() below stays null.
+                        () -> assertThat(envelope.version()).isEqualTo(3),
+                        () -> assertThat(envelope.failure()).isNull()
+                );
+            });
         }
     }
 
@@ -1066,8 +1072,7 @@ class SagaRunnerTest {
             eventStore.write(reviewId, reviewConverter.toCloudEvents(List.of(new Escalated(UUID.randomUUID().toString(), reviewId))));
 
             await().untilAsserted(() -> assertThat(issued).containsExactly(new Publish(reviewId)));
-            SagaEnvelope<FlowState<ReviewEvent>> envelope = SagaEnvelopes.of(stateStore, reviewConverter).find(reviewId).orElseThrow();
-            assertThat(envelope.status()).isEqualTo(SagaStatus.COMPLETED);
+            await().untilAsserted(() -> assertThat(SagaEnvelopes.of(stateStore, reviewConverter).find(reviewId).orElseThrow().status()).isEqualTo(SagaStatus.COMPLETED));
         }
     }
 }

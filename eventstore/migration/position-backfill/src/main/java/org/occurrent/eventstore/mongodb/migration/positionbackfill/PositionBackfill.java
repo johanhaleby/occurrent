@@ -16,17 +16,26 @@
 
 package org.occurrent.eventstore.mongodb.migration.positionbackfill;
 
+import com.mongodb.MongoCommandException;
+import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoCollection;
+import com.mongodb.client.MongoCursor;
 import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.model.FindOneAndUpdateOptions;
+import com.mongodb.client.model.Projections;
 import com.mongodb.client.model.ReturnDocument;
 import com.mongodb.client.model.Sorts;
+import com.mongodb.client.model.UpdateOneModel;
+import com.mongodb.client.model.UpdateOptions;
 import com.mongodb.client.model.Updates;
+import com.mongodb.client.model.WriteModel;
 import org.bson.Document;
 import org.bson.conversions.Bson;
 import org.jspecify.annotations.NullMarked;
+import org.jspecify.annotations.Nullable;
+import org.occurrent.eventstore.mongodb.dcb.internal.DcbDocumentMapper;
 import org.occurrent.eventstore.mongodb.dcb.internal.DcbMarkerModel;
 import org.occurrent.eventstore.mongodb.dcb.internal.PositionDocumentMapper;
 import org.occurrent.mongodb.deployment.internal.MongoTransientFailure;
@@ -36,6 +45,7 @@ import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
@@ -43,6 +53,8 @@ import java.util.function.Supplier;
 import static com.mongodb.client.model.Filters.*;
 import static java.util.Objects.requireNonNull;
 import static org.occurrent.cloudevents.OccurrentCloudEventExtension.POSITION;
+import static org.occurrent.cloudevents.OccurrentCloudEventExtension.STREAM_ID;
+import static org.occurrent.cloudevents.OccurrentCloudEventExtension.STREAM_VERSION;
 
 /**
  * Adds the global {@code position} extension (see {@link org.occurrent.cloudevents.OccurrentCloudEventExtension#POSITION})
@@ -56,6 +68,16 @@ import static org.occurrent.cloudevents.OccurrentCloudEventExtension.POSITION;
  * touched, so a run can be repeated. Set {@link PositionBackfillOptions#throttleMillis()} to pause between batches and
  * not compete with production traffic.
  * <p>
+ * {@code _id} order is not stream version order, and a write made after the position-writing deploy takes a position
+ * above events positioned later, so {@link #run()} ends by putting every stream back in order. A stream whose
+ * positions don't ascend by stream version gets its own positions back, sorted, in version order, in one transaction
+ * per stream, so the counter and the set of positions in use don't change. The same transaction records the stream
+ * in {@link #reorderedStreamsCollectionName(String)}, so the record survives a run that ends right after the commit.
+ * Which consumers have to be rebuilt is in the section "When a consumer has to be rebuilt" of
+ * {@code doc/runbooks/position-backfill.md}. {@link #checkStreamOrder()} reports streams
+ * out of order without changing them. Events with DCB tags are left out of both, because DCB orders them by position and its
+ * markers store those positions.
+ * <p>
  * A call to MongoDB that fails with an error a later attempt can pass, such as a lost connection or a primary that
  * stepped down, is retried with the {@link RetryStrategy} the backfill was given, so a momentary outage does not end a
  * run that may have hours of collection left. With a strategy built by {@link RetryStrategy#retry()} or
@@ -68,8 +90,7 @@ import static org.occurrent.cloudevents.OccurrentCloudEventExtension.POSITION;
  * <p>
  * Typical usage for a one-off migration run:
  * <pre>{@code
- * MongoDatabase database = mongoClient.getDatabase("my-database");
- * PositionBackfill backfill = new PositionBackfill(database, "events", PositionBackfillOptions.defaults());
+ * PositionBackfill backfill = new PositionBackfill(mongoClient, "my-database", "events", PositionBackfillOptions.defaults());
  * PositionBackfillResult result = backfill.run();
  * }</pre>
  */
@@ -79,7 +100,17 @@ public final class PositionBackfill {
     private static final Logger log = LoggerFactory.getLogger(PositionBackfill.class);
 
     private static final String ID = "_id";
+    private static final int NAMESPACE_EXISTS = 48;
 
+    private static final String FIRST_REORDERED_AT = "firstReorderedAt";
+    private static final String LAST_REORDERED_AT = "lastReorderedAt";
+    private static final String REPAIRS = "repairs";
+
+    // Stream events only, since every DCB event has a dcbTags field and a stream write refuses one. A document with no
+    // stream id or version has no stream order to keep
+    private static final Bson STREAM_EVENTS_WITH_POSITION = and(exists(DcbDocumentMapper.DCB_TAGS_INDEX_FIELD, false), exists(STREAM_ID, true), exists(STREAM_VERSION, true), exists(POSITION, true));
+
+    private final @Nullable MongoClient mongoClient;
     private final MongoDatabase database;
     private final String eventStoreCollectionName;
     private final PositionBackfillOptions options;
@@ -88,11 +119,16 @@ public final class PositionBackfill {
     private final MongoCollection<Document> eventCollection;
     private final MongoCollection<Document> positionCollection;
     private final MongoCollection<Document> checkpointCollection;
+    private final MongoCollection<Document> reorderedStreamsCollection;
+
+    // Runs after a stream's repair commits, so a test can end the run there
+    private volatile Runnable afterStreamReordered = () -> {
+    };
 
     /**
      * Retries a call to MongoDB that failed with an error a later attempt can pass, with exponential backoff from
      * 100 ms up to 2 seconds and no limit on attempts, so a transient outage does not abandon a backfill that may have
-     * hours of collection left to walk. See {@link #PositionBackfill(MongoDatabase, String, PositionBackfillOptions, RetryStrategy)}
+     * hours of collection left to walk. See {@link #PositionBackfill(MongoClient, String, String, PositionBackfillOptions, RetryStrategy)}
      * for which errors those are.
      * <p>
      * On a client without {@code timeoutMS}, a connection string that names a host nobody answers on, a replica set
@@ -105,9 +141,11 @@ public final class PositionBackfill {
      * To make a run end with an error on a client without {@code timeoutMS}, pass a strategy with a limit to the other
      * constructor, for example
      * {@code RetryStrategy.exponentialBackoff(Duration.ofMillis(100), Duration.ofSeconds(2), 2.0f).maxAttempts(10)}.
+     * <p>
+     * {@link #run()} opens a transaction with the client for every stream it puts back in order.
      */
-    public PositionBackfill(MongoDatabase database, String eventStoreCollectionName, PositionBackfillOptions options) {
-        this(database, eventStoreCollectionName, options, defaultRetryStrategy());
+    public PositionBackfill(MongoClient mongoClient, String databaseName, String eventStoreCollectionName, PositionBackfillOptions options) {
+        this(mongoClient, databaseName, eventStoreCollectionName, options, defaultRetryStrategy());
     }
 
     /**
@@ -125,7 +163,30 @@ public final class PositionBackfill {
      *                      {@link RetryStrategy#retry()} keeps its own {@code retryIf} as well, so it can narrow the set
      *                      above but not widen it. One you implement yourself decides on its own which errors to retry.
      */
+    public PositionBackfill(MongoClient mongoClient, String databaseName, String eventStoreCollectionName, PositionBackfillOptions options, RetryStrategy retryStrategy) {
+        this(requireNonNull(mongoClient, "mongoClient cannot be null"), mongoClient.getDatabase(requireNonNull(databaseName, "databaseName cannot be null")), eventStoreCollectionName, options, retryStrategy);
+    }
+
+    /**
+     * Like {@link #PositionBackfill(MongoClient, String, String, PositionBackfillOptions)}, but with no client to open
+     * a transaction with, so {@link #run()} fails with an {@link IllegalStateException} after backfilling when a stream
+     * needs to be put back in order. {@link #checkStreamOrder()} works as usual.
+     */
+    public PositionBackfill(MongoDatabase database, String eventStoreCollectionName, PositionBackfillOptions options) {
+        this(database, eventStoreCollectionName, options, defaultRetryStrategy());
+    }
+
+    /**
+     * Like {@link #PositionBackfill(MongoClient, String, String, PositionBackfillOptions, RetryStrategy)}, but with no
+     * client to open a transaction with, so {@link #run()} fails with an {@link IllegalStateException} after
+     * backfilling when a stream needs to be put back in order. {@link #checkStreamOrder()} works as usual.
+     */
     public PositionBackfill(MongoDatabase database, String eventStoreCollectionName, PositionBackfillOptions options, RetryStrategy retryStrategy) {
+        this(null, database, eventStoreCollectionName, options, retryStrategy);
+    }
+
+    private PositionBackfill(@Nullable MongoClient mongoClient, MongoDatabase database, String eventStoreCollectionName, PositionBackfillOptions options, RetryStrategy retryStrategy) {
+        this.mongoClient = mongoClient;
         this.retryStrategy = requireNonNull(retryStrategy, "retryStrategy cannot be null");
         this.database = requireNonNull(database, "database cannot be null");
         this.eventStoreCollectionName = requireNonNull(eventStoreCollectionName, "eventStoreCollectionName cannot be null");
@@ -133,13 +194,18 @@ public final class PositionBackfill {
         this.eventCollection = database.getCollection(eventStoreCollectionName);
         this.positionCollection = database.getCollection(DcbMarkerModel.positionCollectionName(eventStoreCollectionName));
         this.checkpointCollection = database.getCollection(checkpointCollectionName(eventStoreCollectionName));
+        this.reorderedStreamsCollection = database.getCollection(reorderedStreamsCollectionName(eventStoreCollectionName));
     }
 
     /**
-     * Seeds the counter, then assigns a position to every un-positioned event in {@code _id} order, resuming from any
-     * prior checkpoint. Blocks until done.
+     * Seeds the counter, assigns a position to every un-positioned event in {@code _id} order, resuming from any prior
+     * checkpoint, then puts every stream whose positions don't ascend by stream version back in order. Blocks until
+     * done. On a collection that is already backfilled, a release before 0.35.0 included, only the last step does
+     * anything.
      *
      * @return a summary of the work done by this call.
+     * @throws IllegalStateException if a stream needs to be put back in order and this backfill was built without a
+     *                               {@link MongoClient}. The positions assigned so far stay.
      */
     public PositionBackfillResult run() {
         long seededTo = seedCounter();
@@ -155,9 +221,157 @@ public final class PositionBackfill {
             }
         }
         deleteCheckpoint();
-        log.info("Position backfill for collection '{}' finished: {} events positioned this run, counter seeded to {}.",
-                eventStoreCollectionName, positioned, seededTo);
-        return new PositionBackfillResult(positioned, seededTo, true);
+        long reorderedThisRun = withRetry(() -> walkStreams(true));
+        long streamsReordered = countReorderedStreams();
+        log.info("Position backfill for collection '{}' finished: {} events positioned and {} streams put back in stream version order this run, counter seeded to {}. "
+                        + "Collection '{}' records {} streams put back in order.",
+                eventStoreCollectionName, positioned, reorderedThisRun, seededTo, reorderedStreamsCollection.getNamespace().getCollectionName(), streamsReordered);
+        return new PositionBackfillResult(positioned, seededTo, true, streamsReordered);
+    }
+
+    /**
+     * Reports every stream whose positions don't ascend by stream version, without changing anything, and how many
+     * streams {@link #run()} has recorded as put back in order. Each stream out of order is logged at WARN with its
+     * stream id. Events with DCB tags are left out. Run it after {@link #run()} to verify the order,
+     * {@link StreamOrderCheck#streamsOutOfOrder()} should be {@code 0}. Neither count decides which consumers have to
+     * be rebuilt, the section "When a consumer has to be rebuilt" of {@code doc/runbooks/position-backfill.md} does.
+     *
+     * @return the number of streams out of stream version order, and the number recorded in
+     * {@link #reorderedStreamsCollectionName(String)}.
+     */
+    public StreamOrderCheck checkStreamOrder() {
+        long outOfOrder = withRetry(() -> walkStreams(false));
+        long reordered = countReorderedStreams();
+        log.info("Checked stream order in collection '{}': {} streams have positions out of stream version order, and collection '{}' records {} streams put back in order.",
+                eventStoreCollectionName, outOfOrder, reorderedStreamsCollection.getNamespace().getCollectionName(), reordered);
+        return new StreamOrderCheck(outOfOrder, reordered);
+    }
+
+    private long countReorderedStreams() {
+        return withRetry(() -> reorderedStreamsCollection.countDocuments());
+    }
+
+    void afterStreamReordered(Runnable hook) {
+        this.afterStreamReordered = requireNonNull(hook, "hook cannot be null");
+    }
+
+    // Walks the stream events in (streamid, streamversion) order, the order of the store's unique stream version index.
+    // A stream is gathered in memory before it is judged, so it's restarted as a whole after a transient failure, and
+    // a stream put back in order on an earlier attempt then reads as in order.
+    private long walkStreams(boolean reorder) {
+        long outOfOrder = 0;
+        try (MongoCursor<Document> cursor = eventCollection.find(STREAM_EVENTS_WITH_POSITION)
+                .sort(Sorts.ascending(STREAM_ID, STREAM_VERSION))
+                .projection(Projections.include(STREAM_ID, STREAM_VERSION, POSITION))
+                .iterator()) {
+            @Nullable String streamId = null;
+            List<Long> positions = new ArrayList<>();
+            while (cursor.hasNext()) {
+                Document event = cursor.next();
+                String eventStreamId = event.getString(STREAM_ID);
+                if (!eventStreamId.equals(streamId)) {
+                    outOfOrder += judgeStream(streamId, positions, reorder);
+                    streamId = eventStreamId;
+                    positions = new ArrayList<>();
+                }
+                positions.add(positionOf(event));
+            }
+            outOfOrder += judgeStream(streamId, positions, reorder);
+        }
+        return outOfOrder;
+    }
+
+    private long judgeStream(@Nullable String streamId, List<Long> positionsInVersionOrder, boolean reorder) {
+        if (streamId == null || isAscending(positionsInVersionOrder)) {
+            return 0;
+        }
+        if (!reorder) {
+            log.warn("Stream '{}' in collection '{}' has positions out of stream version order.", streamId, eventStoreCollectionName);
+            return 1;
+        }
+        if (mongoClient == null) {
+            throw new IllegalStateException("Stream '" + streamId + "' in collection '" + eventStoreCollectionName + "' has positions out of stream version order, "
+                    + "and putting it back in order needs a transaction. Build the PositionBackfill with a MongoClient and run it again.");
+        }
+        long moved = reorderStream(mongoClient, streamId);
+        log.warn("Stream '{}' in collection '{}' had positions out of stream version order. Gave its own positions back in version order, {} events moved, and recorded it in collection '{}'.",
+                streamId, eventStoreCollectionName, moved, reorderedStreamsCollection.getNamespace().getCollectionName());
+        return 1;
+    }
+
+    // Reads the stream again inside the transaction, so it reorders what is stored, not what the walk saw. The position
+    // index is unique, so every moved event's position is unset before any is set. The record of the repair is written
+    // in the same transaction, so a run that ends after the commit still leaves the stream in the record
+    private long reorderStream(MongoClient client, String streamId) {
+        createReorderedStreamsCollectionIfMissing();
+        long moved;
+        try (ClientSession session = client.startSession()) {
+            moved = session.withTransaction(() -> {
+                List<Document> events = eventCollection.find(session, and(eq(STREAM_ID, streamId), STREAM_EVENTS_WITH_POSITION))
+                        .sort(Sorts.ascending(STREAM_VERSION))
+                        .projection(Projections.include(POSITION))
+                        .into(new ArrayList<>());
+                List<Long> sortedPositions = events.stream().map(PositionBackfill::positionOf).sorted().toList();
+                List<WriteModel<Document>> unsets = new ArrayList<>();
+                List<WriteModel<Document>> sets = new ArrayList<>();
+                for (int i = 0; i < events.size(); i++) {
+                    Document event = events.get(i);
+                    long position = sortedPositions.get(i);
+                    if (positionOf(event) != position) {
+                        Document positionHolder = new Document();
+                        PositionDocumentMapper.addPosition(positionHolder, position);
+                        unsets.add(new UpdateOneModel<>(eq(ID, event.get(ID)), Updates.unset(POSITION)));
+                        sets.add(new UpdateOneModel<>(eq(ID, event.get(ID)), Updates.set(POSITION, positionHolder.get(POSITION))));
+                    }
+                }
+                if (!unsets.isEmpty()) {
+                    List<WriteModel<Document>> writes = new ArrayList<>(unsets);
+                    writes.addAll(sets);
+                    eventCollection.bulkWrite(session, writes);
+                    // A fixed set of fields, so the record of a stream stays the same size however often it's repaired
+                    Date now = new Date();
+                    reorderedStreamsCollection.updateOne(session, eq(ID, streamId),
+                            Updates.combine(
+                                    Updates.setOnInsert(FIRST_REORDERED_AT, now),
+                                    Updates.set(LAST_REORDERED_AT, now),
+                                    Updates.inc(REPAIRS, 1)),
+                            new UpdateOptions().upsert(true));
+                }
+                return (long) sets.size();
+            });
+        }
+        afterStreamReordered.run();
+        return moved;
+    }
+
+    // Created outside the transaction, since MongoDB before 4.4 cannot create a collection inside one
+    private void createReorderedStreamsCollectionIfMissing() {
+        String name = reorderedStreamsCollection.getNamespace().getCollectionName();
+        withRetry(() -> {
+            if (database.listCollectionNames().filter(eq("name", name)).first() == null) {
+                try {
+                    database.createCollection(name);
+                } catch (MongoCommandException e) {
+                    if (e.getErrorCode() != NAMESPACE_EXISTS) {
+                        throw e;
+                    }
+                }
+            }
+            return null;
+        });
+    }
+
+    private static boolean isAscending(List<Long> positions) {
+        for (int i = 1; i < positions.size(); i++) {
+            if (positions.get(i - 1) >= positions.get(i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static long positionOf(Document event) {
+        return ((Number) requireNonNull(event.get(POSITION), "position cannot be null")).longValue();
     }
 
     /**
@@ -165,6 +379,11 @@ public final class PositionBackfill {
      * accurate {@link MongoCollection#countDocuments()} rather than the estimated count, which can under-count and let
      * live writes after deploy collide with positions this backfill has not assigned yet. A no-op if the counter is
      * already at or above that value, so it is safe to call before every {@link #run()}.
+     *
+     * <p>The seed only keeps live writes from colliding with the backfill. It does not put them below it, since
+     * {@link #run()} reserves each batch of positions from the same counter as it goes, so a live write made while
+     * it runs can take a position above events that are positioned later. Keep the application stopped until the
+     * backfill is verified, see {@code doc/runbooks/position-backfill.md}.
      *
      * @return the counter value after this call.
      */
@@ -294,6 +513,19 @@ public final class PositionBackfill {
         return eventStoreCollectionName + "_position_backfill_checkpoint";
     }
 
+    /**
+     * The name of the collection where {@link #run()} records every stream it puts back in stream version order, the
+     * event collection's name followed by {@code _position_backfill_reordered_streams}. A document's {@code _id} is the
+     * stream id, {@code firstReorderedAt} and {@code lastReorderedAt} are the times of its first and latest repair, and
+     * {@code repairs} is how many times it was repaired, so the document keeps the same size however often that is.
+     *
+     * @param eventStoreCollectionName the name of the event collection.
+     * @return the name of the collection that records the reordered streams.
+     */
+    public static String reorderedStreamsCollectionName(String eventStoreCollectionName) {
+        return eventStoreCollectionName + "_position_backfill_reordered_streams";
+    }
+
     private static void sleep(long millis) {
         try {
             Thread.sleep(millis);
@@ -319,8 +551,7 @@ public final class PositionBackfill {
         String collectionName = args[2];
 
         try (MongoClient mongoClient = MongoClients.create(mongoUri)) {
-            MongoDatabase database = mongoClient.getDatabase(databaseName);
-            PositionBackfill backfill = new PositionBackfill(database, collectionName, PositionBackfillOptions.defaults());
+            PositionBackfill backfill = new PositionBackfill(mongoClient, databaseName, collectionName, PositionBackfillOptions.defaults());
             PositionBackfillResult result = backfill.run();
             log.info("Backfill result: {}", result);
         }

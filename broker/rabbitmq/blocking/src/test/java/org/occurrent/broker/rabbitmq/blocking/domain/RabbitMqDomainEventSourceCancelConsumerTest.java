@@ -26,13 +26,13 @@ import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import com.rabbitmq.client.AMQP.BasicProperties;
-import com.rabbitmq.client.AlreadyClosedException;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.ChannelContinuationTimeoutException;
 import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.RecoveryListener;
 import com.rabbitmq.client.ShutdownListener;
 import com.rabbitmq.client.ShutdownSignalException;
+import com.rabbitmq.client.impl.recovery.AutorecoveringChannel;
 import com.rabbitmq.client.impl.recovery.AutorecoveringConnection;
 import com.rabbitmq.client.impl.recovery.ConsumerRecoveryListener;
 import org.junit.jupiter.api.AfterEach;
@@ -50,6 +50,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
@@ -63,6 +64,7 @@ import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -74,9 +76,8 @@ import static org.mockito.Mockito.when;
  * way that says nothing about the consumer, may have left it registered, so the next poll cancels again. A cancel
  * made while a recovery runs could miss the consumer the recovery registers again, so it waits for the recovery to
  * finish and cancels that consumer under its new tag. The poll is driven directly
- * against a mocked {@link Channel}, since nothing schedules it on a source built this way. A cancel that fails while
- * the source stops for good is logged at debug when the channel is already closed, since it has no consumer left,
- * and as a warning otherwise.
+ * against a mocked {@link Channel}, since nothing schedules it on a source built this way. A source that stops for good
+ * makes the client forget its consumer and closes the channel, and never cancels it.
  */
 class RabbitMqDomainEventSourceCancelConsumerTest {
 
@@ -234,6 +235,7 @@ class RabbitMqDomainEventSourceCancelConsumerTest {
 
         verify(channel).basicCancel(CONSUMER_TAG);
         verify(channel, times(1)).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
+        await().atMost(FIVE_SECONDS).until(worker::isIdle);
 
         poll();
 
@@ -241,6 +243,44 @@ class RabbitMqDomainEventSourceCancelConsumerTest {
         inOrder.verify(channel).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
         inOrder.verify(channel).basicCancel(CONSUMER_TAG);
         inOrder.verify(channel).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
+    }
+
+    /**
+     * The worker records that the consumer ended only after it has handled every delivery ahead of it. Until then the
+     * client's record of the consumer may still be live, so each poll cancels it again.
+     */
+    @Test
+    void a_consumer_whose_end_has_not_reached_the_worker_is_cancelled_again_by_the_next_poll() throws Exception {
+        ArgumentCaptor<com.rabbitmq.client.Consumer> consumer = ArgumentCaptor.forClass(com.rabbitmq.client.Consumer.class);
+        verify(channel).basicConsume(anyString(), anyBoolean(), consumer.capture());
+        doThrow(new IOException("Unknown consumerTag")).when(channel).basicCancel(CONSUMER_TAG);
+        CountDownLatch release = new CountDownLatch(1);
+        worker.submitAfterDeliveries(() -> awaitUninterruptibly(release));
+        try {
+            consumer.getValue().handleCancel(new String(CONSUMER_TAG));
+
+            poll();
+            poll();
+
+            verify(channel, times(2)).basicCancel(CONSUMER_TAG);
+            verify(channel, times(1)).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
+        } finally {
+            release.countDown();
+        }
+        await().atMost(FIVE_SECONDS).until(worker::isIdle);
+
+        poll();
+
+        verify(channel, times(2)).basicCancel(CONSUMER_TAG);
+        verify(channel, times(2)).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
+    }
+
+    private static void awaitUninterruptibly(CountDownLatch latch) {
+        try {
+            latch.await();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     /**
@@ -260,27 +300,36 @@ class RabbitMqDomainEventSourceCancelConsumerTest {
     }
 
     @Test
-    void a_cancel_on_a_permanent_stop_that_fails_because_the_channel_is_already_closed_is_logged_at_debug() throws Exception {
-        doThrow(new AlreadyClosedException(new ShutdownSignalException(false, false, null, channel))).when(channel).basicCancel(CONSUMER_TAG);
+    @SuppressWarnings("unchecked")
+    void a_permanent_stop_forgets_the_consumer_of_a_consuming_source_and_then_closes_the_channel_without_cancelling_it() throws Exception {
+        AutorecoveringChannel recording = mock(AutorecoveringChannel.class);
+        when(recording.basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class))).thenReturn(CONSUMER_TAG);
+        DomainEventFeed<Object> feed = mock(DomainEventFeed.class);
+        when(feed.hasProjection()).thenReturn(true);
+        when(feed.isReadyForLiveDelivery()).thenReturn(true);
+        RabbitMqDeliveryFence recordingFence = RabbitMqDeliveryFence.withoutShutdownCount();
+        RabbitMqDeliveryWorker recordingWorker = new RabbitMqDeliveryWorker("rabbitmq-domainevent-source-worker-queue-recording", "queue",
+                LoggerFactory.getLogger(RabbitMqDomainEventSourceCancelConsumerTest.class), recordingFence);
+        RabbitMqDeliveryFailureAction failureAction = new RabbitMqDeliveryFailureAction(recording, DeliveryFailurePolicy.REDELIVER, null, null,
+                LoggerFactory.getLogger(RabbitMqDomainEventSourceCancelConsumerTest.class));
+        RabbitMqDomainEventSource<Object> recordingSource = new RabbitMqDomainEventSource<>(feed, recording, "queue", 1, Duration.ofSeconds(1), failureAction,
+                Duration.ofSeconds(1), RabbitMqInboundMapper.cloudEventHeaders(), RabbitMqSourceListenerCalls.none(), recordingFence, recordingWorker);
+        try {
+            Method reconcileConsumption = RabbitMqDomainEventSource.class.getDeclaredMethod("reconcileConsumption");
+            reconcileConsumption.setAccessible(true);
+            reconcileConsumption.invoke(recordingSource);
+            verify(recording).basicConsume(anyString(), anyBoolean(), any(com.rabbitmq.client.Consumer.class));
 
-        source.route(RoutingOutcome.REFUSED, 1L, new BasicProperties(), new byte[0]);
+            recordingSource.route(RoutingOutcome.REFUSED, 1L, new BasicProperties(), new byte[0]);
 
-        assertThat(cancelLines()).singleElement().satisfies(event -> {
-            assertThat(event.getLevel()).isEqualTo(Level.DEBUG);
-            assertThat(event.getFormattedMessage()).contains("Didn't cancel the consumer", "\"queue\"");
-        });
-    }
-
-    @Test
-    void a_cancel_on_a_permanent_stop_that_fails_with_an_io_exception_is_logged_as_a_warning() throws Exception {
-        doThrow(new IOException("Unknown consumerTag")).when(channel).basicCancel(CONSUMER_TAG);
-
-        source.route(RoutingOutcome.REFUSED, 1L, new BasicProperties(), new byte[0]);
-
-        assertThat(cancelLines()).singleElement().satisfies(event -> {
-            assertThat(event.getLevel()).isEqualTo(Level.WARN);
-            assertThat(event.getFormattedMessage()).contains("Failed to cancel the consumer", "\"queue\"");
-        });
+            InOrder inOrder = inOrder(recording);
+            inOrder.verify(recording).deleteRecordedConsumer(CONSUMER_TAG);
+            inOrder.verify(recording).close();
+            verify(recording, never()).basicCancel(anyString());
+            assertThat(cancelLines()).isEmpty();
+        } finally {
+            recordingSource.close();
+        }
     }
 
     private List<ILoggingEvent> cancelLines() {

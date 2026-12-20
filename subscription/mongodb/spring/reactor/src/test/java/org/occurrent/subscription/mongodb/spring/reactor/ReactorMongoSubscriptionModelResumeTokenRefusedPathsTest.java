@@ -115,6 +115,7 @@ class ReactorMongoSubscriptionModelResumeTokenRefusedPathsTest {
         eventStore = new ReactorMongoEventStore(new ReactiveMongoTemplate(mongoClient, databaseName), config);
         Logger logger = (Logger) LoggerFactory.getLogger(ReactorMongoSubscriptionModel.class);
         logger.setLevel(Level.INFO);
+        modelLog.list = new CopyOnWriteArrayList<>();
         modelLog.start();
         logger.addAppender(modelLog);
     }

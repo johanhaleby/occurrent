@@ -27,10 +27,15 @@ import java.time.Duration;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.awaitility.Awaitility.await;
 
 class RabbitMqTeardownTest {
 
@@ -568,5 +573,65 @@ class RabbitMqTeardownTest {
         return Stream.concat(
                 Stream.of(Duration.ZERO, Duration.ofNanos(1), Duration.ofSeconds(30), Duration.ofNanos(LONGEST_TIMEOUT_NANOS - 1), Duration.ofNanos(LONGEST_TIMEOUT_NANOS)),
                 timeoutsAboveTheLongest());
+    }
+
+    private static final String STEP_THREAD = "teardown-test-background-step";
+
+    @Test
+    void a_step_that_fails_after_its_only_caller_gave_up_hands_the_failure_to_failure_no_caller_saw_once() {
+        CountDownLatch release = new CountDownLatch(1);
+        IllegalStateException late = new IllegalStateException("late");
+        List<Throwable> unseen = new CopyOnWriteArrayList<>();
+        RabbitMqTeardown.BackgroundStep step = new RabbitMqTeardown.BackgroundStep(STEP_THREAD, unseen::add);
+        RabbitMqTeardown.BlockingStep failsLate = () -> {
+            release.await();
+            throw late;
+        };
+        try {
+            boolean finished = step.runUntil(failsLate, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(50));
+            assertThat(finished).as("the only caller waited for a step that was still blocked, and runUntil did not return false").isFalse();
+        } finally {
+            release.countDown();
+        }
+
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(unseen)
+                .as("failureNoCallerSaw did not get the failure of a step that failed after its only caller stopped waiting")
+                .containsExactly(late));
+        awaitStepThreadEnded();
+        assertThat(unseen).as("failureNoCallerSaw got the failure more than once").containsExactly(late);
+    }
+
+    @Test
+    void a_caller_still_waiting_when_the_step_fails_gets_the_failure_thrown_even_though_an_earlier_caller_gave_up() throws Exception {
+        CountDownLatch release = new CountDownLatch(1);
+        IllegalStateException late = new IllegalStateException("late");
+        List<Throwable> unseen = new CopyOnWriteArrayList<>();
+        RabbitMqTeardown.BackgroundStep step = new RabbitMqTeardown.BackgroundStep(STEP_THREAD, unseen::add);
+        RabbitMqTeardown.BlockingStep failsLate = () -> {
+            release.await();
+            throw late;
+        };
+        AtomicReference<Throwable> thrownToB = new AtomicReference<>();
+        Thread callerB = new Thread(() -> thrownToB.set(catchThrowable(() -> step.runUntil(failsLate, System.nanoTime() + TimeUnit.SECONDS.toNanos(10)))), "teardown-test-caller-b");
+        try {
+            boolean finishedForA = step.runUntil(failsLate, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(50));
+            assertThat(finishedForA).as("caller A waited for a step that was still blocked, and runUntil did not return false").isFalse();
+            callerB.start();
+            await().atMost(Duration.ofSeconds(5)).until(() -> callerB.getState() == Thread.State.TIMED_WAITING);
+        } finally {
+            release.countDown();
+        }
+        callerB.join(TimeUnit.SECONDS.toMillis(5));
+
+        assertThat(callerB.isAlive()).as("caller B was still waiting 5 s after the step failed").isFalse();
+        assertThat(thrownToB.get()).as("caller B, still waiting when the step failed, did not get the failure thrown because caller A had given up").isSameAs(late);
+        awaitStepThreadEnded();
+        assertThat(unseen).as("failureNoCallerSaw was called for a failure that caller B saw").isEmpty();
+    }
+
+    private static void awaitStepThreadEnded() {
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(Thread.getAllStackTraces().keySet())
+                .as("the thread of the background step did not end")
+                .noneMatch(thread -> STEP_THREAD.equals(thread.getName()) && thread.isAlive()));
     }
 }

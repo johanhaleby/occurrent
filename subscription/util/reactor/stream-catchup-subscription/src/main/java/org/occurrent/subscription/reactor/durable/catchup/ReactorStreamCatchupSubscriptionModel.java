@@ -157,6 +157,16 @@ public class ReactorStreamCatchupSubscriptionModel implements CheckpointAwareSub
     // class when ReactorCatchupSubscriptionModel wraps it, so a caller matching on the type it holds keeps working.
     private final Class<?> subscriptionModelContextType;
 
+    /**
+     * Creates a catch-up model over {@code subscriptionModel}, which delivers the live events once a replay has handed over.
+     * <p>
+     * {@code ReactorMongoSubscriptionModel} and {@code ReactorDurableSubscriptionModel} implement the internal
+     * {@code ReadGates} and {@code NativeRuns} interfaces. A wrapped model of your own that implements neither still never
+     * runs the action of a subscription twice at once for the same id. When a {@code stop()} or a
+     * {@code pauseSubscription(id)} cuts a call of the action short, though, the event that call was handling can reach
+     * the action again once the call returned. Delivery is at-least-once, so the action must tolerate getting an event
+     * twice.
+     */
     public ReactorStreamCatchupSubscriptionModel(CheckpointAwareSubscriptionModel subscriptionModel, PositionOrderedReader positionOrderedReader) {
         this(subscriptionModel, positionOrderedReader, null, DEFAULT_POSITION_WINDOW_SIZE, DEFAULT_HANDOVER_CACHE_SIZE);
     }

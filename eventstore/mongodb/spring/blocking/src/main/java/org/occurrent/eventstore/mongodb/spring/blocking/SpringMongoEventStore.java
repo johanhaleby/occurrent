@@ -48,6 +48,8 @@ import org.occurrent.eventstore.api.WriteCondition.StreamVersionWriteCondition;
 import org.occurrent.eventstore.api.blocking.*;
 import org.occurrent.eventstore.api.blocking.internal.CatchupReadScope;
 import org.occurrent.eventstore.api.blocking.internal.CatchupReads;
+import org.occurrent.eventstore.api.blocking.internal.CompleteHistoryRead;
+import org.occurrent.eventstore.api.blocking.internal.CompleteHistoryReads;
 import org.occurrent.eventstore.api.dcb.*;
 import org.occurrent.eventstore.api.dcb.internal.DcbCatchupReadScope;
 import org.occurrent.eventstore.api.dcb.internal.DcbCatchupReads;
@@ -154,7 +156,7 @@ import static org.springframework.data.mongodb.core.query.Criteria.where;
  * The store answers {@link DcbAppendConfirmation} with a majority read on the primary that joins no session.
  */
 @NullMarked
-public class SpringMongoEventStore implements EventStore, EventStoreOperations, EventStoreQueries, ReadEventStreamWithFilter, DcbEventStore, PositionOrderedReader, DcbAppendConfirmation, CatchupReads, DcbCatchupReads {
+public class SpringMongoEventStore implements EventStore, EventStoreOperations, EventStoreQueries, ReadEventStreamWithFilter, DcbEventStore, PositionOrderedReader, CompleteHistoryReads, DcbAppendConfirmation, CatchupReads, DcbCatchupReads {
 
     private static final Logger log = LoggerFactory.getLogger(SpringMongoEventStore.class);
 
@@ -174,6 +176,8 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
     private final TimeRepresentation timeRepresentation;
     private final TransactionTemplate transactionTemplate;
     private final Function<Query, Query> queryOptions;
+    // Marks, on the calling thread, a readInPositionOrder made for readCompleteInPositionOrder
+    private final CompleteHistoryRead completeHistoryRead = new CompleteHistoryRead();
     private final Function<Query, Query> readOptions;
     private final Set<EventStoreCapability> eventStoreCapabilities;
     private final DcbStreamIdGenerator dcbStreamIdGenerator;
@@ -253,25 +257,35 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
 
         rejectDcbTaggedEvents(events);
 
-        // Reserve the position block outside the transaction, like DCB does (see reservePositions), so the shared
-        // counter does not become a transaction write-write conflict. The block is reused across retries, and a write
-        // that never commits abandons it, so positions may have gaps. Reserve only when the store writes position and
-        // there is at least one event.
-        final long firstReservedPosition;
-        if (writesPosition() && !events.isEmpty()) {
-            firstReservedPosition = reservePositions(events.size());
-        } else {
-            firstReservedPosition = 0;
-        }
-        // Minted once, outside the retry, and reused across attempts like the reserved position block. Absent when
-        // there is nothing to stamp it on, so a call that persists no events reports no append id (ADR 132, decision 4).
+        // Minted once, outside the retry, and reused across attempts. Absent when there is nothing to stamp it on, so a
+        // call that persists no events reports no append id (ADR 132, decision 4).
         final Optional<AppendId> appendId = events.isEmpty() ? Optional.empty() : Optional.of(AppendId.mint());
 
-        TransactionCallback<StreamVersionDiff> writeLogic = transactionStatus -> {
-            long currentStreamVersion = currentStreamVersion(streamId);
+        // Reserved before the transaction reads anything, so the counter update never waits for a second connection
+        // while the transaction holds the first one, which a load-balanced client pins to the transaction
+        boolean reservesPositions = writesPosition() && !events.isEmpty();
+        LongSupplier reservePositions = () -> reservesPositions ? reservePositions(events.size()) : 0;
+        boolean joinsATransaction = joinsATransaction();
+
+        Function<Long, TransactionCallback<StreamVersionDiff>> writeLogic = reservedPosition -> transactionStatus -> {
+            Document latestEvent = latestEventOfStream(streamId);
+            long currentStreamVersion = latestEvent == null ? 0 : latestEvent.getLong(STREAM_VERSION);
 
             if (!isFulfilled(currentStreamVersion, writeCondition)) {
                 throw new WriteConditionNotFulfilledException(streamId, currentStreamVersion, writeCondition);
+            }
+
+            // A write that committed between the reservation and the stream version read can hold higher positions,
+            // and writing below it would put this stream's versions out of position order. Joined to a caller's
+            // transaction there is no retry, so the block is replaced in place. An attempt that never commits leaves a
+            // gap in the positions.
+            long firstReservedPosition = reservedPosition;
+            Long latestPosition = latestEvent == null || !reservesPositions ? null : positionOf(latestEvent);
+            while (latestPosition != null && firstReservedPosition <= latestPosition) {
+                if (!joinsATransaction) {
+                    throw new ReservedPositionsBelowStreamException();
+                }
+                firstReservedPosition = reservePositions.getAsLong();
             }
 
             List<Document> cloudEventDocuments = convertCloudEventsToDocuments(streamId, events.stream(), currentStreamVersion);
@@ -279,8 +293,6 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
             final long newStreamVersion;
             if (!cloudEventDocuments.isEmpty()) {
                 if (writesPosition()) {
-                    // Stamp the positions reserved outside the transaction (above), the same way DCB does, so stream
-                    // and DCB events share one sequence.
                     long position = firstReservedPosition;
                     for (Document document : cloudEventDocuments) {
                         PositionDocumentMapper.addPosition(document, position);
@@ -305,8 +317,8 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         // WriteConditionNotFulfilledException marks it rollback-only, so a further attempt would participate in a
         // transaction whose inner commit is a no-op and could report a success the caller cannot keep. See ADR 0074.
         StreamVersionDiff streamVersion = recordingAWriteInABoundSession(() -> retryOnlyWhenThisStoreOwnsTheTransaction(
-                RetryStrategy.retry().retryIf(e -> e instanceof WriteConditionNotFulfilledException && writeCondition.isAnyStreamVersion()),
-                () -> transactionTemplate.execute(writeLogic)));
+                RetryStrategy.retry().retryIf(e -> e instanceof ReservedPositionsBelowStreamException || (e instanceof WriteConditionNotFulfilledException && writeCondition.isAnyStreamVersion())),
+                () -> transactionTemplate.execute(writeLogic.apply(reservePositions.getAsLong()))));
         return new WriteResult(streamId, streamVersion.oldStreamVersion, streamVersion.newStreamVersion, appendId);
     }
 
@@ -472,6 +484,34 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
             throw new IllegalStateException("A DCB decision read cannot allow partial results");
         }
         return configured.withReadPreference(ReadPreference.primary());
+    }
+
+    // A partial cursor can omit an entire shard, and a catch-up replay would then move past events it never read.
+    // The query gets a copy of its meta without the flag, since the query options may have set a meta that other
+    // queries share.
+    private static Query withoutPartialResults(Query query) {
+        Meta meta = query.getMeta();
+        if (!meta.getFlags().contains(Meta.CursorOption.PARTIAL)) {
+            return query;
+        }
+        Meta copy = new Meta();
+        if (meta.hasMaxTime()) {
+            copy.setMaxTimeMsec(meta.getRequiredMaxTimeMsec());
+        }
+        if (meta.hasComment()) {
+            copy.setComment(meta.getRequiredComment());
+        }
+        if (meta.getCursorBatchSize() != null) {
+            copy.setCursorBatchSize(meta.getCursorBatchSize());
+        }
+        copy.setAllowDiskUse(meta.getAllowDiskUse());
+        meta.getFlags().stream().filter(flag -> flag != Meta.CursorOption.PARTIAL).forEach(copy::addFlag);
+        query.setMeta(copy);
+        // A query that returns its own meta from getMeta() ignores the copy, and the read would still allow partial results
+        if (query.getMeta().getFlags().contains(Meta.CursorOption.PARTIAL)) {
+            throw new IllegalStateException("A catch-up history read cannot allow partial results, but the query options return a Query whose meta still does");
+        }
+        return query;
     }
 
     private DcbEventStream readWithoutMarkerVersions(DcbCriteria criteria, DcbReadOptions options, Supplier<DcbConsistencyToken> consistencyToken,
@@ -792,7 +832,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         }
 
         private Query majority(Query query) {
-            return queryOptions.apply(query).withReadConcern(ReadConcern.MAJORITY);
+            return withoutPartialResults(queryOptions.apply(query)).withReadConcern(ReadConcern.MAJORITY);
         }
 
         @Override
@@ -899,9 +939,12 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
      * outside any transaction and doesn't need it. See ADR 0074.
      */
     private <T> T retryOnlyWhenThisStoreOwnsTheTransaction(RetryStrategy retry, Supplier<T> action) {
-        boolean joinsATransaction = TransactionSynchronizationManager.isActualTransactionActive()
+        return joinsATransaction() ? action.get() : retry.execute(action);
+    }
+
+    private boolean joinsATransaction() {
+        return TransactionSynchronizationManager.isActualTransactionActive()
                 || TransactionSynchronizationManager.getResource(mongoTemplate.getMongoDatabaseFactory()) != null;
-        return joinsATransaction ? action.get() : retry.execute(action);
     }
 
     private void requireUsableToken(@Nullable DcbAppendCondition condition) {
@@ -1237,7 +1280,20 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
     @Override
     public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
         requirePosition();
-        return readInPositionOrder(filter, range, this::currentPosition, mongoTemplate, queryOptions);
+        return readInPositionOrder(filter, range, this::currentPosition, mongoTemplate,
+                completeHistoryRead.isActive() ? query -> withoutPartialResults(queryOptions.apply(query)) : queryOptions);
+    }
+
+    /**
+     * Internal. Reads like {@link #readInPositionOrder(Filter, PositionRange)} with partial results turned off, see
+     * {@link CompleteHistoryReads}. It goes through {@link #readInPositionOrder(Filter, PositionRange)} itself, so a
+     * subclass that overrides that method decides what the read returns, as it does for any other caller. Partial
+     * results are turned off for the reads the override makes on the calling thread, while it runs or while its stream
+     * is traversed. A read the override makes on another thread gets the store's own options.
+     */
+    @Override
+    public Stream<CloudEvent> readCompleteInPositionOrder(Filter filter, PositionRange range) {
+        return completeHistoryRead.around(() -> readInPositionOrder(filter, range));
     }
 
     // The head, the template and the query options are passed in so a catch-up read scope can read through its own
@@ -1444,6 +1500,28 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         return currentStreamVersion;
     }
 
+    private @Nullable Document latestEventOfStream(String streamId) {
+        Query query = readOptions.apply(streamIdEqualTo(streamId));
+        query.fields().include(STREAM_VERSION, OccurrentCloudEventExtension.POSITION);
+        return mongoTemplate.findOne(queryOptions.apply(query.with(Sort.by(DESC, STREAM_VERSION)).limit(1)), Document.class, eventStoreCollectionName);
+    }
+
+    // Absent on an event written before the store wrote positions
+    private static @Nullable Long positionOf(Document document) {
+        Object position = document.get(OccurrentCloudEventExtension.POSITION);
+        if (position instanceof Number number) {
+            return number.longValue();
+        }
+        return position instanceof String string ? Long.parseLong(string) : null;
+    }
+
+    // Thrown inside the transaction, so it rolls back and the write retries with a new block
+    private static final class ReservedPositionsBelowStreamException extends RuntimeException {
+        ReservedPositionsBelowStreamException() {
+            super("The reserved positions are below the latest event of the stream", null, false, false);
+        }
+    }
+
     private Stream<Document> readCloudEvents(Query query, int skip, int limit, SortBy sortBy) {
         return readCloudEvents(query, skip, limit, sortBy, mongoTemplate);
     }
@@ -1627,6 +1705,11 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
      * collection scan.
      */
     private static void warnOrFailOnEventsDamagedByUpdateEvent(String eventStoreCollectionName, String positionCollectionName, MongoTemplate mongoTemplate, boolean requireRepairedEvents) {
+        // A negative counter is refused whatever requireRepairedEvents says, the next append would lose its event.
+        // With it set, wrongCounter below refuses it with the repair message.
+        if (!requireRepairedEvents && UpdateEventDamage.negativeCounter(mongoTemplate.findById(DcbMarkerModel.POSITION_DOCUMENT_ID, Document.class, positionCollectionName))) {
+            throw UpdateEventRepairValidator.negativeCounter(eventStoreCollectionName);
+        }
         if (!mongoTemplate.collectionExists(eventStoreCollectionName)) {
             return;
         }
