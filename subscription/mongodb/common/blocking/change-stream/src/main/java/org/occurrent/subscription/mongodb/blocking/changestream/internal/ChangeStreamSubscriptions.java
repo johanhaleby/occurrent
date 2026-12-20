@@ -415,6 +415,18 @@ public final class ChangeStreamSubscriptions {
         };
     }
 
+    // Tests stopped before every attempt, the first one too, since a cancel can come after the question started and
+    // before its first attempt. An attempt not made throws AttemptNotMade, which the retry rethrows without reporting
+    // it as a failure
+    static <T extends @Nullable Object> Supplier<T> notMadeOnceStopped(Supplier<T> attempt, BooleanSupplier stopped) {
+        return () -> {
+            if (stopped.getAsBoolean()) {
+                throw new AttemptNotMade("The subscription was cancelled or the model shut down before MongoDB was asked where the present is");
+            }
+            return attempt.get();
+        };
+    }
+
     /**
      * Throws when the model can't open a change stream at {@code startAt}.
      */
@@ -431,10 +443,10 @@ public final class ChangeStreamSubscriptions {
     private void recordThePresent(String subscriptionId, AtomicReference<StartAt> currentStartAt, PresentAtSubscribe present, BooleanSupplier cancelled) {
         try {
             Predicate<Throwable> retried = RETRYABLE.and(__ -> !cancelled.getAsBoolean() && !Thread.currentThread().isInterrupted());
-            Supplier<@Nullable Void> pin = () -> {
+            Supplier<@Nullable Void> pin = notMadeOnceStopped(() -> {
                 pinThePresentUnlessNoPosition(currentStartAt, present);
                 return null;
-            };
+            }, () -> cancelled.getAsBoolean() || shutdown);
             executeWithRetry(testedBeforeEachRetry(pin, retried), retried, retryStrategy).get();
         } catch (RuntimeException e) {
             if (cancelled.getAsBoolean() || shutdown || e instanceof MongoInterruptedException || Thread.currentThread().isInterrupted()) {
