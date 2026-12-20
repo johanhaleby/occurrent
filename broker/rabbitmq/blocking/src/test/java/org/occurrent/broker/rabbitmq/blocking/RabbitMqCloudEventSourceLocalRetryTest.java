@@ -120,9 +120,11 @@ class RabbitMqCloudEventSourceLocalRetryTest {
         verify(channel).basicCancel(TAG);
         verify(channel, times(1)).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
 
-        poll();
-
-        verify(channel, times(2)).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
+        await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
+            poll();
+            verify(channel, times(2)).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
+        });
+        verify(channel).basicCancel(TAG);
         verify(channel, never()).close();
     }
 
