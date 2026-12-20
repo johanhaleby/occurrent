@@ -376,7 +376,8 @@ public class ReactorCatchupSubscriptionModel implements CheckpointAwareSubscript
         try {
             supports.forEach(NamedCatchupSupport::waitForStart);
             innerModels().forEach(inner -> inner.start(true));
-        } catch (RuntimeException | Error e) {
+        } catch (Throwable e) {
+            // Any throwable, since an inner start rethrows a checked exception its wrapped start threw
             startFailure = e;
             throw e;
         } finally {
