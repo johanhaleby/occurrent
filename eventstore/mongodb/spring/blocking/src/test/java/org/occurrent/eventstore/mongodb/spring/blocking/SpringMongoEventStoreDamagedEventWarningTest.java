@@ -68,6 +68,7 @@ import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatNoException;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.occurrent.eventstore.api.EventStoreCapability.DCB;
 import static org.occurrent.eventstore.api.EventStoreCapability.STREAM;
 
 /**
@@ -85,6 +86,9 @@ class SpringMongoEventStoreDamagedEventWarningTest {
 
     private static final URI SOURCE = URI.create("urn:test");
     private static final String EVENT_COLLECTION = "events";
+    // A DCB store builds the position and tag index on its collection, and the flush keeps indexes, so the DCB tests
+    // keep to a collection of their own, or the compound index refuses the array positions the other tests store.
+    private static final String DCB_COLLECTION = "dcb_events";
     private static final Tag TAG = Tag.parse("name:1");
 
     @Container
@@ -311,6 +315,102 @@ class SpringMongoEventStoreDamagedEventWarningTest {
     }
 
     @Test
+    void a_dcb_store_refuses_to_start_over_events_whose_position_counter_document_is_missing() {
+        appendDcbEvents(3);
+        deleteThePositionCounter(DCB_COLLECTION);
+
+        assertThatThrownBy(() -> newDcbEventStore(builder -> builder))
+                .as("DCB reads stop at the counter and the next append reserves a position an event already holds, so a store that starts over a counter missing from a collection holding positions hides events")
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("update-event-repair.md")
+                .hasMessageContaining("'" + DCB_COLLECTION + "'");
+    }
+
+    @Test
+    void a_dcb_store_refuses_to_start_over_a_position_counter_below_the_highest_position() {
+        appendDcbEvents(3);
+        giveThePositionCounter(DCB_COLLECTION, new StoredCounterShapes.Shape("the long 1", 1L, false));
+
+        assertThatThrownBy(() -> newDcbEventStore(builder -> builder))
+                .as("a counter of 1 hides the events at positions 2 and 3 from every DCB read")
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("update-event-repair.md")
+                .hasMessageContaining("'" + DCB_COLLECTION + "'");
+    }
+
+    @Test
+    void a_dcb_store_restarts_over_a_position_counter_equal_to_the_highest_position() {
+        appendDcbEvents(3);
+
+        assertThatNoException()
+                .as("a healthy store must start again over its own events")
+                .isThrownBy(() -> newDcbEventStore(builder -> builder));
+    }
+
+    @Test
+    void a_dcb_store_starts_over_a_position_counter_above_the_highest_position() {
+        appendDcbEvents(3);
+        giveThePositionCounter(DCB_COLLECTION, new StoredCounterShapes.Shape("the long 99", 99L, true));
+
+        assertThatNoException()
+                .as("a counter ahead of the events only leaves a gap in the positions, which hides nothing")
+                .isThrownBy(() -> newDcbEventStore(builder -> builder));
+    }
+
+    @Test
+    void a_dcb_store_starts_over_an_empty_collection_without_a_position_counter() {
+        assertThatNoException()
+                .as("every store starts like this, with no event and no counter")
+                .isThrownBy(() -> newDcbEventStore(builder -> builder));
+    }
+
+    @Test
+    void a_dcb_store_refuses_to_start_over_events_whose_position_counter_is_a_double() {
+        appendDcbEvents(3);
+        giveThePositionCounter(DCB_COLLECTION, new StoredCounterShapes.Shape("the double 3.0", 3.0d, false));
+
+        assertThatThrownBy(() -> newDcbEventStore(builder -> builder))
+                .as("$inc rounds a double past 2^53, so only an int32 or an int64 counter is one the store can keep exact")
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("update-event-repair.md")
+                .hasMessageContaining("'" + DCB_COLLECTION + "'");
+    }
+
+    @Test
+    void a_dcb_store_told_to_require_repaired_events_still_refuses_to_start_over_events_whose_position_counter_document_is_missing() {
+        appendDcbEvents(3);
+        deleteThePositionCounter(DCB_COLLECTION);
+
+        assertThatThrownBy(() -> newDcbEventStore(builder -> builder.requireRepairedEvents(true)))
+                .as("requireRepairedEvents(true) refused this before the default did, and must keep doing so")
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("updateEvent damaged")
+                .hasMessageContaining("update-event-repair.md");
+    }
+
+    @Test
+    void a_dcb_store_over_events_reports_a_negative_position_counter_as_negative_and_not_as_behind_the_events() {
+        appendDcbEvents(3);
+        giveThePositionCounter(DCB_COLLECTION, new StoredCounterShapes.Shape("the long -2", -2L, false));
+
+        assertThatThrownBy(() -> newDcbEventStore(builder -> builder))
+                .as("the negative counter is the more specific refusal and has its own remedy")
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("position counter")
+                .hasMessageContaining("is below 0");
+    }
+
+    @Test
+    void a_stream_only_store_starts_over_events_whose_position_counter_document_is_missing() {
+        newEventStore().write("stream:1", List.of(event("Defined"), event("Renamed")));
+        deleteThePositionCounter(EVENT_COLLECTION);
+
+        assertThatNoException()
+                .as("only DCB reads stop at the counter, so a store without DCB has nothing to hide")
+                .isThrownBy(this::newEventStore);
+    }
+
+    @Test
     void a_store_told_to_require_repaired_events_refuses_even_when_it_writes_no_position() {
         newEventStore().write("stream:1", List.of(event("Defined")));
         makePositionAString();
@@ -372,9 +472,41 @@ class SpringMongoEventStoreDamagedEventWarningTest {
                 .append(DcbDocumentMapper.DCB_TAGS_INDEX_FIELD, List.of(TAG.canonical()));
     }
 
+    private void appendDcbEvents(int count) {
+        SpringMongoEventStore store = newDcbEventStore(builder -> builder);
+        for (int i = 0; i < count; i++) {
+            store.append(List.of(DcbCloudEvents.withTags(event("E" + i), List.of(TAG))));
+        }
+        assertThat(counter(DCB_COLLECTION)).isEqualTo(count);
+    }
+
+    private void deleteThePositionCounter(String eventCollection) {
+        mongoClient.getDatabase(databaseName).getCollection(DcbMarkerModel.positionCollectionName(eventCollection))
+                .deleteOne(new Document("_id", DcbMarkerModel.POSITION_DOCUMENT_ID));
+    }
+
+    private void giveThePositionCounter(String eventCollection, StoredCounterShapes.Shape shape) {
+        StoredCounterShapes.give(mongoClient.getDatabase(databaseName).getCollection(DcbMarkerModel.positionCollectionName(eventCollection)),
+                DcbMarkerModel.POSITION_DOCUMENT_ID, DcbMarkerModel.COUNTER_POSITION, shape);
+    }
+
+    private SpringMongoEventStore newDcbEventStore(UnaryOperator<EventStoreConfig.Builder> config) {
+        EventStoreConfig eventStoreConfig = config.apply(new EventStoreConfig.Builder()
+                        .eventStoreCollectionName(DCB_COLLECTION)
+                        .transactionConfig(transactionManager)
+                        .timeRepresentation(TimeRepresentation.RFC_3339_STRING)
+                        .eventStoreCapabilities(STREAM, DCB))
+                .build();
+        return new SpringMongoEventStore(mongoTemplate, eventStoreConfig);
+    }
+
     private long counter() {
+        return counter(EVENT_COLLECTION);
+    }
+
+    private long counter(String eventCollection) {
         Document counter = requireNonNull(mongoClient.getDatabase(databaseName)
-                .getCollection(DcbMarkerModel.positionCollectionName(EVENT_COLLECTION))
+                .getCollection(DcbMarkerModel.positionCollectionName(eventCollection))
                 .find(new Document("_id", DcbMarkerModel.POSITION_DOCUMENT_ID)).first());
         // Spring increments by an int, so the counter is not always an int64
         return ((Number) requireNonNull(counter.get(DcbMarkerModel.COUNTER_POSITION))).longValue();

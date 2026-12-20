@@ -136,6 +136,10 @@ other sections compile fine and behave differently, so read them first.
   Compiles unchanged.
 - [A DCB subscription on a wrapped `CatchupThenPushSubscriptionModel` fails the startup](#a-dcb-subscription-on-a-wrapped-catchupthenpushsubscriptionmodel-fails-the-startup).
   The blocking Spring Boot starter refuses it with `UnsupportedSubscriptionFilterException`. Compiles unchanged.
+- A DCB `SpringMongoEventStore` or `ReactorMongoEventStore` refuses to start when its position counter is missing or
+  below the highest position an event holds. A collection copied or renamed without its `<events>_position` collection
+  is in that state, so raise the counter first as [the update-event repair runbook](../runbooks/update-event-repair.md)
+  describes. Compiles unchanged.
 
 ### Subscriptions and catch-up
 

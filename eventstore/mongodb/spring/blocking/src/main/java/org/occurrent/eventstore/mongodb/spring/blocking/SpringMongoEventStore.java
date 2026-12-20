@@ -233,7 +233,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         // that happens are withoutStreamPosition() and the resolver turning position off over unpositioned
         // history, and an operator who asked to be refused meant both.
         if (writesPosition() || config.requireRepairedEvents) {
-            warnOrFailOnEventsDamagedByUpdateEvent(eventStoreCollectionName, dcbPositionCollectionName, mongoTemplate, config.requireRepairedEvents);
+            warnOrFailOnEventsDamagedByUpdateEvent(eventStoreCollectionName, dcbPositionCollectionName, mongoTemplate, config.requireRepairedEvents, dcbEnabled);
         }
         if (writesPosition()) {
             checkForUnpositionedEvents(eventStoreCollectionName, mongoTemplate, config.requireBackfilledPosition);
@@ -1702,9 +1702,12 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
      * which reads no index keys on a store that was never damaged. {@code requireRepairedEvents} refuses every event
      * whose position is not a positive integer, every event whose tag fields are not what an append writes, a counter
      * no writer would store and a position above the counter, a missing one counting as zero, at the cost of a
-     * collection scan.
+     * collection scan. A DCB store refuses a counter that is missing, unreadable or below the highest position
+     * whatever {@code requireRepairedEvents} says, since every DCB read stops at the counter and the next append
+     * reserves a position an event already holds. That check reads one key of the {@code position} index and one
+     * document.
      */
-    private static void warnOrFailOnEventsDamagedByUpdateEvent(String eventStoreCollectionName, String positionCollectionName, MongoTemplate mongoTemplate, boolean requireRepairedEvents) {
+    private static void warnOrFailOnEventsDamagedByUpdateEvent(String eventStoreCollectionName, String positionCollectionName, MongoTemplate mongoTemplate, boolean requireRepairedEvents, boolean dcbEnabled) {
         // A negative counter is refused whatever requireRepairedEvents says, the next append would lose its event.
         // With it set, wrongCounter below refuses it with the repair message.
         if (!requireRepairedEvents && UpdateEventDamage.negativeCounter(mongoTemplate.findById(DcbMarkerModel.POSITION_DOCUMENT_ID, Document.class, positionCollectionName))) {
@@ -1712,6 +1715,11 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         }
         if (!mongoTemplate.collectionExists(eventStoreCollectionName)) {
             return;
+        }
+        // With requireRepairedEvents set the check further down asks the same question. A string position can hide the
+        // highest position, so this can miss a wrong counter but never refuses a right one.
+        if (!requireRepairedEvents && dcbEnabled && wrongCounter(eventStoreCollectionName, positionCollectionName, mongoTemplate)) {
+            throw UpdateEventRepairValidator.counterBehindEvents(eventStoreCollectionName);
         }
         Bson damaged = requireRepairedEvents ? UpdateEventDamage.wrongPositionOrTagIndex() : UpdateEventDamage.positionStoredAsString();
         Boolean hasDamagedEvents = mongoTemplate.execute(eventStoreCollectionName, collection ->
@@ -1727,16 +1735,17 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
 
     /**
      * Reads the highest position before the counter, which is what keeps an append in flight from looking like a
-     * position above it. {@link UpdateEventDamage#wrongCounter(Document, Document)} says why.
+     * position above it. Both reads go to the primary, so the counter read is never older than the position read.
+     * {@link UpdateEventDamage#wrongCounter(Document, Document)} says why.
      */
     private static boolean wrongCounter(String eventStoreCollectionName, String positionCollectionName, MongoTemplate mongoTemplate) {
         Document highestPositioned = mongoTemplate.execute(eventStoreCollectionName, collection ->
-                collection.find(UpdateEventDamage.positionIsANumber())
+                collection.withReadPreference(ReadPreference.primary()).find(UpdateEventDamage.positionIsANumber())
                         .sort(com.mongodb.client.model.Sorts.descending(OccurrentCloudEventExtension.POSITION))
                         .limit(1)
                         .projection(Projections.include(OccurrentCloudEventExtension.POSITION))
                         .first());
-        Document counter = mongoTemplate.findById(DcbMarkerModel.POSITION_DOCUMENT_ID, Document.class, positionCollectionName);
+        Document counter = mongoTemplate.findOne(Query.query(where(ID).is(DcbMarkerModel.POSITION_DOCUMENT_ID)).withReadPreference(ReadPreference.primary()), Document.class, positionCollectionName);
         return UpdateEventDamage.wrongCounter(highestPositioned, counter);
     }
 

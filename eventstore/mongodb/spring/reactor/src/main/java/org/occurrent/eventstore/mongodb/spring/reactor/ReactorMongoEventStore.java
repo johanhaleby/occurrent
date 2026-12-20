@@ -1544,7 +1544,20 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
                 // With requireRepairedEvents set, wrongCounter below refuses it with the repair message.
                 .filter(counter -> !requireRepairedEvents && UpdateEventDamage.negativeCounter(counter))
                 .flatMap(negative -> Mono.<Void>error(UpdateEventRepairValidator.negativeCounter(eventStoreCollectionName)))
-                .switchIfEmpty(warnOrFailOnDamagedEvents(eventStoreCollectionName, mongoTemplate, damaged));
+                .switchIfEmpty(failOnCounterBehindEvents(eventStoreCollectionName, mongoTemplate)
+                        .then(warnOrFailOnDamagedEvents(eventStoreCollectionName, mongoTemplate, damaged)));
+    }
+
+    // A DCB store refuses a counter that is missing, unreadable or below the highest position, since DCB reads stop at
+    // the counter and the next append reserves a position an event already holds. With requireRepairedEvents set
+    // warnOrFailOnDamagedEvents asks the same question. A string position can hide the highest position, so this can
+    // miss a wrong counter but never refuses a right one.
+    private Mono<Void> failOnCounterBehindEvents(String eventStoreCollectionName, ReactiveMongoTemplate mongoTemplate) {
+        if (requireRepairedEvents || !eventStoreCapabilities.contains(DCB)) {
+            return Mono.empty();
+        }
+        return wrongCounter(eventStoreCollectionName, mongoTemplate)
+                .flatMap(wrongCounter -> wrongCounter ? Mono.<Void>error(UpdateEventRepairValidator.counterBehindEvents(eventStoreCollectionName)) : Mono.<Void>empty());
     }
 
     private Mono<Void> warnOrFailOnDamagedEvents(String eventStoreCollectionName, ReactiveMongoTemplate mongoTemplate, Bson damaged) {
@@ -1564,10 +1577,11 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
     }
 
     // Reads the highest position before the counter, which is what keeps an append in flight from looking like a
-    // position above it. UpdateEventDamage.wrongCounter says why.
+    // position above it. Both reads go to the primary, so the counter read is never older than the position read.
+    // UpdateEventDamage.wrongCounter says why.
     private Mono<Boolean> wrongCounter(String eventStoreCollectionName, ReactiveMongoTemplate mongoTemplate) {
         return mongoTemplate.execute(eventStoreCollectionName, collection ->
-                        collection.find(UpdateEventDamage.positionIsANumber())
+                        collection.withReadPreference(ReadPreference.primary()).find(UpdateEventDamage.positionIsANumber())
                                 .sort(com.mongodb.client.model.Sorts.descending(OccurrentCloudEventExtension.POSITION))
                                 .limit(1)
                                 .projection(Projections.include(OccurrentCloudEventExtension.POSITION))
@@ -1575,7 +1589,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
                 .next()
                 .map(Optional::of)
                 .defaultIfEmpty(Optional.empty())
-                .flatMap(highestPositioned -> mongoTemplate.findById(DcbMarkerModel.POSITION_DOCUMENT_ID, Document.class, dcbPositionCollectionName)
+                .flatMap(highestPositioned -> mongoTemplate.findOne(Query.query(where(ID).is(DcbMarkerModel.POSITION_DOCUMENT_ID)).withReadPreference(ReadPreference.primary()), Document.class, dcbPositionCollectionName)
                         .map(Optional::of)
                         .defaultIfEmpty(Optional.empty())
                         .map(counter -> UpdateEventDamage.wrongCounter(highestPositioned.orElse(null), counter.orElse(null))));
