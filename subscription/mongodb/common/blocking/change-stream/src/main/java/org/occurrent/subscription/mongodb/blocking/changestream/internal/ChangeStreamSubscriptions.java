@@ -770,12 +770,14 @@ public final class ChangeStreamSubscriptions {
     // finds the failure waits for that update to end before it throws, as failureOf(..) says, so the id is free by
     // then also for a run that had started, whose waiters were released already. The start refusal listeners are told
     // last, and only when this run was still in the map. Logged at debug level before the update, and at error level
-    // only once it refused this run
+    // only once it refused this run. A cancel or a shutdown marks the question for the present inside the update for
+    // the id, so a run refused for a give-up that mark caused finds the run gone or the mark set, and the cancel owns
+    // the run
     private void refuseStart(String subscriptionId, InternalSubscription internalSubscription, UnsupportedStartAtException refusal) {
         log.debug("Cannot open the change stream of subscription {} at its start position.", subscriptionId, refusal);
         AtomicBoolean refused = new AtomicBoolean();
         held.computeIfPresent(subscriptionId, (__, current) -> {
-            if (current.paused() || current.run() != internalSubscription) {
+            if (current.paused() || current.run() != internalSubscription || internalSubscription.presentAtSubscribe.isCancelled()) {
                 return current;
             }
             internalSubscription.recordFailureToStart(refusal);
@@ -1171,16 +1173,19 @@ public final class ChangeStreamSubscriptions {
         return false;
     }
 
-    // The cancel is marked on the question for the present before the registration goes, so a subscribe whose attempt
-    // tests it once the subscription is unknown asks MongoDB nothing
+    // The cancel is marked on the question for the present in the same map update that removes the registration, so a
+    // run that finds the mark and gives up on the present finds no run to refuse once refuseStart(..) gets the update
+    // for the id. A subscribe whose attempt tests the mark asks MongoDB nothing. The cursor closes after the update
     public void cancelSubscription(String subscriptionId) {
-        Held current = held.get(subscriptionId);
-        if (current != null) {
+        AtomicReference<@Nullable Held> removed = new AtomicReference<>();
+        held.computeIfPresent(subscriptionId, (__, current) -> {
             current.run().presentAtSubscribe.cancelStarted();
-        }
-        Held removed = held.remove(subscriptionId);
-        if (removed != null) {
-            removed.run().cancel(subscriptionId);
+            removed.set(current);
+            return null;
+        });
+        Held cancelled = removed.get();
+        if (cancelled != null) {
+            cancelled.run().cancel(subscriptionId);
         }
     }
 
@@ -1195,8 +1200,14 @@ public final class ChangeStreamSubscriptions {
             running = false;
             // Every waiter is released before the first close, since a close waits for the server, and one that stalls
             // or throws would keep the waiters of the subscriptions after it. Before the flag too, since a Spring
-            // handle that sees the flag stops waiting and answers false unless the cancel is already recorded
-            held.forEach((subscriptionId, current) -> current.run().publishCancel(subscriptionId));
+            // handle that sees the flag stops waiting and answers false unless the cancel is already recorded. Inside the
+            // update for the id, so refuseStart(..) either refused the run before or finds the cancel published
+            for (String subscriptionId : held.keySet()) {
+                held.computeIfPresent(subscriptionId, (__, current) -> {
+                    current.run().publishCancel(subscriptionId);
+                    return current;
+                });
+            }
             shutdown = true;
             for (String subscriptionId : idsThatAre(false)) {
                 try {
@@ -1720,8 +1731,9 @@ public final class ChangeStreamSubscriptions {
             readOfThePresent.close();
         }
 
-        // Set as a cancel or a shutdown starts, before the registration goes and before any cursor closes, so an attempt
-        // that tests it from then on asks MongoDB nothing. The question itself is cancelled by cancel()
+        // Set as a cancel or a shutdown starts, inside the map update for the id and before any cursor closes, so an
+        // attempt that tests it from then on asks MongoDB nothing and refuseStart(..) refuses no run for the give-up it
+        // causes. The question itself is cancelled by cancel()
         void cancelStarted() {
             cancelled = true;
         }
