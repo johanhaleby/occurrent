@@ -237,7 +237,8 @@ application that writes to the store before the first position repair in this st
 every one of them: the hand fixes below, including each string position you restore, and the second run of the
 repair. Raise the counter only after the last of them, and start the writers only once the read-back below has shown
 the raise. A position repaired after the raise can sit above the counter, so if one is, run the commands below again
-before the writers start. The raise is a write like any other. If the primary steps down before it reaches
+before the writers start. A raise can also make a position the repair rejected eligible, which the repeat loop after
+the second run handles. The raise is a write like any other. If the primary steps down before it reaches
 a majority of the members, the new primary comes up without it and the old counter is back. A writer that started in
 between reserves positions below the ones a consumer has already read past, and that consumer never sees those
 events. Nothing in the database shows that it happened. Whether a failover can undo a write depends on its write
@@ -363,6 +364,23 @@ tag array. Keep the writers stopped for this run as well, and raise the counter 
 it writes can end above the counter. A plain stream event has no tag array to rebuild, so the run does nothing for it and the position you
 recorded above is the only record of it.
 
+**Repeat until the counter and the repair agree.** The repair rejects a position above a positive counter as
+`POSITION_ABOVE_COUNTER`, and it reads the counter as it stands during that run. A counter that is still stale when the
+run starts therefore rejects a string, or a tag array rebuild, that the raised counter would have accepted, and a higher
+numeric position you restored by hand can be what raises the counter far enough. So the raise does not end the work. The
+writers stay stopped through all of it, and the loop is:
+
+1. Run the repair and write down its range, as above.
+2. Raise the counter to `<n>` and read it back at majority, as above.
+3. Look at the unrecoverable events that run reported. If any is `POSITION_ABOVE_COUNTER` and its position is now at or
+   below the counter you read back, or you have restored a position by hand since that run, go back to step 1 and run the
+   repair again. Keep every run's range.
+4. Stop when a run reports no `POSITION_ABOVE_COUNTER` event at or below the counter you last read back, and the
+   `find` in step 6 returns a position no higher than that counter. Only then start the writers.
+
+Each pass either raises the counter or finishes, and the counter only grows, so the loop ends. A `POSITION_ABOVE_COUNTER`
+event still above the final counter is one you decided to leave, as step 5 describes.
+
 ### 6. [you] Verify
 
 Read at majority, so that nothing you see can be rolled back by a failover after you have trusted it. Run this first
@@ -426,7 +444,8 @@ on. With the setting off it logs no warning, so a quiet start there does not sho
 A store with `requireRepairedEvents` on runs these same checks when it starts and refuses while any of them finds an
 event or a counter it cannot use, so an event you left alone keeps it down. Fix the event by hand as step 5 describes, or turn the setting off
 once you have decided to live with it. A fix by hand here is a position repair like the others, so stop the writers
-again first and raise the counter after it, as step 5 describes.
+again first and raise the counter after it, as step 5 describes. If the fix raises a position the counter now covers, or
+makes an event the repair rejected eligible, repeat the loop in step 5 before the writers start.
 
 ### 7. [you] Recover consumers that read past a repaired position
 
