@@ -34,6 +34,7 @@ import org.mockito.ArgumentCaptor;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
@@ -43,6 +44,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
@@ -266,21 +268,57 @@ class RabbitMqConsumerRecoveryTest {
     }
 
     @Test
-    void a_consumer_whose_registration_a_recovery_started_during_is_not_held_and_the_next_cancel_removes_it() throws Exception {
+    void a_recovery_that_starts_while_the_consumer_is_being_registered_waits_for_the_registration_and_the_tag_stays_held() throws Exception {
         recovery.attachTo(connection, channel);
         RecoveryListener recoveryListener = capturedRecoveryListener();
+        ConsumerRecoveryListener consumerListener = capturedConsumerRecoveryListener();
+        AtomicReference<Thread> recoveryThread = new AtomicReference<>();
+        AtomicReference<Thread.State> stateDuringRegistration = new AtomicReference<>();
 
         recovery.consume(() -> {
-            recoveryListener.handleRecoveryStarted(connection);
-            return "tag-registered-as-the-recovery-started";
+            Thread thread = new Thread(() -> recoveryListener.handleRecoveryStarted(connection));
+            recoveryThread.set(thread);
+            stateDuringRegistration.set(startAndAwaitBlockedOrFinished(thread));
+            return "tag-1";
         });
+        recoveryThread.get().join();
+        consumerListener.consumerRecovered("tag-1", "tag-2");
         recoveryListener.handleRecovery(connection);
         boolean noneLeft = recovery.cancelRetired(channel);
 
         assertAll(
+                () -> assertThat(stateDuringRegistration.get()).isEqualTo(Thread.State.BLOCKED),
+                () -> assertThat(consumerTag.get()).isEqualTo("tag-2"),
+                () -> assertThat(noneLeft).isTrue(),
+                () -> verifyNoInteractions(channel));
+    }
+
+    @Test
+    void a_broker_cancel_that_arrives_while_the_consumer_is_being_registered_waits_for_the_registration_and_retires_the_tag() throws Exception {
+        recovery.attachTo(connection, channel);
+        AtomicReference<Thread> cancelThread = new AtomicReference<>();
+        AtomicReference<Thread.State> stateDuringRegistration = new AtomicReference<>();
+
+        recovery.consume(() -> {
+            Thread thread = new Thread(() -> recovery.brokerCancelled("tag-1"));
+            cancelThread.set(thread);
+            stateDuringRegistration.set(startAndAwaitBlockedOrFinished(thread));
+            return "tag-1";
+        });
+        cancelThread.get().join();
+        boolean noneLeft = recovery.cancelRetired(channel);
+
+        assertAll(
+                () -> assertThat(stateDuringRegistration.get()).isEqualTo(Thread.State.BLOCKED),
                 () -> assertThat(consumerTag.get()).isNull(),
                 () -> assertThat(noneLeft).isTrue(),
-                () -> verify(channel).basicCancel("tag-registered-as-the-recovery-started"));
+                () -> verify(channel).basicCancel("tag-1"));
+    }
+
+    private static Thread.State startAndAwaitBlockedOrFinished(Thread thread) {
+        thread.start();
+        await().atMost(Duration.ofSeconds(10)).until(() -> thread.getState() == Thread.State.BLOCKED || thread.getState() == Thread.State.TERMINATED);
+        return thread.getState();
     }
 
     @Test
