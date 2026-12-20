@@ -123,6 +123,10 @@ walks `_id` order once and never goes back, so an instance still on 0.33.0 or ea
 event the walk has already passed damages it again, and the run finishes reporting a collection it has left broken.
 Finish the deploy, or stop the writers, before you start.
 
+The repair sets no write concern, so its writes get the one your connection string and server give them. On a
+primary-secondary-arbiter set that can be `w: 1`, and a failover can then roll back a repaired event to its damaged
+form. Add `w=majority` to the connection string you give the tool, and read the result at majority in step 6.
+
 Raise `throttleMillis` to leave more room for production traffic. Run one instance at a time, since two concurrent
 runs share one checkpoint document and would resume from the wrong place.
 
@@ -202,7 +206,7 @@ one string, the tags joined with a newline in any order, and run the repair agai
 them, and rewrites `dcbtags` without any whitespace you left around a tag.
 
 ```javascript
-db.events.updateOne({ _id: ObjectId("<_id>") }, { $set: { dcbtags: "<first tag>\n<second tag>" } })
+db.events.updateOne({ _id: ObjectId("<_id>") }, { $set: { dcbtags: "<first tag>\n<second tag>" } }, { writeConcern: { w: "majority" } })
 ```
 
 For a `dcbTags` array on an event with no `dcbtags`, the tool writes neither field, since nothing says whether the
@@ -210,7 +214,7 @@ array is stray or `dcbtags` was lost. If the event was written by a DCB append, 
 it never was, remove the array:
 
 ```javascript
-db.events.updateOne({ _id: ObjectId("<_id>") }, { $unset: { dcbTags: "" } })
+db.events.updateOne({ _id: ObjectId("<_id>") }, { $unset: { dcbTags: "" } }, { writeConcern: { w: "majority" } })
 ```
 
 If you cannot tell what the tags were, the tool has nothing to rebuild the tag array from, so turn
@@ -227,14 +231,44 @@ counter as `lastSequencePosition`, so a consumer may have recorded any such valu
 because the append that reserved them failed. Were the counter lowered below such a value, the next appends would
 take positions that consumer has already read past, and it would never see their events.
 
-Turn a double or `Decimal128` counter into an int64, find the highest position an event holds, and raise the counter
-to at least `<n>`:
+The counter has to end at or above the highest position any event holds, and a writer that starts while it is lower
+can reserve a position an event already holds, or one a consumer has read past. So the raise comes last. Stop every
+application that writes to the store before the first position repair in this step, and keep them stopped through
+every one of them: the hand fixes below, including each string position you restore, and the second run of the
+repair. Raise the counter only after the last of them. The writers start only under [the restart rule](#the-restart-rule)
+at the end of step 6, which includes the read-back below. A position repaired after the raise can sit above the
+counter, so if one is, run the commands below again. A raise can also make a position the repair rejected eligible, which the repeat loop after
+the second run handles. The raise is a write like any other. If the primary steps down before it reaches
+a majority of the members, the new primary comes up without it and the old counter is back. A writer that started in
+between reserves positions below the ones a consumer has already read past, and that consumer never sees those
+events. Nothing in the database shows that it happened. Whether a failover can undo a write depends on its write
+concern. MongoDB 5.0 and later default to `w: "majority"` on most replica sets, but not on a primary-secondary-arbiter
+set, and a connection string or a server default can change it, so do not rely on the default. Write the raise with
+`w: "majority"` yourself, as below.
+
+After the last position repair, turn a double or `Decimal128` counter into an int64, find the highest position an
+event holds, and raise the counter to at least `<n>`. The `find` reads only numeric positions, so it sees a string
+position you restored by hand as the number it now is, and it cannot see one you have not restored yet:
 
 ```javascript
-db.events_position.updateOne({ _id: "dcb", position: { $type: ["double", "decimal"] } }, [{ $set: { position: { $toLong: { $ceil: { $max: ["$position", { $toDouble: "$position" }] } } } } }])
+db.events_position.updateOne({ _id: "dcb", position: { $type: ["double", "decimal"] } }, [{ $set: { position: { $toLong: { $ceil: { $max: ["$position", { $toDouble: "$position" }] } } } } }], { writeConcern: { w: "majority" } })
 db.events.find({ $expr: { $isNumber: "$position" } }, { position: 1 }).sort({ position: -1 }).limit(1)
-db.events_position.updateOne({ _id: "dcb" }, { $max: { position: NumberLong("<n>") } }, { upsert: true })
+db.events_position.updateOne({ _id: "dcb" }, { $max: { position: NumberLong("<n>") } }, { upsert: true, writeConcern: { w: "majority" } })
 ```
+
+Then read the counter back at majority. It has to show at least `<n>` as an int32 or an int64. A counter that was already an int32 at or above `<n>` stays an int32,
+which the stores accept:
+
+```javascript
+db.events_position.find({ _id: "dcb" }).readConcern("majority")
+```
+
+A write acknowledged at `w: "majority"` cannot roll back, and a majority read returns only data that cannot either, so
+a value read this way is one every later primary holds. If the update returns an error, such as a write concern or
+network error after a failover, its outcome is unknown. Run the read-back, and run the update again if the counter is
+below `<n>`. The update is safe to repeat. A read without `readConcern("majority")` can show a value that is still
+rolled back afterwards, so a plain read of the counter, in the `find` above or in step 6, does not show that the raise
+is there to stay.
 
 The first update changes only a double or `Decimal128` counter. The stores read a `Decimal128` through a double,
 which above 2^53 can give a different number, so the update keeps the higher of the stored value and the one the
@@ -249,17 +283,20 @@ cannot take appends again and cannot be repaired in place.
 
 A value above what is needed only skips some positions, which every store already allows. `upsert` creates the
 counter document when there is none, and `$max` never lowers the counter. Each update changes one document
-atomically, so both are safe while the application runs. Keep the quotes in `NumberLong("<n>")`. mongosh stores a
+atomically, so two of them cannot interleave. That makes them safe against each other, and it does not make them safe
+against a rollback, which is why the writers are stopped. Keep the quotes in `NumberLong("<n>")`. mongosh stores a
 bare number outside the int32 range as a double, which the stores refuse, and JavaScript rounds an unquoted number
 above 2^53 before `NumberLong` sees it.
 
-If the counter is still not a whole number the store accepts after that, which its next startup still refuses, stop
-every application that writes to the store and replace it with `$set: { position: NumberLong("<n>") }` in place of
-`$max`, with the same `<n>`.
+If the counter is still not a whole number the store accepts after that, which its next startup still refuses, replace
+it with `$set: { position: NumberLong("<n>") }` in place of `$max`, with the same `<n>`, the same
+`writeConcern: { w: "majority" }`, the writers still stopped and the same read-back.
 
 `PositionBackfill.seedCounter()` from `occurrent-eventstore-mongodb-position-backfill` runs the same `$max` with
 `upsert`, to the number of events plus its `counterSeedSlack`, 10,000 by default, and fails on a counter document
-whose `position` is not a number. That is enough only when the highest stored position is no higher than that sum.
+whose `position` is not a number. It sets no write concern of its own, so the write has the one the collection and the
+connection string give it, which on a primary-secondary-arbiter set can be `w: 1`. Set `w=majority` in the connection
+string you give it, stop the writers while it runs, and make the same read-back afterwards. That is enough only when the highest stored position is no higher than that sum.
 A store reserves positions before the append's transaction starts, so an append that then fails or is refused never
 uses the positions it reserved, and no store reuses the position of a deleted event. On a store where that happened
 often enough, the highest position is above the number of events plus the slack, so run the `find` above and
@@ -274,8 +311,12 @@ stored as a string. The first query in step 6 finds them. Deciding to live witho
 while the string is there. Set the position your own records say it had:
 
 ```javascript
-db.events.updateOne({ _id: ObjectId("<_id>") }, { $set: { position: NumberLong("<position>") } })
+db.events.updateOne({ _id: ObjectId("<_id>") }, { $set: { position: NumberLong("<position>") } }, { writeConcern: { w: "majority" } })
 ```
+
+Do this with the writers still stopped, and raise the counter afterwards, so that `<n>` covers the position you
+restore. Write this one and the other hand fixes in this step at `w: "majority"` too. A fix that a failover rolls back leaves
+the event as it was, and a check on the old primary can have passed before that. Step 6 reads at majority to catch it.
 
 Without such a record, leave the string in place and turn `requireRepairedEvents` off once you have accepted the
 loss. Removing the string does not help. A DCB event without a position is a `POSITION_LOST` event, which keeps the
@@ -285,11 +326,11 @@ give it a position it never had. If it is the oldest event, a store without DCB 
 also turns position off for the whole collection at its next startup.
 
 **A position you set by hand has to be one the store could have assigned.** It has to be above zero, no other event
-may hold it, and it may not be above the store's position counter. The unique `position` index refuses a value
+may hold it, and it may not be above the store's position counter once you have raised it, which you do after the last such fix. The unique `position` index refuses a value
 another event holds, and a store with `requireRepairedEvents` on refuses to start over one at or below zero or above
 the counter. Without that setting only a later run of the repair reports a value at or below zero, and nothing
 reports one above the counter, since the repair does not look at an event again once its position is a positive
-integer and its tag array, if it had one, is back. Check both limits after the fix:
+integer and its tag array, if it had one, is back. Check both limits after the fix, and run the third query again after the counter raise:
 
 ```javascript
 db.events.find({ position: { $lte: 0 } })
@@ -320,26 +361,54 @@ you nothing, so record every position you set. Step 7 needs them from you.
 rejected update covered both fields together. Setting its position by hand makes it visible to position queries but not
 to DCB reads, and it silences the startup warning, which then tells you nothing. Removing its position does not bring it
 back to DCB reads either. `requireRepairedEvents` still refuses until the tag array is back. A second run rebuilds the
-tag array. A plain stream event has no tag array to rebuild, so the run does nothing for it and the position you
+tag array. Keep the writers stopped for this run as well, and raise the counter after it, so that nothing
+it writes can end above the counter. A plain stream event has no tag array to rebuild, so the run does nothing for it and the position you
 recorded above is the only record of it.
+
+**Repeat until the counter and the repair agree.** The repair rejects a position above a positive counter as
+`POSITION_ABOVE_COUNTER`, and it reads the counter as it stands during that run. A counter that is still stale when the
+run starts therefore rejects a string, or a tag array rebuild, that the raised counter would have accepted, and a higher
+numeric position you restored by hand can be what raises the counter far enough. So the raise does not end the work. The
+writers stay stopped through all of it, and the loop is:
+
+1. Run the repair and write down its range, as above.
+2. Raise the counter to `<n>` and read it back at majority, as above.
+3. Look at the unrecoverable events that run reported. If any is `POSITION_ABOVE_COUNTER` and its position is now at or
+   below the counter you read back, or you have restored a position by hand since that run, go back to step 1 and run the
+   repair again. Keep every run's range.
+4. Stop when a run reports no `POSITION_ABOVE_COUNTER` event at or below the counter you last read back. That makes
+   the loop stable and does not let the writers start. Go on to step 6.
+
+Each pass either raises the counter or finishes, and the counter only grows, so the loop ends. A `POSITION_ABOVE_COUNTER`
+event still above the final counter is one you decided to leave, as step 5 describes. If a check in step 6 finds
+damage, it sends you back to step 1 of this loop, as [the restart rule](#the-restart-rule) says.
 
 ### 6. [you] Verify
 
+Read at majority, so that nothing you see can be rolled back by a failover after you have trusted it. Run this first
+in the shell, or put `readConcernLevel=majority` in the connection string:
+
 ```javascript
-const validPosition = { $and: [
-  { $isNumber: "$position" },
+db.getMongo().setReadConcern("majority")
+```
+
+The repair and the hand fixes in step 5 are written at the write concern your deployment gives them, which can be
+`w: 1`. A write that a failover has rolled back puts the damage back, and only a majority read shows what stays. If
+a count below is not `0`, [the restart rule](#the-restart-rule) says what to do.
+
+```javascript
+const validPosition = { $cond: [{ $isNumber: "$position" }, { $and: [
   { $gt: ["$position", 0] },
   { $lte: ["$position", NumberLong("9223372036854775807")] },
-  { $eq: ["$position", { $trunc: "$position" }] }] }
+  { $eq: ["$position", { $trunc: "$position" }] }] }, false] }
 const stripped = "\u0009\u000A\u000B\u000C\u000D\u001C\u001D\u001E\u001F\u0020\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2008\u2009\u200A\u2028\u2029\u205F\u3000"
-const lines = { $cond: [{ $eq: ["$dcbtags", ""] }, [], { $split: ["$dcbtags", "\n"] }] }
-const validTags = { $and: [
-  { $eq: [{ $type: "$dcbtags" }, "string"] },
-  { $isArray: "$dcbTags" },
+const lines = { $cond: [{ $eq: [{ $type: "$dcbtags" }, "string"] },
+  { $cond: [{ $eq: ["$dcbtags", ""] }, [], { $split: ["$dcbtags", "\n"] }] }, []] }
+const validTags = { $cond: [{ $and: [{ $eq: [{ $type: "$dcbtags" }, "string"] }, { $isArray: "$dcbTags" }] }, { $and: [
   { $allElementsTrue: [{ $map: { input: lines, as: "line", in: { $and: [
     { $ne: ["$$line", ""] },
     { $eq: ["$$line", { $trim: { input: "$$line", chars: stripped } }] }] } } }] },
-  { $setEquals: ["$dcbTags", lines] }] }
+  { $setEquals: ["$dcbTags", lines] }] }, false] }
 db.events.countDocuments({ position: { $exists: true }, $expr: { $not: [validPosition] } })
 db.events.countDocuments({ dcbtags: { $exists: true }, position: null })
 db.events.countDocuments({ dcbtags: { $exists: true }, $expr: { $not: [validTags] } })
@@ -365,8 +434,8 @@ and it should be no higher than the `position` field of the counter document the
 to be an int32 or an int64 at or above zero. mongosh prints an int32 and a double the same way, so
 `db.events_position.findOne({ _id: "dcb", position: { $type: ["int", "long"] } })` is the check, and it returns
 nothing for any other type. Without
-a counter document the stores read the counter as zero, so the `find` should then return nothing. Restart the
-application and confirm the startup warning is gone, unless step 5 left an event alone on purpose. A position still
+a counter document the stores read the counter as zero, so the `find` should then return nothing. Once the restart
+rule is met and the application is running, confirm the startup warning is gone, unless step 5 left an event alone on purpose. A position still
 stored as a string, which every `POSITION_ALREADY_TAKEN` event you accepted has, brings that warning back on every
 start of a store that writes position. A store that writes no position, one built with `withoutStreamPosition()` or
 one that turned position off over unpositioned history, runs the damage check only while `requireRepairedEvents` is
@@ -374,7 +443,34 @@ on. With the setting off it logs no warning, so a quiet start there does not sho
 
 A store with `requireRepairedEvents` on runs these same checks when it starts and refuses while any of them finds an
 event or a counter it cannot use, so an event you left alone keeps it down. Fix the event by hand as step 5 describes, or turn the setting off
-once you have decided to live with it.
+once you have decided to live with it. A fix by hand here is a position repair like the others, so stop the writers
+again first and raise the counter after it, as step 5 describes. Then the restart rule applies again from the top.
+
+#### The restart rule
+
+This is the only condition for starting the writers, and every other paragraph in this runbook points here. Start them
+only when all of these hold at once:
+
+1. The repair loop in step 5 is stable. Its last run reported no `POSITION_ABOVE_COUNTER` event at or below the counter
+   you last read back, and you have restored no position by hand since that run.
+2. The counter read back at majority is an int32 or an int64 at or above `<n>`, and `db.events_position.findOne({ _id: "dcb",
+   position: { $type: ["int", "long"] } })` returns it.
+3. Every check in this step passes on a majority read: the four counts are `0`, the `find` returns a position no higher
+   than the counter, and the counter document exists with a numeric `position`.
+
+The exceptions are the events step 5 told you to leave alone and you accepted: a position left as a string, a
+`POSITION_ABOVE_COUNTER` event left above the final counter, and a plain stream event whose `position` holds `null`.
+Each may make a count above `0`. Nothing else is an exception.
+
+A repair that reported success is not enough for check 3. The repair and the hand fixes can be written at `w: 1`, and a
+failover can roll back a restored string position or a rebuilt tag array after the tool said it succeeded. The counter
+read-back and the `find` can both still pass then, because the `find` reads only valid numeric positions and the
+counter is a different document. Only the four counts see it, so a position-based or DCB consumer that started
+against such a store would read past events that are still invisible.
+
+If a check finds damage you did not accept, or a failover happened since the last run, keep the writers stopped, go back
+to step 1 of the loop in step 5, keep every run's range and every hand-set position, and run this step again from its
+first query. Do not start the writers on the argument that the damage is small.
 
 ### 7. [you] Recover consumers that read past a repaired position
 
@@ -502,6 +598,10 @@ positions being right, and the events those functions touched need checking agai
 
 There is nothing to roll back in the tool itself. A repaired event is what a running store would have written, so
 0.33.0 reads it exactly as it reads any other event, and downgrading after a repair is safe.
+
+A replica set failover is a different rollback, and the counter raise in step 5 is the write it can hurt. See that step
+for why the writers are stopped, and see [the restart rule](#the-restart-rule) for what has to pass before they
+start.
 
 Rolling back to 0.33.0 does bring back the defect. Calling `updateEvent` there damages events again, including ones
 you just repaired.

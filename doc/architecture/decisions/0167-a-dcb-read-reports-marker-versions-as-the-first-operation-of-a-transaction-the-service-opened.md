@@ -10,9 +10,7 @@ release, so its section on the read before the executor's transaction points her
 ## Context
 
 [ADR 148](0148-dcb-snapshots-resume-from-marker-versions-not-positions.md) lets a DCB read report marker versions, and a
-snapshot decider saves at them. A Mongo store reports none when the read runs in a transaction. The Spring store checks
-`isActualTransactionActive()`, the native store checks the `ClientSession` bound on the thread, and the reactor store
-checks the transaction context of the subscriber. Inside one, a read after saved versions throws
+snapshot decider saves at them. A Mongo store reports none when the read runs in a transaction. Inside one, a read after saved versions throws
 `DcbSnapshotInvalidException`, and a read without a base reports no versions.
 
 The store refuses because it can't tell what ran in the transaction before the read. A read in a transaction sees that
@@ -48,14 +46,23 @@ this decision handles. A transaction the caller owns stays a known limitation, t
   read runs in and nothing has run in that transaction yet. It implies `confirmsAppendBeforeSaving`, since the safety
   argument below rests on the confirmation too.
 
-When `firstOperationOfTransaction` is set and the store finds a transaction active on a replica set, the store reads
-the marker documents, the consistency token, the position counter and the events in that transaction, and reports
-versions from them. It doesn't open a session of its own and doesn't commit anything, and the transaction commits with
-the options the executor uses. Without it, a read in a transaction reports no versions as today. Anywhere but a replica
-set, `mongos` for example, the safety argument below for a read in the transaction doesn't hold, since it rests on how
-a replica set reads a transaction. There the store reads with it in the read-only snapshot transaction of its own that
-ADR 148 describes, on a second session, and reports versions from that. Nothing has run in the executor's transaction
-yet, so that read misses none of its writes. The append still runs in the executor's transaction.
+When `firstOperationOfTransaction` is set and the store finds a transaction active, the store reads the marker
+documents, the consistency token, the position counter and the events in that transaction, and reports versions from
+them. It doesn't open a session of its own and doesn't commit anything, and the transaction commits with the options
+the executor uses. `SpringMongoEventStore` and `ReactorMongoEventStore` do that on every deployment, `mongos` included.
+`MongoEventStore` does it on a replica set.
+
+Through `mongos`, `MongoEventStore` reads with the option in the read-only snapshot transaction of its own that ADR 148
+describes, on a second session, and reports versions from that. Nothing has run in the executor's transaction yet, so
+that read misses none of its writes. The append still runs in the executor's transaction.
+
+Without the option, a read in a transaction reports no versions as today.
+
+Each store refuses a DCB read for a decision in a transaction that can't read at one point in time, with an
+`IllegalStateException`. That transaction needs primary read preference and `snapshot` read concern, plus majority
+write concern through `mongos`. The refusal holds with or without `firstOperationOfTransaction`, and on a session
+`MongoEventStore` reads beside the transaction too. `NativeMongoTransactionExecutor` and the transaction managers of
+the Spring Boot starters open their transactions with those options by default.
 
 The blocking and the reactive `GenericDcbApplicationService` read and decide in the executor for every command, as in
 0.34.0. With synchronous subscriptions they set `firstOperationOfTransaction` on a read that asks for versions when
@@ -73,38 +80,47 @@ inside `appendedVersions` don't.
 
 A Spring executor on `PROPAGATION_SUPPORTS`, `PROPAGATION_NOT_SUPPORTED` or `PROPAGATION_NEVER` with no transaction of
 the caller's opens no transaction, so the service doesn't set `firstOperationOfTransaction` there. Its
-`TransactionTemplate` makes transaction synchronization active, though. The Spring MongoDB stores set
-`SessionSynchronization.ALWAYS`, so a read through their template there binds a session with a transaction to the
+`TransactionTemplate` makes transaction synchronization active, though. `SpringMongoEventStore` sets
+`SessionSynchronization.ALWAYS`, so a read through its template there binds a session with a transaction to the
 synchronization. An append in the same synchronization joins it, and the synchronization commits or rolls it back
 when the executor returns. A plain command has read that way since 0.34.0, so a failing handler undoes its append.
 
-The Spring stores now read through the template when `confirmsAppendBeforeSaving` is set, synchronization is active,
-no transaction is, no session is bound for the store's database factory yet, and the store runs on a replica set. The
-read is then the first operation of the session transaction it binds, and it reports versions from it. Anywhere but
-a replica set the store reads in a transaction of its own, as ADR 148 describes, and then binds the session transaction
-through `MongoDatabaseUtils` or `ReactiveMongoDatabaseUtils`. An append in the scope joins it there too, so a failing
-handler undoes the append. When a session
-is already bound, for example by an earlier read in the same scope, a read with `confirmsAppendBeforeSaving` reads
-through the template in that session and reports no versions, or is refused after saved versions, as inside a
-transaction. So does a read without it once a Spring store on the same database factory has written in that session,
-which the store records against the bound session. A read on a session of its own wouldn't see those writes, and an append checked against its token
-could fail its condition on them. A read without the mark in a bound session the store hasn't written in reads in a
-transaction of its own, as ADR 148 describes. An append that then joins the session checks its condition at the
-session's snapshot, which is older than the read's when another writer committed in between. The condition then fails,
-where a read in the session would have led to a write conflict instead. That rests on nothing else writing event or marker documents through the
-template in that session.
+`SpringMongoEventStore` binds a snapshot transaction to the synchronization for a decision read when synchronization
+is active, no transaction is, no session is bound for the store's database factory yet, and the read sets
+`confirmsAppendBeforeSaving` or asks for no versions. A replay bounded by `upToPosition` that asks for no versions is
+not a decision read and binds nothing. An append after it joins no transaction of the read's. A decision read binds
+only when the store's database factory is exactly a `SimpleMongoClientDatabaseFactory`, and the store refuses the
+read with an `IllegalStateException` otherwise. The transaction reads at one point in time as the refusal above
+defines it. The read is its first operation and reports versions from it, and an append in the scope joins the
+transaction a read bound.
 
-With no session bound yet, or one the store hasn't written in, a read without `confirmsAppendBeforeSaving` takes ADR 148's path in that scope. That covers the `@Snapshot` view and a
-read of the caller's in a method on `PROPAGATION_SUPPORTS`. Their versions come from a read-only transaction committed
-at majority, and they may save at them. Where such a read gets no versions instead, for example after its own
-transaction fails, it reads on a session of its own and binds nothing either.
-Versions from the session transaction come from a transaction that hasn't
-committed when the read returns, at the session's default read concern.
+An executor that opened a transaction is a different case. A transaction is active there, so the store doesn't bind
+a snapshot transaction, and the service marks the read `firstOperationOfTransaction` in the executor's transaction.
+
+`ReactorMongoEventStore` binds no session in this scope. A read with `confirmsAppendBeforeSaving` there reads in a
+transaction of its own and reports versions, and the store refuses a direct append while synchronization is active
+and no transaction is.
+
+When a session is already bound, for example by an earlier read in the same scope, a DCB read through the template
+runs in that session, with or without `confirmsAppendBeforeSaving`. Unless it is marked `firstOperationOfTransaction`,
+it reports no versions there, and a read after saved versions is refused, as inside a transaction. Until [#1681](https://github.com/johanhaleby/occurrent/pull/1681) a read
+without the mark in a bound session the store hadn't written in ran in a transaction of its own, on a newer snapshot
+than the session's, and an append that joined the session could then fail its condition where the real cause was a
+write conflict ([#1466](https://github.com/johanhaleby/occurrent/issues/1466)).
+
+The read and an append that joins the session now use the same snapshot. When another writer appends on the same tag
+between them, the append's check finds the markers the read saw, and its increment of the shared marker fails with a
+MongoDB write conflict that has the `TransientTransactionError` label. A token that is older than the matching append,
+for example one from a read before the scope, still fails the condition with `DcbAppendConditionNotFulfilledException`.
+
+With no session bound yet, a read that asks for versions without `confirmsAppendBeforeSaving` takes ADR 148's path in
+that scope and binds nothing. That covers the `@Snapshot` view and a read of the caller's in a method on
+`PROPAGATION_SUPPORTS`. Their versions come from a read-only transaction committed at majority, and they may save at
+them.
 
 In a scope of the caller's with no transaction, an executor that opens none takes part in that scope's
 synchronization and doesn't start it, so the service doesn't mark the read. A session the read bound there would
-stay bound until the caller's scope ends, after `execute` has returned. With no session bound for the store's database factory, a decider there reads in a
-transaction of the store's own, as ADR 148 describes, and its append runs in a transaction of the store's own too, which the store retries on a conflict, and doesn't join the caller's scope. With a session bound there that the store hasn't written in, the decider still reads in a transaction of the store's own, and its append joins that session.
+stay bound until the caller's scope ends, after `execute` has returned.
 
 The Spring stores retry a write only in a transaction they own. A session bound for their database factory counts as
 one they don't, so a write in it that conflicts fails at once instead of being retried in the transaction the
@@ -114,19 +130,18 @@ conflict aborted.
 
 1. **No write of the transaction is counted.** The read is the transaction's first operation, so its snapshot holds no
    increment the transaction itself made. What it reports comes from other transactions only.
-2. **The read is one point in time.** On a replica set WiredTiger reads every operation of a transaction from one
-   snapshot, taken at its first operation, so the marker documents, the token, the counter and the events describe the
-   same state. The store's own read-only transaction reads at `snapshot`, where MongoDB promises that. At `local`, which
-   the executor's transaction can use, the documentation says only that reads might come from one snapshot. If an event
-   newer than the markers did reach the read, it matches the criteria and so shares a query marker with it. The append
-   increments every query marker, so its write conflicts with that event's increment and the attempt aborts.
+2. **The read is one point in time.** The store reads in a transaction at `snapshot` read concern with primary read
+   preference, plus majority write concern through `mongos`, and refuses any other transaction. MongoDB reads every
+   operation of such a transaction from one snapshot, so the marker documents, the token, the counter and the events
+   describe the same state.
 3. **The decider saves only at an append's versions, after confirming the append at majority.** It saves at the
    versions the append reported, which come from a read inside the append's transaction after the append's own writes.
    ADR 148 already accepts that, because the decider reads its append back at read concern majority outside any session
    before it saves, and skips the save when the append isn't there. A read in the same transaction, before the append,
    adds no state the append's own read of its versions didn't already have.
-4. **A snapshot that wasn't majority-committed can't be saved.** The executor's transaction can read at read concern
-   `local`, so its snapshot may hold a write that a failover rolls back. The append commits later in the same
+4. **A snapshot that wasn't majority-committed can't be saved.** On a replica set the store accepts the executor's
+   transaction at any write concern, and MongoDB promises a majority-committed snapshot only to a transaction that
+   commits at majority. So its snapshot may hold a write that a failover rolls back. The append commits later in the same
    transaction. MongoDB aborts a transaction that is open when its primary steps down, so the snapshot and the commit
    come from one primary's oplog, and the commit's entry is after the snapshot's point. When the confirmation finds the
    append at majority, every entry up to its commit is majority-committed, the snapshot's point included. When it
@@ -140,14 +155,18 @@ conflict aborted.
    commits before `execute` returns is not caught, and the snapshot skips that append's events. The Spring executors
    and `NativeMongoTransactionExecutor` run nothing before the action.
 
-Anywhere but a replica set the read runs in the store's own read-only transaction at `snapshot`, committed at majority,
-so ADR 148's argument covers there what points 2 and 4 cover on a replica set. Point 3 doesn't hold there, since the
-read and the append run in different transactions. An event committed between them moves a query marker, and there the
+Through `mongos`, `SpringMongoEventStore` and `ReactorMongoEventStore` read in the executor's transaction, which
+commits at majority there. Points 1 to 3 hold as on a replica set. Point 4 isn't needed, since MongoDB promises a
+majority-committed snapshot to a transaction that commits at majority.
+
+Through `mongos`, `MongoEventStore` reads in its own read-only transaction at `snapshot`, committed at majority, so
+ADR 148's argument covers there what points 2 and 4 cover on a replica set. Point 3 doesn't hold there, since the read
+and the append run in different transactions. An event committed between them moves a query marker, and there the
 append's condition refuses when any query marker moved since the read (ADR 149), so the append fails and nothing is saved.
 
-Point 2 rests on how WiredTiger reads a transaction, and on the write conflict when that fails, and point 4 on MongoDB
-aborting open transactions on a stepdown, which its documentation says for `rs.stepDown`, and replicating the oplog in
-order. Neither is tested here. Point 3 is the argument ADR 148 already relies on.
+Point 2 rests on MongoDB's promise for `snapshot` read concern in a transaction, and point 4 on MongoDB aborting open
+transactions on a stepdown, which its documentation says for `rs.stepDown`, and replicating the oplog in order. Neither
+is tested here. Point 3 is the argument ADR 148 already relies on.
 
 ### The read before the executor goes
 
@@ -168,34 +187,37 @@ transaction the executor joined.
   and then reads with the option, and the versions count the append's marker increment, which a read on a session of
   the store's own doesn't see. That breaks the option's contract on purpose.
 - The sharded-cluster test of each of those stores gets a read with `firstOperationOfTransaction` in a transaction the
-  test opens. It reports versions, an append in the transaction rolls back with it, and the read's snapshot transaction
-  runs on a session other than the transaction's. The Spring stores' sharded-cluster tests also cover a read with
-  `confirmsAppendBeforeSaving` in the scope with synchronization and no transaction. It binds a session, and an append
-  after it is gone when the scope throws.
-- Each Spring store gets a test for the scope with synchronization and no transaction. A read with
+  test opens. It reports versions, and an append in the transaction rolls back with it. The Spring stores'
+  sharded-cluster tests also cover a read with `confirmsAppendBeforeSaving` in the scope with synchronization and no
+  transaction.
+- `SpringMongoEventStore` gets tests for the scope with synchronization and no transaction. A read with
   `confirmsAppendBeforeSaving` reports versions, and an append after it in the scope is gone when the scope throws. A
   read without it reports versions too, and the append stays. A second read with it, after an append in the scope, reports
   no versions, and an append with its token succeeds.
+- `ReactorMongoEventStore` gets a test that a read with `confirmsAppendBeforeSaving` in that scope registers no
+  synchronization, and one that a transaction with required propagation inside the scope can read and append.
 - `SnapshotDcbDeciderInCallerTransactionTest` and its reactive twin keep the caller's transaction cases. Their case where
   the executor owns the transaction asserts the snapshot is saved with the read in the transaction.
 - One test per gap over a Spring MongoDB store, for a snapshot decider. On the blocking stack a write of the domain
-  function rolls back. On both stacks a transient read failure gets the executor's retry and the snapshot is saved, and
-  a failing handler on `PROPAGATION_NOT_SUPPORTED` undoes the append. The reactive service's domain function is
+  function rolls back, and a failing handler on `PROPAGATION_NOT_SUPPORTED` undoes the append. On both stacks a
+  transient read failure gets the executor's retry and the snapshot is saved. On the reactive stack the failing handler
+  runs in a transaction the executor opens, since a DCB append on `PROPAGATION_NOT_SUPPORTED` is refused before any
+  handler runs (`SpringReactiveTransactionExecutorOverMongoEventStoreTest`). The reactive service's domain function is
   synchronous, so the first gap has no reactive test.
 
 ## Consequences
 
 - A snapshot decider on a service with synchronous subscriptions reads and decides in the executor's transaction, as a
-  plain command does. It still saves snapshots when the executor opened that transaction, and on a Spring executor that
-  opens none outside a scope of the caller's.
+  plain command does. It still saves snapshots when the executor opened that transaction.
 - In a scope of the caller's with no transaction, on an executor that opens none, with no session bound, a snapshot
-  decider reads in a transaction of the store's own and its append doesn't join the caller's scope. With a session
-  bound there, it reads in a transaction of the store's own until the store writes in that session, and then reads in
-  that session and gets no versions.
-- On a sharded cluster such a read runs in a read-only transaction of the store's own beside the executor's
-  transaction, so a command whose read the service marks uses a second session there.
-- On a replica set the versions of such a read come from the executor's transaction, not from a read-only transaction committed at
-  majority. The bound `markerVersionsCommitTimeout` doesn't apply to it. Whether the save is safe now rests on the
+  decider on `SpringMongoEventStore` reads in a transaction of the store's own and its append doesn't join the caller's
+  scope. With a session bound there, it reads in that session and gets no versions, and its append joins that session.
+  On `ReactorMongoEventStore` the decider's append in that scope is refused.
+- Through `mongos`, `MongoEventStore` runs such a read in a read-only transaction of its own beside the executor's
+  transaction, so a command whose read the service marks uses a second session there. The Spring stores run it in the
+  executor's transaction.
+- Where the read runs in the executor's transaction, its versions come from that transaction, not from a read-only
+  transaction committed at majority. The bound `markerVersionsCommitTimeout` doesn't apply to it. Whether the save is safe now rests on the
   confirmation, as the save after an append always did.
 - In a caller's transaction nothing changes, and #1307 stays open.
 - `DcbReadOptions` has two public components a caller of the store can set wrongly. The javadoc states their contract.
