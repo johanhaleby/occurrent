@@ -241,6 +241,9 @@ other sections compile fine and behave differently, so read them first.
   timeout answered `false`, and `start(true)` returned. Through a mongos, a subscription at a stored position, or at
   a present that `subscribe(..)` read earlier than right before its change stream opened, such as on a stopped model,
   counts as started once the change stream's first reply came, whatever that setting is. Compiles unchanged.
+- [A MongoDB subscription refuses a checkpoint with a missing operation time](#a-mongodb-subscription-refuses-a-checkpoint-with-a-missing-operation-time).
+  After a refused resume on either blocking model, use `resumeSubscription(id)` to continue from the position the
+  subscription reached before the pause. Compiles unchanged.
 - [A subscription handle throws once the model gives the subscription up](#a-subscription-handle-throws-once-the-model-gives-the-subscription-up).
   A handle from `NativeMongoSubscriptionModel` or `SpringMongoSubscriptionModel` that answered `true` throws from
   `waitUntilStarted(..)` once the model refuses the subscription after a loss of history, or holds it paused after a
@@ -5351,7 +5354,12 @@ If a dynamic `StartAt` returns the checkpoint, `waitUntilStarted(..)` reports th
 ends without retrying. An unnamed reactor subscription reports the exception through its `Flux`. A
 `canResumeFrom(..)` check also reports the exception before it asks MongoDB.
 
-If you see this error, restore the last valid checkpoint saved for this subscription or replay from the event
+On the two blocking models, a resume at this checkpoint keeps the subscription paused at its previous position.
+`resumeSubscription(id, startAt)` throws for a fixed checkpoint. If a dynamic `StartAt` returns the checkpoint,
+`waitUntilStarted(..)` on the resume handle throws. Call `resumeSubscription(id)` to continue from the position the
+subscription had reached and receive the events written while it was paused.
+
+If a new subscription fails to start with this error, restore its last valid checkpoint or replay from the event
 store. Starting at the present can skip events the subscription still needs to handle.
 
 ## A MongoDB subscription whose history is lost is refused when restarts are off

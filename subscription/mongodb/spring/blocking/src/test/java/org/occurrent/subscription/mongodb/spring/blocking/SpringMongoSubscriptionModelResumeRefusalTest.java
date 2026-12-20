@@ -1,0 +1,153 @@
+/*
+ * Copyright 2026 Johan Haleby
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *        http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.occurrent.subscription.mongodb.spring.blocking;
+
+import com.mongodb.client.ChangeStreamIterable;
+import com.mongodb.client.MongoChangeStreamCursor;
+import com.mongodb.client.MongoClient;
+import com.mongodb.client.MongoCollection;
+import com.mongodb.client.MongoDatabase;
+import com.mongodb.client.model.changestream.ChangeStreamDocument;
+import org.bson.BsonDocument;
+import org.bson.BsonInt32;
+import org.bson.Document;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
+import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.StringBasedCheckpoint;
+import org.occurrent.subscription.UnsupportedStartAtException;
+import org.occurrent.subscription.api.blocking.Subscription;
+import org.occurrent.subscription.mongodb.MongoResumeTokenCheckpoint;
+import org.springframework.data.mongodb.core.MongoTemplate;
+
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Proxy;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+
+import static java.util.concurrent.TimeUnit.SECONDS;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
+
+class SpringMongoSubscriptionModelResumeRefusalTest {
+    private static final String ID = "reader";
+    private static final Duration START_TIMEOUT = Duration.ofSeconds(5);
+    private final List<ChangeStreamDocument<Document>> events = new ArrayList<>();
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void a_refused_resume_leaves_the_paused_subscription_at_its_previous_position(boolean dynamic) throws InterruptedException {
+        MongoCollection<?> collection = proxy(MongoCollection.class, (self, method, args) -> switch (method.getName()) {
+            case "watch" -> changeStream();
+            default -> throw new AssertionError(method);
+        });
+        MongoDatabase database = proxy(MongoDatabase.class, (self, method, args) -> switch (method.getName()) {
+            case "runCommand" -> new Document("ok", 1);
+            case "getCollection" -> collection;
+            default -> throw new AssertionError(method);
+        });
+        try (var executor = Executors.newCachedThreadPool()) {
+            MongoClient client = proxy(MongoClient.class, (self, method, args) -> switch (method.getName()) {
+                case "getDatabase" -> database;
+                default -> throw new AssertionError(method);
+            });
+            MongoTemplate template = new MongoTemplate(client, "events");
+            SpringMongoSubscriptionModel model = new SpringMongoSubscriptionModel(template,
+                    SpringMongoSubscriptionModelConfig.withConfig("events", TimeRepresentation.RFC_3339_STRING).executor(executor));
+            try {
+                var delivered = new LinkedBlockingQueue<String>();
+                write("first");
+                Subscription original = model.subscribe(ID, StartAt.checkpoint(new MongoResumeTokenCheckpoint(token(0))), event -> delivered.add(event.getId()));
+                assertThat(original.waitUntilStarted(START_TIMEOUT)).isTrue();
+                assertThat(delivered.poll(5, SECONDS)).isEqualTo("first");
+                model.pauseSubscription(ID);
+                write("during-pause");
+
+                StartAt invalid = StartAt.checkpoint(new StringBasedCheckpoint("{\"operationTime\":null}"));
+                Throwable refusal = catchThrowable(() -> model.resumeSubscription(ID, dynamic ? StartAt.dynamic(() -> invalid) : invalid)
+                        .waitUntilStarted(START_TIMEOUT));
+
+                assertThat(refusal).isExactlyInstanceOf(UnsupportedStartAtException.class);
+                assertThat(((UnsupportedStartAtException) refusal).startAt()).isSameAs(invalid);
+                assertThat(model.isPaused(ID)).as("the subscription after the refused resume").isTrue();
+                assertThat(original.waitUntilStarted(Duration.ZERO)).isTrue();
+                assertThat(model.resumeSubscription(ID).waitUntilStarted(START_TIMEOUT)).isTrue();
+                assertThat(delivered.poll(5, SECONDS)).isEqualTo("during-pause");
+            } finally {
+                model.shutdown();
+            }
+        }
+    }
+
+    private void write(String id) {
+        Document event = new Document("id", id).append("source", "urn:test").append("specversion", "1.0").append("type", "event");
+        events.add(new ChangeStreamDocument<>("insert", token(events.size() + 1), null, null, null,
+                event, null, null, null, null, null, null, null, null, null));
+    }
+
+    private ChangeStreamIterable<?> changeStream() {
+        return proxy(ChangeStreamIterable.class, new InvocationHandler() {
+            private int startAfter = events.size();
+
+            @Override
+            public Object invoke(Object self, java.lang.reflect.Method method, Object[] args) {
+                return switch (method.getName()) {
+                    case "batchSize", "maxAwaitTime" -> self;
+                    case "startAfter" -> {
+                        startAfter = ((BsonDocument) args[0]).getInt32("event").getValue();
+                        yield self;
+                    }
+                    case "cursor" -> cursor(List.copyOf(events.subList(startAfter, events.size())));
+                    default -> throw new AssertionError(method);
+                };
+            }
+        });
+    }
+
+    private static MongoChangeStreamCursor<?> cursor(List<ChangeStreamDocument<Document>> readableEvents) {
+        var documents = readableEvents.iterator();
+        CountDownLatch closed = new CountDownLatch(1);
+        return proxy(MongoChangeStreamCursor.class, (self, method, args) -> switch (method.getName()) {
+            case "tryNext" -> {
+                if (documents.hasNext()) {
+                    yield documents.next();
+                }
+                closed.await();
+                yield null;
+            }
+            case "getResumeToken" -> null;
+            case "close" -> {
+                closed.countDown();
+                yield null;
+            }
+            default -> throw new AssertionError(method);
+        });
+    }
+
+    private static BsonDocument token(int event) {
+        return new BsonDocument("event", new BsonInt32(event));
+    }
+
+    private static <T> T proxy(Class<T> type, InvocationHandler handler) {
+        return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type}, handler));
+    }
+}

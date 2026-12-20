@@ -1111,8 +1111,14 @@ public class MongoCommons {
      * a missing operation time in the cause so callers can recognize it without reading the checkpoint string again.
      */
     public static boolean isStartPositionRefusal(UnsupportedStartAtException refusal) {
-        return refusal.getCause() instanceof MissingOperationTime
-                || isCatchupPosition(refusal.startAt()) || isMissingPosition(refusal.startAt());
+        return isMissingStartPosition(refusal) || isCatchupPosition(refusal.startAt());
+    }
+
+    /**
+     * Whether the refusal is for a checkpoint without an operation time or resume token.
+     */
+    public static boolean isMissingStartPosition(UnsupportedStartAtException refusal) {
+        return refusal.getCause() instanceof MissingOperationTime || isMissingPosition(refusal.startAt());
     }
 
     private static final class MissingOperationTime extends IllegalArgumentException {

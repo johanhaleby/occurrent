@@ -191,6 +191,26 @@ class SpringMongoSubscriptionModelHistoryLostOriginTest {
         assertThat(asked).hasValue(dynamic ? 1 : 0);
     }
 
+    @Test
+    void a_refused_dynamic_resume_keeps_the_paused_position_and_delivers_the_event_written_during_the_pause() {
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        deliverTheFirstEventAndCaptureItsCheckpoint(delivered);
+        subscriptionModel.pauseSubscription(SUBSCRIPTION_ID);
+        write(event("b"));
+        int openedBefore = commands.changeStreamsOpened().size();
+        StartAt invalid = StartAt.checkpoint(new StringBasedCheckpoint("{\"operationTime\":null}"));
+
+        Subscription attempted = subscriptionModel.resumeSubscription(SUBSCRIPTION_ID, StartAt.dynamic(() -> invalid));
+        Throwable refusal = catchThrowable(() -> attempted.waitUntilStarted(Duration.ofSeconds(10)));
+
+        assertThat(refusal).isExactlyInstanceOf(UnsupportedStartAtException.class);
+        assertThat(((UnsupportedStartAtException) refusal).startAt()).isSameAs(invalid);
+        assertThat(subscriptionModel.isPaused(SUBSCRIPTION_ID)).as("the subscription after the refused resume").isTrue();
+        assertThat(commands.changeStreamsOpened()).hasSize(openedBefore);
+        assertThat(subscriptionModel.resumeSubscription(SUBSCRIPTION_ID).waitUntilStarted(Duration.ofSeconds(10))).isTrue();
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(delivered).containsExactly("a", "b"));
+    }
+
     private void assertThatAFixedCheckpointWithoutAPayloadIsRefusedByTheSubscribeCall(Checkpoint nullPayloadCheckpoint) {
         // Given an event written before the subscription starts, which only a position can reach
         List<String> delivered = new CopyOnWriteArrayList<>();

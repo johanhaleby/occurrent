@@ -686,7 +686,10 @@ public final class ChangeStreamSubscriptions {
                 // Only a catch-up's position or a checkpoint that holds no position before the cursor exists, since an
                 // action can throw this type too, as can the function with another position, and those restart like
                 // any other failure.
-                refuseStart(subscriptionId, internalSubscription, unsupportedStartAt);
+                if (!MongoCommons.isMissingStartPosition(unsupportedStartAt)
+                        || !restorePausedResume(subscriptionId, internalSubscription, unsupportedStartAt)) {
+                    refuseStart(subscriptionId, internalSubscription, unsupportedStartAt);
+                }
             } else if (e == raisedByCursor && isChangeStreamHistoryLost(e)) {
                 // Only what this opening's own cursor threw, since a 286 from a listener, an action or a checkpoint
                 // write says nothing about this change stream's history, and restarting at the present for it would
@@ -743,19 +746,42 @@ public final class ChangeStreamSubscriptions {
     // What a handle of the subscription throws, whichever run it was returned for. A refusal of any run reaches every
     // handle, and a hold reaches the handles returned for the held run and the runs before it, so a resume handle
     // whose run hasn't opened yet doesn't throw the hold that run ends. A run that starts after a hold clears it for
-    // all of them. On finding a failure it passes through the map's update for the id first, since refuseStart(..)
-    // records the refusal inside that update and the run is gone only once it ends, so a subscribe right after the
-    // throw finds the id free
+    // all of them. A refused reposition fails only its own handle. A handle that finds a failure waits for the map
+    // update to end, so the ID is already free after a refused start or paused again after a refused reposition.
     private Supplier<@Nullable RuntimeException> failureOf(String subscriptionId, InternalSubscription returnedFor) {
         FirstStart firstStart = returnedFor.firstStart;
         int number = returnedFor.number;
         return () -> {
-            RuntimeException failure = firstStart.failure(number);
+            UnsupportedStartAtException resumeFailure = returnedFor.resumeFailure;
+            RuntimeException failure = resumeFailure == null ? firstStart.failure(number) : copyOf(resumeFailure);
             if (failure != null) {
                 held.computeIfPresent(subscriptionId, (__, current) -> current);
             }
             return failure;
         };
+    }
+
+    // The failed attempt answers only its own handle. The paused run and its waiters still belong to the subscription.
+    private boolean restorePausedResume(String subscriptionId, InternalSubscription attempted, UnsupportedStartAtException refusal) {
+        DynamicReposition reposition = attempted.dynamicReposition;
+        InternalSubscription previous = attempted.previous;
+        if (reposition == null || previous == null || attempted.currentStartAt.get() != reposition.requested()) {
+            return false;
+        }
+        held.computeIfPresent(subscriptionId, (__, current) -> {
+            if (current.paused() || current.run() != attempted) {
+                return current;
+            }
+            previous.restoreAfterRefusedResume(reposition.fallback());
+            attempted.resumeFailure = refusal;
+            attempted.firstStart.forgetResume(attempted.number);
+            return Held.paused(previous);
+        });
+        if (attempted.resumeFailure != null) {
+            attempted.startedLatch.countDown();
+            log.error("Cannot resume subscription {} at the requested checkpoint. The subscription is still paused.", subscriptionId, refusal);
+        }
+        return true;
     }
 
     // Refused rather than retried, since a retry runs without end by default and the start never ends. Whoever takes
@@ -1389,6 +1415,9 @@ public final class ChangeStreamSubscriptions {
         }
     }
 
+    private record DynamicReposition(StartAt requested, StartAt fallback) {
+    }
+
     private @Nullable InternalSubscription runningRun(String subscriptionId) {
         Held current = held.get(subscriptionId);
         return current == null || current.paused() ? null : current.run();
@@ -1927,6 +1956,10 @@ public final class ChangeStreamSubscriptions {
             runsNotYetAnswered.put(run, startedLatch);
         }
 
+        synchronized void forgetResume(int run) {
+            runsNotYetAnswered.remove(run);
+        }
+
         // A run that recorded a failure releases the waiters itself, once the id is free. So a run that starts after
         // that, such as an older run a resume replaced, releases nobody, and the monitor makes that one decision with
         // recordFailure
@@ -2030,6 +2063,7 @@ public final class ChangeStreamSubscriptions {
         final CountDownLatch startedLatch = new CountDownLatch(1);
         // Set when this run failed for good or is held paused, before startedLatch is released when it hadn't started
         private volatile @Nullable UnsupportedStartAtException startFailure;
+        private volatile @Nullable UnsupportedStartAtException resumeFailure;
         // Set when this run is held paused, and never cleared, since a resume replaces the run
         private volatile @Nullable UnsupportedStartAtException heldFor;
         // Shared by every run of the subscription
@@ -2058,6 +2092,7 @@ public final class ChangeStreamSubscriptions {
         // The run a resume replaced to create this run, until this run has waited for it and every run before it to
         // stop delivering
         private volatile @Nullable InternalSubscription previous;
+        private @Nullable DynamicReposition dynamicReposition;
         // The read this run makes of the present for itself, as a resume or a restart from the present does
         final ReadOfThePresent readOfThePresent;
         // Set when the answer to the subscribe's question for the present came while this run waited for it, and
@@ -2091,14 +2126,29 @@ public final class ChangeStreamSubscriptions {
             lock.lock();
             try {
                 replaced = true;
-                if (reposition != null) {
-                    // In one step, since the operation time asked for at subscribe can be recorded meanwhile
-                    currentStartAt.updateAndGet(reposition);
-                }
+                // In one step, since the operation time asked for at subscribe can be recorded meanwhile
+                StartAt beforeResume = reposition == null ? currentStartAt.get() : currentStartAt.getAndUpdate(reposition);
+                StartAt requested = currentStartAt.get();
                 InternalSubscription next = new InternalSubscription(log, currentStartAt, refusedResumeTokens, action, pipeline, presentAtSubscribe, firstStart, number + 1);
+                if (reposition != null && requested.isDynamic()) {
+                    next.dynamicReposition = new DynamicReposition(requested, beforeResume);
+                } else if (dynamicReposition != null && requested == dynamicReposition.requested()) {
+                    // A plain resume can inherit a reposition that was paused before it opened.
+                    next.dynamicReposition = dynamicReposition;
+                }
                 next.previous = this;
                 firstStart.resumed(next.number, next.startedLatch);
                 return next;
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        void restoreAfterRefusedResume(StartAt fallback) {
+            lock.lock();
+            try {
+                currentStartAt.set(presentAtSubscribe.pinnedIfSubscribedAt(fallback));
+                replaced = false;
             } finally {
                 lock.unlock();
             }
@@ -2202,6 +2252,7 @@ public final class ChangeStreamSubscriptions {
                 }
                 this.cursor = cursor;
                 MongoCommons.recordWhereItOpened(openedAt, currentStartAt::compareAndSet);
+                dynamicReposition = null;
                 return true;
             } finally {
                 lock.unlock();
