@@ -21,6 +21,7 @@ import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.ConnectionFactory;
 import com.rabbitmq.client.ShutdownSignalException;
+import com.rabbitmq.client.impl.recovery.AutorecoveringConnection;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
 import org.awaitility.core.ConditionTimeoutException;
@@ -33,6 +34,7 @@ import org.testcontainers.containers.Container;
 import org.testcontainers.containers.RabbitMQContainer;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
+import java.lang.reflect.Field;
 import java.net.URI;
 import java.time.Duration;
 import java.util.List;
@@ -158,6 +160,40 @@ class RabbitMqCloudEventSourceRecoveryConditionTest {
             await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertThat(handled).containsExactly("id-1", "id-2"));
             assertThat(source.status()).isEqualTo(RabbitMqSourceStatus.OPEN);
         }
+    }
+
+    /**
+     * An exception handler of the client is handed the connection underneath the {@code AutorecoveringConnection} and
+     * closes that one. The close carries the initiated-by-application mark, yet the client recovers from it when its
+     * condition accepts, so the source has to stay up and wait for the recovery.
+     */
+    @Test
+    void a_source_given_a_recovery_condition_that_accepts_every_close_keeps_consuming_after_the_connection_underneath_is_closed_and_the_client_recovers() throws Exception {
+        sourceConnection = acceptingEveryCloseConnection();
+        List<String> handled = new CopyOnWriteArrayList<>();
+
+        try (RabbitMqCloudEventSource source = sourceOn(sourceConnection, handled)
+                .recoveryCondition(ACCEPTS_EVERY_CLOSE)
+                .build()) {
+            publish("id-1");
+            await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(handled).containsExactly("id-1"));
+
+            closeTheConnectionUnderneath(sourceConnection);
+            // The client's own recovery has reopened the connection once it reports it open again after the close
+            await().atMost(Duration.ofSeconds(30)).until(() -> sourceConnection.isOpen());
+            publishOnceTheAdminConnectionHasRecovered("id-2");
+
+            await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertThat(handled)
+                    .as("a source whose condition accepts a close the client recovers from consumes again after the recovery")
+                    .containsExactly("id-1", "id-2"));
+            assertThat(source.status()).isEqualTo(RabbitMqSourceStatus.OPEN);
+        }
+    }
+
+    private static void closeTheConnectionUnderneath(Connection autorecoveringConnection) throws Exception {
+        Field delegate = AutorecoveringConnection.class.getDeclaredField("delegate");
+        delegate.setAccessible(true);
+        ((Connection) delegate.get(autorecoveringConnection)).close();
     }
 
     private static Connection acceptingEveryCloseConnection() throws Exception {
