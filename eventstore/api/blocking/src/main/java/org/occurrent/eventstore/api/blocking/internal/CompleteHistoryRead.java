@@ -29,8 +29,9 @@ import java.util.stream.StreamSupport;
 /**
  * Internal, not part of the public API. Marks, on the calling thread, that a store's overridable history read is being
  * made for a {@link CompleteHistoryReads} caller, so the store's own read turns partial results off. The mark is set
- * while the read runs and while its stream is traversed, since an override can defer its call to the store until the
- * stream is traversed. A read made on another thread is not marked and gets the store's own options.
+ * while the read runs and for every call the returned stream makes into the stream the read returned, since an
+ * override can defer its call to the store until that stream is built, sized or traversed. A read made on another
+ * thread is not marked and gets the store's own options.
  */
 @NullMarked
 public final class CompleteHistoryRead {
@@ -38,33 +39,37 @@ public final class CompleteHistoryRead {
     private final ThreadLocal<Boolean> active = ThreadLocal.withInitial(() -> false);
 
     /**
-     * @return {@code true} if the calling thread is inside {@link #around(Supplier)}, or traversing a stream it returned.
+     * @return {@code true} if the calling thread is inside {@link #around(Supplier)}, or inside a call the stream it
+     * returned makes into the stream {@code read} returned.
      */
     public boolean isActive() {
         return active.get();
     }
 
     /**
-     * Runs {@code read} with the mark set, and returns its stream with the mark set around every traversal step. Closing
-     * the returned stream closes the stream {@code read} returned.
+     * Runs {@code read} with the mark set, and returns its stream with the mark set around every call into it.
+     * Closing the returned stream closes the stream {@code read} returned.
      */
     public Stream<CloudEvent> around(Supplier<Stream<CloudEvent>> read) {
-        boolean previous = active.get();
-        active.set(true);
-        Stream<CloudEvent> stream;
-        try {
-            stream = read.get();
-        } finally {
-            restore(previous);
-        }
-        return StreamSupport.stream(new Marked(stream.spliterator()), false).onClose(stream::close);
+        Stream<CloudEvent> stream = marked(read);
+        Spliterator<CloudEvent> spliterator = marked(stream::spliterator);
+        return StreamSupport.stream(new Marked(spliterator), false).onClose(() -> marked(() -> {
+            stream.close();
+            return null;
+        }));
     }
 
-    private void restore(boolean previous) {
-        if (previous) {
-            active.set(true);
-        } else {
-            active.remove();
+    private <T> T marked(Supplier<T> call) {
+        boolean previous = active.get();
+        active.set(true);
+        try {
+            return call.get();
+        } finally {
+            if (previous) {
+                active.set(true);
+            } else {
+                active.remove();
+            }
         }
     }
 
@@ -77,24 +82,15 @@ public final class CompleteHistoryRead {
 
         @Override
         public boolean tryAdvance(Consumer<? super CloudEvent> action) {
-            boolean previous = active.get();
-            active.set(true);
-            try {
-                return delegate.tryAdvance(action);
-            } finally {
-                restore(previous);
-            }
+            return marked(() -> delegate.tryAdvance(action));
         }
 
         @Override
         public void forEachRemaining(Consumer<? super CloudEvent> action) {
-            boolean previous = active.get();
-            active.set(true);
-            try {
+            marked(() -> {
                 delegate.forEachRemaining(action);
-            } finally {
-                restore(previous);
-            }
+                return null;
+            });
         }
 
         @Override
@@ -104,13 +100,18 @@ public final class CompleteHistoryRead {
 
         @Override
         public long estimateSize() {
-            return delegate.estimateSize();
+            return marked(delegate::estimateSize);
+        }
+
+        @Override
+        public long getExactSizeIfKnown() {
+            return marked(delegate::getExactSizeIfKnown);
         }
 
         // A sorted spliterator has to supply its comparator, which this wrapper does not
         @Override
         public int characteristics() {
-            return delegate.characteristics() & ~Spliterator.SORTED;
+            return marked(delegate::characteristics) & ~Spliterator.SORTED;
         }
     }
 }

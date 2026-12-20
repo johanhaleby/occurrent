@@ -53,11 +53,13 @@ import java.net.URI;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Spliterator;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.stream.Stream;
+import java.util.stream.StreamSupport;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -135,6 +137,29 @@ class CatchupThenPushHistoryReadsPartialResultsMongoTest {
             @Override
             public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
                 return Stream.of(1).flatMap(ignored -> super.readInPositionOrder(filter, range));
+            }
+        });
+        write("first", "second");
+        commands.clear();
+
+        List<String> read;
+        try (var events = eventStore.readCompleteInPositionOrder(Filter.all(), PositionRange.fromBeginning())) {
+            read = events.map(CloudEvent::getId).toList();
+        }
+
+        assertThat(read).containsExactly("first", "second");
+        List<Command> finds = commands.commands("find", COLLECTION);
+        assertThat(finds).as("finds of %s", COLLECTION).isNotEmpty()
+                .allSatisfy(find -> assertThat(allowsPartialResults(find)).as("allowPartialResults of %s", find).isFalse());
+    }
+
+    @Test
+    void a_complete_read_turns_partial_results_off_for_a_read_an_override_builds_from_a_spliterator_supplier() {
+        mongoClient.close();
+        eventStore = openStore(Query::partialResults, (template, config) -> new SpringMongoEventStore(template, config) {
+            @Override
+            public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
+                return StreamSupport.stream(() -> super.readInPositionOrder(filter, range).spliterator(), Spliterator.ORDERED, false);
             }
         });
         write("first", "second");
