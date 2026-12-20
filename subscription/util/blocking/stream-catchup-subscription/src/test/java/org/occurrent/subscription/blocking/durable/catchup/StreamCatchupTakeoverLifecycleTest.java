@@ -60,6 +60,7 @@ import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -520,13 +521,14 @@ class StreamCatchupTakeoverLifecycleTest {
     @ParameterizedTest(name = "storing={0}")
     @ValueSource(booleans = {true, false})
     @Timeout(60)
-    void a_start_whose_own_resume_resumes_the_subscription_where_the_live_model_lost_the_history_gets_a_takeover_that_skips_nothing_when_the_loss_is_reported_once_the_start_returned(boolean storing) throws InterruptedException {
+    void a_start_whose_own_resume_resumes_the_subscription_where_the_live_model_lost_the_history_gets_a_takeover_that_skips_nothing_when_the_loss_is_reported_while_the_start_waits_for_the_open(boolean storing) throws InterruptedException {
         verifiesAStartThatResumesTheLostLiveStartWhileTheTakeoverReplaysSkipsNothing(storing, false);
     }
 
     // The subscription is paused while the live model opens at the live start, so the live model holds it there, and
     // an event is written after that live start. The start's own resume of what the live model holds paused resumes it
-    // there, and the live model reports the loss of that live start from inside that resume or once the start returned
+    // there, and the live model reports the loss of that live start from inside that resume or while the start, which
+    // waits for the open it resumed, is still running
     private void verifiesAStartThatResumesTheLostLiveStartWhileTheTakeoverReplaysSkipsNothing(boolean storing, boolean lossReportedFirst) throws InterruptedException {
         CountDownLatch inTheFirstOpen = new CountDownLatch(1);
         CountDownLatch letTheFirstOpenGo = new CountDownLatch(1);
@@ -548,14 +550,15 @@ class StreamCatchupTakeoverLifecycleTest {
         write(writtenInTheGap);
         liveModel.nextResumeResumingWhereItWasHeldAsAStartDoes(lossReportedFirst);
 
-        catchup.start(true);
+        CompletableFuture<Void> start = CompletableFuture.runAsync(() -> catchup.start(true));
 
         boolean resumedByTheStart = waitUpTo(Duration.ofSeconds(10), () -> !liveModel.resumedAsAStartAt.isEmpty());
         assertThat(resumedByTheStart).as("whether the start's resume of what the live model holds paused resumed it at a live start").isTrue();
         if (!lossReportedFirst) {
-            assertThat(liveModel.lostLiveStarts).as("the live starts the live model lost before the start returned").isEmpty();
+            assertThat(liveModel.lostLiveStarts).as("the live starts the live model lost before the loss was reported").isEmpty();
             liveModel.losesWhatAStartResumedAt(liveModel.resumedAsAStartAt.getFirst());
         }
+        assertThat(start).as("the start that waits for the open it resumed returns once the loss was reported").succeedsWithin(Duration.ofSeconds(10));
         boolean handedOver = waitUpTo(Duration.ofSeconds(10), () -> !liveModel.openedAt.isEmpty() && !catchup.isCatchingUp(ID) && catchup.isRunning(ID));
         NameDefined afterTheHandover = nameDefined("afterTheHandover");
         write(afterTheHandover);

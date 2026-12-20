@@ -68,6 +68,7 @@ import org.slf4j.LoggerFactory;
 import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -1178,11 +1179,20 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * When the delegate throws on being asked whether it runs, the model stops again, and what the delegate threw is
      * added to the start's failure as suppressed.
      * <p>
+     * The subscriptions the live delegate holds paused are those it lists through
+     * {@link org.occurrent.subscription.api.blocking.IntrospectableSubscriptions}, or, for a delegate without it, those
+     * made through this model. Such a delegate resumes a subscription registered directly on it itself.
      * Each subscription the live delegate holds paused is resumed as {@link #resumeSubscription(String)} resumes it, one at a time, and so is each one a cancel is under way for while
      * they are listed, once that cancel has returned. One that replays does so from the stored position
      * first, one whose cancelled replay hasn't returned waits for it as {@link #resumeSubscription(String)} does, and the
-     * live delegate resumes each of the others as its own {@code resumeSubscription(String)} does, without this waiting
-     * for it to open. One whose cancelled replay doesn't return holds up the ones after it for up to ten seconds, and
+     * live delegate resumes each of the others as its own {@code resumeSubscription(String)} does. Once every one is
+     * resumed, this start waits without the lock for each one the live delegate resumed, as a MongoDB delegate's own
+     * {@code start(true)} does, until the handle that resume returned answers {@code true} from
+     * {@code waitUntilStarted} or the delegate no longer runs the subscription, such as after a pause, a stop or a
+     * refusal. A takeover this model asks for or runs once the delegate lost the history also ends the wait for that
+     * subscription. It then throws the first failure such a handle throws, a refusal to open among them, with the others
+     * added as suppressed. When a resume threw, what the handles threw is added to that failure as suppressed. From inside an action, and on a thread that holds the model
+     * lock, it doesn't wait. One whose cancelled replay doesn't return holds up the ones after it for up to ten seconds, and
      * its resume then throws {@link IllegalStateException}. One that runs by the time it is resumed counts as resumed,
      * and one cancelled by then is skipped. The first resume that throws is thrown once all of them are resumed, and one
      * that gives up saying nothing was changed is thrown saying that this start took effect all the same. Reading
@@ -1458,6 +1468,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         private final Set<String> afterTheTurn = new LinkedHashSet<>();
         // What each resume left until after the turn is owed for, put in owedResumes in the turn
         private final Map<String, OwedResume> owed = new HashMap<>();
+        // The handle of each one the live delegate resumed, in the turn or after it from threads of their own, waited for
+        // once all of them are resumed
+        private final Map<String, LiveResume> resumedLive = Collections.synchronizedMap(new LinkedHashMap<>());
         private @Nullable LifecycleCall call;
         private long shutdownsBegunBefore;
         private long stopsAtTheTurn;
@@ -1525,7 +1538,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 return;
             }
             try {
-                alone.resume(subscriptionId, read, true, null);
+                resumed(subscriptionId, alone.resume(subscriptionId, read, true, null));
             } catch (ReadAgain moved) {
                 afterTheTurn.add(subscriptionId);
             } catch (IllegalStateException e) {
@@ -1567,7 +1580,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         // would wait for that lock while this thread waits for them
         void resumeAfterTheTurn(boolean onTheLifecycleThread) {
             LifecycleCall startCall = call;
-            if (startCall == null || afterTheTurn.isEmpty()) {
+            if (startCall == null) {
                 return;
             }
             // A stopReplay() since the turn keeps the model stopped, so the resume doesn't start it again. Its entry in
@@ -1576,23 +1589,89 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 OwedResume owedResume = Objects.requireNonNull(owed.get(id));
                 try {
                     resumeReadingFirst(model, id, models, stopsAtTheTurn, shutdownsBegunBefore, handedShutdownsReturnedAtTheTurn, () -> stopsBegun.get() != stopsBegunAtTheTurn, lateReadOf(id),
-                            read -> lastCallSince(startCall).liveDelegateStopped() ? null : alone.resume(id, read, stopsOf(models) == stopsAtTheTurn, owedResume));
+                            read -> lastCallSince(startCall).liveDelegateStopped() ? null : resumed(id, alone.resume(id, read, stopsOf(models) == stopsAtTheTurn, owedResume)));
                 } catch (IllegalStateException e) {
                     throw startTookEffect(e);
                 } finally {
                     owedResumes.remove(id, owedResume);
                 }
             };
+            // Neither waits for what the live delegate resumed. Under the model lock no pause or stop could end that wait,
+            // and on the lifecycle thread no caller waits for this start, while the calls handed over after it would
             if (modelLock.isHeldByCurrentThread()) {
                 resumeEach(afterTheTurn, resume);
                 return;
             }
-            if (!onTheLifecycleThread) {
-                resumeEachAtOnce(afterTheTurn, resume);
+            if (onTheLifecycleThread) {
+                if (!afterTheTurn.isEmpty()) {
+                    runPerIdCallsInOrder(afterTheTurn, id -> () -> resumeEach(Set.of(id), resume), e -> logHandedCallThrew(model, "start(..)", e),
+                            (readsBegan == null ? System.nanoTime() : readsBegan) + LIFECYCLE_WAIT.toNanos());
+                }
                 return;
             }
-            runPerIdCallsInOrder(afterTheTurn, id -> () -> resumeEach(Set.of(id), resume), e -> logHandedCallThrew(model, "start(..)", e),
-                    (readsBegan == null ? System.nanoTime() : readsBegan) + LIFECYCLE_WAIT.toNanos());
+            try {
+                resumeEachAtOnce(afterTheTurn, resume);
+            } catch (Throwable e) {
+                try {
+                    waitForTheLiveResumes();
+                } catch (Throwable waitFailed) {
+                    addSuppressed(e, waitFailed);
+                }
+                throw e;
+            }
+            waitForTheLiveResumes();
+        }
+
+        // Every handle a replay gives is a CatchupSubscription, so any other one is the live delegate's own
+        private @Nullable Subscription resumed(String subscriptionId, @Nullable Subscription resumed) {
+            if (resumed != null && !(resumed instanceof CatchupSubscription)) {
+                resumedLive.put(subscriptionId, new LiveResume(resumed, handedOver.get(subscriptionId)));
+            }
+            return resumed;
+        }
+
+        // The handover record the subscription had once the live delegate resumed it, null for none
+        private record LiveResume(Subscription subscription, @Nullable HandedOver handedOverAtTheResume) {
+        }
+
+        // As the live delegate's own start(true) waits for what it resumes, so this start returns once each change stream
+        // has opened or no longer runs, and throws the first refusal with the others added as suppressed
+        private void waitForTheLiveResumes() {
+            Map<String, LiveResume> resumed;
+            synchronized (resumedLive) {
+                resumed = new LinkedHashMap<>(resumedLive);
+            }
+            SubscriptionModel liveDelegate = getWrappedSubscriptionModel();
+            List<RuntimeException> failures = new ArrayList<>();
+            resumed.forEach((subscriptionId, liveResume) -> {
+                try {
+                    waitUntilStartedOrNoLongerRunning(liveDelegate, subscriptionId, liveResume);
+                } catch (RuntimeException e) {
+                    failures.add(e);
+                }
+            });
+            if (!failures.isEmpty()) {
+                RuntimeException first = failures.getFirst();
+                failures.subList(1, failures.size()).forEach(first::addSuppressed);
+                throw first;
+            }
+        }
+
+        // A pause, a cancel, a stop or a refusal ends the wait, as does a shutdown. So does a takeover after the live
+        // delegate lost the history, asked for or under way, or a handover record that changed since the resume, since
+        // the live delegate then runs the subscription from another open than the one this handle answers for, as a
+        // MongoDB delegate's own start(true) stops waiting once the run it resumed is no longer the running one. Asked
+        // once more then, since a refused handle throws its refusal by the time the live delegate no longer runs it
+        private void waitUntilStartedOrNoLongerRunning(SubscriptionModel liveDelegate, String subscriptionId, LiveResume liveResume) {
+            Subscription resumed = liveResume.subscription();
+            @Nullable HandedOver atTheResume = liveResume.handedOverAtTheResume();
+            while (!resumed.waitUntilStarted(Duration.ofMillis(100))) {
+                if (shutDownSince(model, shutdownsBegunBefore) || !liveDelegate.isRunning(subscriptionId) || handedOver.get(subscriptionId) != atTheResume
+                        || atTheResume != null && (atTheResume.takeOverAsked().get() || atTheResume.takingOver().get())) {
+                    resumed.waitUntilStarted(Duration.ZERO);
+                    return;
+                }
+            }
         }
 
         // The read made before the turn of one not read in time, once it has answered, however late. Null for one read

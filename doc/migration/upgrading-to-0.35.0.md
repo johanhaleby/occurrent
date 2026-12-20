@@ -4979,6 +4979,14 @@ call has returned the catch-up model itself resumes each subscription the wrappe
 * The wrapped model's `start(..)` always gets `false`, so anything your wrapped model does only in `start(true)` no
   longer runs when the catch-up model starts. Once that `start(false)` has returned, the catch-up model calls
   `resumeSubscription(id)` on it instead, for each subscription it holds paused that the cases above don't leave paused.
+* The catch-up model then waits for the handle each of those resumes returned, as the MongoDB models' own
+  `start(true)` does, so `start(true)` still returns once each change stream has opened or its subscription no longer
+  runs, and still throws a refusal to open. A `start(true)` handed over from an action doesn't wait.
+* The subscriptions the catch-up model resumes are those the wrapped model lists through `IntrospectableSubscriptions`,
+  or, for a wrapped model without it, those made through the catch-up model. A wrapped model of your own without
+  `IntrospectableSubscriptions` resumes a subscription registered directly on it itself. In 0.34.0 its own
+  `start(true)` resumed such a subscription, except when a subscription of the catch-up model was to replay on its
+  resume, was being taken over or was being cancelled, since the catch-up model then resumed only its own.
 
 ### What to do
 
