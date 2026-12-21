@@ -5011,8 +5011,9 @@ shutdown drops any resume that still waits for the cancel.
 outside the model lock, the start stops waiting even after the 10-second preparation deadline. It runs the parked
 replay from the position it already holds if the resume is still due.
 
-If another call resumes the subscription first or cancels the pending resume, the start can return while the old
-read is still blocked.
+The start can return while a deferred checkpoint read is still blocked if a pause, a successful cancel, another
+resume, a stop or a shutdown takes off the queued resume. A successful cancel can do this before the start
+finishes its turn.
 
 If another call holds the subscription's claim, the relaunch waits for it outside the model lock. If the replay is
 gone and the wrapped model still holds the same subscription paused, the normal resume reads the checkpoint outside

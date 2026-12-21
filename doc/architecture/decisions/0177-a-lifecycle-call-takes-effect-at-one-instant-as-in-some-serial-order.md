@@ -268,8 +268,10 @@ holds that registration paused, the normal resume reads its checkpoint outside t
 A `start(true)` prepares normal resumes before its turn, one thread per subscription, and waits up to 10 seconds
 for those reads. In its turn it resumes each subscription whose read came in time and is still current, provided it
 can take the subscription's claim immediately. It queues the other resumes for after the turn even when a resume
-threw. A later `stop()` or `shutdown()` drops queued resumes and relaunches. When a queued resume is dropped or
-replaced, its checkpoint wait outside the model lock ends without waiting for storage to answer.
+threw. Each deferral gives the subscription a new resume identity. The start publishes the resume for execution
+only if that identity is still current at the end of the turn. A pause, a successful cancel, a superseding resume,
+a stop or a shutdown ends that obligation and wakes its checkpoint wait. A park wakes the checkpoint wait so the
+same obligation can use the replay's position.
 After a `stopReplay()` since the turn it reads again and resumes the subscription without starting the model again, and a replay it starts parks at
 once, as the replay the turn would have started was parked by that `stopReplay()`. It parks also after a
 `resumeReplay()` or `start(false)` that came since, and runs once a `start(true)` or a `resumeSubscription(X)` runs
@@ -297,9 +299,9 @@ that read answers, after the calls handed over after the start.
 
 A `start(true)` made on a thread that already holds the lock, from code another start runs such as a
 `StartAt.dynamic(..)` function or the wrapped model's `start(..)`, reads nothing before its turn. It queues a
-busy parked replay for a thread that starts once the outer call releases the lock. The ordinary resumes still run
-one at a time on the same thread after the nested turn and read under the outer lock. If an ordinary resume finds a
-busy claim, it continues on its own thread once the outer call releases the lock.
+busy parked replay for a thread that starts once the outer call releases the lock. It prepares ordinary resumes
+in the nested turn under the outer lock and uses their checkpoints on the same thread after the turn. If an ordinary
+resume finds a busy claim or needs another read, it continues once the outer call releases the lock.
 A `shutdown()` from another thread that waits for the lock behind one of those reads shuts the wrapped model down without the lock, and throws after 10 seconds, as
 described below. When the wrapped model lost the history from the live start of one of those subscriptions and holds
 it paused for a takeover, the takeover stores the position its replay starts from, and that store doesn't run under
