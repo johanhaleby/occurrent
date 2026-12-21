@@ -393,7 +393,8 @@ other sections compile fine and behave differently, so read them first.
 
 - [Wrapped RabbitMQ connections with automatic recovery](#wrapped-rabbitmq-connections-with-automatic-recovery).
   Both source builders throw `IllegalArgumentException` if a wrapped connection or its channel implements
-  `Recoverable`. Pass the Java client's own `AutorecoveringConnection` to the builder.
+  `Recoverable`. A source that starts with wrappers that hide recovery can stop consuming after a recovery with
+  topology recovery off.
 - [A RabbitMQ source consumes again after a recovery without topology recovery](#a-rabbitmq-source-consumes-again-after-a-recovery-without-topology-recovery).
   A source on the Java client's own recovering connection can register a new consumer after a recovery with topology
   recovery turned off. A source stops in three cases where it kept running in 0.34.0. Two log lines change their text.
@@ -2236,9 +2237,13 @@ Pass the Java client's own `AutorecoveringConnection` from `ConnectionFactory.ne
 builder. A plain connection with automatic recovery disabled is also accepted. Make this change where you
 create the source or supply its connection bean. The OpenRewrite recipe cannot select the connection for you.
 
-With topology recovery on, the client can otherwise register the same consumer tag twice and RabbitMQ can
-close the shared connection with 530. With topology recovery off, the source can stop consuming after a
-recovery. See [the startup runbook](../runbooks/rabbitmq-source-startup.md) and
+A wrapper that exposes only `Connection` and returns wrappers that expose only `Channel` passes the startup check
+even if the client underneath recovers. The source starts, but with topology recovery off the client reopens the
+channel without its consumer and the source consumes nothing after recovery.
+
+If you keep both wrappers, leave topology recovery on so the client restores the consumer. The client can still send
+the same consumer tag twice through those wrappers during topology recovery, and RabbitMQ can close the shared
+connection with 530. See [the startup runbook](../runbooks/rabbitmq-source-startup.md) and
 [#1354](https://github.com/johanhaleby/occurrent/issues/1354).
 
 ## A RabbitMQ source consumes again after a recovery without topology recovery
@@ -2275,8 +2280,8 @@ delivery back on the queue.
   for that channel if the connection passed the startup check. If no recovery reopens that channel, the source
   stays up and consumes nothing.
 
-An `IOException` because the connection dropped doesn't stop the source. It keeps running and consumes again after the
-recovery.
+If the poll detects a connection drop that explains the `IOException`, the source keeps running. On the Java
+client's own `AutorecoveringConnection`, it consumes again after recovery.
 
 The source judges recovery by amqp-client's default recovery-triggering condition, since the client doesn't expose the
 one a connection was built with. If you give a `ConnectionFactory` a condition of your own with

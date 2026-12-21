@@ -1392,6 +1392,11 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
          * <p>
          * With {@link #declareTopology(boolean) declareTopology(false)} a queue that does not exist fails the build
          * with a {@link RabbitMqSourceException}.
+         * <p>
+         * Wrappers that expose only {@link Connection} and {@link Channel} can hide automatic recovery from the
+         * startup check. The source starts but consumes nothing after recovery if topology recovery is off.
+         * Pass the Java client's own {@code AutorecoveringConnection} or keep topology recovery on so the client
+         * restores the consumer.
          *
          * @throws IllegalArgumentException if the connection or its channel implements {@link Recoverable} and
          *                                  the builder was given a connection other than the Java client's own

@@ -71,22 +71,26 @@ source believes something that stopped being true.
 
 ## Decision
 
-1. **A source follows the recoveries of the connection it was built with.** `RabbitMqConsumerRecovery` adds a
-   connection-level `RecoveryListener` and a `ConsumerRecoveryListener` when the source starts. It takes the tag the
-   source holds when the recovery starts. If the client reports that consumer as registered again, the source holds the
-   tag the client reports. If the connection's `handleRecovery` runs without that report, the source clears the tag,
-   logs it at `info`, and the poll registers a new consumer on its next tick. The listeners come off when the source
-   closes, stops for good or fails to build.
+1. **A source registers a new consumer after recovery if the client didn't restore it.** `RabbitMqConsumerRecovery` adds a
+   connection-level `RecoveryListener` and a `ConsumerRecoveryListener` when the source starts on the Java client's
+   own `AutorecoveringConnection`. It takes the tag the source holds when the recovery starts. If the client reports
+   that consumer as registered again, the source holds the tag the client reports. If the connection's `handleRecovery`
+   runs without that report, the source clears the tag, logs it at `info`, and the poll registers a new consumer on its
+   next tick. The listeners come off when the source closes, stops for good or fails to build.
 2. **The source listens on the `AutorecoveringConnection` passed to the builder.** `Channel.getConnection()` on an
    `AutorecoveringChannel` returns the plain connection underneath it. If the supplied connection or its channel
    implements `Recoverable`, the source requires the client's own `AutorecoveringConnection`. For any other connection
    in that case, the builder closes the channel and throws `IllegalArgumentException` before declaring topology,
-   installing listeners or consuming. A connection and channel that do not implement `Recoverable` pass this check.
+   installing listeners or consuming.
 
-   With a wrapped connection and topology recovery on, the client's topology replay can send a consumer tag that
-   the recovered channel already accepted. RabbitMQ can then close the shared connection with 530. With topology
-   recovery off, the source stops consuming after a recovery. Pass the client's own `AutorecoveringConnection` to
-   the builder to avoid both cases.
+   A wrapper that exposes only `Connection` and supplies wrappers that expose only `Channel` passes the check
+   even when the client underneath recovers. The source starts without recovery listeners. With topology recovery
+   off, the client reopens the channel without its consumer, and the source consumes nothing after recovery.
+
+   Pass the client's own `AutorecoveringConnection` to let the source register a new consumer when topology recovery
+   is off. If you keep both wrappers, leave topology recovery on so the client restores the consumer. Topology replay
+   through those wrappers can still send a tag the recovered channel already accepted, and RabbitMQ can close the
+   shared connection with 530.
 3. **The poll starts registrations and cancels between recoveries.** `RabbitMqConsumerRecovery` counts each
    recovery that starts and each that ends. A consumer the source no longer wants is retired, which means the source
    stops holding its tag and keeps it for the next cancel. When the client reports a retired consumer registered
@@ -188,8 +192,8 @@ source believes something that stopped being true.
    A connection close the default condition recovers from, on that last kind of channel, may be one a recovery
    underneath reopens. Stopping on it would stop the source on every connection drop, so it doesn't stop the source,
    and the source logs at `warn` when it's built on such a channel. A release or an acknowledgement that fails during
-   a drop still stops it as above. When both wrappers hide recovery, the startup check cannot detect it. The source
-   cannot follow a recovery through those wrappers.
+   a drop still stops it as above. When both wrappers hide recovery, the source starts without recovery listeners as
+   described in decision 2.
 6. **A failure after a permanent stop doesn't stop the source again.** It is logged at `debug` when the handler was
    interrupted or `close()` has stopped waiting for it, and at `warn` otherwise, since nothing else reports an
    `Error`, a checked exception thrown from Kotlin or a failed acknowledgement then. An interrupt is passed on to the
