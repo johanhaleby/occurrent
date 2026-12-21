@@ -27,6 +27,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import org.occurrent.subscription.CatchupListener;
+import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
 
 import java.net.URI;
@@ -165,6 +166,34 @@ class StreamCatchupStartThatThrowsRunsParkedReplaysTest {
         throwBeforeStarting.set(false);
         model.start(true);
         eventually(10, () -> assertThat(idsDeliveredToX).as("the events x delivered after the start that succeeded").containsExactlyElementsOf(idsOf(history)));
+    }
+
+    @Test
+    void start_true_reports_a_parked_replay_that_could_not_run_again_and_resumes_the_other_subscription() throws Exception {
+        String other = "other";
+        model.subscribe(other, StartAt.now(), event -> {
+        });
+        model.pauseSubscription(other);
+        List<CloudEvent> history = writeEvents(2);
+        givenTheReplayOfXParkedByAStop();
+
+        try (AbstractCatchupSubscriptionModel.Claim ignored = model.claim(X)) {
+            CompletableFuture<Throwable> start = CompletableFuture.supplyAsync(() -> catchThrowable(() -> model.start(true)), daemonExecutor("start-of-the-model"));
+
+            assertThat(start.get(20, TimeUnit.SECONDS)).isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("subscription " + X)
+                    .hasMessageContaining("The catch-up replay held for the subscription wasn't run again")
+                    .hasMessageContaining("a model it started")
+                    .hasMessageNotContaining("Nothing was changed")
+                    .hasMessageNotContaining("its stop");
+            assertThat(model.isRunning()).isTrue();
+            assertThat(model.isRunning(other)).isTrue();
+            assertThat(model.hasParkedReplay(X)).isTrue();
+            assertThat(idsDeliveredToX).isEmpty();
+        }
+
+        model.resumeSubscription(X);
+        eventually(10, () -> assertThat(idsDeliveredToX).containsExactlyElementsOf(idsOf(history)));
     }
 
     @Test

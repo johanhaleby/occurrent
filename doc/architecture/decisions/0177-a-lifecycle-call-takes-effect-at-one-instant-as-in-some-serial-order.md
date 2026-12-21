@@ -157,8 +157,12 @@ The serial result of each call, as one step on that state:
 | `start(true)` | any | model running, parked replays and paused subscriptions run again |
 
 If a cancel is in progress when `start(true)` lists subscriptions to resume, the start includes that id. If the
-cancel succeeds before the queued resume runs, the resume skips the removed subscription. If the cancel throws
+cancel still holds the claim when the resume tries to take it, the resume waits outside the model lock and stays
+pending even past the 10-second claim wait. A successful cancel removes the subscription. If the cancel throws
 and the wrapped model still holds the subscription paused, the queued resume still applies to that registration.
+If a parked replay cannot get its claim outside a cancel, the start waits up to 10 seconds, then reports that the
+replay stayed parked. The start still resumes other subscriptions.
+
 For an id the catch-up didn't register, the queued resume causes an explicit resume to throw
 `SubscriptionAlreadyRunningException` only while the wrapped model holds the subscription paused. A resume of an
 absent id throws `UnknownSubscriptionException`, including while the catch-up finishes after a wrapped start threw.
@@ -254,9 +258,9 @@ resume made once the stop had returned would.
 
 A `start(true)` makes the same read before its turn for every subscription it may resume, one thread per
 subscription, and waits up to 10 seconds for those reads. In its turn it resumes each subscription whose read came in
-time and is still current. It resumes every other one once its turn is over, without the lock, unless a `stop()` or a
-`shutdown()` came after the turn. It does so also when a resume in its turn threw. After a `stopReplay()` since the
-turn it reads again and resumes the subscription without starting the model again, and a replay it starts parks at
+time and is still current, provided it can take the subscription's claim immediately. It queues the other resumes
+for after the turn even when a resume threw. A later `stop()` or `shutdown()` drops those queued resumes.
+After a `stopReplay()` since the turn it reads again and resumes the subscription without starting the model again, and a replay it starts parks at
 once, as the replay the turn would have started was parked by that `stopReplay()`. It parks also after a
 `resumeReplay()` or `start(false)` that came since, and runs once a `start(true)` or a `resumeSubscription(X)` runs
 it again. A successful pause or cancel, or a new subscribe of X, prevents the queued resume from changing X. A
@@ -274,8 +278,9 @@ resume, an explicit `resumeSubscription(X)` throws `SubscriptionAlreadyRunningEx
 explicit `resumeSubscription(X)` resumes X. Each queued resume runs on a thread of its own, so a checkpoint storage
 that never answers for X holds up only X. A resume whose read didn't come in time waits for that read and resumes
 from it. It reads again when that read failed, or when its subscription's registration or stored position changed after the read
-began. So the `start(true)` returns only once those resumes have returned or thrown, but it holds the lock for none
-of them. From an action, the lifecycle thread reads nothing once a `shutdown()` has begun. Otherwise it hands each
+began. A queued resume tries to take the claim in its own turn. If the claim is busy, the resume releases the model
+lock before it waits and tries again in a new turn. A direct `start(true)` returns once the queued resumes have
+returned or thrown. From an action, the lifecycle thread reads nothing once a `shutdown()` has begun. Otherwise it hands each
 of them over as described next, starts them all at once, and waits at most 10 seconds in all for them to begin. It
 withdraws none of them, since the start they belong to has taken effect. One whose read takes longer resumes once
 that read answers, after the calls handed over after the start.
@@ -285,8 +290,8 @@ A `start(true)` made on a thread that already holds the lock, from code another 
 those subscriptions after its turn on that same thread, one after another, and each of them reads under the lock. A
 thread of their own would wait for the lock while the `start(true)` waited for them, and neither would return. So
 those reads run under the lock that the wrapped model's own `start(..)` or the `StartAt.dynamic(..)` function already
-holds, two of the cases listed below that still hold the model lock. A `shutdown()` from another thread that waits
-for the lock behind one of those reads shuts the wrapped model down without the lock, and throws after 10 seconds, as
+holds. If a claim is busy, the queued resume runs on its own thread once the outer call releases the lock.
+A `shutdown()` from another thread that waits for the lock behind one of those reads shuts the wrapped model down without the lock, and throws after 10 seconds, as
 described below. When the wrapped model lost the history from the live start of one of those subscriptions and holds
 it paused for a takeover, the takeover stores the position its replay starts from, and that store doesn't run under
 the lock. So the takeover runs on a thread of its own once the thread that holds the lock has let go of it, and the

@@ -5002,8 +5002,11 @@ against all three. A `start(..)`, `stop()` or `resumeSubscription(id)` called fr
 live call of the same model returns at once and takes effect on another thread once the action has returned. See
 [ADR 177](../architecture/decisions/0177-a-lifecycle-call-takes-effect-at-one-instant-as-in-some-serial-order.md).
 
-If `start(true)` queues a resume while `cancelSubscription(id)` is in progress, it still resumes the subscription
-when the cancel throws and the wrapped model keeps it paused. A successful cancel removes the subscription.
+If `cancelSubscription(id)` is in progress, `start(true)` can resume the other subscriptions while it waits for that
+cancel. The resume stays pending even if the cancel takes longer than 10 seconds. If the cancel throws and the wrapped
+model keeps that subscription paused, the start resumes it. A successful cancel removes the subscription, and a
+shutdown drops any resume that still waits for the cancel.
+
 An explicit `resumeSubscription(id)` of an unknown or successfully cancelled id throws
 `UnknownSubscriptionException` even while a concurrent `start(true)` finishes.
 

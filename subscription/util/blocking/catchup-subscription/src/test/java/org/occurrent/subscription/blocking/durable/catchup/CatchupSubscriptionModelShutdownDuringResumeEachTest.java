@@ -47,12 +47,11 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 
 /**
- * A {@code start(true)} that resumes each subscription the wrapped model reports as paused, one at a time, resumes no
- * further one once a {@code shutdown()} from another thread has set the flag in the meantime. The start is held at the
- * first of them by a cancel under way, which every resume of that id waits for.
+ * A {@code shutdown()} drops the resume that {@code start(true)} still owes a subscription while its cancel runs.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 class CatchupSubscriptionModelShutdownDuringResumeEachTest {
@@ -88,7 +87,7 @@ class CatchupSubscriptionModelShutdownDuringResumeEachTest {
     @Timeout(40)
     void a_start_that_waits_for_a_cancel_resumes_the_paused_subscriptions_once_the_cancel_has_returned() throws InterruptedException {
         // Given
-        CallOnAThread start = aStartWaitingForACancel();
+        CallOnAThread start = aStartWaitingForACancel(null);
 
         // When
         wrapped.releaseTheCancel();
@@ -101,21 +100,23 @@ class CatchupSubscriptionModelShutdownDuringResumeEachTest {
     @Test
     @Timeout(40)
     void a_shutdown_from_another_thread_while_a_start_waits_for_a_cancel_stops_the_start_from_resuming_the_paused_subscriptions_after_it() throws InterruptedException {
-        // Given
-        aStartWaitingForACancel();
+        IllegalStateException cancelFailure = new IllegalStateException("the live delegate failed the cancel");
+        CallOnAThread start = aStartWaitingForACancel(cancelFailure);
+        assertThat(wrapped.otherResumes.await(5, TimeUnit.SECONDS)).as("both other subscriptions resumed while the cancel was in progress").isTrue();
+        List<String> resumedBeforeShutdown = List.copyOf(wrapped.resumed);
+        assertThat(resumedBeforeShutdown).containsExactlyInAnyOrder(FIRST, SECOND);
+        assertThat(start.hasReturned()).as("the start is still waiting for the cancel to finish").isFalse();
 
-        // When
         CallOnAThread shutdown = new CallOnAThread(model::shutdown);
         calls.add(shutdown);
-        shutdown.awaitReturnedOrWaiting();
+        shutdown.awaitEnded();
         wrapped.releaseTheCancel();
 
-        // Then
         calls.forEach(CallOnAThread::awaitEnded);
-        assertThat(wrapped.resumed).as("the subscriptions resumed on the wrapped model, of which a start that a shutdown overtook while it waited for a cancel resumes none after it").doesNotContain(FIRST, SECOND);
+        assertThat(wrapped.resumed).as("the wrapped model gets no resumes after shutdown").containsExactlyElementsOf(resumedBeforeShutdown);
     }
 
-    private CallOnAThread aStartWaitingForACancel() throws InterruptedException {
+    private CallOnAThread aStartWaitingForACancel(@Nullable IllegalStateException cancelFailure) throws InterruptedException {
         model.subscribe(CANCELLED, null, StartAt.now(), event -> {
         });
         model.subscribe(FIRST, null, StartAt.now(), event -> {
@@ -125,7 +126,14 @@ class CatchupSubscriptionModelShutdownDuringResumeEachTest {
         model.pauseSubscription(FIRST);
         model.pauseSubscription(SECOND);
         model.stop();
-        calls.add(new CallOnAThread(() -> model.cancelSubscription(CANCELLED)));
+        wrapped.cancelFailure = cancelFailure;
+        calls.add(new CallOnAThread(() -> {
+            if (cancelFailure == null) {
+                model.cancelSubscription(CANCELLED);
+            } else {
+                assertThatThrownBy(() -> model.cancelSubscription(CANCELLED)).isSameAs(cancelFailure);
+            }
+        }));
         assertThat(wrapped.cancelEntered.await(5, TimeUnit.SECONDS)).as("the cancel is inside the wrapped model's cancel").isTrue();
         CallOnAThread start = new CallOnAThread(() -> model.start(true));
         calls.add(start);
@@ -156,6 +164,10 @@ class CatchupSubscriptionModelShutdownDuringResumeEachTest {
             await().atMost(Duration.ofSeconds(10)).until(() -> waiting.contains(thread.getState()));
         }
 
+        boolean hasReturned() {
+            return !thread.isAlive();
+        }
+
         void awaitEnded() {
             try {
                 thread.join(15_000);
@@ -173,6 +185,8 @@ class CatchupSubscriptionModelShutdownDuringResumeEachTest {
         final CountDownLatch cancelEntered = new CountDownLatch(1);
         final List<String> resumed = new CopyOnWriteArrayList<>();
         private final CountDownLatch cancelReleased = new CountDownLatch(1);
+        final CountDownLatch otherResumes = new CountDownLatch(2);
+        private @Nullable IllegalStateException cancelFailure;
         private final Set<String> paused = ConcurrentHashMap.newKeySet();
 
         private ReportsTwoAsPaused(InMemorySubscriptionModel delegate) {
@@ -226,6 +240,9 @@ class CatchupSubscriptionModelShutdownDuringResumeEachTest {
         @Override
         public Subscription resumeSubscription(String subscriptionId) {
             resumed.add(subscriptionId);
+            if (FIRST.equals(subscriptionId) || SECOND.equals(subscriptionId)) {
+                otherResumes.countDown();
+            }
             paused.remove(subscriptionId);
             return new Subscription() {
                 @Override
@@ -256,6 +273,9 @@ class CatchupSubscriptionModelShutdownDuringResumeEachTest {
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     throw new IllegalStateException(e);
+                }
+                if (cancelFailure != null) {
+                    throw cancelFailure;
                 }
             }
             delegate.cancelSubscription(subscriptionId);
