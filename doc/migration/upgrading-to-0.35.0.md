@@ -157,12 +157,13 @@ other sections compile fine and behave differently, so read them first.
   Confirm the counter write with a majority read-back and complete
   [the other restart checks](../runbooks/update-event-repair.md#the-restart-rule).
 
-  For each position correction, record the CloudEvent ID and source, the previous position, and the restored position.
-  Before resuming an affected consumer, check whether it handled the event at its previous position, even if the
-  restored position is above its checkpoint.
+  Pause and drain affected consumers before the first repair write, including the automated run. Keep them paused
+  through position verification and recovery.
 
-  If repeating an effect would be unsafe, resume only with durable deduplication or a written reconciliation plan
-  for that event.
+  For each correction, record the CloudEvent ID and source and both positions. Check whether the move changes the
+  order in which the consumer applied events, even if the restored position is above its checkpoint. If state
+  depends on that order, rebuild from before the earlier position or reconcile against the corrected order without
+  repeating effects that already happened.
   [Consumer recovery steps](../runbooks/update-event-repair.md#7-you-consumer-recovery-after-a-position-repair).
 
 ### Subscriptions and catch-up

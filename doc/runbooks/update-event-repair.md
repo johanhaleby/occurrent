@@ -36,6 +36,13 @@ None of it raises an error. The event is just not there.
 Steps marked **[you]** are manual. Steps marked **[tool]** are calls into the
 `occurrent-eventstore-mongodb-update-event-repair` module.
 
+Before the first repair write, pause consumers of the affected streams. Wait for in-flight work to finish and
+for any resulting checkpoints to be saved. Include consumers outside the writer application and across all instances.
+If you can't identify the affected streams before the repair, pause consumers of the whole collection.
+
+Keep normal delivery paused through position verification in step 6 and consumer recovery in step 7. The same
+rule applies if you start with a hand fix or a counter repair in step 5.
+
 ### 1. [you] Find out whether you are affected
 
 ```javascript
@@ -109,6 +116,18 @@ is ordinary caution rather than a specific known risk, and the tool has no undo.
 
 ### 4. [tool] Run the repair
 
+Before calling `run()` or using the `repair` command, confirm that affected consumers are paused and drained.
+The tool can convert a wrong string position to a number and report success. A consumer that handled the event at
+40 and checkpointed at 50 could read it again if the tool makes it visible at 60.
+
+Upgrade every writer to 0.34.0 or later before running it, or stop the writers. The repair walks `_id` order once.
+A writer on 0.33.0 or earlier can damage an event after the repair has passed it. If you leave upgraded writers
+running for this first pass, make sure they can't restart affected consumers.
+
+For events the run can restore, keep the CloudEvent ID and source and the pre-repair position, including strings
+and missing values. The tool reports a range, so compare this record with the positions verified in step 6 to
+identify individual events for step 7.
+
 ```java
 UpdateEventRepairOptions options = UpdateEventRepairOptions.defaults()
         .withBatchSize(1000)
@@ -123,24 +142,19 @@ java -jar occurrent-eventstore-mongodb-update-event-repair-<version>-cli.jar \
   "mongodb://localhost:27017" my-database events repair
 ```
 
-It can run against a live store, but every instance writing to that collection has to be on 0.34.0 first. The repair
-walks `_id` order once and never goes back, so an instance still on 0.33.0 or earlier that calls `updateEvent` on an
-event the walk has already passed damages it again, and the run finishes reporting a collection it has left broken.
-Finish the deploy, or stop the writers, before you start.
-
 The repair sets no write concern, so its writes get the one your connection string and server give them. On a
 primary-secondary-arbiter set that can be `w: 1`, and a failover can then roll back a repaired event to its damaged
 form. Add `w=majority` to the connection string you give the tool, and read the result at majority in step 6.
 
-Raise `throttleMillis` to leave more room for production traffic. Run one instance at a time, since two concurrent
-runs share one checkpoint document and would resume from the wrong place.
+Raise `throttleMillis` if the repair competes with other work on the database. Run one instance at a time, since
+two concurrent runs share one checkpoint document and would resume from the wrong place.
 
 Both the report and the repair read the whole collection, because finding an event whose tag array does not hold
 its tags cannot use an index. Neither is expensive in writes, but on a large store give them a quiet period.
 
 If the process is killed part way, run it again. It resumes from a checkpoint document, the events it already
-repaired stay repaired, and it only touches events that still look damaged, so a repeated run cannot double-apply
-anything.
+repaired stay repaired, and it only touches events that still look damaged. Keep affected consumers paused through
+every retry and rerun.
 
 The run retries the errors the MongoDB driver retries a read or a write on, as MongoDB's retryable reads and
 retryable writes specifications define them, with a backoff that grows to 2 seconds and no limit on attempts. That is
@@ -259,8 +273,8 @@ counter and a consumer's checkpoint.
 
 ##### The minimum safe counter value
 
-Stop every writer before the first position repair in this step. Pause consumers that record positions while you
-collect their checkpoints and repair the counter, including consumers running outside the application.
+Stop every writer before the first position repair in this step. Before you collect checkpoints or make a repair
+write, confirm that consumers of affected streams are paused and drained, including those outside the application.
 Keep the writers stopped through the hand fixes and every repeat of the repair.
 
 Establish and record a trusted minimum `<n>` before changing the counter. Use the largest of the bounds you
@@ -366,9 +380,9 @@ record for step 7 and keep affected consumers paused until they complete that st
 db.events.updateOne({ _id: ObjectId("<_id>") }, { $set: { position: NumberLong("<position>") } }, { writeConcern: { w: "majority" } })
 ```
 
-Do this with the writers still stopped. Include the restored position when you recheck `<n>` before the next
-counter write. Write this and the other hand fixes in this step at `w: "majority"` so a failover cannot undo a fix
-that step 6 verified.
+Do this with the writers stopped and affected consumers paused and drained. Include the restored position when
+you recheck `<n>` before the next counter write. Write this and the other hand fixes in this step at `w: "majority"`
+so a failover cannot undo a fix that step 6 verified.
 
 Without such a record, leave the string in place and turn `requireRepairedEvents` off once you have accepted the
 loss. Removing the string does not help. A DCB event without a position is a `POSITION_LOST` event, which keeps the
@@ -423,7 +437,7 @@ the counter it reads. Use your records to establish the original position before
 If you raise the counter higher than needed, the next append reserves positions above the raised value and
 skips the numbers in between.
 
-Keep the writers stopped through every pass.
+Keep the writers stopped and affected consumers paused through every pass.
 
 1. Run the repair and write down its range, as above.
 2. Recheck `<n>` against [the same evidence](#the-minimum-safe-counter-value), including records for positions
@@ -493,7 +507,9 @@ The `$type` expression in `findOne` checks the whole `position` field, so it ski
 array contains an int32 or an int64. If it returns `null`, the counter document is missing or its `position` has
 the wrong type.
 
-After the restart checks and any consumer recovery required before startup, confirm that the startup warning is gone.
+After the restart checks, confirm that the startup warning is gone. If startup also resumes affected consumers,
+complete step 7 first.
+
 A position still stored as a string, which every `POSITION_ALREADY_TAKEN` event you accepted has, brings that warning
 back on every start of a store that writes position.
 
@@ -503,12 +519,13 @@ no warning, so a quiet start there does not show that the damage is gone.
 
 A store with `requireRepairedEvents` on refuses to start if it finds an event or a counter it cannot use. If you
 decide to live with an event you left alone, follow step 5 before turning the setting off. If you fix the event by
-hand, stop the writers and follow [the hand-fix instructions](#remaining-event-repairs), then apply the restart rule
-again from the top.
+hand, stop the writers, pause and drain affected consumers, and follow [the hand-fix instructions](#remaining-event-repairs).
+Then apply the restart rule again from the top.
 
 #### The restart rule
 
-The writers can restart only when the counter has room for appends and all five checks pass.
+Keep affected consumers paused during these checks. The writers can restart only when the counter has room for
+appends and all five checks pass.
 
 1. You established `<n>` from trusted evidence as described in [The minimum safe counter value](#the-minimum-safe-counter-value).
 2. The repair loop in step 5 is stable. Its last run reported no `POSITION_ABOVE_COUNTER` event at or below the counter
@@ -522,16 +539,17 @@ The writers can restart only when the counter has room for appends and all five 
    still has none.
 
 If you cannot identify all the events an update or hand edit may have touched, or if even one of their positions
-cannot be established from trusted records, keep the writers stopped and decide how to recover.
+cannot be established from trusted records, keep the writers stopped and affected consumers paused while you decide
+how to recover.
 
 If you find a mismatch, keep the writers stopped and affected consumers paused. If your records give you a position
 to restore, record the CloudEvent ID and source, the previous position, and the restored position before following
 the hand-fix instructions in step 5. Repeat the restart checks after the fix.
 
-Before resuming an affected consumer, use [step 7](#7-you-consumer-recovery-after-a-position-repair) to check whether it
-handled each corrected event at its previous position, even if the restored position is above its checkpoint.
-If repeating an effect would be unsafe, resume the consumer only with durable deduplication or a written
-reconciliation plan for that event.
+Once the checks pass, complete [step 7](#7-you-consumer-recovery-after-a-position-repair) before resuming affected
+consumers. Check whether each corrected event changes the order in which the consumer applied events, even if the
+restored position is above its checkpoint. Repair any state that depends on that order and account for effects that
+already happened.
 
 If starting the writers also starts affected consumers, complete step 7 before starting the application.
 
@@ -547,16 +565,16 @@ a different document and the `find` reads only valid numeric positions.
 The four counts check for this damage. A position-based or DCB consumer can skip events if the damage is still
 there when it starts.
 
-If a check finds damage you did not accept, or a failover happened since the last run, keep the writers stopped,
-go back to step 1 of the loop in step 5, and run step 6 again from its first query. Keep every run's range and
-every correction record.
+If a check finds damage you did not accept, or a failover happened since the last run, keep the writers stopped
+and affected consumers paused. Go back to step 1 of the loop in step 5 and run step 6 again from its first query.
+Keep every run's range and every correction record.
 
 <a name="7-you-recover-consumers-that-read-past-a-repaired-position"></a>
 
 ### 7. [you] Consumer recovery after a position repair
 
-Use this step before resuming consumers that read by position. Consumers keep their checkpoints through the repair.
-A position-ordered stream read or position-based catch-up resumes strictly after the checkpoint, so it
+Keep normal delivery paused while you recover each affected consumer. Consumers still have their saved checkpoints
+after the repair. A position-ordered stream read or position-based catch-up resumes strictly after the checkpoint, so it
 skips repaired events at or below it and can redeliver a corrected event that moved above it.
 
 #### Corrected events
@@ -565,20 +583,27 @@ Keep a record of every position correction with the CloudEvent ID and source, it
 restored position. Use the restored positions you verified against trusted records in step 6. Keep the record for
 each correction if you corrected the same event more than once.
 
-For each affected consumer, look up each corrected event by ID and source in the consumer's processing records.
-Check whether it already handled the event, including at its previous position, even when the restored position
-is above the checkpoint.
+For each affected consumer, look up each corrected event by ID and source in its processing records. Check whether
+the consumer handled it, where it applied it, and which events it applied before or after it. The position it saw can
+differ from the value you found before the repair. Compare the sequence with the corrected order, including
+corrections whose restored positions are above the checkpoint.
 
-If a consumer handled an event at 40 and checkpointed at 50, restoring the event to 60 means ordinary
-catch-up can deliver the same event again.
+Suppose a projection applied a status update at 40, applied another at 45, and checkpointed at 70. If the first
+update belongs at 60, the status should come from that update. Catch-up from 70 skips both updates, so the projection
+keeps the status from 45 until you repair its state.
 
-If a consumer has effects that are unsafe to repeat, resume it only with durable deduplication by event identity or
-a written reconciliation plan for each corrected event.
+If the move changes the order and the consumer's state depends on it, restore state from before the earlier of
+the previous and restored positions and replay in corrected order, or reconcile the state against that same
+corrected history. Include any earlier position where the consumer actually applied the event. For several
+corrections, start before the earliest affected position. If the old position or applied order is uncertain, use
+a starting point you can verify is before any affected work, rebuilding from the beginning if needed.
 
-If you use durable deduplication, make sure it recognizes effects that already happened at the previous position
-and lets pending effects run. If you use a written plan, account for work already done and work still owed, including
-what to do if the records cannot establish whether the consumer handled the event. Apply the plan's safeguards
-before resuming so that delivery at the restored position cannot repeat an effect or leave it undone.
+When rebuilding state, apply each event in corrected order even if its external effect already happened.
+Use durable deduplication by CloudEvent ID and source or a written reconciliation plan to prevent repeated
+effects such as emails or payments. Let pending effects run.
+
+If the records can't establish which effects happened, keep the consumer paused until you resolve that.
+Leave the safeguards in place for redelivery after resume.
 
 #### Repaired events a consumer may have missed
 
@@ -610,19 +635,19 @@ repair or because every event it touched had a position step 5 left you to deal 
 Treat each restored position in your correction records as a range of its own, even if a run also reported it.
 If every run reported `null` and you have no correction records, there are no ranges to query.
 
-Read each consumer's checkpoint from its usual storage. If it is at or above the lowest position across the
-ranges, the consumer may have missed an event and needs the replay or reconciliation below. If the checkpoint is
-below every range, ordinary catch-up can read those events. Complete the corrected-event checks above in either case.
+Read the checkpoint left after you drained each consumer. If it is at or above the lowest position across the ranges,
+the consumer may have missed an event and needs the replay or reconciliation below. If it is below every range,
+position-based catch-up can read those events after recovery. Complete the corrected-event checks in either case.
 
-Decide between replaying and reconciling before you touch anything, because a side effect a replay reruns cannot be
-taken back afterward. Replaying a consumer redelivers every event from its restart point onward, not only the
-repaired one.
+Decide between replaying and reconciling before starting recovery. Replay delivers every event from the restart
+point onward, so the safeguards for effects already performed must cover that whole part of the history.
 
-If the consumer can safely repeat every effect from the replay, rewind its checkpoint to below the lowest position,
-or rebuild it from the beginning, and let it catch up.
+If you can replay without repeating effects that already happened, restore state and checkpoint to a point below
+the lowest position it may have missed, or rebuild it from the beginning. Use an earlier point if the corrected-event
+checks require it. Replay in corrected order with normal delivery still paused.
 
-If a replay could repeat an effect such as sending an email or charging a card, use the reconciliation below to
-identify the events the consumer actually missed.
+If you can't prevent replay from repeating effects, use the reconciliation below to identify the events the
+consumer actually missed.
 
 Read each range directly, one query per range rather than one query spanning all of them, so you do not read the
 stretch between two of them that nothing touched. A position you set by hand is a range with the same number at both
@@ -643,10 +668,17 @@ every event sitting between the two that the run left alone because nothing was 
 The ranges can overlap, so combine the results by event ID and source and sort them by position before feeding
 any events into the consumer.
 
-Feed only the ones the consumer actually missed into its logic, once each however many queries returned them, by hand
-or with a targeted script, leaving its checkpoint where it is. The quotes in `NumberLong("...")` matter once a
-store's position passes 2^53, since JavaScript holds an unquoted number as a double, and a comparison against a
-`position` that large silently rounds.
+If the missed events can be applied without changing the order the state depends on, feed each missed event into
+the consumer once, by hand or with a targeted script, and leave the checkpoint where it is. If inserting a missed
+event changes the order the state depends on, rebuild from before that event or reconcile the state against the
+corrected order as described above.
+
+Before resuming, verify that the recovered state matches the checkpoint you will resume from and that any work
+still owed will be delivered. If you advance the checkpoint during recovery, account for every event through
+that position. Keep the consumer paused if you can't verify its state or account for its work.
+
+The quotes in `NumberLong("...")` matter once a store's position passes 2^53, since JavaScript holds an unquoted
+number as a double, and a comparison against a `position` that large silently rounds.
 
 ## The damage this cannot find
 
@@ -677,13 +709,14 @@ one that is zero or negative is reported as `POSITION_NOT_POSITIVE`, and one abo
 in the sequence for instance, and nothing distinguishes it from the event's own. The tool converts it to a number,
 counts a repair and reports nothing, because nothing in the store records what the position was.
 
-The queries in step 6 can all pass with that wrong position. Before restarting writers, compare the affected
-events with trusted records as required by [the restart rule](#the-restart-rule).
+The queries in step 6 can all pass with that wrong position. Keep affected consumers paused while you compare the
+positions with trusted records and recover the consumers. [The restart rule](#the-restart-rule).
 
 ## Rollback considerations
 
-There is nothing to roll back in the tool itself. A repaired event is what a running store would have written, so
-0.33.0 reads it exactly as it reads any other event, and downgrading after a repair is safe.
+There is nothing to roll back in the tool itself. Once you have verified the repair, 0.33.0 can read the repaired
+events. Complete [consumer recovery](#7-you-consumer-recovery-after-a-position-repair) before resuming affected
+consumers after a downgrade.
 
 A replica set failover is a different rollback, and the counter raise in step 5 is the write it can hurt. See that step
 for why the writers are stopped, and see [the restart rule](#the-restart-rule) for what has to pass before they
