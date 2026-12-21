@@ -441,6 +441,11 @@ public class SpringMongoSubscriptionModel implements CheckpointAwareSubscription
      * subscription whose change stream history was lost with {@code restartSubscriptionsOnChangeStreamHistoryLost}
      * turned off is removed from this model, so its id can be subscribed again.
      * <p>
+     * If a rewind was paused before its change stream opened, this call retries that rewind. If the rewind
+     * returns a checkpoint with no MongoDB operation time or resume token, the resume handle throws
+     * {@code UnsupportedStartAtException} from {@code waitUntilStarted(..)} and the subscription stays paused.
+     * This ends the pending rewind. A later plain resume continues after the last event the paused run finished handling.
+     * <p>
      * That is what this call does on its own. A {@code DurableSubscriptionModel} wrapping this model calls
      * {@link #resumeSubscription(String, StartAt)} with a stored checkpoint instead whenever one exists, so a
      * subscription reached that way can resume somewhere else entirely, for example the position a competing
@@ -481,10 +486,11 @@ public class SpringMongoSubscriptionModel implements CheckpointAwareSubscription
      * The call throws {@code UnsupportedStartAtException} for a fixed checkpoint that fails validation.
      * When the worker finds the invalid checkpoint, {@code waitUntilStarted(..)} on the resume handle throws.
      * <p>
-     * If you paused an earlier rewind while it was opening, {@link #resumeSubscription(String)} retries it
-     * after a different MongoDB checkpoint is refused for a missing operation time or resume token.
-     * A resume that uses the pending rewind or delegates to its dynamic {@code StartAt} finishes that request
-     * if the supplier gives an invalid checkpoint.
+     * A rewind stays pending if you pause it before its change stream opens, even if the model has read the
+     * present for it. If this call's start returns the pending dynamic {@code StartAt} itself, a refusal of
+     * its checkpoint ends the rewind. If this call's start supplies the refused checkpoint directly or by
+     * calling the pending rewind's {@code get(..)}, the earlier rewind stays pending. A plain resume retries
+     * it and can report the same refusal. Pass a start with a valid checkpoint to resume without retrying the rewind.
      * <p>
      * With no request pending after the refusal, {@link #resumeSubscription(String)} continues after the last event
      * the paused run finished handling. It waits for any action still running before choosing where to open the

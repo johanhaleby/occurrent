@@ -242,9 +242,9 @@ other sections compile fine and behave differently, so read them first.
   a present that `subscribe(..)` read earlier than right before its change stream opened, such as on a stopped model,
   counts as started once the change stream's first reply came, whatever that setting is. Compiles unchanged.
 - [A MongoDB subscription refuses a checkpoint with a missing operation time](#a-mongodb-subscription-refuses-a-checkpoint-with-a-missing-operation-time).
-  If either blocking model refuses a resume because the checkpoint lacks an operation time, use
-  `resumeSubscription(id)` to retry a pending rewind or continue after the last event the paused run finished
-  handling. Compiles unchanged.
+  The earlier rewind stays pending if a replacement start supplies the refused checkpoint directly or by calling
+  the rewind's `get(..)`. A plain resume can encounter the same refusal. Pass a start with a valid checkpoint to resume
+  without retrying the rewind. Compiles unchanged.
 - [A subscription handle throws once the model gives the subscription up](#a-subscription-handle-throws-once-the-model-gives-the-subscription-up).
   A handle from `NativeMongoSubscriptionModel` or `SpringMongoSubscriptionModel` that answered `true` throws from
   `waitUntilStarted(..)` once the model refuses the subscription after a loss of history, or holds it paused after a
@@ -5359,12 +5359,18 @@ On the two blocking models, `resumeSubscription(id, startAt)` throws when a fixe
 When the worker finds the invalid checkpoint, such as when a dynamic `StartAt` returns it,
 `waitUntilStarted(..)` on the resume handle throws. The subscription stays paused.
 
-If you pause a rewind while its checkpoint supplier is still running, that rewind is pending. If a later resume uses
-a different MongoDB checkpoint that lacks an operation time or resume token, call `resumeSubscription(id)` to retry
-the pending rewind.
+If you pause a rewind before it opens a change stream, the rewind stays pending. This includes a dynamic rewind
+paused after the model reads the present for it. `resumeSubscription(id)` retries the pending rewind.
 
-A plain resume can itself report an invalid checkpoint from the pending rewind. That finishes the request, as does a
-resume that delegates to the same dynamic `StartAt` and reports its checkpoint invalid.
+While a rewind is pending, the start you pass to `resumeSubscription(id, startAt)` determines what happens if its
+checkpoint is refused.
+
+* A start that returns the pending dynamic `StartAt` itself ends the rewind if its checkpoint is refused.
+* The earlier rewind stays pending if a start supplies the refused checkpoint directly or by calling
+  `pending.get(ctx)`. A plain resume retries it and can report the same refusal. Pass a start with a valid checkpoint
+  to resume without retrying the pending rewind.
+
+If a plain resume retries the pending rewind and its checkpoint is refused, that refusal ends the rewind.
 
 If the model gives up trying to dispatch a resume to its executor, it restores the prior paused state. If the call
 already returned a handle, `waitUntilStarted(..)` throws the executor failure.

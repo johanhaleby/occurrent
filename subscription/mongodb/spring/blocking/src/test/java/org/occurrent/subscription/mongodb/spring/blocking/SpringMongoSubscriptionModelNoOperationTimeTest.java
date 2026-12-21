@@ -59,6 +59,7 @@ import org.occurrent.retry.RetryStrategy;
 import org.occurrent.subscription.AgnosticSubscriptionFilter;
 import org.occurrent.subscription.CheckpointWriteConditionNotFulfilledException;
 import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.CatchupCannotResumeException;
 import org.occurrent.subscription.UnsupportedStartAtException;
 import org.occurrent.subscription.api.blocking.StartRefusalReportingSubscriptions.StartRefusalListener;
@@ -142,6 +143,7 @@ class SpringMongoSubscriptionModelNoOperationTimeTest {
 
     private final ObjectMapper objectMapper = new ObjectMapper();
     private final AtomicInteger repliesWithoutOperationTime = new AtomicInteger();
+    private final AtomicReference<Runnable> beforeNextCursor = new AtomicReference<>();
     private final TimeRepresentation timeRepresentation = TimeRepresentation.RFC_3339_STRING;
     // What answers the read that records the present, or nothing to let it go to the real change stream
     private final AtomicReference<Supplier<MongoChangeStreamCursor<ChangeStreamDocument<Document>>>> presentRead = new AtomicReference<>();
@@ -188,6 +190,55 @@ class SpringMongoSubscriptionModelNoOperationTimeTest {
             subscriptionModel.shutdown();
         }
         mongoClient.close();
+    }
+
+    @Test
+    void a_rewind_paused_after_pinning_the_present_keeps_its_id_if_the_inherited_checkpoint_is_refused() throws InterruptedException {
+        subscriptionModel = modelOver(RetryStrategy.fixed(100));
+        String id = UUID.randomUUID().toString();
+        var handled = new CopyOnWriteArrayList<String>();
+        assertThat(subscriptionModel.subscribe(id, filter(), StartAt.now(), event -> handled.add(event.getId())).waitUntilStarted(FIVE_SECONDS)).isTrue();
+        NameDefined first = nameDefined("first");
+        mongoEventStore.write("1", 0, serialize(first));
+        await().atMost(FIVE_SECONDS).untilAsserted(() -> assertThat(handled).containsExactly(first.eventId()));
+        subscriptionModel.pauseSubscription(id);
+
+        NameDefined duringPause = nameDefined("during pause");
+        mongoEventStore.write("2", 0, serialize(duringPause));
+        StartAt invalid = StartAt.checkpoint(new StringBasedCheckpoint("{\"operationTime\":null}"));
+        AtomicReference<StartAt> rewind = new AtomicReference<>(StartAt.now());
+        CountDownLatch openingCursor = new CountDownLatch(1);
+        CountDownLatch finishOpening = new CountDownLatch(1);
+        beforeNextCursor.set(() -> {
+            openingCursor.countDown();
+            awaitRewind(finishOpening);
+        });
+        try {
+            subscriptionModel.resumeSubscription(id, StartAt.dynamic(rewind::get));
+            assertThat(openingCursor.await(5, TimeUnit.SECONDS)).as("cursor opening after the present was pinned").isTrue();
+            subscriptionModel.pauseSubscription(id);
+            rewind.set(invalid);
+            finishOpening.countDown();
+
+            Subscription refused = subscriptionModel.resumeSubscription(id);
+            assertThat(catchThrowable(() -> refused.waitUntilStarted(FIVE_SECONDS)))
+                    .isInstanceOfSatisfying(UnsupportedStartAtException.class, failure -> assertThat(failure.startAt()).isSameAs(invalid));
+            assertThat(subscriptionModel.isPaused(id)).as("the inherited rewind refusal leaves the id paused").isTrue();
+
+            assertThat(subscriptionModel.resumeSubscription(id).waitUntilStarted(FIVE_SECONDS)).isTrue();
+            await().atMost(FIVE_SECONDS).untilAsserted(() -> assertThat(handled).containsExactly(first.eventId(), duringPause.eventId()));
+        } finally {
+            finishOpening.countDown();
+        }
+    }
+
+    private static void awaitRewind(CountDownLatch latch) {
+        try {
+            assertThat(latch.await(10, TimeUnit.SECONDS)).as("release of the rewind").isTrue();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+        }
     }
 
     @Test
@@ -1232,7 +1283,13 @@ class SpringMongoSubscriptionModelNoOperationTimeTest {
                 return realOpen;
             }
             ChangeStreamIterable<Document> recorded = spy(realOpen);
-            doAnswer(cursorInvocation -> losingItsHistoryWhenAsked((MongoChangeStreamCursor<ChangeStreamDocument<Document>>) cursorInvocation.callRealMethod())).when(recorded).cursor();
+            doAnswer(cursorInvocation -> {
+                Runnable beforeOpening = beforeNextCursor.getAndSet(null);
+                if (beforeOpening != null) {
+                    beforeOpening.run();
+                }
+                return losingItsHistoryWhenAsked((MongoChangeStreamCursor<ChangeStreamDocument<Document>>) cursorInvocation.callRealMethod());
+            }).when(recorded).cursor();
             opened.add(recorded);
             return recorded;
         }).when(wrapped).watch(anyList(), eq(Document.class));

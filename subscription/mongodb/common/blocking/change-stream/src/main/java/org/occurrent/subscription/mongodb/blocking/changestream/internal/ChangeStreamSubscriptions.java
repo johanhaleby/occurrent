@@ -1455,7 +1455,7 @@ public final class ChangeStreamSubscriptions {
         }
     }
 
-    private record ResumeReplacement(@Nullable Reposition pending, AtomicReference<StartAt> tracked) {
+    private record ResumeReplacement(@Nullable Reposition pending, StartAt previousOpeningPosition, AtomicReference<StartAt> tracked) {
     }
 
     private record DynamicResume(Dynamic supplier, Function<SubscriptionModelContext, StartAt> useTracked,
@@ -2198,13 +2198,11 @@ public final class ChangeStreamSubscriptions {
             try {
                 replaced = true;
                 // In one step, since the operation time asked for at subscribe can be recorded meanwhile
+                Reposition pending = reposition;
+                AtomicReference<StartAt> tracked = pending == null ? recoveryPosition : pending.tracked();
+                AtomicReference<StartAt> fallback = tracked;
                 StartAt beforeResume = changePosition == null ? currentStartAt.get()
-                        : currentStartAt.getAndUpdate(position -> {
-                            AtomicReference<StartAt> tracked = trackedAt(position);
-                            return changePosition.apply(tracked == null ? position : tracked.get());
-                        });
-                Reposition pending = repositionAt(beforeResume);
-                AtomicReference<StartAt> tracked = trackedAt(beforeResume);
+                        : currentStartAt.getAndUpdate(position -> changePosition.apply(fallback == null ? position : fallback.get()));
                 if (tracked == null) {
                     tracked = new AtomicReference<>(beforeResume);
                     fallbackForReplacement = tracked;
@@ -2217,7 +2215,7 @@ public final class ChangeStreamSubscriptions {
                 } else {
                     next.reposition = new Reposition(currentStartAt.get(), tracked);
                 }
-                next.resumeReplacement = new ResumeReplacement(pending, tracked);
+                next.resumeReplacement = new ResumeReplacement(pending, beforeResume, tracked);
                 next.previous = this;
                 firstStart.resumed(next.number, next.startedLatch);
                 return next;
@@ -2226,17 +2224,8 @@ public final class ChangeStreamSubscriptions {
             }
         }
 
-        private @Nullable Reposition repositionAt(StartAt position) {
-            return reposition != null && position == reposition.requested() ? reposition : null;
-        }
-
-        private @Nullable AtomicReference<StartAt> trackedAt(StartAt position) {
-            Reposition pending = repositionAt(position);
-            return pending == null ? recoveryPosition : pending.tracked();
-        }
-
         private boolean isRepositioning() {
-            return repositionAt(currentStartAt.get()) != null;
+            return reposition != null;
         }
 
         private boolean inheritedPendingReposition() {
@@ -2250,7 +2239,7 @@ public final class ChangeStreamSubscriptions {
             if (pending == null) {
                 return tracked.get(context);
             }
-            if (inheritedPendingReposition() && tracked == pending.requested()) {
+            if (inheritedPendingReposition()) {
                 attemptedPendingRequest.set(true);
                 return tracked.get(context);
             }
@@ -2271,7 +2260,7 @@ public final class ChangeStreamSubscriptions {
                 replaced = false;
                 Reposition pending = replacement.pending();
                 if (pending != null && !attemptedPendingRequest) {
-                    currentStartAt.set(pending.requested());
+                    currentStartAt.set(replacement.previousOpeningPosition());
                 } else {
                     AtomicReference<StartAt> tracked = replacement.tracked();
                     currentStartAt.set(presentAtSubscribe.pinnedIfSubscribedAt(tracked.get()));

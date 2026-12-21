@@ -45,6 +45,16 @@ handle reports as not started.
   answers for that later run, so while it opens the handle answers `false` rather than throwing the hold it ends. A
   handle a resume returned for a run that was paused before it started answers for the next run that starts, is refused
   or is held, as the handle `subscribe(..)` returned does. Before, its wait with no timeout never returned.
+* If the worker refuses a resume because its MongoDB checkpoint has no operation time or resume token, only that
+  resume's handle throws. The subscription keeps its id and stays paused. A rewind paused before its change stream
+  opens keeps its fallback even after the model reads the present for it. A plain resume retries the pending rewind.
+  If that attempt is refused, it ends the rewind and the next plain resume continues after the last event the paused
+  run finished handling.
+* A replacement start that returns the pending dynamic `StartAt` itself also ends the rewind if its checkpoint is
+  refused. The earlier rewind stays pending if a replacement supplies the refused checkpoint directly or by calling
+  `pending.get(ctx)`. A plain resume can encounter the same refusal when it retries that rewind. The application
+  can pass a start with a valid checkpoint to resume without retrying the rewind. The refusal never advances the position
+  the subscription has handled.
 * A pause, a stop or a lost lock race still keeps the answer `true`, as ADR 105 decided, since the subscription stays
   known and the application or the model can start it again without changing it.
 * A cancel or a shutdown ends a hold and frees the id, so a `subscribe(..)` with the same id works again. A handle of
