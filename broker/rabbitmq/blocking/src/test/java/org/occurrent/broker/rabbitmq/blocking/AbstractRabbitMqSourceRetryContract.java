@@ -99,7 +99,7 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
         // Given
         Owner owner = owner();
         owner.startCatchUp();
-        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection()).failNextOpenChannelCalls(1);
+        RabbitMqInstrumentedConnection wrapped = instrumentedPlainConnection().failNextOpenChannelCalls(1);
         AtomicBoolean readyInTheListener = new AtomicBoolean();
         RetryStrategy retry = retryEverything().onAfterRetry((info, error) -> {
             if (info.wasSuccessfulRetryAttempt()) {
@@ -123,7 +123,7 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
         Owner owner = owner();
         owner.startCatchUp();
         String queue = newQueue();
-        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection()).failNextOpenChannelCalls(1);
+        RabbitMqInstrumentedConnection wrapped = instrumentedPlainConnection().failNextOpenChannelCalls(1);
         AtomicInteger runs = new AtomicInteger();
         AtomicReference<Long> consumersInTheFirstRun = new AtomicReference<>();
         RetryStrategy retry = retryEverything().onAfterRetry((info, error) -> {
@@ -155,7 +155,7 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
     public void T23_a_strategy_outside_occurrent_that_calls_the_supplier_again_is_given_the_same_source() {
         // Given
         Owner owner = owner();
-        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection());
+        RabbitMqInstrumentedConnection wrapped = instrumentedPlainConnection();
         RetryStrategy strategy = customStrategy(supplier -> {
             Object first = supplier.get();
             Object second = supplier.get();
@@ -176,7 +176,7 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
         Owner owner = owner();
         owner.startCatchUp();
         String queue = newQueue();
-        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection()).failNextOpenChannelCalls(1);
+        RabbitMqInstrumentedConnection wrapped = instrumentedPlainConnection().failNextOpenChannelCalls(1);
         CountDownLatch e1Entered = new CountDownLatch(1);
         CountDownLatch releaseE1 = new CountDownLatch(1);
         owner.onHandle(id -> {
@@ -225,7 +225,7 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
     public void T24_a_success_listener_that_waits_for_the_catch_up_of_the_owner_it_builds_on_returns_and_the_source_handles_events() {
         // Given
         Owner owner = owner();
-        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection()).failNextOpenChannelCalls(1);
+        RabbitMqInstrumentedConnection wrapped = instrumentedPlainConnection().failNextOpenChannelCalls(1);
         RetryStrategy retry = retryEverything().onAfterRetry((info, error) -> {
             if (info.wasSuccessfulRetryAttempt()) {
                 owner.catchUpAndWait();
@@ -247,7 +247,7 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
         Owner owner = owner();
         ExecutorService executor = Executors.newSingleThreadExecutor();
         try {
-            RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection()).failNextOpenChannelCalls(1);
+            RabbitMqInstrumentedConnection wrapped = instrumentedPlainConnection().failNextOpenChannelCalls(1);
             RetryStrategy retry = retryEverything().onAfterRetry((info, error) -> {
                 if (info.wasSuccessfulRetryAttempt()) {
                     quietly(() -> executor.submit(owner::catchUpAndWait).get());
@@ -271,8 +271,8 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
         // Given
         Owner first = owner();
         Owner second = owner();
-        RabbitMqInstrumentedConnection wrappedFirst = RabbitMqInstrumentedConnection.around(connection()).failNextOpenChannelCalls(1);
-        RabbitMqInstrumentedConnection wrappedSecond = RabbitMqInstrumentedConnection.around(connection()).failNextOpenChannelCalls(1);
+        RabbitMqInstrumentedConnection wrappedFirst = instrumentedPlainConnection().failNextOpenChannelCalls(1);
+        RabbitMqInstrumentedConnection wrappedSecond = instrumentedPlainConnection().failNextOpenChannelCalls(1);
         RetryStrategy nested = retryEverything().onAfterRetry((info, error) -> {
             if (info.wasSuccessfulRetryAttempt()) {
                 first.catchUpAndWait();
@@ -298,7 +298,7 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
         // Given
         Owner owner = owner();
         owner.build(spec());
-        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection()).failNextOpenChannelCalls(1);
+        RabbitMqInstrumentedConnection wrapped = instrumentedPlainConnection().failNextOpenChannelCalls(1);
         RetryStrategy retry = retryEverything().onAfterRetry((info, error) -> {
             if (info.wasSuccessfulRetryAttempt()) {
                 owner.catchUpAndWait();
@@ -317,7 +317,7 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
     public void T46_a_success_listener_that_catches_up_publishes_and_then_throws_leaves_a_source_that_handles_the_event() {
         // Given
         Owner owner = owner();
-        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection()).failNextOpenChannelCalls(1);
+        RabbitMqInstrumentedConnection wrapped = instrumentedPlainConnection().failNextOpenChannelCalls(1);
         AtomicInteger runs = new AtomicInteger();
         RetryStrategy retry = retryEverything().onAfterRetry((info, error) -> {
             if (info.wasSuccessfulRetryAttempt() && runs.incrementAndGet() == 1) {
@@ -344,7 +344,7 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
         Owner owner = owner();
         owner.startCatchUp();
         String queue = newQueue();
-        Connection sourceConnection = newConnection();
+        Connection sourceConnection = newPlainConnection();
         RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(sourceConnection).failNextOpenChannelCalls(1);
         IllegalStateException failure = new IllegalStateException("expected, the success listener fails and the retry gives up");
         RetryStrategy retry = retryEverything().maxAttempts(2).onAfterRetry((info, error) -> {
@@ -396,7 +396,7 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
     public void T47_a_build_that_gives_up_after_the_ready_before_any_catch_up_leaves_the_ready_and_a_second_build_returns() {
         // Given
         Owner owner = owner();
-        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection()).failNextOpenChannelCalls(1);
+        RabbitMqInstrumentedConnection wrapped = instrumentedPlainConnection().failNextOpenChannelCalls(1);
         IllegalStateException failure = new IllegalStateException("expected, the success listener fails and the retry gives up");
         RetryStrategy retry = retryEverything().maxAttempts(2).onAfterRetry((info, error) -> {
             if (info.wasSuccessfulRetryAttempt()) {
@@ -420,7 +420,7 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
         Owner owner = owner();
         ExecutorService executor = Executors.newSingleThreadExecutor();
         try {
-            RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection()).failNextOpenChannelCalls(1);
+            RabbitMqInstrumentedConnection wrapped = instrumentedPlainConnection().failNextOpenChannelCalls(1);
             AtomicReference<Future<?>> catchUp = new AtomicReference<>();
             AtomicBoolean waitTimedOut = new AtomicBoolean();
             AtomicBoolean readInTheCallback = new AtomicBoolean();
@@ -464,7 +464,7 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
     public void T48_a_late_build_with_a_strategy_that_retries_everything_ends_on_the_refusal_after_one_channel() {
         // Given
         Owner owner = ownerWithAReadCatchUp();
-        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection());
+        RabbitMqInstrumentedConnection wrapped = instrumentedPlainConnection();
         AtomicInteger errorListenerCalls = new AtomicInteger();
         AtomicInteger afterRetryCalls = new AtomicInteger();
         RetryStrategy retry = retryEverything().onError(error -> errorListenerCalls.incrementAndGet()).onAfterRetry(error -> afterRetryCalls.incrementAndGet());
@@ -483,7 +483,7 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
     public void T48_a_late_build_refused_on_its_second_attempt_runs_the_error_listener_then_the_failed_after_retry_listener() {
         // Given
         Owner owner = ownerWithAReadCatchUp();
-        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection()).failNextOpenChannelCalls(1);
+        RabbitMqInstrumentedConnection wrapped = instrumentedPlainConnection().failNextOpenChannelCalls(1);
         AtomicInteger errorListenerCalls = new AtomicInteger();
         AtomicInteger failedAfterRetryCalls = new AtomicInteger();
         AtomicInteger successfulAfterRetryCalls = new AtomicInteger();
@@ -543,7 +543,7 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
     public void T48_a_strategy_outside_occurrent_that_calls_the_supplier_five_times_gets_the_same_refusal_after_one_channel() {
         // Given
         Owner owner = ownerWithAReadCatchUp();
-        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection());
+        RabbitMqInstrumentedConnection wrapped = instrumentedPlainConnection();
         List<Throwable> seen = new CopyOnWriteArrayList<>();
         RetryStrategy strategy = customStrategy(supplier -> {
             for (int i = 0; i < 5; i++) {
@@ -590,7 +590,7 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
     public void T48_a_strategy_outside_occurrent_that_swallows_another_failure_makes_build_say_it_returned_without_a_source() {
         // Given
         Owner owner = owner();
-        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection()).failNextOpenChannelCalls(1);
+        RabbitMqInstrumentedConnection wrapped = instrumentedPlainConnection().failNextOpenChannelCalls(1);
         RetryStrategy strategy = customStrategy(supplier -> {
             try {
                 return supplier.get();
@@ -611,7 +611,7 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
         // Given
         Owner outer = owner();
         Owner readOwner = ownerWithAReadCatchUp();
-        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection()).failNextOpenChannelCalls(1);
+        RabbitMqInstrumentedConnection wrapped = instrumentedPlainConnection().failNextOpenChannelCalls(1);
         AtomicInteger runs = new AtomicInteger();
         RetryStrategy retry = retryEverything().onAfterRetry((info, error) -> {
             if (info.wasSuccessfulRetryAttempt() && runs.incrementAndGet() == 1) {
@@ -635,7 +635,7 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
         owner.startCatchUp();
         String queue = newQueue();
         CountDownLatch release = new CountDownLatch(1);
-        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection()).parkOpenChannelUntil(release);
+        RabbitMqInstrumentedConnection wrapped = instrumentedPlainConnection().parkOpenChannelUntil(release);
         AtomicReference<Object> first = new AtomicReference<>();
         AtomicReference<Object> second = new AtomicReference<>();
         AtomicInteger channelCallsWhenTheSecondWasParked = new AtomicInteger();
@@ -668,7 +668,7 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
         // Given
         Owner owner = ownerWithAReadCatchUp();
         CountDownLatch release = new CountDownLatch(1);
-        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection()).parkOpenChannelUntil(release);
+        RabbitMqInstrumentedConnection wrapped = instrumentedPlainConnection().parkOpenChannelUntil(release);
         AtomicReference<Throwable> first = new AtomicReference<>();
         AtomicReference<Throwable> second = new AtomicReference<>();
         RetryStrategy strategy = customStrategy(supplier -> {
@@ -698,7 +698,7 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
         // Given
         Owner owner = owner();
         CountDownLatch release = new CountDownLatch(1);
-        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection())
+        RabbitMqInstrumentedConnection wrapped = instrumentedPlainConnection()
                 .parkOpenChannelUntil(release)
                 .onChannelOpened(channel -> {
                     if (channel.number() == 1) {
@@ -733,7 +733,7 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
         // Given
         Owner owner = owner();
         String queue = newQueue();
-        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection());
+        RabbitMqInstrumentedConnection wrapped = instrumentedPlainConnection();
         AtomicReference<java.util.function.Supplier<Object>> kept = new AtomicReference<>();
         RetryStrategy strategy = customStrategy(supplier -> {
             kept.set(supplier);
@@ -756,7 +756,7 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
     public void T48_a_kept_supplier_opens_nothing_after_build_threw_the_refusal() {
         // Given
         Owner owner = ownerWithAReadCatchUp();
-        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection());
+        RabbitMqInstrumentedConnection wrapped = instrumentedPlainConnection();
         AtomicReference<java.util.function.Supplier<Object>> kept = new AtomicReference<>();
         RetryStrategy strategy = customStrategy(supplier -> {
             kept.set(supplier);
@@ -776,7 +776,7 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
     public void T48_a_kept_supplier_opens_nothing_after_build_threw_because_the_strategy_never_called_it() {
         // Given
         Owner owner = owner();
-        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection());
+        RabbitMqInstrumentedConnection wrapped = instrumentedPlainConnection();
         AtomicReference<java.util.function.Supplier<Object>> kept = new AtomicReference<>();
         RetryStrategy strategy = customStrategy(supplier -> {
             kept.set(supplier);
@@ -800,7 +800,7 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
         owner.startCatchUp();
         String queue = newQueue();
         CountDownLatch release = new CountDownLatch(1);
-        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection()).parkOpenChannelUntil(release);
+        RabbitMqInstrumentedConnection wrapped = instrumentedPlainConnection().parkOpenChannelUntil(release);
         RetryStrategy strategy = customStrategy(supplier -> {
             Thread call = new Thread(supplier::get, "supplier-call-in-flight");
             call.setDaemon(true);
@@ -838,7 +838,7 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
         owner.startCatchUp();
         String queue = newQueue();
         CountDownLatch release = new CountDownLatch(1);
-        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection()).parkOpenChannelUntil(release);
+        RabbitMqInstrumentedConnection wrapped = instrumentedPlainConnection().parkOpenChannelUntil(release);
         IllegalStateException strategyFailure = new IllegalStateException("expected, the strategy fails while a call is in flight");
         RetryStrategy strategy = customStrategy(supplier -> {
             Thread call = new Thread(supplier::get, "supplier-call-in-flight");
@@ -883,7 +883,7 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
         // Given
         Owner owner = owner();
         String queue = newQueue();
-        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection()).failNextOpenChannelCalls(1);
+        RabbitMqInstrumentedConnection wrapped = instrumentedPlainConnection().failNextOpenChannelCalls(1);
         AtomicInteger runs = new AtomicInteger();
         List<Throwable> errors = new CopyOnWriteArrayList<>();
         RetryStrategy retry = retryEverything().onAfterRetry((info, error) -> {
@@ -916,7 +916,7 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
         // Given
         Owner owner = owner();
         String queue = newQueue();
-        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection());
+        RabbitMqInstrumentedConnection wrapped = instrumentedPlainConnection();
         RetryStrategy retry = customStrategy(supplier -> {
             supplier.get();
             breakTheChannel(wrapped.channel(0));
@@ -941,7 +941,7 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
         Owner owner = owner();
         owner.startCatchUp();
         String queue = newQueue();
-        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection());
+        RabbitMqInstrumentedConnection wrapped = instrumentedPlainConnection();
         RetryStrategy retry = customStrategy(supplier -> {
             supplier.get();
             breakTheChannel(wrapped.channel(0));
@@ -1003,7 +1003,7 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
         // Given
         Owner owner = ownerWithAReadCatchUp();
         IOException closeFailure = new IOException("expected, the channel cannot be closed");
-        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection()).onChannelOpened(channel -> channel.failing("close", closeFailure));
+        RabbitMqInstrumentedConnection wrapped = instrumentedPlainConnection().onChannelOpened(channel -> channel.failing("close", closeFailure));
         ParkedPollScheduler parked = new ParkedPollScheduler();
 
         // When
@@ -1023,7 +1023,7 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
         // Given
         Owner owner = owner();
         Error error = new AssertionError("expected, basicQos throws an Error");
-        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection()).onChannelOpened(channel -> channel.failing("basicQos", error));
+        RabbitMqInstrumentedConnection wrapped = instrumentedPlainConnection().onChannelOpened(channel -> channel.failing("basicQos", error));
 
         // When
         Throwable thrown = catchThrowable(() -> owner.build(spec().connection(wrapped.connection())));
@@ -1038,7 +1038,7 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
         // Given
         Owner owner = owner();
         Error error = new AssertionError("expected, basicQos throws an Error");
-        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection()).onChannelOpened(channel -> {
+        RabbitMqInstrumentedConnection wrapped = instrumentedPlainConnection().onChannelOpened(channel -> {
             if (channel.number() == 1) {
                 channel.failing("basicQos", error);
             }
@@ -1058,7 +1058,7 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
         Owner owner = owner();
         Error error = new AssertionError("expected, basicQos throws an Error");
         IOException closeFailure = new IOException("expected, the channel cannot be closed");
-        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection()).onChannelOpened(channel -> {
+        RabbitMqInstrumentedConnection wrapped = instrumentedPlainConnection().onChannelOpened(channel -> {
             if (channel.number() == 1) {
                 channel.failing("basicQos", error).failing("close", closeFailure);
             }
@@ -1083,7 +1083,7 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
         Owner owner = owner();
         String queue = newQueue();
         IOException closeFailure = new IOException("expected, the channel cannot be closed");
-        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection()).onChannelOpened(channel -> {
+        RabbitMqInstrumentedConnection wrapped = instrumentedPlainConnection().onChannelOpened(channel -> {
             if (channel.number() == 1) {
                 channel.failing("basicQos", new IOException("expected, the first attempt fails")).failing("close", closeFailure);
             }
@@ -1118,7 +1118,7 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
         // Given
         Owner owner = owner();
         Error error = new AssertionError("expected, confirmSelect throws an Error");
-        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection()).onChannelOpened(channel -> channel.failing("confirmSelect", error));
+        RabbitMqInstrumentedConnection wrapped = instrumentedPlainConnection().onChannelOpened(channel -> channel.failing("confirmSelect", error));
 
         // When
         Throwable thrown = catchThrowable(() -> owner.build(parking(spec().connection(wrapped.connection()))));
@@ -1133,7 +1133,7 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
         // Given
         Owner owner = owner();
         RuntimeException failure = new IllegalStateException("expected, addReturnListener throws");
-        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection()).onChannelOpened(channel -> channel.failing("addReturnListener", failure));
+        RabbitMqInstrumentedConnection wrapped = instrumentedPlainConnection().onChannelOpened(channel -> channel.failing("addReturnListener", failure));
 
         // When
         Throwable thrown = catchThrowable(() -> owner.build(parking(spec().connection(wrapped.connection())).retryStrategy(RetryStrategy.none())));
@@ -1149,7 +1149,7 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
         Owner owner = owner();
         Error error = new AssertionError("expected, confirmSelect throws an Error");
         IOException closeFailure = new IOException("expected, the channel cannot be closed");
-        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection()).onChannelOpened(channel -> {
+        RabbitMqInstrumentedConnection wrapped = instrumentedPlainConnection().onChannelOpened(channel -> {
             if (channel.number() <= 2) {
                 channel.failing("confirmSelect", error).failing("close", closeFailure);
             }
@@ -1174,7 +1174,7 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
         // Given
         Owner owner = ownerWithAReadCatchUp();
         IOException closeFailure = new IOException("expected, the parking channel cannot be closed");
-        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection()).onChannelOpened(channel -> {
+        RabbitMqInstrumentedConnection wrapped = instrumentedPlainConnection().onChannelOpened(channel -> {
             if (channel.number() == 2) {
                 channel.failing("close", closeFailure);
             }
@@ -1212,9 +1212,14 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
         assertThat(firstFailure.get().getSuppressed()[0]).hasMessageContaining("isOpen() answered false");
     }
 
-    protected final Connection newConnection() throws Exception {
+    protected final RabbitMqInstrumentedConnection instrumentedPlainConnection() {
+        return RabbitMqInstrumentedConnection.around(quietlyGet(this::newPlainConnection));
+    }
+
+    private Connection newPlainConnection() throws Exception {
         ConnectionFactory factory = new ConnectionFactory();
         factory.setUri(amqpUrl());
+        factory.setAutomaticRecoveryEnabled(false);
         Connection connection = factory.newConnection();
         connectionsToClose.add(connection);
         return connection;

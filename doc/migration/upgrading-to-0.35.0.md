@@ -394,9 +394,13 @@ other sections compile fine and behave differently, so read them first.
 
 #### RabbitMQ
 
+- [Wrapped RabbitMQ connections with automatic recovery](#wrapped-rabbitmq-connections-with-automatic-recovery).
+  For automatic recovery, pass the Java client's own `AutorecoveringConnection` directly to either source builder.
+  Both builders throw `IllegalArgumentException` if a wrapped connection or its channel implements `Recoverable`.
 - [A RabbitMQ source consumes again after a recovery without topology recovery](#a-rabbitmq-source-consumes-again-after-a-recovery-without-topology-recovery).
-  A source on a connection with topology recovery turned off registers a new consumer after a recovery. A source stops
-  in three cases where it kept running in 0.34.0. Two log lines change their text. Compiles unchanged.
+  A source on the Java client's own recovering connection can register a new consumer after a recovery with topology
+  recovery turned off. A source stops in three cases where it kept running in 0.34.0. Two log lines change their text.
+  Compiles unchanged.
 - [A blocking catch-up waits for its live feed before it replays](#a-blocking-catch-up-waits-for-its-live-feed-before-it-replays).
   A source built after its catch-up started no longer loses an event published before the source bound its queue,
   except a Kafka source set to `latest` or `by_duration`. An annotated subscription, projection, saga or snapshot
@@ -2224,17 +2228,40 @@ feeds. Once the type has no `accept(..)`, the call resolves to nothing and the r
 `acceptOrDefer(..)`. A recipe that runs after the upgrade has no type to match on, so `UpgradeToOccurrent_0_35` has
 nothing to add, and the four entries stay in `UpgradeToOccurrent_0_34`.
 
+## Wrapped RabbitMQ connections with automatic recovery
+
+`RabbitMqCloudEventSource.Builder.build()` and `RabbitMqDomainEventSource.Builder.build()` throw
+`IllegalArgumentException` if the connection or its channel implements `Recoverable` and the connection is a
+wrapper. The builder rejects the connection before declaring topology or starting a consumer and closes the
+channel it opened for the check.
+
+For automatic recovery, pass the Java client's own `AutorecoveringConnection` from
+`ConnectionFactory.newConnection()` directly to the builder. Make this change where you create the source or supply
+its connection bean. The OpenRewrite recipe cannot select the connection for you.
+
+A plain connection with automatic recovery disabled is also accepted.
+
+A connection wrapper and its channel wrapper can both hide `Recoverable`. The startup check accepts them and the
+source starts without consumer recovery listeners.
+
+With topology recovery off, the client reopens the channel without its consumer and the source stops consuming
+after a recovery. With topology recovery on, the client can send a consumer tag the recovered channel already
+accepted. RabbitMQ can close the shared connection with 530 and disconnect every consumer on it.
+
+See [the startup runbook](../runbooks/rabbitmq-source-startup.md) and
+[#1354](https://github.com/johanhaleby/occurrent/issues/1354).
+
 ## A RabbitMQ source consumes again after a recovery without topology recovery
 
 A `RabbitMqCloudEventSource` or `RabbitMqDomainEventSource` on a connection with automatic recovery and topology
-recovery turned off stopped consuming after a recovery in 0.34.0. From 0.35.0 it registers a new consumer
-once the recovery has finished and consumes again. The reason is in
+recovery turned off stopped consuming after a recovery in 0.34.0. From 0.35.0, a source built with the Java client's
+own `AutorecoveringConnection` can register a new consumer after the connection recovers. The reason is in
 [ADR 153](../architecture/decisions/0153-a-rabbitmq-source-registers-a-new-consumer-when-a-recovery-leaves-it-without-one.md),
 and the report is [#1066](https://github.com/johanhaleby/occurrent/issues/1066).
 
-Nothing in your code changes. If you restart the source after a recovery, or turned topology recovery on only to keep
-the source consuming, you can stop doing that. With topology recovery on, the source keeps the consumer the client
-registered and starts no second one.
+On the Java client's own `AutorecoveringConnection` with topology recovery on, the source can keep the consumer the
+client registers again. When a registration overlaps recovery, the poll cancels any tag it retires before starting
+a new consumer.
 
 A source now stops, with a line at `error`, in three cases where 0.34.0 kept it running. Closing its channel puts the
 delivery back on the queue.
@@ -2255,6 +2282,9 @@ delivery back on the queue.
   on every poll, and one holding none consumed nothing and logged nothing. A source holding none stops too, and when the
   application closed the channel or its connection, the line is at `warn`.
 
+If the poll detects a connection drop that explains the `IOException`, the source waits for the client's recovery
+decision. On the Java client's own `AutorecoveringConnection`, a source whose channel reopens can consume again.
+
 Two log lines of the delivery failure policy have new text, and a search or an alert on the old one stops matching.
 
 | Before | From 0.35.0 |
@@ -2270,8 +2300,10 @@ old text said more than the source knew.
 Set a custom condition on the `ConnectionFactory` with `setConnectionRecoveryTriggeringCondition`. In 0.34.0, a source
 could keep waiting after that condition declined a broker close. The poll now stops the source once the client finishes
 without reopening its channel. Closing or aborting the outer connection leaves the channel closed even if your
-condition accepts the shutdown. Connection decorators must forward shutdown listener registration and the client's
-shutdown signals.
+condition accepts the shutdown. For automatic recovery, pass the Java client's own `AutorecoveringConnection`
+as described in [the wrapped connection section](#wrapped-rabbitmq-connections-with-automatic-recovery).
+Any connection decorator must forward shutdown listener registration and the client's shutdown signals for the source
+to detect a close.
 
 When an automatically recovering NIO connection closes its channel, `status()` reports `AWAITING_SHUTDOWN` while
 the source waits for the client's connection shutdown notification. Once the client sends it, the source can report

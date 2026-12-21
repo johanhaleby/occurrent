@@ -43,6 +43,13 @@ the source cancels after that copy is registered again, under the tag it was rec
 registers after step 1 has a tag the source didn't hold when the recovery started, so step 4 can't tell whether that
 consumer survived.
 
+In amqp-client 5.37.0, `AutorecoveringChannel.basicConsume` reads the current delegate and adds a consumer record
+after the delegate returns. If the poll calls it after the client swaps the delegate in step 2, the client can
+include that registration in the copy it takes in step 3. `RecordedConsumer.recover()` sends the recorded tag to
+the current delegate, even when the poll already installed it there. A quorum queue can respond by closing the
+connection with 530.
+[Issue #1354](https://github.com/johanhaleby/occurrent/issues/1354) describes that race.
+
 Reviewing the failure paths of the same classes for 0.35.0 turned up five more defects of the same kind, where the
 source believes something that stopped being true.
 
@@ -64,19 +71,24 @@ source believes something that stopped being true.
 
 ## Decision
 
-1. **A source follows the recoveries of the connection it was built with.** `RabbitMqConsumerRecovery` adds a
-   connection-level `RecoveryListener` and a `ConsumerRecoveryListener` when the source starts. It takes the tag the
-   source holds when the recovery starts. If the client reports that consumer as registered again, the source holds the
-   tag the client reports. If the connection's `handleRecovery` runs without that report, the source clears the tag,
-   logs it at `info`, and the poll registers a new consumer on its next tick. The listeners come off when the source
-   closes, stops for good or fails to build.
-2. **It has to be the connection the builder was given.** `Channel.getConnection()` on an `AutorecoveringChannel`
-   returns the plain connection underneath it, which never calls a recovery listener. The listeners go on the
-   `AutorecoveringConnection` the source was built with, and a connection that isn't one gets none. When that
-   connection or the source's channel recovers anyway, as a `Connection` that wraps an `AutorecoveringConnection` for
-   metrics or tracing does, the source logs at `warn` that it can't follow the recoveries. With topology recovery off
-   it then stops consuming after a recovery.
-3. **The poll registers and cancels a consumer only between recoveries.** `RabbitMqConsumerRecovery` counts each
+1. **A source registers a new consumer after recovery if the client didn't restore it.** `RabbitMqConsumerRecovery` adds a
+   connection-level `RecoveryListener` and a `ConsumerRecoveryListener` when the source starts on the Java client's
+   own `AutorecoveringConnection`. It takes the tag the source holds when the recovery starts. If the client reports
+   that consumer as registered again, the source holds the tag the client reports. If the connection's `handleRecovery`
+   runs without that report, the source clears the tag, logs it at `info`, and the poll registers a new consumer on its
+   next tick. The listeners come off when the source closes, stops for good or fails to build.
+2. **Automatic recovery requires passing the Java client's own `AutorecoveringConnection` directly to the builder.**
+   `Channel.getConnection()` on an `AutorecoveringChannel` returns the plain connection underneath it. For a wrapped
+   connection, if the connection or its channel implements `Recoverable`, the builder closes the channel and throws
+   `IllegalArgumentException` before declaring topology, installing listeners or consuming.
+
+   A wrapper that exposes only `Connection` and supplies wrappers that expose only `Channel` passes the check
+   even when the client underneath recovers. The source starts without consumer recovery listeners.
+
+   With topology recovery off, the client reopens the channel without its consumer, and the source stops consuming
+   after a recovery. With topology recovery on, the client can replay a consumer tag the recovered channel already
+   accepted. RabbitMQ can close the shared connection with 530 and disconnect every consumer on it.
+3. **The poll starts registrations and cancels between recoveries.** `RabbitMqConsumerRecovery` counts each
    recovery that starts and each that ends. A consumer the source no longer wants is retired, which means the source
    stops holding its tag and keeps it for the next cancel. When the client reports a retired consumer registered
    again, the new tag replaces the old one, and the next poll cancels it. A consumer the poll registered while a
@@ -88,6 +100,17 @@ source believes something that stopped being true.
    same connection doesn't match it. A tag the client decodes from a frame can equal the one the source holds
    without being the same `String`. A consumer the broker cancels, for example because its queue was deleted, is
    retired too, since the client keeps its record and a recovery with topology recovery on would register it again.
+
+   On the client's own recovering connection and channel, the source calls `basicConsume` on a captured delegate.
+   When the call returns, the source adds a `RecordedConsumer` to the connection's consumer map with that delegate
+   and the original delivery callback. Replay uses that record to send the same tag and callback to a replacement
+   delegate. When the current delegate already accepted the tag, replay returns the tag without sending another
+   request. The client then reports recovery through its usual consumer listener.
+
+   Each replay sends the tag at most once to a delegate. If the attempt fails with no confirmed reply, the source
+   can retire the tag and cancel it after the client finishes recovery. Cancelling removes the record through the
+   wrapper's `basicCancel`. Closing the source removes its records before closing the channel, including records
+   for retired consumers, since the wrapper didn't add those tags to its close list.
 4. **A cancel forgets a consumer only when the client no longer has it.** A cancel that returns, or fails with a
    `ShutdownSignalException`, with an `IOException` that wraps one, or with the `IOException` "Unknown consumerTag",
    means the channel has no such consumer or no longer works. Any other failure says nothing about the consumer. A
@@ -155,6 +178,9 @@ source believes something that stopped being true.
    On an automatically recovering connection, the source waits for the client's recovery attempt to end before
    checking whether it still has a closed channel.
 
+   If both wrappers hide `Recoverable`, the source can still follow the client's close decision when it receives the
+   client's shutdown signal. It has no consumer recovery listeners in that setup, as described in decision 2.
+
 6. **A failure after a permanent stop doesn't stop the source again.** It is logged at `debug` when the handler was
    interrupted or `close()` has stopped waiting for it, and at `warn` otherwise, since nothing else reports an
    `Error`, a checked exception thrown from Kotlin or a failed acknowledgement then. An interrupt is passed on to the
@@ -189,7 +215,9 @@ connection close still applies to its channel.
 In amqp-client 5.37.0, the underlying connection runs its shutdown listeners before its
 `RecoveryCanBeginListener` callbacks. The source registers a callback when either its channel or its connection
 reports the close. The client's callback comes first and runs any recovery before returning. The shutdown signal
-names the underlying connection, so decorators can use the same path by forwarding the signal.
+names the underlying connection. Decorators must forward shutdown listeners and the client's shutdown signals for
+close detection. That gives the source the client's close decision. Consumer recovery requires the direct
+`AutorecoveringConnection` described in decision 2.
 
 Closing the underlying connection can start a recovery even when the signal says the application started the close.
 Calling `close()` or `abort()` on the outer connection leaves the channel closed even when the predicate accepts.
@@ -220,29 +248,24 @@ executor, heartbeat executor, and any Netty event loop. Use the client's default
 
 ## Consequences
 
-A source on a connection with topology recovery turned off consumes again after a recovery. The delivery that was in
-flight is requeued by the broker and arrives on the new consumer, the same at-least-once delivery as with topology
-recovery. The limit in ADR 133 is gone, and a deployment that turned topology recovery off on purpose needs no other
-change.
+A source on the Java client's own `AutorecoveringConnection` consumes again after a recovery with topology recovery
+turned off. RabbitMQ requeues the delivery that was in flight, and the new consumer receives it with the same
+at-least-once delivery as with topology recovery.
 
-With topology recovery on the source keeps the consumer the client registered and starts no second one. The tests
-check that the broker shows exactly one consumer after the recovery.
+On that connection with topology recovery on, the source keeps a consumer the client recovered unless the poll has
+retired it. The tests check that the broker shows exactly one consumer after recovery and any replacement registration.
 
-`ConsumerRecoveryListener` is marked in the client as not part of its public API. The source depends on it for one
-thing, telling a consumer the client registered again from one it didn't. If a later amqp-client removes it, the
-source can't tell the cases apart and would have to ask the broker with a passive `queueDeclare` and its consumer
-count. A client upgrade that changes the order above breaks the source in the same way, which is why the real-broker
-tests run both settings of topology recovery.
+The source relies on three details in amqp-client 5.37.0. `getRecordedConsumers()` returns the live map,
+`AutorecoveringConnection` calls the record's `recover()` during topology replay, and the connection notifies
+`ConsumerRecoveryListener` after that call returns. The broker tests exercise both topology settings and the
+registration that reaches the recovered channel during replay.
 
 The poll waits out a recovery before it registers or cancels a consumer. A source paused while a recovery runs keeps
 the consumer the recovery registers again until its first poll after the recovery, and a source that should resume
-during one starts consuming on that poll. A consumer the poll registered as a recovery started is cancelled by the
-next poll, which then registers a new one if the source should still consume, since the source can't tell whether
-the recovery kept the first one. The poll doesn't hold its lock while it registers, so a recovery can start in that
-gap. With topology recovery on, the client can then replay the new consumer's tag on the same channel, and the broker
-answers with a 530 connection close and a second recovery. Deliveries that were not acknowledged are delivered again
-and no event is lost. [#1354](https://github.com/johanhaleby/occurrent/issues/1354) tracks holding the lock across
-the registration.
+during one starts consuming on that poll. The poll doesn't hold a lock while it registers. When the connection drops,
+the client can fail to tell the `basicConsume` call that is waiting for its reply, and the call then waits for the
+RPC timeout, ten minutes by default and forever with none. A recovery that needed the lock would wait just as long,
+and so would every other channel on the connection.
 
 The source relies on the client calling the connection's `handleRecovery`. The client calls its recovery listeners
 one after another, and one that throws from `handleTopologyRecoveryStarted` or `handleRecovery` keeps the client from
@@ -258,6 +281,17 @@ leave two consumers on the queue. The poll still releases a held delivery while 
 Nothing persisted changes. No event, checkpoint, header or message body is written differently.
 
 ## Alternatives considered
+
+**Register on the delegate without recording the consumer.** Topology replay then has no callback to install on
+the replacement channel. A handler still settling a delivery from the old channel can hold up the poll that would
+register a new consumer. A topology replay can already receive the requeued delivery while that handler runs.
+
+For a wrapped connection, the channel's recovery listener runs before the client restores queues. If a poll starts
+consuming at that point, it can get `404 NOT_FOUND`. That closes the channel and the source stops. The channel
+listener gives the source no way to tell when the client finishes restoring queues.
+
+**Remove the wrapper's record after the registration returns.** The client may have copied the record before the
+poll gets control back, so topology replay can still send the duplicate registration.
 
 **Ask the broker for the consumer count after each recovery.** A passive `queueDeclare` returns the number of
 consumers on the queue, including other applications' consumers on the same queue, so a source can't tell its own from

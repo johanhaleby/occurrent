@@ -17,7 +17,6 @@ package org.occurrent.broker.rabbitmq.blocking;
 
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
-import com.rabbitmq.client.Recoverable;
 import com.rabbitmq.client.ShutdownListener;
 import com.rabbitmq.client.ShutdownSignalException;
 import com.rabbitmq.client.impl.AMQCommand;
@@ -57,7 +56,6 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
-import static org.mockito.Mockito.withSettings;
 
 public abstract class AbstractRabbitMqSourceNioShutdownTest {
 
@@ -139,7 +137,8 @@ public abstract class AbstractRabbitMqSourceNioShutdownTest {
     private static final class ClientShutdown {
         private final ExecutorService executor = mock(ExecutorService.class);
         private final ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
-        private final Channel channel = mock(Channel.class, withSettings().extraInterfaces(Recoverable.class));
+        // The channel decorator forwards shutdown notifications and hides Recoverable.
+        private final Channel channel = mock(Channel.class);
         private final AtomicReference<ShutdownSignalException> channelClose = new AtomicReference<>();
         private final RecoveryAwareAMQConnection delegate;
         private final Connection connection;

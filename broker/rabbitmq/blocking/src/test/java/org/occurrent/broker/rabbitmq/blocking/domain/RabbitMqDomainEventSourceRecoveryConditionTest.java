@@ -28,9 +28,10 @@ import org.awaitility.core.ConditionTimeoutException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.occurrent.application.converter.CloudEventConverter;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventMapper;
-import org.occurrent.broker.rabbitmq.blocking.RabbitMqInstrumentedConnection;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqSourceStatus;
 import org.occurrent.dsl.projection.blocking.DomainEventFeed;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
@@ -50,6 +51,9 @@ import java.util.function.Predicate;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
 
 /**
  * How the domain source responds to the client's recovery decision on a quorum queue.
@@ -166,13 +170,14 @@ class RabbitMqDomainEventSourceRecoveryConditionTest {
      * closes that one. The close carries the initiated-by-application mark, yet the client recovers from it when its
      * condition accepts, so the source has to stay up and wait for the recovery.
      */
-    @Test
-    void a_source_given_a_recovery_condition_that_accepts_every_close_keeps_consuming_after_the_connection_underneath_is_closed_and_the_client_recovers() throws Exception {
+    @ParameterizedTest(name = "with opaque connection and channel wrappers: {0}")
+    @ValueSource(booleans = {false, true})
+    void a_source_given_a_recovery_condition_that_accepts_every_close_keeps_consuming_after_the_connection_underneath_is_closed_and_the_client_recovers(boolean wrapped) throws Exception {
         sourceConnection = acceptingEveryCloseConnection();
+        Connection connection = wrapped ? hideRecoveryInterfaces(sourceConnection) : sourceConnection;
         List<TestOrderPlaced> handled = new CopyOnWriteArrayList<>();
 
-        Connection wrapped = RabbitMqInstrumentedConnection.around(sourceConnection).connection();
-        try (RabbitMqDomainEventSource<TestOrderPlaced> source = sourceOn(wrapped, handled).build()) {
+        try (RabbitMqDomainEventSource<TestOrderPlaced> source = sourceOn(connection, handled).build()) {
             publish("order-1");
             await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(handled).containsExactly(new TestOrderPlaced("order-1")));
 
@@ -191,12 +196,19 @@ class RabbitMqDomainEventSourceRecoveryConditionTest {
                     .containsExactly(new TestOrderPlaced("order-1"), new TestOrderPlaced("order-2"));
             assertThat(source.status()).isEqualTo(RabbitMqSourceStatus.OPEN);
 
-            wrapped.close();
+            connection.close();
 
             awaitStatus(source, RabbitMqSourceStatus.STOPPED);
             assertThat(source.status()).isEqualTo(RabbitMqSourceStatus.STOPPED);
             assertThat(sourceConnection.isOpen()).isFalse();
         }
+    }
+
+    private static Connection hideRecoveryInterfaces(Connection delegate) throws Exception {
+        Connection wrapped = mock(Connection.class, delegatesTo(delegate));
+        doAnswer(call -> delegate.openChannel().map(channel -> mock(Channel.class, delegatesTo(channel))))
+                .when(wrapped).openChannel();
+        return wrapped;
     }
 
     private static void closeTheConnectionUnderneath(Connection autorecoveringConnection) throws Exception {

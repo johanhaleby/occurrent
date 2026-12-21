@@ -26,9 +26,9 @@ import com.rabbitmq.client.AMQP.BasicProperties;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.Delivery;
+import com.rabbitmq.client.Recoverable;
 import com.rabbitmq.client.ShutdownSignalException;
 import com.rabbitmq.client.impl.recovery.AutorecoveringConnection;
-import com.rabbitmq.client.impl.recovery.AutorecoveringChannel;
 import io.cloudevents.CloudEvent;
 import org.jspecify.annotations.Nullable;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
@@ -221,20 +221,19 @@ import static java.util.Objects.requireNonNull;
  * <p>
  * <strong>A delivery finishing while the connection is down is left for RabbitMQ to deliver again.</strong> Its
  * acknowledgement cannot be sent, since the channel it would go on is closed, and RabbitMQ has put the delivery back on
- * the queue for the dropped connection. On a connection with automatic recovery this source logs that at {@code warn}
- * and keeps its channel, and the recovered channel delivers the message again once the recovery has registered the
- * consumer on it. With topology recovery turned on, which a {@code ConnectionFactory} has by default, the client
- * registers the consumer. With it turned off this source registers a new consumer on its first poll after the
- * recovery has finished, once the worker has no delivery left from the old one. Stopping instead would mean closing the
- * channel, which takes it out of the connection's recovery, so this source would never consume again while every other
- * source on the connection did. A connection without automatic recovery never comes back, so on one of those this
- * source stops for good, as it does for an {@link Error} a projection throws, an {@link AssertionError} aside, which
- * goes through {@link DeliveryFailurePolicy} like any other projection failure.
+ * the queue for the dropped connection. On the Java client's own {@link AutorecoveringConnection}, the source logs
+ * that at {@code warn} and keeps its channel while the client handles the shutdown. With topology recovery on,
+ * the client can restore the consumer. If the client reopens the channel without its consumer, as it does with
+ * topology recovery off, the source registers a new consumer on a later poll once it needs one and the worker has
+ * finished with deliveries from the old channel. RabbitMQ can then deliver the message again.
+ * <p>
+ * An {@link Error} a projection throws stops the source. An {@link AssertionError} goes through
+ * {@link DeliveryFailurePolicy} like any other projection failure.
  * <p>
  * This source stops on its next poll after a final channel close, even when it holds no deliveries.
  * Examples include a channel closed after a delivery exceeds the broker's {@code consumer_timeout} and
- * the channel of a connection with automatic recovery disabled. For a connection with automatic recovery,
- * the source waits until the client finishes before deciding whether the close is final.
+ * the channel of a connection with automatic recovery disabled. After a connection close with automatic recovery,
+ * the source waits for the client to handle the shutdown and stops if the channel stays closed.
  * <p>
  * Under {@link DeliveryFailurePolicy#PARK} that costs one duplicate. A delivery that fails while the connection is
  * recovering is published to the parking destination, and the acknowledgement that normally follows the park does
@@ -250,8 +249,10 @@ import static java.util.Objects.requireNonNull;
  * not stop the mapping or the handler, and RabbitMQ, which put the message back on the queue when the channel closed,
  * delivers it again too.
  * <p>
- * Configure a custom recovery condition on the connection factory. Connection decorators must forward shutdown
- * listeners and the client's shutdown signals.
+ * The RabbitMQ client evaluates the recovery condition set on the connection factory. For automatic recovery, pass
+ * the client's own {@link AutorecoveringConnection} directly to the builder. See {@link Builder#build()} for the
+ * startup check. Connection decorators must forward shutdown listeners and the client's shutdown signals for close
+ * detection.
  */
 public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
 
@@ -470,10 +471,11 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
         consumerRecovery.attachTo(builder.connection, consumeChannel);
         if (failureAction.mayHideRecovery()) {
             log.warn("The channel of the source on queue \"{}\" is a {}, which is neither Recoverable nor the client's own "
-                    + "channel. A wrapper must forward the client's shutdown signal for the source to tell whether "
-                    + "the client reopened the channel. When the "
-                    + "connection isn't the AutorecoveringConnection itself either, the source stops consuming after a "
-                    + "recovery with topology recovery turned off. Build the source with the AutorecoveringConnection itself.",
+                    + "channel. A wrapper must forward shutdown listeners and the client's shutdown signals for close detection. "
+                    + "If the wrappers hide automatic recovery, the source stops consuming after recovery with topology "
+                    + "recovery off. With topology recovery on, RabbitMQ can close the shared connection with 530 if the "
+                    + "client sends the same consumer tag twice. For automatic recovery, build the source with the client's "
+                    + "own AutorecoveringConnection.",
                     queue, consumeChannel.getClass().getName());
         }
         // The first poll waits at the gate, so nothing is consumed before the ready below is accepted
@@ -554,7 +556,7 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
                     return;
                 }
                 consumerRecovery.consume(() -> {
-                    String registered = consumeChannel.basicConsume(queue, false, heldWindow.consumer(this::handleCancel));
+                    String registered = consumerRecovery.register(consumeChannel, heldWindow.consumer(this::handleCancel));
                     heldWindow.registered(registered);
                     return registered;
                 });
@@ -984,10 +986,7 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
     }
 
     private void forgetConsumer() {
-        String tag = consumerTag.getAndSet(null);
-        if (tag != null && consumeChannel instanceof AutorecoveringChannel recovering) {
-            recovering.deleteRecordedConsumer(tag);
-        }
+        consumerRecovery.forgetConsumer(consumeChannel);
     }
 
     // Best effort, mirroring close()'s own channel teardown. The channel is going away either way, and an
@@ -1444,6 +1443,17 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
          * <p>
          * With {@link #declareTopology(boolean) declareTopology(false)} a queue that does not exist fails the build
          * with a {@link RabbitMqSourceException}.
+         * <p>
+         * For automatic recovery, pass the Java client's own {@code AutorecoveringConnection} directly to the builder.
+         * <p>
+         * If both the connection and channel wrappers hide {@link Recoverable}, the source can start without consumer
+         * recovery listeners. With topology recovery off, the source stops consuming after a recovery. With topology recovery on,
+         * the client can send a consumer tag the recovered channel already accepted and RabbitMQ can close the shared
+         * connection with 530.
+         *
+         * @throws IllegalArgumentException if the connection or its channel implements {@link Recoverable} and
+         *                                  the builder was given a connection other than the Java client's own
+         *                                  {@code AutorecoveringConnection}
          */
         public RabbitMqDomainEventSource<E> build() {
             if (declareTopology && bindings == null && resolver == null) {
@@ -1481,6 +1491,11 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
             RabbitMqDomainEventSource<E> source = null;
             RabbitMqAdmissionGate gate = RabbitMqAdmissionGate.pending();
             try {
+                try {
+                    RabbitMqConsumerRecovery.requireSupportedConnection(connection, channel, queue);
+                } catch (IllegalArgumentException unsupported) {
+                    throw holder.terminal(unsupported);
+                }
                 RabbitMqSourceListenerCalls listenerCalls = new RabbitMqSourceListenerCalls(listener, queue, log);
                 failureAction = RabbitMqDeliveryFailureAction.create(connection, channel, deliveryFailurePolicy, parkingDestination, log, listenerCalls);
                 scheduler = pollScheduler == null ? defaultPollScheduler(queue) : pollScheduler.get();

@@ -45,6 +45,9 @@ import java.util.function.Predicate;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
 
 /**
  * How the source responds to the client's recovery decision, on a quorum queue and with {@code rabbitmqctl close_all_connections} forcing the close.
@@ -187,7 +190,10 @@ class RabbitMqCloudEventSourceRecoveryConditionTest {
         ConnectionFactory factory = newConnectionFactory();
         factory.setConnectionRecoveryTriggeringCondition(close -> decisions.incrementAndGet() == 1);
         sourceConnection = factory.newConnection();
-        Connection wrapped = RabbitMqInstrumentedConnection.around(sourceConnection).connection();
+        // Both decorators hide Recoverable and forward the client's shutdown notifications.
+        Connection wrapped = mock(Connection.class, delegatesTo(sourceConnection));
+        doAnswer(call -> sourceConnection.openChannel().map(channel -> mock(Channel.class, delegatesTo(channel))))
+                .when(wrapped).openChannel();
         List<String> handled = new CopyOnWriteArrayList<>();
 
         try (RabbitMqCloudEventSource source = sourceOn(wrapped, handled).build()) {
