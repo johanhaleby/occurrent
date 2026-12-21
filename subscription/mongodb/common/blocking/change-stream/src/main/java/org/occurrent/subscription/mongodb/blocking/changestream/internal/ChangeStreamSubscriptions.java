@@ -416,10 +416,20 @@ public final class ChangeStreamSubscriptions {
     }
 
     /**
-     * Throws when the model can't open a change stream at {@code startAt}.
+     * Checks a resume position before replacing the paused run.
      */
-    public void checkStartPosition(StartAt startAt) {
-        MongoCommons.checkStartPosition(startAt, subscriptionModelContext());
+    public void checkResumePosition(String subscriptionId, StartAt startAt) {
+        try {
+            MongoCommons.checkStartPosition(startAt, subscriptionModelContext());
+        } catch (UnsupportedStartAtException refusal) {
+            if (subscriptionId != null && MongoCommons.isMissingStartPosition(refusal)) {
+                InternalSubscription paused = pausedRun(subscriptionId);
+                if (paused != null) {
+                    paused.fixedResumeRefused();
+                }
+            }
+            throw refusal;
+        }
     }
 
     // Records the present for a subscription started at the present on a running model, so the events written from
@@ -574,6 +584,10 @@ public final class ChangeStreamSubscriptions {
         // exception with the same code, and that one says nothing about the resume token
         RuntimeException raisedByCursor = null;
         try {
+            if (internalSubscription.recoveryPosition != null
+                    && (!waitedForThePreviousRuns(subscriptionId, internalSubscription) || !internalSubscription.useRecoveryPosition())) {
+                return false;
+            }
             // Creating the change stream and setting its start position are part of opening it, so what they throw counts
             // as raised by the cursor too. Reading the present between them doesn't. The pipeline was built when
             // subscribing, so no filter conversion runs here.
@@ -2081,7 +2095,10 @@ public final class ChangeStreamSubscriptions {
         private final Condition stoppedDelivering = lock.newCondition();
         // Set under lock once a resume has created the next run of the subscription
         private boolean replaced;
+        // The position an action on this run can advance while a replacement tries to open.
         private @Nullable AtomicReference<StartAt> fallbackForReplacement;
+        // A plain resume after refusal reads this checkpoint once the earlier actions have returned.
+        private @Nullable AtomicReference<StartAt> recoveryPosition;
         // Set under lock by a cancel or a shutdown
         private boolean cancelled;
         // Read and written under lock. The cursor the current attempt delivers from, and the thread running the action
@@ -2124,16 +2141,25 @@ public final class ChangeStreamSubscriptions {
             lock.lock();
             try {
                 replaced = true;
+                AtomicReference<StartAt> tracked = dynamicReposition == null ? recoveryPosition : dynamicReposition.fallback();
                 // In one step, since the operation time asked for at subscribe can be recorded meanwhile
-                StartAt beforeResume = reposition == null ? currentStartAt.get() : currentStartAt.getAndUpdate(reposition);
+                StartAt beforeResume = reposition == null ? currentStartAt.get()
+                        : currentStartAt.getAndUpdate(position -> reposition.apply(tracked == null ? position : tracked.get()));
                 StartAt requested = currentStartAt.get();
                 InternalSubscription next = new InternalSubscription(log, currentStartAt, refusedResumeTokens, action, pipeline, presentAtSubscribe, firstStart, number + 1);
                 if (reposition != null && requested.isDynamic()) {
-                    fallbackForReplacement = new AtomicReference<>(beforeResume);
-                    next.dynamicReposition = new DynamicReposition(requested, fallbackForReplacement);
-                } else if (dynamicReposition != null && requested == dynamicReposition.requested()) {
+                    AtomicReference<StartAt> fallback = tracked;
+                    if (fallback == null) {
+                        fallback = new AtomicReference<>(beforeResume);
+                        fallbackForReplacement = fallback;
+                    }
+                    next.dynamicReposition = new DynamicReposition(requested, fallback);
+                } else if (reposition == null) {
                     // A plain resume can inherit a reposition that was paused before it opened.
-                    next.dynamicReposition = dynamicReposition;
+                    if (dynamicReposition != null && requested == dynamicReposition.requested()) {
+                        next.dynamicReposition = dynamicReposition;
+                    }
+                    next.recoveryPosition = recoveryPosition;
                 }
                 next.previous = this;
                 firstStart.resumed(next.number, next.startedLatch);
@@ -2146,9 +2172,42 @@ public final class ChangeStreamSubscriptions {
         void restoreAfterRefusedResume(AtomicReference<StartAt> fallback) {
             lock.lock();
             try {
-                currentStartAt.set(presentAtSubscribe.pinnedIfSubscribedAt(fallback.get()));
                 replaced = false;
-                fallbackForReplacement = null;
+                recoverFrom(fallback);
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        void fixedResumeRefused() {
+            lock.lock();
+            try {
+                if (dynamicReposition != null) {
+                    recoverFrom(dynamicReposition.fallback());
+                } else if (recoveryPosition == null) {
+                    fallbackForReplacement = new AtomicReference<>(currentStartAt.get());
+                    recoveryPosition = fallbackForReplacement;
+                }
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        private void recoverFrom(AtomicReference<StartAt> fallback) {
+            currentStartAt.set(presentAtSubscribe.pinnedIfSubscribedAt(fallback.get()));
+            dynamicReposition = null;
+            recoveryPosition = fallback;
+        }
+
+        private boolean useRecoveryPosition() {
+            lock.lock();
+            try {
+                if (intentionallyClosed) {
+                    return false;
+                }
+                currentStartAt.set(presentAtSubscribe.pinnedIfSubscribedAt(requireNonNull(recoveryPosition).get()));
+                recoveryPosition = null;
+                return true;
             } finally {
                 lock.unlock();
             }
@@ -2301,7 +2360,8 @@ public final class ChangeStreamSubscriptions {
             try {
                 if (!replaced) {
                     currentStartAt.set(position);
-                } else if (fallbackForReplacement != null) {
+                }
+                if (fallbackForReplacement != null) {
                     fallbackForReplacement.set(position);
                 }
             } finally {

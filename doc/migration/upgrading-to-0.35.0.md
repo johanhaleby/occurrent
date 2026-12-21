@@ -5357,8 +5357,12 @@ ends without retrying. An unnamed reactor subscription reports the exception thr
 On the two blocking models, `resumeSubscription(id, startAt)` throws for a fixed checkpoint. If a dynamic `StartAt`
 returns this checkpoint, `waitUntilStarted(..)` on the resume handle throws. The subscription stays paused.
 
-Call `resumeSubscription(id)` to continue after the last event the paused run finished handling. That includes an
-event whose action returned successfully while the dynamic resume was pending.
+Call `resumeSubscription(id)` to continue after the last event the paused run finished handling. If an action is
+still running, the worker waits for it to return before choosing where to open the change stream. An action that
+returns successfully advances the position. If the action throws, its event is eligible for delivery again.
+
+The recovery handle can report started while the action is still running. This lets an action resume its own
+subscription and wait for the handle before returning.
 
 If a new subscription fails to start with this error, restore its last valid checkpoint or replay from the event
 store. Starting at the present can skip events the subscription still needs to handle.

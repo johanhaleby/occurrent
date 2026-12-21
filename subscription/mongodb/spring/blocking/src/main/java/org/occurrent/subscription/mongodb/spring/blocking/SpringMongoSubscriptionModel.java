@@ -473,11 +473,13 @@ public class SpringMongoSubscriptionModel implements CheckpointAwareSubscription
      * {@link #resumeSubscription(String)} reads the change stream again, and a subscribe with the same id throws a
      * {@code DuplicateSubscriptionIdException} until {@code cancelSubscription(id)} frees it.
      * <p>
-     * If the checkpoint's MongoDB operation time or resume token is null, the subscription stays paused at its
-     * tracked position. The call throws {@code UnsupportedStartAtException} for a fixed checkpoint. When a dynamic
-     * start position returns that checkpoint, {@code waitUntilStarted(..)} on the resume handle throws the exception.
-     * {@link #resumeSubscription(String)} continues after the last event the paused run finished handling, including
-     * an event whose action returned successfully while the dynamic resume was pending.
+     * If the checkpoint's MongoDB operation time or resume token is null, the subscription stays paused.
+     * The call throws {@code UnsupportedStartAtException} for a fixed checkpoint. When a dynamic start position
+     * returns that checkpoint, {@code waitUntilStarted(..)} on the resume handle throws the exception.
+     * <p>
+     * After this refusal, {@link #resumeSubscription(String)} waits for any action from the paused run before
+     * choosing where to open the change stream. An action that finishes successfully advances that position.
+     * The recovery handle can report started while the action is still running.
      * <p>
      * The resumed subscription waits, with no deadline, until an action call from before the pause has returned, and
      * only then delivers. An action that pauses and resumes its own subscription and then waits for a later delivery
@@ -488,7 +490,7 @@ public class SpringMongoSubscriptionModel implements CheckpointAwareSubscription
     @Override
     public synchronized Subscription resumeSubscription(String subscriptionId, StartAt startAt) {
         requireNonNull(startAt, "StartAt cannot be null");
-        subscriptions.checkStartPosition(startAt);
+        subscriptions.checkResumePosition(subscriptionId, startAt);
         requireNotShutdown(subscriptionId);
         return subscriptions.resumeSubscription(subscriptionId, startAt);
     }

@@ -25,6 +25,7 @@ import org.bson.BsonDocument;
 import org.bson.BsonInt32;
 import org.bson.Document;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 import org.occurrent.subscription.StartAt;
@@ -46,6 +47,7 @@ import java.util.concurrent.Semaphore;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.catchThrowable;
 
 class NativeMongoSubscriptionModelResumeRefusalTest {
@@ -137,6 +139,127 @@ class NativeMongoSubscriptionModelResumeRefusalTest {
                 model.shutdown();
             }
         }
+    }
+
+    private enum Reposition {
+        DIRECT, INHERITED, SUPERSEDED, AFTER_REFUSAL, FIXED
+    }
+
+    private enum ActionReturns {
+        BEFORE_REFUSAL, AFTER_REFUSAL, AFTER_PLAIN_RESUME, AFTER_ANOTHER_PLAIN_RESUME, FAILS_AFTER_PLAIN_RESUME
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "DIRECT, AFTER_REFUSAL",
+            "DIRECT, AFTER_PLAIN_RESUME",
+            "DIRECT, AFTER_ANOTHER_PLAIN_RESUME",
+            "DIRECT, FAILS_AFTER_PLAIN_RESUME",
+            "INHERITED, AFTER_REFUSAL",
+            "INHERITED, AFTER_PLAIN_RESUME",
+            "SUPERSEDED, BEFORE_REFUSAL",
+            "SUPERSEDED, AFTER_REFUSAL",
+            "SUPERSEDED, AFTER_PLAIN_RESUME",
+            "AFTER_REFUSAL, BEFORE_REFUSAL",
+            "AFTER_REFUSAL, AFTER_REFUSAL",
+            "AFTER_REFUSAL, AFTER_PLAIN_RESUME",
+            "FIXED, AFTER_PLAIN_RESUME"
+    })
+    void plain_resume_uses_the_last_processed_event_after_a_refusal(Reposition reposition, ActionReturns actionReturns)
+            throws InterruptedException {
+        var actionPaused = new CountDownLatch(1);
+        var finishAction = new CountDownLatch(1);
+        var resolvingPosition = new Semaphore(0);
+        var returnInvalidPosition = new CountDownLatch(1);
+        var delivered = new LinkedBlockingQueue<String>();
+        StartAt invalid = StartAt.checkpoint(new StringBasedCheckpoint("{\"operationTime\":null}"));
+        StartAt pendingPosition = StartAt.dynamic(() -> {
+            resolvingPosition.release();
+            await(returnInvalidPosition, "release of the pending dynamic position");
+            return invalid;
+        });
+        try (var executor = Executors.newCachedThreadPool()) {
+            NativeMongoSubscriptionModel model = createModel(executor);
+            try {
+                write("in-flight");
+                model.subscribe(ID, StartAt.checkpoint(new MongoResumeTokenCheckpoint(token(0))), event -> {
+                    if (actionPaused.getCount() != 0) {
+                        model.pauseSubscription(ID);
+                        actionPaused.countDown();
+                        await(finishAction, "release of the old action");
+                        if (actionReturns == ActionReturns.FAILS_AFTER_PLAIN_RESUME) {
+                            throw new IllegalStateException("The first action failed");
+                        }
+                    }
+                    delivered.add(event.getId());
+                });
+                await(actionPaused, "pause from the first action");
+                write("during-pause");
+
+                Subscription attempted = switch (reposition) {
+                    case DIRECT -> model.resumeSubscription(ID, pendingPosition);
+                    case INHERITED, SUPERSEDED -> {
+                        model.resumeSubscription(ID, pendingPosition);
+                        assertThat(resolvingPosition.tryAcquire(5, SECONDS)).as("first dynamic request reached").isTrue();
+                        model.pauseSubscription(ID);
+                        yield reposition == Reposition.INHERITED ? model.resumeSubscription(ID) : model.resumeSubscription(ID, StartAt.dynamic(() -> pendingPosition));
+                    }
+                    case AFTER_REFUSAL -> {
+                        assertRefused(model.resumeSubscription(ID, StartAt.dynamic(() -> invalid)), invalid);
+                        assertThat(model.isPaused(ID)).isTrue();
+                        yield model.resumeSubscription(ID, pendingPosition);
+                    }
+                    case FIXED -> {
+                        assertRefusal(catchThrowable(() -> model.resumeSubscription(ID, invalid)), invalid);
+                        yield null;
+                    }
+                };
+                if (attempted != null) {
+                    assertThat(resolvingPosition.tryAcquire(5, SECONDS)).as("last dynamic request reached").isTrue();
+                    if (actionReturns == ActionReturns.BEFORE_REFUSAL) {
+                        finishAction.countDown();
+                        await(firstCursorClosed, "old worker finished recording its position");
+                    }
+                    returnInvalidPosition.countDown();
+                    assertRefused(attempted, invalid);
+                }
+                assertThat(model.isPaused(ID)).isTrue();
+                if (actionReturns == ActionReturns.AFTER_REFUSAL) {
+                    finishAction.countDown();
+                    await(firstCursorClosed, "old worker finished recording its position");
+                }
+
+                // The handle must answer while the action is blocked, as when an action resumes itself.
+                assertStarted(model.resumeSubscription(ID));
+                if (actionReturns == ActionReturns.AFTER_ANOTHER_PLAIN_RESUME) {
+                    model.pauseSubscription(ID);
+                    assertStarted(model.resumeSubscription(ID));
+                }
+                finishAction.countDown();
+                assertThat(delivered.poll(5, SECONDS)).as("completed delivery of the in-flight event").isEqualTo("in-flight");
+                assertThat(delivered.poll(5, SECONDS)).as("next event after the refused resume").isEqualTo("during-pause");
+            } finally {
+                finishAction.countDown();
+                returnInvalidPosition.countDown();
+                model.shutdown();
+            }
+        }
+    }
+
+    private static void assertStarted(Subscription resumed) {
+        assertThatCode(() -> assertThat(resumed.waitUntilStarted(START_TIMEOUT)).isTrue())
+                .as("plain resume handle can start")
+                .doesNotThrowAnyException();
+    }
+
+    private static void assertRefused(Subscription attempted, StartAt invalid) {
+        assertRefusal(catchThrowable(() -> attempted.waitUntilStarted(START_TIMEOUT)), invalid);
+    }
+
+    private static void assertRefusal(Throwable failure, StartAt invalid) {
+        assertThat(failure)
+                .isExactlyInstanceOf(UnsupportedStartAtException.class)
+                .isInstanceOfSatisfying(UnsupportedStartAtException.class, refusal -> assertThat(refusal.startAt()).isSameAs(invalid));
     }
 
     private NativeMongoSubscriptionModel createModel(ExecutorService executor) {
