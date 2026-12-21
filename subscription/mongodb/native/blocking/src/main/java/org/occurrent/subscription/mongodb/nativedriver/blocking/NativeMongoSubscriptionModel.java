@@ -597,7 +597,12 @@ public class NativeMongoSubscriptionModel implements CheckpointAwareSubscription
      * If a rewind was paused before its change stream opened, this call retries that rewind. If the rewind
      * returns a checkpoint with no MongoDB operation time or resume token, the resume handle throws
      * {@code UnsupportedStartAtException} from {@code waitUntilStarted(..)} and the subscription stays paused.
-     * This ends the pending rewind. A later plain resume continues after the last event the paused run finished handling.
+     * This ends the pending rewind. The next plain resume tries the last handled checkpoint and continues after it
+     * if MongoDB still has its history. If MongoDB has lost that history and no listener takes over, the model tries
+     * to restart at the present when {@code restartSubscriptionsOnChangeStreamHistoryLost} is on. Starting there
+     * skips the events between the lost checkpoint and the new start position. With the setting off, the model
+     * frees the id and {@code waitUntilStarted(..)} on the original subscription handle and the new resume handle
+     * throws {@code UnsupportedStartAtException} with the lost checkpoint.
      * <p>
      * That is what this call does on its own. A {@code DurableSubscriptionModel} wrapping this model calls
      * {@link #resumeSubscription(String, StartAt)} with a stored checkpoint instead whenever one exists, so a
@@ -644,9 +649,10 @@ public class NativeMongoSubscriptionModel implements CheckpointAwareSubscription
      * calling the pending rewind's {@code get(..)}, the earlier rewind stays pending. A plain resume retries
      * it and can report the same refusal. Pass a start with a valid checkpoint to resume without retrying the rewind.
      * <p>
-     * With no request pending after the refusal, {@link #resumeSubscription(String)} continues after the last event
-     * the paused run finished handling. It waits for any action still running before choosing where to open the
-     * change stream. The recovery handle can report started during that wait.
+     * With no rewind pending after the refusal, {@link #resumeSubscription(String)} waits for any action still
+     * running before it tries to open at the last handled checkpoint. The recovery handle can report started
+     * during that wait. If MongoDB has lost that checkpoint's history, the history-loss handling described in
+     * {@link #resumeSubscription(String)} applies.
      * <p>
      * The resumed subscription waits, with no deadline, until an action call from before the pause has returned, and
      * only then delivers. An action that pauses and resumes its own subscription and then waits for a later delivery
@@ -674,8 +680,8 @@ public class NativeMongoSubscriptionModel implements CheckpointAwareSubscription
 
     /**
      * Pause an individual subscription. The change stream behind it is closed, but the position it has read to is
-     * kept, so {@link #resumeSubscription(String)} continues from there and events written while it was paused are
-     * delivered rather than skipped.
+     * kept, so {@link #resumeSubscription(String)} can deliver events written while it was paused if MongoDB
+     * still has its history. That method describes what happens when the history is gone.
      * <p>
      * An action call that is still running when this method returns holds back a resume of the subscription, which
      * waits for that call with no deadline before it delivers. An action that pauses and resumes its own subscription

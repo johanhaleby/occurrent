@@ -39,8 +39,8 @@ handle reports as not started.
   same exception a refused start throws.
 * When the model holds the subscription paused until a resume, each call throws the reason until a resume starts the
   subscription again.
-* A refusal reaches every handle of the subscription, the one `subscribe(..)` returned and each one a resume returned,
-  whichever run it was returned for. A hold reaches the handles returned up to the held run, also one a resume returned
+* A permanent refusal reaches the original subscription handle and every resume handle that has no failure of its
+  own. A hold reaches the handles returned up to the held run, also one a resume returned
   for an earlier run, and a later run that starts ends the hold for all of them. A handle a later resume returned
   answers for that later run, so while it opens the handle answers `false` rather than throwing the hold it ends. A
   handle a resume returned for a run that was paused before it started answers for the next run that starts, is refused
@@ -48,10 +48,15 @@ handle reports as not started.
 * If the worker refuses a resume because its MongoDB checkpoint has no operation time or resume token, only that
   resume's handle throws. The subscription keeps its id and stays paused. A rewind paused before its change stream
   opens keeps its fallback even after the model reads the present for it. A plain resume retries the pending rewind.
-  If that attempt is refused, it ends the rewind and the next plain resume continues after the last event the paused
-  run finished handling. This also applies if MongoDB reports lost history while the rewind opens, the restart
-  position lookup fails, and the supplier returns a checkpoint the model refuses on the retry. The model keeps
-  the paused run while it waits for earlier deliveries to finish.
+  If that attempt is refused, it ends the rewind. This also applies if MongoDB reports lost history while the rewind
+  opens, the restart position lookup fails, and the supplier returns a checkpoint the model refuses on the retry.
+  The model keeps the paused run while it waits for earlier deliveries to finish.
+* The next plain resume tries to open at the last handled checkpoint and continues after it if MongoDB still has
+  its history. If MongoDB has lost that history too, a history-loss listener can take over. When no listener does,
+  `restartSubscriptionsOnChangeStreamHistoryLost` decides what happens. With restarts on, the model tries to restart
+  at the present, which skips events between the last handled checkpoint and the new start position. With restarts
+  off, the model frees the id and `waitUntilStarted(..)` on the original subscription handle and the new resume
+  handle throws `UnsupportedStartAtException` with the lost checkpoint.
 * A replacement start that returns the pending dynamic `StartAt` itself also ends the rewind if its checkpoint is
   refused. The earlier rewind stays pending if a replacement supplies the refused checkpoint directly or by calling
   `pending.get(ctx)`. A plain resume can encounter the same refusal when it retries that rewind. The application

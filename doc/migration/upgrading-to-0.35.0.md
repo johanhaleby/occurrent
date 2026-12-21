@@ -5377,12 +5377,23 @@ couldn't read a restart position from MongoDB following a loss of change stream 
 If the model gives up trying to dispatch a resume to its executor, it restores the prior paused state. If the call
 already returned a handle, `waitUntilStarted(..)` throws the executor failure.
 
-With no request pending after the refusal, `resumeSubscription(id)` continues after the last event the paused run
-finished handling. If an action is still running, the worker waits for it to return before choosing where to open the
-change stream. If the action throws, its event is eligible for delivery again.
+With no rewind pending after the refusal, `resumeSubscription(id)` tries to open at the checkpoint of the last event
+the paused run finished handling. If an action is still running, the worker waits for it to return before choosing
+where to open the stream. If the action throws, its event is eligible for delivery again.
 
 The recovery handle can report started while the action is still running. This lets an action resume its own
 subscription and wait for the handle before returning.
+
+If MongoDB can open that checkpoint, delivery continues after it. If MongoDB has lost its history and no listener
+takes over, `restartSubscriptionsOnChangeStreamHistoryLost` decides what happens.
+
+* With restarts on, the model tries to restart at the present. When it opens there, it skips the events between the
+  last handled checkpoint and the new start position.
+* With restarts off, the model frees the subscription id. `waitUntilStarted(..)` on the original subscription handle
+  and the new resume handle throws `UnsupportedStartAtException` with the lost checkpoint. You can subscribe again
+  with the same id.
+
+See the [refused rewind runbook](../runbooks/mongodb-subscription-refused-rewind.md) for recovery steps.
 
 If a new subscription fails to start with this error, restore its last valid checkpoint or replay from the event
 store. Starting at the present can skip events the subscription still needs to handle.
