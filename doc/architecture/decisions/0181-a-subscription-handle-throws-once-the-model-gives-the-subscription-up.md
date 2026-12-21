@@ -58,9 +58,9 @@ handle reports as not started.
   and `waitUntilStarted(..)` on the original subscription handle and the new resume handle throws
   `UnsupportedStartAtException` with the lost checkpoint.
 * If a history-loss listener throws before taking over, the retry strategy decides whether to try again. If it gives
-  up, the worker keeps the id without recording a history-loss refusal. The application can pause it for catch-up
-  recovery or fix the listener before pausing and resuming when skipping events is acceptable.
-  [Listener retry logs](../../runbooks/mongodb-subscription-refused-rewind.md#listener-retries-that-give-up)
+  up, the worker keeps the id without recording a history-loss refusal. The application can pause the registration
+  and follow the recovery procedure for this case.
+  [Listener retry logs and recovery](../../runbooks/mongodb-subscription-refused-rewind.md#listener-retries-that-give-up)
 * A replacement start that returns the pending dynamic `StartAt` itself also ends the rewind if its checkpoint is
   refused. The earlier rewind stays pending if a replacement supplies the refused checkpoint directly or by calling
   `pending.get(ctx)`. A plain resume can encounter the same refusal when it retries that rewind. The application
@@ -77,11 +77,11 @@ handle reports as not started.
 
 ## Consequences
 
-* A fresh registration has no link to the earlier runs. Pause can return while an earlier handler is still running,
-  and cancel frees the id without waiting for it. For recovery by replay, keep the old registration paused or stopped
-  and confirm that all its handlers have finished before reading a replay position from the consumer's state or
-  replacing the registration. This applies with one instance too.
-  [Handler completion check](../../runbooks/mongodb-subscription-refused-rewind.md#catch-up-recovery)
+* A fresh registration can deliver while an old handler is still running because cancel frees the id without
+  waiting for it. Replay into existing state needs the application's confirmation that old handlers and their work
+  have finished on every instance. If completion can't be confirmed, the runbook describes how to rebuild from the
+  beginning under a new id or start at the present when skipping events is acceptable.
+  [Recovery procedures](../../runbooks/mongodb-subscription-refused-rewind.md#recovery-choice)
 * A caller that waits on a kept handle, such as a readiness check that calls `waitUntilStarted(Duration.ZERO)`, gets an
   `UnsupportedStartAtException` when the model refuses or holds the subscription as described above. It has to
   catch it and decide what to do, as it already had to for a refused start.
