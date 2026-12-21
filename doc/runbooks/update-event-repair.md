@@ -243,22 +243,20 @@ collection renamed without its `_position` collection cannot start if it already
 With a missing or low counter, reads in position order skip positions above the counter and the next
 append can reserve a position an event already holds.
 
-No command in this runbook puts the counter below any value the stores have read from it. A DCB read returns the
-counter as `lastSequencePosition`, so a consumer may have recorded any such value, including positions no event holds
-because the append that reserved them failed. Were the counter lowered below such a value, the next appends would
-take positions that consumer has already read past, and it would never see their events.
+A DCB read returns the counter as `lastSequencePosition`, so a consumer may have recorded a position no event holds
+because the append that reserved it failed. If the repaired counter is below a position a consumer recorded, the
+next appends can take positions that consumer has already read past, and it will never see those events.
 
-The startup check compares the counter with the positions of events still stored. If you lower the counter by
-hand to match the highest position that remains after deleting events and the write reaches a majority before
-restart, the store starts and the next append reuses positions a consumer may have already read past.
+Deleting events preserves the counter value. If you then lower it by hand to match the highest remaining
+position and the write reaches a majority before restart, startup accepts the counter. The next append can
+reuse a position a consumer already read past.
 
-The counter has to end at or above the highest position any event holds, and a writer that starts while it is lower
-can reserve a position an event already holds, or one a consumer has read past. So the raise comes last. Stop every
-application that writes to the store before the first position repair in this step, and keep them stopped through
-every one of them: the hand fixes below, including each string position you restore, and the second run of the
-repair. Raise the counter only after the last of them. The writers start only under [the restart rule](#the-restart-rule)
-at the end of step 6, which includes the read-back below. A position repaired after the raise can sit above the
-counter, so if one is, run the commands below again. A raise can also make a position the repair rejected eligible, which the repeat loop after
+The repaired counter has to cover the full `<n>` minimum defined below. Raise it after the last position repair.
+Stop every application that writes to the store before the first position repair in this step. Keep them stopped
+through the hand fixes, including each string position you restore, and the second run of the repair. The writers
+start only under [the restart rule](#the-restart-rule) at the end of step 6, which includes the read-back below.
+A position repaired after the raise can sit above the counter. If it does, run the commands below again.
+A raise can also make a position the repair rejected eligible, which the repeat loop after
 the second run handles. The raise is a write like any other. If the primary steps down before it reaches
 a majority of the members, the new primary can come up with the old counter. If a counter reset is visible only
 on the primary, the startup check can still read the earlier counter at majority.
@@ -318,15 +316,18 @@ If the counter is still not a whole number the store accepts after that, which i
 it with `$set: { position: NumberLong("<n>") }` in place of `$max`, with the same `<n>`, the same
 `writeConcern: { w: "majority" }`, the writers still stopped and the same read-back.
 
-`PositionBackfill.seedCounter()` from `occurrent-eventstore-mongodb-position-backfill` runs the same `$max` with
-`upsert`, to the number of events plus its `counterSeedSlack`, 10,000 by default, and fails on a counter document
-whose `position` is not a number. It sets no write concern of its own, so the write has the one the collection and the
-connection string give it, which on a primary-secondary-arbiter set can be `w: 1`. Set `w=majority` in the connection
-string you give it, stop the writers while it runs, and make the same read-back afterwards. That is enough only when the highest stored position is no higher than that sum.
-A store reserves positions before the append's transaction starts, so an append that then fails or is refused never
-uses the positions it reserved, and deleting an event does not change the counter. On a store where that happened
-often enough, the highest position is above the number of events plus the slack, so run the `find` above and
-compare before relying on `seedCounter()`.
+`PositionBackfill.seedCounter()` from `occurrent-eventstore-mongodb-position-backfill` raises the counter with
+`$max` and `upsert` to the number of events plus `counterSeedSlack`, 10,000 by default. It fails if the counter
+document has a nonnumeric `position`. Set `w=majority` in the tool's connection string so MongoDB acknowledges
+the write only after it reaches a majority.
+
+Read the counter back at majority and compare it with `<n>`. The seed can cover every stored position and still
+be below a position a consumer recorded or an old counter value. If the read-back is missing or below `<n>`, run the
+manual `$max` raise to `<n>` above and read back again at majority.
+
+If the counter has the wrong type, follow the conversion or `$set` instructions above. Keep the writers stopped
+until the read-back shows an int32 or int64 at or above `<n>` and every other check in [the restart rule](#the-restart-rule)
+passes.
 
 The last two queries in step 6 say whether the counter now covers the highest position, and the store's next
 startup says whether it can use it.

@@ -375,15 +375,15 @@ public final class PositionBackfill {
     }
 
     /**
-     * Seeds the counter above the current event count plus {@link PositionBackfillOptions#counterSeedSlack()}. Uses an
-     * accurate {@link MongoCollection#countDocuments()} rather than the estimated count, which can under-count and let
-     * live writes after deploy collide with positions this backfill has not assigned yet. A no-op if the counter is
-     * already at or above that value, so it is safe to call before every {@link #run()}.
+     * Raises the counter to at least {@link MongoCollection#countDocuments() the event count} plus
+     * {@link PositionBackfillOptions#counterSeedSlack()}. The counter stays as it is if it already covers that sum.
      *
-     * <p>The seed only keeps live writes from colliding with the backfill. It does not put them below it, since
-     * {@link #run()} reserves each batch of positions from the same counter as it goes, so a live write made while
-     * it runs can take a position above events that are positioned later. Keep the application stopped until the
-     * backfill is verified, see {@code doc/runbooks/position-backfill.md}.
+     * <p>For a counter repair, the seed can fall below a stored event position, a position a consumer recorded or
+     * an old counter value. Keep the writers stopped until a majority read confirms an int32 or int64 counter that
+     * covers all three, following {@code doc/runbooks/update-event-repair.md}.
+     *
+     * <p>For a backfill, keep the application stopped until the backfill is verified as described in
+     * {@code doc/runbooks/position-backfill.md}.
      *
      * @return the counter value after this call.
      */
