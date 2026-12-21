@@ -11,8 +11,8 @@ Accepted. Resolves [#1066](https://github.com/johanhaleby/occurrent/issues/1066)
 [#1287](https://github.com/johanhaleby/occurrent/issues/1287), and takes the two RabbitMQ points of
 [#1107](https://github.com/johanhaleby/occurrent/issues/1107) that are about a negative acknowledgement and a stopped source. Applies to
 `RabbitMqCloudEventSource`, `RabbitMqDomainEventSource` and `RabbitMqCloudEventSink`. Amends
-[ADR 133](0133-a-broker-is-a-transport-for-the-push-feed-and-never-a-subscription-model.md) on one point, the limit
-it records for a connection with topology recovery turned off.
+[ADR 133](0133-a-broker-is-a-transport-for-the-push-feed-and-never-a-subscription-model.md) on consumer registration
+after recovery and on which connection closes stop the source.
 
 ## Context
 
@@ -117,12 +117,9 @@ source believes something that stopped being true.
    buffer, starts no such thread. A collector that threw leaves the channel open, and so does NIO's "Frame enqueuing
    failed" on a connection a memory alarm has blocked.
 
-   The source counts each close of its channel that the connection recovers from, with a shutdown listener on the
-   channel. The client adds that listener again to every channel a recovery opens, so the count moves once per drop and
-   never when a recovery ends. The source judges which closes those are with amqp-client's default recovery triggering
-   condition, which recovers from every connection close the application didn't start, and from a close after a missed
-   heartbeat. A `ConnectionFactory` given a condition of its own that differs from the default isn't followed, since the
-   client doesn't expose the one a connection was built with.
+   The source counts each connection drop that can start recovery. The client adds the channel shutdown listener to
+   each replacement channel. The count moves when a connection drops. The client's recovery outcome determines
+   separately whether the source stops.
 
    The source reads the count after a delivery arrives and before its ack or nack. Each release of held deliveries reads
    it after it takes its snapshot of the held tags, so every tag it finds arrived before the read. The failed deliveries
@@ -154,20 +151,10 @@ source believes something that stopped being true.
    consume nothing and log nothing. The stop is logged at `warn` when the application closed the channel or its
    connection, and at `error` otherwise.
 
-   Which closes are final depends on the channel:
+   A channel close by itself is final. A connection without automatic recovery also leaves its channel closed.
+   On an automatically recovering connection, the source waits for the client's recovery attempt to end before
+   checking whether it still has a closed channel.
 
-   - On a `Recoverable` channel, every close other than a connection close the default condition recovers from.
-   - On the client's own `AMQChannel`, which a connection without automatic recovery hands out, every close, since
-     nothing reopens it.
-   - On any other channel, a close of the channel alone, and a connection close the default condition doesn't recover
-     from, since the client underneath reopens neither. A `Connection` that wraps an `AutorecoveringConnection` and its
-     channels, for tracing say, hands out such a channel.
-
-   A connection close the default condition recovers from, on that last kind of channel, may be one a recovery
-   underneath reopens. Stopping on it would stop the source on every connection drop, so it doesn't stop the source,
-   and the source logs at `warn` when it's built on such a channel. A release or an acknowledgement that fails during
-   a drop still stops it as above. When the connection isn't the `AutorecoveringConnection` itself either, the source
-   can't follow its recoveries, and with topology recovery turned off it stops consuming after one.
 6. **A failure after a permanent stop doesn't stop the source again.** It is logged at `debug` when the handler was
    interrupted or `close()` has stopped waiting for it, and at `warn` otherwise, since nothing else reports an
    `Error`, a checked exception thrown from Kotlin or a failed acknowledgement then. An interrupt is passed on to the
@@ -192,6 +179,44 @@ source believes something that stopped being true.
 10. **Two log lines claim what the code did.** The park line says a copy was parked and the acknowledgement for the
     original was sent, and the failure line says a negative acknowledgement was sent. After a recovery the client
     ignores an acknowledgement for a tag from before it, and neither line claims more than that.
+
+### The client's connection recovery decision
+
+The RabbitMQ client evaluates the condition set on its connection factory. A source keeps its channel while the
+client decides and while recovery is running. The poll stops the source if the client finishes and the same
+connection close still applies to its channel.
+
+In amqp-client 5.37.0, the underlying connection runs its shutdown listeners before its
+`RecoveryCanBeginListener` callbacks. The source registers a callback when either its channel or its connection
+reports the close. The client's callback comes first and runs any recovery before returning. The shutdown signal
+names the underlying connection, so decorators can use the same path by forwarding the signal.
+
+Closing the underlying connection can start a recovery even when the signal says the application started the close.
+Calling `close()` or `abort()` on the outer connection leaves the channel closed even when the predicate accepts.
+The same callback covers both cases. Calling the predicate from the source could spend the only recovery a
+stateful predicate allows before the client asks it.
+
+With NIO, the broker can close the channel before `NioLoop` submits the connection shutdown task. If the executor
+rejects the task, the client closes the socket and never calls the connection shutdown or recovery listeners. The
+source then keeps reporting `AWAITING_SHUTDOWN` while its channel stays closed.
+
+A queued task can also leave the source waiting. The connection shutdown listener runs before the client starts
+recovery, so `status()` can report `OPEN` once the listener runs, however long that recovery takes. Registering a
+listener on an already closed delegate can call it immediately, so that call does not count as a notification.
+
+Both builders take a connection the application has already opened. Source health reflects the shutdown and recovery
+information the client exposes. In amqp-client 5.37.0, `ConsumerWorkService` can leave delivery callbacks queued on
+an open channel when the shared executor rejects a worker's next task. A rejected NIO shutdown task after an I/O
+error or a missed heartbeat can also leave the channel open because the client has yet to record the close.
+
+The Spring Boot source health indicator reports `UP` when the source is `OPEN` and the connection still reports itself
+open, even if delivery has stalled. It reports `DOWN` while the source is `AWAITING_SHUTDOWN`.
+The [upgrade guide](../../migration/upgrading-to-0.35.0.md#stalled-rabbitmq-delivery) covers the queue and executor
+checks and when to recreate the connection and sources for both states.
+
+Every executor the application supplies to the client must accept tasks while the connection is in use. This includes
+the shared consumer executor, shutdown executor, the NIO I/O and connection shutdown executors, topology recovery
+executor, heartbeat executor, and any Netty event loop. Use the client's defaults unless you need your own executors.
 
 ## Consequences
 

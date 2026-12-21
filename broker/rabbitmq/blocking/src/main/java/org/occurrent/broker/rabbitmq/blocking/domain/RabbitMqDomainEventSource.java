@@ -27,6 +27,7 @@ import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.Delivery;
 import com.rabbitmq.client.ShutdownSignalException;
+import com.rabbitmq.client.impl.recovery.AutorecoveringConnection;
 import com.rabbitmq.client.impl.recovery.AutorecoveringChannel;
 import io.cloudevents.CloudEvent;
 import org.jspecify.annotations.Nullable;
@@ -69,6 +70,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 import static java.util.Objects.requireNonNull;
@@ -229,13 +231,10 @@ import static java.util.Objects.requireNonNull;
  * source stops for good, as it does for an {@link Error} a projection throws, an {@link AssertionError} aside, which
  * goes through {@link DeliveryFailurePolicy} like any other projection failure.
  * <p>
- * This source also stops for good on its next poll, also when it holds no delivery, when its channel is closed and
- * nothing reopens it. The broker closes the channel after a delivery outlived the broker's {@code consumer_timeout},
- * say, and nothing reopens the client's own channel of a connection without automatic recovery. On a channel that
- * wraps the client's own and isn't {@code Recoverable}, a connection close that amqp-client's default
- * recovery-triggering condition accepts doesn't stop this source, whether or not anything underneath recovers, since a
- * recovery may reopen the channel. If nothing reopens it, this source stays up and consumes nothing. This source logs
- * a warning when it's built on such a channel.
+ * This source stops on its next poll after a final channel close, even when it holds no deliveries.
+ * Examples include a channel closed after a delivery exceeds the broker's {@code consumer_timeout} and
+ * the channel of a connection with automatic recovery disabled. For a connection with automatic recovery,
+ * the source waits until the client finishes before deciding whether the close is final.
  * <p>
  * Under {@link DeliveryFailurePolicy#PARK} that costs one duplicate. A delivery that fails while the connection is
  * recovering is published to the parking destination, and the acknowledgement that normally follows the park does
@@ -251,11 +250,8 @@ import static java.util.Objects.requireNonNull;
  * not stop the mapping or the handler, and RabbitMQ, which put the message back on the queue when the channel closed,
  * delivers it again too.
  * <p>
- * This source judges recovery by amqp-client's default recovery-triggering condition, since the client doesn't expose
- * the one a connection was built with. On a connection whose {@code ConnectionFactory} was given a condition of its own
- * with {@code setConnectionRecoveryTriggeringCondition}, this source stays up and consumes nothing after a close that
- * condition rejects and the default accepts. <a href="https://github.com/johanhaleby/occurrent/issues/1353">#1353</a>
- * proposes letting you give this source that condition.
+ * Configure a custom recovery condition on the connection factory. Connection decorators must forward shutdown
+ * listeners and the client's shutdown signals.
  */
 public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
 
@@ -401,11 +397,10 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
         });
     }
 
-    // Three volatile reads, no lock and no broker call. A source whose ready was accepted and that is closed or stopped
-    // for good answers with the failure build() throws, any other answers null.
+    // Reports a close or permanent stop after the model accepted readiness. This makes no broker call.
     private @Nullable RabbitMqSourceException stoppedAfterReady() {
         boolean wasClosed = closed;
-        ShutdownSignalException signal = closedForGood;
+        ShutdownSignalException signal = terminalChannelClose();
         if (!wasClosed && !permanentlyStopped && signal == null) {
             return null;
         }
@@ -426,6 +421,7 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
     private void onChannelShutdown(ShutdownSignalException cause) {
         fence.channelShutDown();
         channelGeneration.channelShutDown();
+        failureAction.observeChannelShutdown(cause);
         if (failureAction.isLostToConnectionRecovery(cause)) {
             connectionDrops.incrementAndGet();
         } else if (failureAction.isClosedForGood(cause)) {
@@ -435,6 +431,15 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
     }
 
     /**
+     * Creates a builder for a source on the supplied connection. Source health reflects the shutdown and recovery information
+     * the RabbitMQ client exposes.
+     * <p>
+     * Every executor you supply when configuring or opening the connection must accept tasks while the connection
+     * is in use. This includes the shared consumer executor, shutdown executor, the NIO I/O and connection shutdown
+     * executors, topology recovery executor, heartbeat executor, and any Netty event loop. If an executor rejects a
+     * task, the client can leave deliveries waiting with the channel still open. See {@link #status()} for what
+     * to check if delivery stalls. Use the client's defaults unless you need your own executors.
+     *
      * @param connection The connection this source creates its own {@link Channel} on for consuming, declaring
      *                   topology, and acknowledging.
      * @param feed       The feed this source calls {@link DomainEventFeed#acceptOrDeferCloudEvent(CloudEvent)} on.
@@ -446,6 +451,7 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
     }
 
     private void start(Builder<E> builder, Set<RabbitMqDestination> destinations, RabbitMqBuildHolder<RabbitMqDomainEventSource<E>> holder) {
+        failureAction.watchConnectionShutdowns();
         try {
             if (builder.declareTopology) {
                 consumeChannel.queueDeclare(queue, true, false, false, null);
@@ -464,9 +470,8 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
         consumerRecovery.attachTo(builder.connection, consumeChannel);
         if (failureAction.mayHideRecovery()) {
             log.warn("The channel of the source on queue \"{}\" is a {}, which is neither Recoverable nor the client's own "
-                    + "channel, so after a connection close that amqp-client's default recovery-triggering condition "
-                    + "accepts, the source can't tell whether a recovery is going to reopen the channel. Such a close doesn't "
-                    + "stop the source, and a dropped connection while it acknowledges or holds a delivery does. When the "
+                    + "channel. A wrapper must forward the client's shutdown signal for the source to tell whether "
+                    + "the client reopened the channel. When the "
                     + "connection isn't the AutorecoveringConnection itself either, the source stops consuming after a "
                     + "recovery with topology recovery turned off. Build the source with the AutorecoveringConnection itself.",
                     queue, consumeChannel.getClass().getName());
@@ -637,11 +642,16 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
         return true;
     }
 
+    private @Nullable ShutdownSignalException terminalChannelClose() {
+        ShutdownSignalException signal = closedForGood;
+        return signal != null ? signal : failureAction.closeAfterRecoveryEnded();
+    }
+
     // Under consumeLock. The broker closes a channel after a channel error, such as 406 PRECONDITION_FAILED when a
     // delivery outlives consumer_timeout, and nothing reopens it. With nothing held, no release or acknowledgement
     // would notice, and this source would stay silent and consume nothing. Returns whether this source stopped.
     private boolean stopIfClosedForGood() {
-        ShutdownSignalException cause = closedForGood;
+        ShutdownSignalException cause = terminalChannelClose();
         if (cause == null) {
             return false;
         }
@@ -725,8 +735,8 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
         }
         if (failureAction.isLostToConnectionRecovery(e) && e instanceof ShutdownSignalException) {
             log.warn("The connection under queue \"{}\" dropped before delivery tag {} could be acknowledged or "
-                    + "rejected. RabbitMQ puts it back on the queue, and this source receives it again once a "
-                    + "consumer is registered on the recovered channel.",
+                    + "rejected. RabbitMQ puts it back on the queue. If the client reopens the channel, the source can "
+                    + "receive the delivery again.",
                     queue, deliveryTag, e);
             return;
         }
@@ -942,6 +952,7 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
                 // Before the channel close requeues a delivery the client may still dispatch, like close() does
                 .run(worker::stopAcceptingWork)
                 .run(consumerRecovery::detach)
+                .run(failureAction::stopWatchingConnectionShutdowns)
                 .run(this::forgetHeld)
                 .run(() -> forgetConsumerAndCloseChannelUntil(
                         RabbitMqTeardown.backgroundWaitEnd(System.nanoTime() + RabbitMqTeardown.timeoutNanos(closeTimeout)),
@@ -1003,12 +1014,22 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
     }
 
     /**
-     * Whether this source still works. {@link RabbitMqSourceStatus#CLOSED} once {@link #close()} has started,
+     * The source's state based on its lifecycle and the shutdown and recovery information from the RabbitMQ client.
+     * {@link RabbitMqSourceStatus#CLOSED} once {@link #close()} has started,
      * {@link RabbitMqSourceStatus#STOPPED} once the source has stopped for good on its own, and
-     * {@link RabbitMqSourceStatus#OPEN} otherwise. {@code OPEN} includes a source waiting for a projection to be
-     * registered and ready for live delivery, and one whose connection is down, which {@link #isConnected()} tells.
+     * {@link RabbitMqSourceStatus#AWAITING_SHUTDOWN} while a closed NIO channel is waiting for the client to report
+     * shutdown of its connection. {@link RabbitMqSourceStatus#OPEN} includes a source waiting for
+     * a registered projection to be ready for live delivery or for the client to finish recovery.
      * A channel that closed for good stops the source on its next poll, so this can say {@code OPEN} for up to
      * one {@link Builder#pollInterval(Duration)} after it.
+     * <p>
+     * If delivery stalls, check the queue backlog and the RabbitMQ client executors for rejected tasks, even if
+     * the source reports {@code OPEN}. The Spring Boot source health indicator reports {@code UP} when the
+     * source is {@code OPEN} and {@link #isConnected()} returns {@code true}. It reports {@code DOWN} while the
+     * source is {@code AWAITING_SHUTDOWN}.
+     * <p>
+     * If an executor rejected a task, correct the executor. If delivery stays stalled, close the sources and
+     * their connection, then open a new connection and build the sources again.
      */
     public RabbitMqSourceStatus status() {
         // permanentlyStopped first, since close() sets closed before it, so a close in between reads as CLOSED
@@ -1016,7 +1037,10 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
         if (closed) {
             return RabbitMqSourceStatus.CLOSED;
         }
-        return stopped ? RabbitMqSourceStatus.STOPPED : RabbitMqSourceStatus.OPEN;
+        if (stopped) {
+            return RabbitMqSourceStatus.STOPPED;
+        }
+        return failureAction.awaitingNioShutdown() ? RabbitMqSourceStatus.AWAITING_SHUTDOWN : RabbitMqSourceStatus.OPEN;
     }
 
     /**
@@ -1082,6 +1106,7 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
                 // idle worker and start a projection while this is closing.
                 .run(worker::stopAcceptingWork)
                 .run(consumerRecovery::detach)
+                .run(failureAction::stopWatchingConnectionShutdowns)
                 // The cancel waits for the broker, so it comes later on channelClose's thread, and the fence refuses
                 // what the client dispatches before that.
                 .run(() -> workerFinished[0] = worker.stop(remainingUntil(deadline)))
@@ -1510,6 +1535,7 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
                     .run(gate::abandon)
                     .run(() -> closeConsumeChannel(channel, queue, attempt, failure));
             if (failureAction != null) {
+                teardown.run(failureAction::stopWatchingConnectionShutdowns);
                 teardown.run(failureAction::close);
             }
             if (scheduler != null) {

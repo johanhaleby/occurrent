@@ -2253,20 +2253,7 @@ delivery back on the queue.
   `406 PRECONDITION_FAILED` after a delivery outlived `consumer_timeout`, or a connection without automatic recovery
   closed the client's own channel. In 0.34.0 a source holding a delivery tried to release it again and logged a warning
   on every poll, and one holding none consumed nothing and logged nothing. A source holding none stops too, and when the
-  application closed the channel or its connection, the line is at `warn`. On a channel that wraps the client's own and
-  isn't `Recoverable`, a connection close that amqp-client's default recovery-triggering condition accepts doesn't stop
-  the source, as in 0.34.0, whether or not the connection under the wrapper recovers, since a recovery there may reopen
-  the channel. The source logs a warning when it's built on such a channel, and if no recovery reopens it, the source
-  stays up and consumes nothing.
-
-An `IOException` because the connection dropped doesn't stop the source. It keeps running and consumes again after the
-recovery.
-
-The source judges recovery by amqp-client's default recovery-triggering condition, since the client doesn't expose the
-one a connection was built with. If you give a `ConnectionFactory` a condition of your own with
-`setConnectionRecoveryTriggeringCondition`, the source stays up and consumes nothing after a close your condition
-rejects and the default accepts. [#1353](https://github.com/johanhaleby/occurrent/issues/1353) proposes letting you give
-the source your condition.
+  application closed the channel or its connection, the line is at `warn`.
 
 Two log lines of the delivery failure policy have new text, and a search or an alert on the old one stops matching.
 
@@ -2277,6 +2264,38 @@ Two log lines of the delivery failure policy have new text, and a search or an a
 
 Both are still logged at `warn`. After a recovery the client ignores an acknowledgement for a tag from before it, so the
 old text said more than the source knew.
+
+### The RabbitMQ connection recovery condition
+
+Set a custom condition on the `ConnectionFactory` with `setConnectionRecoveryTriggeringCondition`. In 0.34.0, a source
+could keep waiting after that condition declined a broker close. The poll now stops the source once the client finishes
+without reopening its channel. Closing or aborting the outer connection leaves the channel closed even if your
+condition accepts the shutdown. Connection decorators must forward shutdown listener registration and the client's
+shutdown signals.
+
+When an automatically recovering NIO connection closes its channel, `status()` reports `AWAITING_SHUTDOWN` while
+the source waits for the client's connection shutdown notification. Once the client sends it, the source can report
+`OPEN` during recovery for as long as recovery takes.
+
+Every executor you supply when configuring or opening the connection must accept tasks while the connection is in use.
+This includes the shared consumer executor, shutdown executor, the NIO I/O and connection shutdown executors,
+topology recovery executor, heartbeat executor, and any Netty event loop. Use the client's defaults unless you need
+your own executors.
+
+### Stalled RabbitMQ delivery
+
+If delivery stalls, check the queue for messages waiting to be delivered or acknowledged. The Spring Boot
+`rabbitMqBroker` health indicator for the source reports `status` and `connected`.
+
+| Source status | Spring Boot health | What to check |
+|---|---|---|
+| `OPEN` | `UP` if the connection reports itself open, `DOWN` otherwise | Check for rejected tasks in the executors you supplied to the RabbitMQ client, starting with the shared consumer executor. A rejected task can leave delivery callbacks waiting on an open channel. |
+| `AWAITING_SHUTDOWN` | `DOWN` | If you use a connection decorator, check that it forwards [shutdown listener registration and the client's shutdown signals](#the-rabbitmq-connection-recovery-condition) so the source receives the notification it's waiting for. Check whether the NIO connection shutdown executor rejected the shutdown task. If you haven't set a separate one, check the NIO I/O executor. |
+
+If an executor rejected a task, correct its configuration so it accepts tasks while the connection is in use.
+If delivery stays stalled, close the affected sources and connection, then open a new connection and build the
+sources again. Restarting the application also works if it opens the connection and builds the sources at startup.
+When the connection closes, RabbitMQ requeues any deliveries for which it has yet to receive an acknowledgement.
 
 ## The reactive `executeAndReturnState` emits a non-null state
 

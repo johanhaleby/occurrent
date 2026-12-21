@@ -28,7 +28,10 @@ import com.rabbitmq.client.AlreadyClosedException;
 import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.Recoverable;
 import com.rabbitmq.client.ShutdownSignalException;
+import com.rabbitmq.client.impl.ConnectionParams;
+import com.rabbitmq.client.impl.FrameHandler;
 import com.rabbitmq.client.impl.ChannelN;
+import com.rabbitmq.client.impl.recovery.RecoveryAwareAMQConnection;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
@@ -39,13 +42,20 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.time.Duration;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.params.provider.Arguments.argumentSet;
+import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
@@ -54,6 +64,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 
 /**
@@ -325,6 +336,127 @@ class RabbitMqDeliveryFailureActionTest {
     }
 
     @Test
+    void a_pending_client_decision_covers_both_the_shutdown_and_a_failed_acknowledgement() {
+        ClientShutdown client = new ClientShutdown(recoverable(), false);
+        assertAll(
+                () -> assertThat(client.action.isLostToConnectionRecovery(client.signal)).isTrue(),
+                () -> assertThat(client.action.isLostToConnectionRecovery(new AlreadyClosedException(client.signal))).isTrue(),
+                () -> assertThat(client.action.isLostToConnectionRecovery(new ShutdownSignalException(false, false, null, null))).isFalse(),
+                () -> assertThat(client.action.isLostToConnectionRecovery(new RabbitMqSourceException("ack failed", new IOException("broken pipe")))).isTrue(),
+                () -> assertThat(client.action.closeAfterRecoveryEnded()).isNull());
+    }
+
+    @Test
+    void isLostToConnectionRecovery_uses_the_default_condition_when_a_signal_has_no_client_connection() {
+        RabbitMqDeliveryFailureAction action = actionOn(recoverable());
+        assertAll(
+                () -> assertThat(action.isLostToConnectionRecovery(new ShutdownSignalException(true, false, null, null))).isTrue(),
+                () -> assertThat(action.isLostToConnectionRecovery(new ShutdownSignalException(true, true, null, null))).isFalse());
+    }
+
+    @Test
+    void a_close_and_a_racing_acknowledgement_leave_recovery_to_the_client_when_the_close_arrives_first() {
+        ClientShutdown client = new ClientShutdown(recoverable(), false);
+        assertThat(client.action.isClosedForGood(client.signal)).isFalse();
+        assertThat(client.action.isLostToConnectionRecovery(new AlreadyClosedException(client.signal))).isTrue();
+        client.finish(close -> true);
+        assertThat(client.action.closeAfterRecoveryEnded()).isNull();
+        assertThat(client.decisions).hasValue(1);
+    }
+
+    @Test
+    void a_close_and_a_racing_acknowledgement_leave_recovery_to_the_client_when_the_acknowledgement_arrives_first() {
+        ClientShutdown client = new ClientShutdown(recoverable(), false);
+        assertThat(client.action.isLostToConnectionRecovery(new AlreadyClosedException(client.signal))).isTrue();
+        assertThat(client.action.isClosedForGood(client.signal)).isFalse();
+        client.finish(close -> false);
+        assertThat(client.action.closeAfterRecoveryEnded()).isSameAs(client.signal);
+        assertThat(client.decisions).hasValue(1);
+    }
+
+    @ParameterizedTest
+    @MethodSource("connectionDropsByChannelKindAndCondition")
+    void the_source_reports_a_terminal_close_when_the_client_finishes_without_reopening_the_channel(Channel channel, boolean recovers) {
+        ClientShutdown client = new ClientShutdown(channel, false);
+        client.finish(close -> recovers);
+
+        assertThat(client.action.closeAfterRecoveryEnded()).isSameAs(recovers ? null : client.signal);
+        assertThat(client.decisions).hasValue(1);
+    }
+
+    @Test
+    void two_threads_can_see_the_same_close_while_the_client_is_deciding() throws Exception {
+        ClientShutdown client = new ClientShutdown(recoverable(), false);
+        CountDownLatch deciding = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        Thread shutdown = Thread.ofVirtual().start(() -> client.finish(close -> {
+            deciding.countDown();
+            awaitOrFail(release);
+            return true;
+        }));
+
+        try {
+            awaitOrFail(deciding);
+            AtomicReference<Boolean> acknowledgement = new AtomicReference<>();
+            Thread worker = Thread.ofVirtual().start(() ->
+                    acknowledgement.set(client.action.isLostToConnectionRecovery(new AlreadyClosedException(client.signal))));
+            worker.join(10_000);
+            assertThat(acknowledgement.get()).isTrue();
+            assertThat(client.action.closeAfterRecoveryEnded()).isNull();
+            assertThat(client.decisions).hasValue(1);
+        } finally {
+            release.countDown();
+            shutdown.join(10_000);
+        }
+        assertThat(shutdown.isAlive()).isFalse();
+        assertThat(client.action.closeAfterRecoveryEnded()).isNull();
+    }
+
+    @Test
+    void a_recovery_condition_that_throws_is_called_once_by_the_client_and_the_channel_stays_closed() {
+        ClientShutdown client = new ClientShutdown(recoverable(), false);
+
+        client.finish(close -> { throw new IllegalStateException("the condition failed"); });
+
+        assertThat(client.action.closeAfterRecoveryEnded()).isSameAs(client.signal);
+        assertThat(client.decisions).hasValue(1);
+        assertThat(client.conditionFailure.get()).isInstanceOf(IllegalStateException.class);
+    }
+
+    @ParameterizedTest
+    @MethodSource("channelsWithAndWithoutRecoveryInterface")
+    void an_application_marked_close_waits_for_the_client_when_the_delegate_recovers(Channel channel) {
+        ClientShutdown client = new ClientShutdown(channel, true);
+        assertThat(client.action.isClosedForGood(client.signal)).isFalse();
+        assertThat(client.action.isLostToConnectionRecovery(new AlreadyClosedException(client.signal))).isTrue();
+
+        client.finish(close -> true);
+
+        assertThat(client.action.closeAfterRecoveryEnded()).isNull();
+        assertThat(client.decisions).hasValue(1);
+    }
+
+    @ParameterizedTest
+    @MethodSource("channelsWithAndWithoutRecoveryInterface")
+    void an_application_marked_close_ends_the_channel_when_the_client_finishes_without_reopening_it(Channel channel) {
+        ClientShutdown client = new ClientShutdown(channel, true);
+        assertThat(client.action.closeAfterRecoveryEnded()).isNull();
+
+        client.finish(close -> true, false);
+
+        assertThat(client.action.closeAfterRecoveryEnded()).isSameAs(client.signal);
+        assertThat(client.decisions).hasValue(1);
+    }
+
+    @Test
+    void closing_the_watch_removes_the_connection_shutdown_listener() {
+        ClientShutdown client = new ClientShutdown(recoverable(), true);
+        client.action.stopWatchingConnectionShutdowns();
+        client.finish(close -> false);
+        assertThat(client.action.closeAfterRecoveryEnded()).isNull();
+    }
+
+    @Test
     void mayHideRecovery_is_true_only_for_a_channel_that_is_neither_recoverable_nor_the_clients_own() {
         assertThat(actionOn(mock(Channel.class, withSettings().extraInterfaces(Recoverable.class))).mayHideRecovery()).as("Recoverable channel").isFalse();
         assertThat(actionOn(mock(ChannelN.class)).mayHideRecovery()).as("the client's own channel").isFalse();
@@ -352,8 +484,72 @@ class RabbitMqDeliveryFailureActionTest {
         );
     }
 
+    private static void awaitOrFail(CountDownLatch latch) {
+        try {
+            assertThat(latch.await(10, TimeUnit.SECONDS)).as("latch released in time").isTrue();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(e);
+        }
+    }
+
     private static Channel recoverable() {
         return mock(Channel.class, withSettings().extraInterfaces(Recoverable.class));
+    }
+
+    private static Stream<Arguments> connectionDropsByChannelKindAndCondition() {
+        return Stream.of(
+                argumentSet("Recoverable, condition rejects", recoverable(), false),
+                argumentSet("Recoverable, condition accepts", recoverable(), true),
+                argumentSet("wrapper, condition rejects", mock(Channel.class), false),
+                argumentSet("wrapper, condition accepts", mock(Channel.class), true),
+                argumentSet("channel could not reopen", mock(ChannelN.class), false)
+        );
+    }
+
+    private static Stream<Channel> channelsWithAndWithoutRecoveryInterface() {
+        return Stream.of(recoverable(), mock(Channel.class));
+    }
+
+    private static final class ClientShutdown {
+        private final RecoveryAwareAMQConnection delegate;
+        private final ShutdownSignalException signal;
+        private final RabbitMqDeliveryFailureAction action;
+        private final AtomicInteger decisions = new AtomicInteger();
+        private final AtomicReference<RuntimeException> conditionFailure = new AtomicReference<>();
+        private final AtomicReference<ShutdownSignalException> reason;
+
+        private ClientShutdown(Channel channel, boolean initiatedByApplication) {
+            ConnectionParams params = new ConnectionParams();
+            params.setClientProperties(Map.of());
+            delegate = new RecoveryAwareAMQConnection(params, mock(FrameHandler.class));
+            signal = new ShutdownSignalException(true, initiatedByApplication, null, delegate);
+            reason = new AtomicReference<>(signal);
+            when(channel.getCloseReason()).thenAnswer(call -> reason.get());
+            Connection outer = mock(Connection.class, delegatesTo(delegate));
+            action = RabbitMqDeliveryFailureAction.create(outer, channel, DeliveryFailurePolicy.REDELIVER, null,
+                    LoggerFactory.getLogger(getClass()));
+            action.watchConnectionShutdowns();
+        }
+
+        private void finish(Predicate<ShutdownSignalException> condition) {
+            finish(condition, true);
+        }
+
+        private void finish(Predicate<ShutdownSignalException> condition, boolean canReopen) {
+            delegate.addRecoveryCanBeginListener(close -> {
+                decisions.incrementAndGet();
+                try {
+                    if (condition.test(close) && canReopen) {
+                        reason.set(null);
+                    }
+                } catch (RuntimeException failure) {
+                    conditionFailure.set(failure);
+                }
+            });
+            assertThat(delegate.setShutdownCauseIfOpen(signal)).isTrue();
+            delegate.doFinalShutdown();
+        }
     }
 
     private RabbitMqDeliveryFailureAction actionOn(Channel channel) {
