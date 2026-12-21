@@ -74,6 +74,27 @@ class MongoEventStorePositionCounterTest {
         assertStartupRejectsCounter(1L, 1L, 1L, 100L, ReadConcern.LOCAL);
     }
 
+    @ParameterizedTest
+    @ValueSource(longs = {1L, 0L})
+    void startup_rejects_a_local_counter_below_the_majority_counter_after_deletion(long remainingPosition) {
+        String counterName = DcbMarkerModel.positionCollectionName("events");
+
+        assertThatThrownBy(() -> store((collection, concern) -> {
+            if (collection.equals(counterName)) {
+                if (ReadConcern.MAJORITY.equals(concern)) {
+                    return new Document(DcbMarkerModel.COUNTER_POSITION, 100L);
+                }
+                return remainingPosition == 0 ? null : new Document(DcbMarkerModel.COUNTER_POSITION, remainingPosition);
+            }
+            return remainingPosition == 0 ? null : new Document(OccurrentCloudEventExtension.POSITION, remainingPosition);
+        }, (filter, options) -> {
+            throw new AssertionError("Startup must not reserve a position");
+        }, creation -> {
+            throw new AssertionError("Startup must not create the counter");
+        })).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("below the counter read at majority (100)");
+    }
+
     @Test
     void startup_accepts_an_exhausted_counter_without_reserving_positions() {
         assertThatNoException().isThrownBy(() -> store(Long.MAX_VALUE, (filter, options) -> {

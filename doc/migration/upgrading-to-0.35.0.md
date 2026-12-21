@@ -140,6 +140,7 @@ other sections compile fine and behave differently, so read them first.
   stores and stream stores with positions on. They read the highest stored numeric position and then the counter
   on the primary, once at majority read concern and once at local read concern. At each read concern they refuse
   an unreadable counter or one below that position, including a missing counter when there are positioned events.
+  The local counter must also cover the value read at majority, even if all positioned events have been deleted.
   If you copied or renamed an event collection without its `<events>_position` collection, repair the counter
   before starting the store.
   A store with a valid counter at `Long.MAX_VALUE` can start, read and replay its events. If a batch needs more

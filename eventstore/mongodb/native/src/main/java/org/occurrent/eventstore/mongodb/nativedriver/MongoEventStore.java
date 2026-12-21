@@ -1493,12 +1493,15 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     // keys on a store that was never damaged. requireRepairedEvents refuses every event whose position is not a
     // positive integer, every event whose tag fields are not what an append writes, a counter no writer would
     // store and a position above the counter, a missing one counting as zero, at the cost of a collection scan. A store
-    // that writes positions, DCB or a stream store with positions on, refuses a counter that is missing, unreadable or
-    // below the highest position whatever requireRepairedEvents says, since reads in position order stop at the counter
-    // and the next append reserves a position an event already holds.
+    // that writes positions runs the counter checks regardless of requireRepairedEvents.
     private static void warnOrFailOnEventsDamagedByUpdateEvent(MongoCollection<Document> eventCollection, MongoCollection<Document> positionCollection, boolean requireRepairedEvents) {
-        checkPositionCounter(eventCollection, positionCollection, requireRepairedEvents, ReadConcern.MAJORITY);
-        checkPositionCounter(eventCollection, positionCollection, requireRepairedEvents, ReadConcern.LOCAL);
+        long majorityPosition = readCheckedPositionCounter(eventCollection, positionCollection, requireRepairedEvents, ReadConcern.MAJORITY);
+        long localPosition = readCheckedPositionCounter(eventCollection, positionCollection, requireRepairedEvents, ReadConcern.LOCAL);
+        if (localPosition < majorityPosition) {
+            throw new IllegalStateException("The local position counter of the event collection '" + eventCollection.getNamespace().getCollectionName() + "'"
+                    + " (" + localPosition + ") is below the counter read at majority (" + majorityPosition + ")."
+                    + " Follow the position counter section of doc/runbooks/update-event-repair.md.");
+        }
         Bson damaged = requireRepairedEvents ? UpdateEventDamage.wrongPositionOrTagIndex() : UpdateEventDamage.positionStoredAsString();
         // Whether one exists, not what is in it. Without the projection this pulls a whole stored event, payload and
         // all, into the startup path of an affected store.
@@ -1514,8 +1517,8 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     }
 
     // Writers reserve a position before inserting the event, so read the highest position first.
-    private static void checkPositionCounter(MongoCollection<Document> eventCollection, MongoCollection<Document> positionCollection,
-                                             boolean requireRepairedEvents, ReadConcern readConcern) {
+    private static long readCheckedPositionCounter(MongoCollection<Document> eventCollection, MongoCollection<Document> positionCollection,
+                                                   boolean requireRepairedEvents, ReadConcern readConcern) {
         // A numeric array element can match the number filter and sort above a scalar position.
         Bson scalarPositions = and(UpdateEventDamage.positionIsANumber(),
                 not(type(OccurrentCloudEventExtension.POSITION, BsonType.ARRAY)));
@@ -1538,6 +1541,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
                     ? UpdateEventRepairValidator.damagedEventsExist(eventCollection.getNamespace().getCollectionName())
                     : UpdateEventRepairValidator.counterBehindEvents(eventCollection.getNamespace().getCollectionName());
         }
+        return counter == null ? 0L : requireNonNull(UpdateEventDamage.counterValue(counter.get(DcbMarkerModel.COUNTER_POSITION)));
     }
 
     private static boolean collectionExists(MongoDatabase mongoDatabase, String collectionName) {

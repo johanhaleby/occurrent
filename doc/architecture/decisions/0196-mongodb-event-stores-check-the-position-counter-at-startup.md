@@ -24,9 +24,14 @@ sorting and taking the first result, so even an array like `[100]` cannot hide t
 from a check against a counter of 1. Positive infinity exceeds every counter the store can use.
 The stores read the highest position before the counter on the primary because writers reserve a
 position before storing the event. They compare the two values at majority read concern so a raise awaiting
-replication cannot make startup pass. They repeat the comparison at local read concern to catch a reset
-that has reached only the primary, since an append increments the primary's current counter. Each comparison
-uses two separate reads without a transaction, so the check also runs on a standalone server.
+replication cannot make startup pass. They repeat the comparison at local read concern because an append
+increments the primary's current counter.
+
+The local counter must also be at or above the counter read at majority. A consumer can keep its checkpoint
+after you delete the event at that position. The stores compare the counters even when no positioned events remain.
+
+Each comparison with the highest position uses two separate reads without a transaction, so the check also
+runs on a standalone server.
 
 The reservation checks the remaining range in the same MongoDB operation that increments the counter. When that
 update matches nothing, the store tries to create the counter with the last position of the batch. The upsert

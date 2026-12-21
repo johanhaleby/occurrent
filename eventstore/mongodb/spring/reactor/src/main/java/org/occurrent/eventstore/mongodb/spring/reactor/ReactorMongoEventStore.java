@@ -1549,8 +1549,16 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
     // store and a position above the counter, a missing one counting as zero, at the cost of a collection scan.
     private Mono<Void> warnOrFailOnEventsDamagedByUpdateEvent(String eventStoreCollectionName, ReactiveMongoTemplate mongoTemplate) {
         Bson damaged = requireRepairedEvents ? UpdateEventDamage.wrongPositionOrTagIndex() : UpdateEventDamage.positionStoredAsString();
-        return checkPositionCounter(eventStoreCollectionName, mongoTemplate, ReadConcern.MAJORITY)
-                .then(checkPositionCounter(eventStoreCollectionName, mongoTemplate, ReadConcern.LOCAL))
+        return readCheckedPositionCounter(eventStoreCollectionName, mongoTemplate, ReadConcern.MAJORITY)
+                .flatMap(majorityPosition -> readCheckedPositionCounter(eventStoreCollectionName, mongoTemplate, ReadConcern.LOCAL)
+                        .flatMap(localPosition -> {
+                            if (localPosition < majorityPosition) {
+                                return Mono.error(new IllegalStateException("The local position counter of the event collection '" + eventStoreCollectionName + "'"
+                                        + " (" + localPosition + ") is below the counter read at majority (" + majorityPosition + ")."
+                                        + " Follow the position counter section of doc/runbooks/update-event-repair.md."));
+                            }
+                            return Mono.empty();
+                        }))
                 .then(warnOrFailOnDamagedEvents(eventStoreCollectionName, mongoTemplate, damaged));
     }
 
@@ -1570,7 +1578,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
     }
 
     // Writers reserve a position before inserting the event, so read the highest position first.
-    private Mono<Void> checkPositionCounter(String eventStoreCollectionName, ReactiveMongoTemplate mongoTemplate, ReadConcern readConcern) {
+    private Mono<Long> readCheckedPositionCounter(String eventStoreCollectionName, ReactiveMongoTemplate mongoTemplate, ReadConcern readConcern) {
         // A numeric array element can match the number filter and sort above a scalar position.
         Bson scalarPositions = Filters.and(UpdateEventDamage.positionIsANumber(),
                 Filters.not(Filters.type(OccurrentCloudEventExtension.POSITION, BsonType.ARRAY)));
@@ -1602,7 +1610,8 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
                                         ? UpdateEventRepairValidator.damagedEventsExist(eventStoreCollectionName)
                                         : UpdateEventRepairValidator.counterBehindEvents(eventStoreCollectionName));
                             }
-                            return Mono.empty();
+                            return Mono.just(counterDocument == null ? 0L
+                                    : requireNonNull(UpdateEventDamage.counterValue(counterDocument.get(DcbMarkerModel.COUNTER_POSITION))));
                         }));
     }
 

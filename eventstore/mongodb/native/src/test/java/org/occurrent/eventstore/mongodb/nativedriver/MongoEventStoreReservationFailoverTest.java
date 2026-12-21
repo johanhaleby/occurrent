@@ -28,6 +28,8 @@ import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.occurrent.eventstore.api.dcb.DcbAppendResult;
 import org.occurrent.eventstore.api.dcb.DcbCriteria;
 import org.occurrent.eventstore.mongodb.dcb.internal.DcbMarkerModel;
@@ -114,6 +116,45 @@ class MongoEventStoreReservationFailoverTest {
     @Timeout(240)
     void startup_rejects_a_counter_reset_that_has_not_reached_a_majority() {
         assertStartupRejectsPendingCounterChange(100L, 1L);
+    }
+
+    @ParameterizedTest(name = "Delete all positioned events: {0}")
+    @ValueSource(booleans = {false, true})
+    @Timeout(240)
+    void startup_rejects_a_primary_only_counter_reset_after_deleting_the_highest_positioned_event(boolean deleteAllEvents) {
+        try (var direct = replicaSet.directClient(LaggingSecondaryReplicaSet.INITIAL_PRIMARY)) {
+            var database = direct.getDatabase(DATABASE);
+            var events = database.getCollection(COLLECTION);
+            var counter = database.getCollection(DcbMarkerModel.positionCollectionName(COLLECTION));
+            var counterId = eq("_id", DcbMarkerModel.POSITION_DOCUMENT_ID);
+            CloudEvent first = taggedEvent("First", "seed:1");
+            CloudEvent hundredth = taggedEvent("Hundredth", "seed:2");
+            assertThat(store.append(List.of(first)).lastSequencePosition()).isEqualTo(1L);
+            counter.withWriteConcern(WriteConcern.MAJORITY).updateOne(counterId, set(POSITION, 99L));
+            assertThat(store.append(List.of(hundredth)).lastSequencePosition()).isEqualTo(100L);
+            store.deleteEvent(hundredth.getId(), hundredth.getSource());
+            if (deleteAllEvents) {
+                store.deleteEvent(first.getId(), first.getSource());
+            }
+
+            replicaSet.stopReplicatingToSecondaries();
+            long resetPosition = deleteAllEvents ? 0L : 1L;
+            counter.withWriteConcern(WriteConcern.W1).updateOne(counterId, set(POSITION, resetPosition));
+
+            List<Long> remainingPositions = deleteAllEvents ? List.of() : List.of(1L);
+            for (ReadConcern concern : List.of(ReadConcern.MAJORITY, ReadConcern.LOCAL)) {
+                assertThat(events.withReadConcern(concern).find())
+                        .extracting(event -> ((Number) event.get(POSITION)).longValue())
+                        .containsExactlyElementsOf(remainingPositions);
+            }
+            assertThat(counter.withReadConcern(ReadConcern.MAJORITY).find(counterId).first().getLong(POSITION))
+                    .isEqualTo(100L);
+            assertThat(counter.withReadConcern(ReadConcern.LOCAL).find(counterId).first().getLong(POSITION))
+                    .isEqualTo(resetPosition);
+            assertThatThrownBy(this::openStore)
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("below the counter read at majority (100)");
+        }
     }
 
     private void assertStartupRejectsPendingCounterChange(long majorityPosition, long primaryPosition) {

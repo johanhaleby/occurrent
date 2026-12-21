@@ -229,6 +229,9 @@ position and then the counter on the primary, once at majority read concern and 
 At each read concern the counter must be an int32 or int64 at or above zero and cover that position. The lookup
 excludes strings and arrays so a malformed field cannot hide a valid position.
 
+The local counter must also be at least the counter read at majority. This check still applies if you deleted
+the highest positioned events or if no positioned events remain.
+
 A store can start, read and replay its events with a valid counter at `Long.MAX_VALUE`. If a batch needs more
 positions than remain, the store throws `IllegalStateException` before it changes the counter or writes an event.
 
@@ -253,8 +256,8 @@ repair. Raise the counter only after the last of them. The writers start only un
 at the end of step 6, which includes the read-back below. A position repaired after the raise can sit above the
 counter, so if one is, run the commands below again. A raise can also make a position the repair rejected eligible, which the repeat loop after
 the second run handles. The raise is a write like any other. If the primary steps down before it reaches
-a majority of the members, the new primary can come up with the old counter. The startup check compares
-stored positions with both the counter that reached a majority and the counter the primary would increment.
+a majority of the members, the new primary can come up with the old counter. If a counter reset is visible only
+on the primary, the startup check can still read the earlier counter at majority.
 A consumer can have a checkpoint beyond the highest stored position. It never sees a new event written at or
 below that checkpoint.
 Write the raise with `w: "majority"` yourself, as below. MongoDB 5.0 and later default to `w: "majority"` on most
