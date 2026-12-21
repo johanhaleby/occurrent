@@ -383,10 +383,13 @@ public final class PositionBackfill {
      *
      * <p>For a counter repair, keep the writers stopped and use trusted records to establish a minimum before
      * calling this method. It must cover the highest stored position, every position a consumer recorded and
-     * every value the counter ever held. If you can't establish that minimum, keep the writers stopped.
+     * every value the counter ever held.
      *
-     * <p>Use majority write concern for a repair. Before restarting the writers, read back the counter at majority
-     * and make sure it is an int32 or int64 at or above the minimum you established. Follow the other restart
+     * <p>Use an event position for that minimum only if your records explain it. If you can't establish the
+     * minimum, keep the writers stopped and decide how to recover before changing the counter.
+     *
+     * <p>Use majority write concern for a repair. Confirm the counter write with a majority read-back that shows
+     * an int32 or int64 at or above the minimum you established. Before restarting the writers, follow the other
      * checks in {@code doc/runbooks/update-event-repair.md}.
      *
      * <p>For a backfill, keep the application stopped until the backfill is verified as described in

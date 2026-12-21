@@ -260,6 +260,8 @@ Establish and record a trusted minimum `<n>` before changing the counter. Use th
 establish for these three values:
 
 1. The highest numeric position in the event collection, including any position you restored by hand.
+   Use an event position for `<n>` only if your records explain why that event has that position. If they
+   don't, keep the writers stopped and decide how to recover before changing the counter.
 2. Every position any consumer recorded for this store, including `lastSequencePosition`. Check where each
    consumer keeps its position, including checkpoint stores outside the event database and records for consumers
    that are offline.
@@ -269,8 +271,8 @@ establish for these three values:
    For a double or `Decimal128`, round up the higher of the stored value and the value read through a double.
 
 After the position repairs in this pass, run the following query on the primary and repeat it with
-`readConcern("local")`. Use the higher result. Both reads include string positions you've restored as numbers
-and skip positions still stored as strings.
+`readConcern("local")`. Check the higher result against your records before using it for `<n>`.
+Both reads include string positions you've restored as numbers and skip positions still stored as strings.
 
 ```javascript
 db.events.find({ $expr: { $isNumber: "$position" } }, { position: 1 }).sort({ position: -1 }).limit(1).readConcern("majority")
@@ -363,9 +365,9 @@ position existed, which is [damage this cannot find](#the-damage-this-cannot-fin
 give it a position it never had. If it is the oldest event, a store without DCB whose position is only on by default
 also turns position off for the whole collection at its next startup.
 
-**A position you set by hand has to be one the store could have assigned.** It has to be above zero, no other event
-may hold it, and you must include it when you recheck `<n>` before changing the counter. The unique `position`
-index refuses a value another event holds.
+When you set a position by hand, use the original position from your records. It has to be above zero, and the
+unique `position` index refuses a value another event holds. Include the restored position when you recheck
+`<n>` before changing the counter.
 
 A store with `requireRepairedEvents` on refuses to start if a position is at or below zero. A store that writes
 positions or has `requireRepairedEvents` on also refuses if a numeric position exceeds the counter. Check both
@@ -403,22 +405,29 @@ tag array. Keep the writers stopped for this run as well, and recheck `<n>` afte
 A plain stream event has no tag array to rebuild, so the run does nothing for it and the position you recorded
 above is the only record of the fix.
 
-**Repeat until the counter and the repair agree.** The repair rejects a position above a positive counter as
-`POSITION_ABOVE_COUNTER`, and it reads the counter as it stands during that run. A counter that is still stale when the
-run starts therefore rejects a string, or a tag array rebuild, that the raised counter would have accepted, and a higher
-numeric position you restored by hand can be what raises the counter far enough. So the raise does not end the work. The
-writers stay stopped through all of it, and the loop is:
+The repair checks positions against the positive counter it reads during that run. After a raise, a rerun can
+finish a string position conversion or a tag array rebuild that the earlier counter blocked.
+
+The majority read-back confirms the counter write. The rerun checks whether the stored position is at or below
+the counter it reads. Use your records to establish the original position before the write.
+
+If you raise the counter higher than needed, the next append reserves positions above the raised value and
+skips the numbers in between.
+
+Keep the writers stopped through every pass.
 
 1. Run the repair and write down its range, as above.
-2. Recheck `<n>` against the evidence and any positions restored since the last pass. Include any higher counter
-   value you read back earlier. With a trusted `<n>`, raise the counter and read it back at majority.
+2. Recheck `<n>` against [the same evidence](#the-minimum-safe-counter-value), including records for positions
+   restored since the last pass and any higher counter value you read back earlier. With a trusted `<n>`, raise
+   the counter and read it back at majority.
 3. Look at the unrecoverable events that run reported. If any is `POSITION_ABOVE_COUNTER` and its position is now at or
    below the counter you read back, or you have restored a position by hand since that run, go back to step 1 and run the
    repair again. Keep every run's range.
 4. Stop when a run reports no `POSITION_ABOVE_COUNTER` event at or below the counter you last read back. That makes
    the loop stable and does not let the writers start. Go on to step 6.
 
-A `POSITION_ABOVE_COUNTER` event still above the final counter is one you decided to leave, as step 5 describes.
+A `POSITION_ABOVE_COUNTER` event whose position is still a string can stay above the final counter if you
+decided to leave it, as step 5 describes.
 If a check in step 6 finds damage, it sends you back to step 1 of this loop, as [the restart rule](#the-restart-rule) says.
 
 ### 6. [you] Verify
@@ -468,8 +477,8 @@ count can also find a plain stream event whose `position` holds `null`, which th
 since nothing in the document says what it was. Set the position your own records say it had, or turn
 `requireRepairedEvents` off once you have accepted the loss.
 
-Run the last two queries in order. The `find` returns the highest valid position, if there is one. That position
-must be at or below the counter that `findOne` returns.
+Run the last two queries in order. The `find` returns the highest position that matches `validPosition`, if
+there is one. That position must be at or below the counter that `findOne` returns.
 
 The `$type` expression in `findOne` checks the whole `position` field, so it skips doubles and arrays even if an
 array contains an int32 or an int64. If it returns `null`, the counter document is missing or its `position` has
@@ -498,9 +507,9 @@ The writers can restart when the counter has room for appends and all four check
 4. On a majority read, the four counts are `0` apart from the events you accepted in step 5, and the `find`
    returns no position above the counter.
 
-The four counts can be above `0` for events you accepted in step 5. Those are events with a position left as a
-string, `POSITION_ABOVE_COUNTER` events you left alone, and plain stream events whose `position` holds `null`.
-The counter still has to cover every valid numeric position.
+The four counts can be above `0` for events you accepted in step 5. Those include events with a position left
+as a string and plain stream events whose `position` holds `null`. The counter still has to cover every
+position that matches `validPosition`.
 
 A repair that reported success is not enough for check 4. The repair and the hand fixes can be written at `w: 1`, and a
 failover can roll back a restored string position or a rebuilt tag array after the tool said it succeeded. The counter
@@ -633,9 +642,8 @@ one that is zero or negative is reported as `POSITION_NOT_POSITIVE`, and one abo
 in the sequence for instance, and nothing distinguishes it from the event's own. The tool converts it to a number,
 counts a repair and reports nothing, because nothing in the store records what the position was.
 
-This matters only if your update functions set `position`. If they did, step 6 passing is not the same as the
-positions being right, and the events those functions touched need checking against an external record. If they left
-`position` alone, which is the ordinary case, every restored position came from the event itself.
+If an update function set `position` or someone edited it by hand, check the affected event's original position
+against your records. Step 6 checks the position as stored, including whether the counter covers it.
 
 ## Rollback considerations
 

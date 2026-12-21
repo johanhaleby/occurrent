@@ -147,8 +147,12 @@ other sections compile fine and behave differently, so read them first.
   If you copied or renamed an event collection without its `<events>_position` collection, repair the counter
   with the writers stopped. Use trusted records to establish a minimum before changing the counter. It must cover
   the highest stored position, every position a consumer recorded and every value the counter ever held.
-  Keep the writers stopped if you can't establish that minimum. After writing the counter, read it back at majority
-  and complete the restart checks in the [update-event repair runbook](../runbooks/update-event-repair.md#position-counter-repair).
+
+  Use an event position for that minimum only if your records explain it. If you can't establish the minimum,
+  keep the writers stopped and decide how to recover before changing the counter.
+
+  Confirm the counter write with a majority read-back and complete the restart checks in the
+  [update-event repair runbook](../runbooks/update-event-repair.md#position-counter-repair).
 
 ### Subscriptions and catch-up
 
