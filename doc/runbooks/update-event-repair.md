@@ -248,6 +248,10 @@ counter as `lastSequencePosition`, so a consumer may have recorded any such valu
 because the append that reserved them failed. Were the counter lowered below such a value, the next appends would
 take positions that consumer has already read past, and it would never see their events.
 
+The startup check compares the counter with the positions of events still stored. If you lower the counter by
+hand to match the highest position that remains after deleting events and the write reaches a majority before
+restart, the store starts and the next append reuses positions a consumer may have already read past.
+
 The counter has to end at or above the highest position any event holds, and a writer that starts while it is lower
 can reserve a position an event already holds, or one a consumer has read past. So the raise comes last. Stop every
 application that writes to the store before the first position repair in this step, and keep them stopped through
@@ -320,7 +324,7 @@ whose `position` is not a number. It sets no write concern of its own, so the wr
 connection string give it, which on a primary-secondary-arbiter set can be `w: 1`. Set `w=majority` in the connection
 string you give it, stop the writers while it runs, and make the same read-back afterwards. That is enough only when the highest stored position is no higher than that sum.
 A store reserves positions before the append's transaction starts, so an append that then fails or is refused never
-uses the positions it reserved, and no store reuses the position of a deleted event. On a store where that happened
+uses the positions it reserved, and deleting an event does not change the counter. On a store where that happened
 often enough, the highest position is above the number of events plus the slack, so run the `find` above and
 compare before relying on `seedCounter()`.
 
