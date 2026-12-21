@@ -56,6 +56,7 @@ import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.assertj.core.api.SoftAssertions.assertSoftly;
 import static org.awaitility.Awaitility.await;
 
 /**
@@ -450,6 +451,51 @@ class LiveStartLosingSubscriptionModelTest {
             assertThat(model.isLive(stuckId)).as("whether the open reached live after the start timed out").isTrue();
         } finally {
             releaseOpen.countDown();
+            delegate.shutdown();
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    void stop_after_a_timed_out_start_prevents_the_next_automatic_resume() throws Exception {
+        String first = "first-subscription";
+        String second = "second-subscription";
+        InMemorySubscriptionModel delegate = new InMemorySubscriptionModel();
+        LiveStartLosingSubscriptionModel model = new LiveStartLosingSubscriptionModel(delegate, true, true, () -> {
+        }).neverLosingAnOpen();
+        CountDownLatch releaseOpen = new CountDownLatch(1);
+        CompletableFuture<Thread> heldOpen = new CompletableFuture<>();
+        try {
+            subscribePausedOnFirstOpen(model, first, () -> {
+            });
+            subscribePausedOnFirstOpen(model, second, () -> {
+            });
+            model.beforeTheNextResumedOpen(() -> holdAutomaticOpen(heldOpen, releaseOpen));
+            model.startResumingWhereItWasHeldOnceThisReturns(() -> {
+            });
+
+            Throwable failure = catchThrowable(() -> model.start(true));
+
+            assertThat(failure).hasCauseInstanceOf(TimeoutException.class);
+            Thread worker = heldOpen.get(5, TimeUnit.SECONDS);
+            String blocked = model.isRunning(first) ? first : second;
+            String waiting = blocked.equals(first) ? second : first;
+            assertThat(model.isPaused(waiting)).as("whether the worker has yet to claim the other subscription").isTrue();
+            model.cancelSubscription(blocked);
+            model.stop();
+            releaseOpen.countDown();
+            assertThat(worker.join(Duration.ofSeconds(5))).as("whether the automatic batch finished").isTrue();
+
+            assertSoftly(softly -> {
+                softly.assertThat(model.isPaused(waiting)).as("whether the other subscription stayed paused").isTrue();
+                softly.assertThat(delegate.isRunning()).as("whether the delegate restarted after stop").isFalse();
+            });
+        } finally {
+            releaseOpen.countDown();
+            Thread worker = heldOpen.getNow(null);
+            if (worker != null) {
+                worker.join(Duration.ofSeconds(5));
+            }
             delegate.shutdown();
         }
     }
