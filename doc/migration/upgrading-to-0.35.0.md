@@ -2284,10 +2284,10 @@ your own executors.
 If delivery stalls, check the queue for messages waiting to be delivered or acknowledged. The Spring Boot
 `rabbitMqBroker` health indicator for the source reports `status` and `connected`.
 
-| Source status | Spring Boot health | Executor checks |
+| Source status | Spring Boot health | What to check |
 |---|---|---|
 | `OPEN` | `UP` if the connection reports itself open, `DOWN` otherwise | Check for rejected tasks in the executors you supplied to the RabbitMQ client, starting with the shared consumer executor. A rejected task can leave delivery callbacks waiting on an open channel. |
-| `AWAITING_SHUTDOWN` | `DOWN` | Check whether the NIO connection shutdown executor rejected the shutdown task. If you haven't set a separate one, check the NIO I/O executor. |
+| `AWAITING_SHUTDOWN` | `DOWN` | If you use a connection decorator, check that it forwards [shutdown listener registration and the client's shutdown signals](#the-rabbitmq-connection-recovery-condition) so the source receives the notification it's waiting for. Check whether the NIO connection shutdown executor rejected the shutdown task. If you haven't set a separate one, check the NIO I/O executor. |
 
 If an executor rejected a task, correct its configuration so it accepts tasks while the connection is in use.
 If delivery stays stalled, close the affected sources and connection, then open a new connection and build the
