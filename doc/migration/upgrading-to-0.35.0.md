@@ -235,12 +235,11 @@ other sections compile fine and behave differently, so read them first.
   subscription at the present reads the change stream once to record its position, and `waitUntilStarted(..)` and
   `start(true)` throw `UnsupportedStartAtException` when that read gives none. Compiles unchanged.
 - [A MongoDB subscription whose history is lost is refused when restarts are off](#a-mongodb-subscription-whose-history-is-lost-is-refused-when-restarts-are-off).
-  With `restartSubscriptionsOnChangeStreamHistoryLost` off, `waitUntilStarted(..)` and `start(true)` throw
-  `UnsupportedStartAtException` for a `NativeMongoSubscriptionModel` or `SpringMongoSubscriptionModel` subscription
-  whose change stream history is gone. In 0.34.0 a `waitUntilStarted()` with no timeout never returned, one with a
-  timeout answered `false`, and `start(true)` returned. Through a mongos, a subscription at a stored position, or at
-  a present that `subscribe(..)` read earlier than right before its change stream opened, such as on a stopped model,
-  counts as started once the change stream's first reply came, whatever that setting is. Compiles unchanged.
+  When MongoDB reports lost history and all listeners asked about the loss return normally without taking over,
+  or none is asked, the blocking models use `restartSubscriptionsOnChangeStreamHistoryLost`. With it off,
+  `waitUntilStarted(..)` and `start(true)` throw `UnsupportedStartAtException` for the refused start. Through a
+  mongos, a subscription with an earlier checkpoint counts as started once the change stream's first reply
+  comes, whatever that setting is. Compiles unchanged.
 - [A MongoDB subscription refuses a checkpoint with a missing operation time](#a-mongodb-subscription-refuses-a-checkpoint-with-a-missing-operation-time).
   The earlier rewind stays pending if a replacement start supplies the refused checkpoint directly or by calling
   the rewind's `get(..)`. A plain resume can encounter the same refusal. Pass a start with a valid checkpoint to resume
@@ -3165,9 +3164,8 @@ The checkpoint of a live event holds a change stream resume token, so a restart 
 history to still reach back to it. On MongoDB that is the oplog. Once it no longer does, a catch-up subscription
 doesn't restart the subscription from the present, as
 [A subscription whose resume token is gone stops instead of restarting from now](#a-subscription-whose-resume-token-is-gone-stops-instead-of-restarting-from-now)
-describes. A MongoDB subscription model with no catch-up subscription wrapping it stops the subscription with an error
-in the log, or restarts it from the present when it is set to restart after lost history, which skips the events in
-between.
+describes. For the blocking MongoDB models used on their own, see
+[history-loss recovery](#a-mongodb-subscription-whose-history-is-lost-is-refused-when-restarts-are-off).
 
 ### Under a competing consumer
 
@@ -3185,9 +3183,9 @@ competingConsumerSubscriptionModel.subscribe("my-read-model", filter, StartAt.dy
 Return a start of your own, such as `StartAt.subscriptionModelDefault()`, while your store holds no checkpoint yet,
 since `StringBasedCheckpoint` refuses `null`.
 
-When a node gets the lease back after losing it, the model it wraps resumes from where that node last ran. Events can
-be delivered again. None are skipped, unless the change stream history no longer reaches back to that position and the
-model is set to restart after lost history, which restarts the subscription from the present.
+When a node gets the lease back after losing it, the model it wraps tries to resume from where that node last ran.
+Events can be delivered again. If the checkpoint has expired, see
+[history-loss recovery](#a-mongodb-subscription-whose-history-is-lost-is-refused-when-restarts-are-off).
 
 ### Spring Boot
 
@@ -5377,6 +5375,9 @@ couldn't read a restart position from MongoDB following a loss of change stream 
 If the model gives up trying to dispatch a resume to its executor, it restores the prior paused state. If the call
 already returned a handle, `waitUntilStarted(..)` throws the executor failure.
 
+Decide whether you can skip events before trying a plain resume. If every event is needed, keep the subscription
+paused and use a catch-up subscription that replays the event store before it goes live.
+
 With no rewind pending after the refusal, `resumeSubscription(id)` tries to open at the checkpoint of the last event
 the paused run finished handling. If an action is still running, the worker waits for it to return before choosing
 where to open the stream. If the action throws, its event is eligible for delivery again.
@@ -5384,25 +5385,20 @@ where to open the stream. If the action throws, its event is eligible for delive
 The recovery handle can report started while the action is still running. This lets an action resume its own
 subscription and wait for the handle before returning.
 
-If MongoDB can open that checkpoint, delivery continues after it. If MongoDB has lost its history and no listener
-takes over, `restartSubscriptionsOnChangeStreamHistoryLost` decides what happens.
-
-* With restarts on, the model tries to restart at the present. When it opens there, it skips the events between the
-  last handled checkpoint and the new start position.
-* With restarts off, the model frees the subscription id. `waitUntilStarted(..)` on the original subscription handle
-  and the new resume handle throws `UnsupportedStartAtException` with the lost checkpoint. You can subscribe again
-  with the same id.
-
-See the [refused rewind runbook](../runbooks/mongodb-subscription-refused-rewind.md) for recovery steps.
+If MongoDB can open that checkpoint, delivery continues after it. If its history is gone, follow the
+[refused rewind runbook](../runbooks/mongodb-subscription-refused-rewind.md) for the outcomes of a plain resume and
+how to recover if a listener fails.
 
 If a new subscription fails to start with this error, restore its last valid checkpoint or replay from the event
 store. Starting at the present can skip events the subscription still needs to handle.
 
 ## A MongoDB subscription whose history is lost is refused when restarts are off
 
-`NativeMongoSubscriptionModel` and `SpringMongoSubscriptionModel` don't restart a subscription whose change stream
-history is lost while `restartSubscriptionsOnChangeStreamHistoryLost` is off, which is the default. That hasn't
-changed. What changes is what a caller waiting for the subscription to start sees:
+`NativeMongoSubscriptionModel` and `SpringMongoSubscriptionModel` ask their history-loss listeners before
+applying `restartSubscriptionsOnChangeStreamHistoryLost`. The setting applies when every listener asked about
+the loss returns normally without taking over or when none is asked.
+
+With the setting off, which is the default on these models, the following happens.
 
 * When MongoDB reports the loss as the change stream opens, or through a mongos with the change stream's first
   reply, `waitUntilStarted()` and `start(true)` throw an
@@ -5414,12 +5410,17 @@ changed. What changes is what a caller waiting for the subscription to start see
   `CompetingConsumerSubscriptionModel` forgets the subscription on that node, as it does for any refused start.
 * The id is free, so `subscribe(..)` with it works again.
 * A loss on a later read, after the handle answered that the subscription started, tells the listeners and frees the
-  id the same way. Every handle of the subscription, the one `subscribe(..)` returned and each one a resume returned,
-  throws the `UnsupportedStartAtException` from its next `waitUntilStarted(..)` on, and so does a handle a
-  `CompetingConsumerSubscriptionModel` returned.
+  id the same way. The original handle and every resume handle without a failure of its own throw
+  `UnsupportedStartAtException` from their next `waitUntilStarted(..)` on. A
+  `CompetingConsumerSubscriptionModel` handle asks the handle it wraps.
 
 In 0.34.0 the model removed the subscription and released no waiter, so a `waitUntilStarted()` with no timeout never
 returned, one with a timeout answered `false`, and `start(true)` returned.
+
+If a listener throws before taking over and the retry strategy gives up, the worker stops without recording
+a history-loss refusal. The id stays in `subscriptionIds()`, and `isRunning(id)` can still return `true`.
+The [refused rewind runbook](../runbooks/mongodb-subscription-refused-rewind.md#listener-retries-that-give-up)
+lists the log messages that identify this case.
 
 Through a mongos, whatever `restartSubscriptionsOnChangeStreamHistoryLost` is set to, a subscription that opens at a
 stored position, or at the position a resumed subscription read to, such as after a pause, `stop()` and `start(true)`,
@@ -5452,24 +5453,30 @@ for opening the change stream and for its `maxAwaitTime`, or the server's defaul
 
 ### What to do
 
-Pick one, as the exception's message says:
+Decide whether the subscription must deliver every event since the lost checkpoint.
 
-* Subscribe through a catch-up subscription, which replays from the event store and then goes live.
-* When a durable subscription model stores the subscription's checkpoint, remove it from the durable storage, so the
-  subscription starts again from the position it is subscribed at. With more than one instance, remove it with every
-  instance stopped and start them all again with the same start, as
+* If every event is needed, keep the subscription paused and recover with a catch-up replay before live delivery.
+  If a refusal already freed the id, start the replacement through the catch-up model.
+* If the subscription's configured start covers the events you need, you can remove its saved checkpoint from durable
+  storage so it uses that start again. With more than one instance, stop every instance before removing the
+  checkpoint and restart them with the same start. Deleting the saved checkpoint for a subscription configured to
+  start at the present or at the model default skips events since the lost checkpoint.
   [Changing a checkpoint or marker that several instances share](#changing-a-checkpoint-or-marker-that-several-instances-share)
-  describes. Deleting the checkpoint of a subscription that starts from now or at the subscription model default skips
-  the events since that checkpoint, even with every instance stopped, because the first instance to start finds
-  nothing stored and starts at the present.
-* Turn `restartSubscriptionsOnChangeStreamHistoryLost` on, which restarts the subscription at the present and skips
-  what was written in between.
+* If skipping events is acceptable, you can turn `restartSubscriptionsOnChangeStreamHistoryLost` on. When all
+  listeners asked about the loss return normally without taking over or none is asked, the model tries to restart
+  at the present. A successful restart skips the events between the lost checkpoint and the new start.
+
+If listener retries gave up, pause the registration for catch-up recovery. To retry the existing subscription
+when skipping is acceptable, fix the listener, pause the subscription and resume it. To reuse its id for a
+fresh subscription, cancel the existing registration first.
+[Refused rewind runbook](../runbooks/mongodb-subscription-refused-rewind.md#listener-retries-that-give-up)
 
 ## A subscription handle throws once the model gives the subscription up
 
 In 0.34.0 a `Subscription` handle kept answering `true` from `waitUntilStarted(..)` once its subscription had started,
 also after a pause, a stop or a lost lock race. That still holds for those three. For a handle that
-`NativeMongoSubscriptionModel` or `SpringMongoSubscriptionModel` returned, two cases now throw instead:
+`NativeMongoSubscriptionModel` or `SpringMongoSubscriptionModel` returned, the following applies after history
+loss when all listeners asked about the loss return normally without taking over or none is asked.
 
 * With `restartSubscriptionsOnChangeStreamHistoryLost` off, a loss of the change stream's history on a later read
   refuses the subscription for good. The next `waitUntilStarted(..)` throws the refusal, an
@@ -5477,12 +5484,15 @@ also after a pause, a stop or a lost lock race. That still holds for those three
 * With `restartSubscriptionsOnChangeStreamHistoryLost` on, a restart from the present that gets no position holds the
   subscription paused. Each `waitUntilStarted(..)` throws the reason until a resume starts the subscription again.
 
+If a listener throws before taking over and the retry strategy gives up, the model keeps the id without recording
+a history-loss refusal. [Listener retry errors and recovery](../runbooks/mongodb-subscription-refused-rewind.md#listener-retries-that-give-up)
+
 A cancel or a shutdown ends a hold and frees the id. A handle of a subscription that had started answers `true` again,
 and one of a subscription that never started throws an `UnsupportedStartAtException` saying that the subscription was
 cancelled while it was held paused and can be subscribed again with the same id.
 
-A refusal reaches every handle of the subscription, the one `subscribe(..)` returned and each one a resume returned. A
-hold reaches the handles returned up to the held run, so a handle a later resume returned answers for that later run. A
+A permanent refusal reaches the original handle and every resume handle without a failure of its own. A hold
+reaches the handles returned up to the held run, so a handle a later resume returned answers for that later run. A
 handle a `CompetingConsumerSubscriptionModel` returned over one of them asks the handle it wraps, so it throws too.
 [ADR 181](../architecture/decisions/0181-a-subscription-handle-throws-once-the-model-gives-the-subscription-up.md) has
 the reasons.
