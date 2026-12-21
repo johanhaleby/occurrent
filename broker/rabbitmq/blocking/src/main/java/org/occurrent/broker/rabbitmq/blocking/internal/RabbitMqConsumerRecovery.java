@@ -118,10 +118,12 @@ public final class RabbitMqConsumerRecovery {
     /**
      * Checks the supplied connection and channel for {@link Recoverable} before the source sets up the channel.
      * <p>
-     * If wrappers expose only {@link Connection} and {@link Channel}, this check accepts them even if the client
-     * underneath recovers. With topology recovery off, the source starts and then consumes nothing after the client
-     * reopens the channel without its consumer. Pass the client's own {@link AutorecoveringConnection} to the source
-     * builder or keep topology recovery on so the client restores the consumer.
+     * For automatic recovery, pass the Java client's own {@link AutorecoveringConnection} directly to the builder.
+     * <p>
+     * If both the connection and channel wrappers hide {@link Recoverable}, this check accepts them. The source starts
+     * without recovery listeners. With topology recovery off, the source stops consuming after a recovery. With topology
+     * recovery on, the client can send a consumer tag the recovered channel already accepted and RabbitMQ can close the
+     * shared connection with 530.
      *
      * @throws IllegalArgumentException if the connection or channel implements {@code Recoverable} and the connection
      *                                  is not the Java client's own {@code AutorecoveringConnection}
@@ -138,16 +140,13 @@ public final class RabbitMqConsumerRecovery {
     }
 
     /**
-     * Starts following the recoveries of the Java client's own {@link AutorecoveringConnection}. The connection must
-     * be the one passed to the source builder. On the client's recovering channel, {@link Channel#getConnection()}
-     * returns the plain connection underneath.
+     * Starts following the recoveries of the Java client's own {@link AutorecoveringConnection} passed directly to
+     * the source builder. On the client's recovering channel, {@link Channel#getConnection()} returns the plain
+     * connection underneath.
      * <p>
-     * Wrappers that expose only {@link Connection} and {@link Channel} pass the startup check. This method adds no
-     * recovery listeners for them.
-     * <p>
-     * With those wrappers and topology recovery off, the source starts and then consumes nothing after the client
-     * reopens the channel without its consumer. Pass the client's own {@code AutorecoveringConnection} to the builder
-     * or keep topology recovery on so the client restores the consumer.
+     * If both the connection and channel wrappers hide {@link Recoverable}, this method adds no recovery listeners.
+     * With topology recovery off, the source stops consuming after a recovery. With topology recovery on, the client can
+     * send a consumer tag the recovered channel already accepted and RabbitMQ can close the shared connection with 530.
      * <p>
      * A detached source adds no listeners.
      *

@@ -219,8 +219,8 @@ import static java.util.Objects.requireNonNull;
  * <p>
  * <strong>A delivery finishing while the connection is down is left for RabbitMQ to deliver again.</strong> Its
  * acknowledgement cannot be sent, since the channel it would go on is closed, and RabbitMQ has put the delivery back on
- * the queue for the dropped connection. On a connection with automatic recovery this source logs that at {@code warn}
- * and keeps its channel, and the recovered channel delivers the message again once the recovery has registered the
+ * the queue for the dropped connection. On the Java client's own {@code AutorecoveringConnection}, the source logs
+ * that at {@code warn} and keeps its channel. The recovered channel delivers the message again once recovery registers the
  * consumer on it. With topology recovery turned on, which a {@code ConnectionFactory} has by default, the client
  * registers the consumer. With it turned off this source registers a new consumer on its first poll after the
  * recovery has finished, once the worker has no delivery left from the old one. Stopping instead would mean closing the
@@ -1417,10 +1417,12 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
          * With {@link #declareTopology(boolean) declareTopology(false)} a queue that does not exist fails the build
          * with a {@link RabbitMqSourceException}.
          * <p>
-         * Wrappers that expose only {@link Connection} and {@link Channel} can hide automatic recovery from the
-         * startup check. The source starts but consumes nothing after recovery if topology recovery is off.
-         * Pass the Java client's own {@code AutorecoveringConnection} or keep topology recovery on so the client
-         * restores the consumer.
+         * For automatic recovery, pass the Java client's own {@code AutorecoveringConnection} directly to the builder.
+         * <p>
+         * If both the connection and channel wrappers hide {@link Recoverable}, the source can start without recovery
+         * listeners. With topology recovery off, the source stops consuming after a recovery. With topology recovery on,
+         * the client can send a consumer tag the recovered channel already accepted and RabbitMQ can close the shared
+         * connection with 530.
          *
          * @throws IllegalArgumentException if the connection or its channel implements {@link Recoverable} and
          *                                  the builder was given a connection other than the Java client's own

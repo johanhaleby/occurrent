@@ -1,20 +1,21 @@
-# Restore a RabbitMQ source that fails to start or stops consuming after recovery
+# Restore a RabbitMQ source that fails at startup or during recovery
 
 Follow these steps if startup throws an `IllegalArgumentException` that names the queue and asks for the Java
 client's own `AutorecoveringConnection`. The startup check throws when a connection wrapper or its channel implements
 `Recoverable`.
 
-Follow the same steps if the source starts but consumes nothing after a recovery with topology recovery off. A
-wrapper that exposes only `Connection` and returns wrappers that expose only `Channel` passes the startup check
-even if the client underneath recovers.
+Follow the same steps if your connection and channel wrappers hide `Recoverable`. The source can start without
+recovery listeners.
+
+With topology recovery off, the source stops consuming after a recovery. With topology recovery on, the client can
+send a consumer tag the recovered channel already accepted. RabbitMQ can close the shared connection with 530 and
+disconnect every consumer on it.
 
 1. Find the connection passed to `RabbitMqCloudEventSource.builder(...)` or `RabbitMqDomainEventSource.builder(...)`
    for that queue. Check whether a metrics or tracing wrapper wraps the connection from `ConnectionFactory`.
 2. Pass the `AutorecoveringConnection` returned by `ConnectionFactory.newConnection()` directly to the source builder.
-   Use that connection with either setting for topology recovery.
+   This is the supported setup for automatic recovery with either topology recovery setting.
 3. Restart the application. When the source's subscription is running, check in RabbitMQ that the queue has its
    consumer and that pending deliveries are being handled.
 
-If you keep wrappers that expose only `Connection` and `Channel`, leave topology recovery on so the client
-restores the consumer. The duplicate consumer tag risk with those wrappers is described in the
-[RabbitMQ upgrade guide](../migration/upgrading-to-0.35.0.md#wrapped-rabbitmq-connections-with-automatic-recovery).
+See the [RabbitMQ upgrade guide](../migration/upgrading-to-0.35.0.md#wrapped-rabbitmq-connections-with-automatic-recovery).

@@ -392,9 +392,8 @@ other sections compile fine and behave differently, so read them first.
 #### RabbitMQ
 
 - [Wrapped RabbitMQ connections with automatic recovery](#wrapped-rabbitmq-connections-with-automatic-recovery).
-  Both source builders throw `IllegalArgumentException` if a wrapped connection or its channel implements
-  `Recoverable`. A source that starts with wrappers that hide recovery can stop consuming after a recovery with
-  topology recovery off.
+  For automatic recovery, pass the Java client's own `AutorecoveringConnection` directly to either source builder.
+  Both builders throw `IllegalArgumentException` if a wrapped connection or its channel implements `Recoverable`.
 - [A RabbitMQ source consumes again after a recovery without topology recovery](#a-rabbitmq-source-consumes-again-after-a-recovery-without-topology-recovery).
   A source on the Java client's own recovering connection can register a new consumer after a recovery with topology
   recovery turned off. A source stops in three cases where it kept running in 0.34.0. Two log lines change their text.
@@ -2233,17 +2232,20 @@ nothing to add, and the four entries stay in `UpgradeToOccurrent_0_34`.
 wrapper. The builder rejects the connection before declaring topology or starting a consumer and closes the
 channel it opened for the check.
 
-Pass the Java client's own `AutorecoveringConnection` from `ConnectionFactory.newConnection()` directly to the
-builder. A plain connection with automatic recovery disabled is also accepted. Make this change where you
-create the source or supply its connection bean. The OpenRewrite recipe cannot select the connection for you.
+For automatic recovery, pass the Java client's own `AutorecoveringConnection` from
+`ConnectionFactory.newConnection()` directly to the builder. Make this change where you create the source or supply
+its connection bean. The OpenRewrite recipe cannot select the connection for you.
 
-A wrapper that exposes only `Connection` and returns wrappers that expose only `Channel` passes the startup check
-even if the client underneath recovers. The source starts, but with topology recovery off the client reopens the
-channel without its consumer and the source consumes nothing after recovery.
+A plain connection with automatic recovery disabled is also accepted.
 
-If you keep both wrappers, leave topology recovery on so the client restores the consumer. The client can still send
-the same consumer tag twice through those wrappers during topology recovery, and RabbitMQ can close the shared
-connection with 530. See [the startup runbook](../runbooks/rabbitmq-source-startup.md) and
+A connection wrapper and its channel wrapper can both hide `Recoverable`. The startup check accepts them and the
+source starts without recovery listeners.
+
+With topology recovery off, the client reopens the channel without its consumer and the source stops consuming
+after a recovery. With topology recovery on, the client can send a consumer tag the recovered channel already
+accepted. RabbitMQ can close the shared connection with 530 and disconnect every consumer on it.
+
+See [the startup runbook](../runbooks/rabbitmq-source-startup.md) and
 [#1354](https://github.com/johanhaleby/occurrent/issues/1354).
 
 ## A RabbitMQ source consumes again after a recovery without topology recovery
@@ -2254,8 +2256,9 @@ own `AutorecoveringConnection` can register a new consumer after the connection 
 [ADR 153](../architecture/decisions/0153-a-rabbitmq-source-registers-a-new-consumer-when-a-recovery-leaves-it-without-one.md),
 and the report is [#1066](https://github.com/johanhaleby/occurrent/issues/1066).
 
-With topology recovery on, the source can keep the consumer the client registers again. When a registration overlaps
-recovery, the poll cancels any tag it retires before starting a new consumer.
+On the Java client's own `AutorecoveringConnection` with topology recovery on, the source can keep the consumer the
+client registers again. When a registration overlaps recovery, the poll cancels any tag it retires before starting
+a new consumer.
 
 A source now stops, with a line at `error`, in three cases where 0.34.0 kept it running. Closing its channel puts the
 delivery back on the queue.

@@ -77,20 +77,17 @@ source believes something that stopped being true.
    that consumer as registered again, the source holds the tag the client reports. If the connection's `handleRecovery`
    runs without that report, the source clears the tag, logs it at `info`, and the poll registers a new consumer on its
    next tick. The listeners come off when the source closes, stops for good or fails to build.
-2. **The source listens on the `AutorecoveringConnection` passed to the builder.** `Channel.getConnection()` on an
-   `AutorecoveringChannel` returns the plain connection underneath it. If the supplied connection or its channel
-   implements `Recoverable`, the source requires the client's own `AutorecoveringConnection`. For any other connection
-   in that case, the builder closes the channel and throws `IllegalArgumentException` before declaring topology,
-   installing listeners or consuming.
+2. **Automatic recovery requires passing the Java client's own `AutorecoveringConnection` directly to the builder.**
+   `Channel.getConnection()` on an `AutorecoveringChannel` returns the plain connection underneath it. For a wrapped
+   connection, if the connection or its channel implements `Recoverable`, the builder closes the channel and throws
+   `IllegalArgumentException` before declaring topology, installing listeners or consuming.
 
    A wrapper that exposes only `Connection` and supplies wrappers that expose only `Channel` passes the check
-   even when the client underneath recovers. The source starts without recovery listeners. With topology recovery
-   off, the client reopens the channel without its consumer, and the source consumes nothing after recovery.
+   even when the client underneath recovers. The source starts without recovery listeners.
 
-   Pass the client's own `AutorecoveringConnection` to let the source register a new consumer when topology recovery
-   is off. If you keep both wrappers, leave topology recovery on so the client restores the consumer. Topology replay
-   through those wrappers can still send a tag the recovered channel already accepted, and RabbitMQ can close the
-   shared connection with 530.
+   With topology recovery off, the client reopens the channel without its consumer, and the source stops consuming
+   after a recovery. With topology recovery on, the client can replay a consumer tag the recovered channel already
+   accepted. RabbitMQ can close the shared connection with 530 and disconnect every consumer on it.
 3. **The poll starts registrations and cancels between recoveries.** `RabbitMqConsumerRecovery` counts each
    recovery that starts and each that ends. A consumer the source no longer wants is retired, which means the source
    stops holding its tag and keeps it for the next cancel. When the client reports a retired consumer registered
