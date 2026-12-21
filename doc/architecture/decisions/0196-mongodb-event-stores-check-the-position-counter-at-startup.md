@@ -23,9 +23,10 @@ MongoDB's numeric type query also matches arrays containing a number. The stores
 sorting and taking the first result, so even an array like `[100]` cannot hide the event at position 2
 from a check against a counter of 1. Positive infinity exceeds every counter the store can use.
 The stores read the highest position before the counter on the primary because writers reserve a
-position before storing the event. Both reads use majority read concern, so a counter raise awaiting
-replication cannot make startup pass. The comparison uses two separate reads without a transaction.
-A standalone server serves both reads from its own data.
+position before storing the event. They compare the two values at majority read concern so a raise awaiting
+replication cannot make startup pass. They repeat the comparison at local read concern to catch a reset
+that has reached only the primary, since an append increments the primary's current counter. Each comparison
+uses two separate reads without a transaction, so the check also runs on a standalone server.
 
 The reservation checks the remaining range in the same MongoDB operation that increments the counter. When that
 update matches nothing, the store tries to create the counter with the last position of the batch. The upsert

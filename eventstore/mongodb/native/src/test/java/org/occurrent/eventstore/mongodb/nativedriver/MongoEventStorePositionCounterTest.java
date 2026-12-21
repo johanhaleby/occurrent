@@ -61,25 +61,17 @@ class MongoEventStorePositionCounterTest {
 
     @Test
     void startup_rejects_a_counter_raise_that_is_only_visible_with_local_reads() {
-        String counterName = DcbMarkerModel.positionCollectionName("events");
-        List<String> majorityReads = new ArrayList<>();
+        assertStartupRejectsCounter(1L, 2L, 2L, 2L, ReadConcern.MAJORITY);
+    }
 
-        assertThatThrownBy(() -> store((collection, concern) -> {
-            if (ReadConcern.MAJORITY.equals(concern)) {
-                majorityReads.add(collection);
-            }
-            if (collection.equals(counterName)) {
-                long counter = ReadConcern.MAJORITY.equals(concern) ? 1L : 2L;
-                return new Document(DcbMarkerModel.COUNTER_POSITION, counter);
-            }
-            return new Document(OccurrentCloudEventExtension.POSITION, 2L);
-        }, (filter, options) -> {
-            throw new AssertionError("Startup must not reserve a position");
-        }, creation -> {
-            throw new AssertionError("Startup must not create the counter");
-        })).isInstanceOf(IllegalStateException.class).hasMessageContaining("below the highest position");
+    @Test
+    void startup_rejects_a_counter_reset_that_is_only_visible_with_local_reads() {
+        assertStartupRejectsCounter(100L, 1L, 100L, 100L, ReadConcern.LOCAL);
+    }
 
-        assertThat(majorityReads).endsWith("events", counterName);
+    @Test
+    void startup_checks_the_counter_against_an_event_that_is_only_visible_with_local_reads() {
+        assertStartupRejectsCounter(1L, 1L, 1L, 100L, ReadConcern.LOCAL);
     }
 
     @Test
@@ -132,6 +124,30 @@ class MongoEventStorePositionCounterTest {
         String counterName = DcbMarkerModel.positionCollectionName("events");
         return store((name, concern) -> name.equals(counterName) ? new Document(DcbMarkerModel.COUNTER_POSITION, position) : null,
                 reserve, createCounter);
+    }
+
+    private static void assertStartupRejectsCounter(long majorityCounter, long localCounter,
+                                                    long majorityHighestPosition, long localHighestPosition,
+                                                    ReadConcern rejectingConcern) {
+        String counterName = DcbMarkerModel.positionCollectionName("events");
+        List<String> readsAtRejectingConcern = new ArrayList<>();
+
+        assertThatThrownBy(() -> store((collection, concern) -> {
+            if (rejectingConcern.equals(concern)) {
+                readsAtRejectingConcern.add(collection);
+            }
+            boolean majority = ReadConcern.MAJORITY.equals(concern);
+            if (collection.equals(counterName)) {
+                return new Document(DcbMarkerModel.COUNTER_POSITION, majority ? majorityCounter : localCounter);
+            }
+            return new Document(OccurrentCloudEventExtension.POSITION, majority ? majorityHighestPosition : localHighestPosition);
+        }, (filter, options) -> {
+            throw new AssertionError("Startup must not reserve a position");
+        }, creation -> {
+            throw new AssertionError("Startup must not create the counter");
+        })).isInstanceOf(IllegalStateException.class).hasMessageContaining("below the highest position");
+
+        assertThat(readsAtRejectingConcern).endsWith("events", counterName);
     }
 
     private static MongoEventStore store(BiFunction<String, ReadConcern, Document> read,

@@ -138,9 +138,10 @@ other sections compile fine and behave differently, so read them first.
   The blocking Spring Boot starter refuses it with `UnsupportedSubscriptionFilterException`. Compiles unchanged.
 - `MongoEventStore`, `SpringMongoEventStore` and `ReactorMongoEventStore` check the counter at startup for DCB
   stores and stream stores with positions on. They read the highest stored numeric position and then the counter
-  on the primary with majority read concern. They refuse an unreadable counter or one below that position,
-  including a missing counter when there are positioned events. If you copied or renamed
-  an event collection without its `<events>_position` collection, repair the counter before starting the store.
+  on the primary, once at majority read concern and once at local read concern. At each read concern they refuse
+  an unreadable counter or one below that position, including a missing counter when there are positioned events.
+  If you copied or renamed an event collection without its `<events>_position` collection, repair the counter
+  before starting the store.
   A store with a valid counter at `Long.MAX_VALUE` can start, read and replay its events. If a batch needs more
   positions than remain, the store throws `IllegalStateException` before it changes the counter or writes an event.
   [Update-event repair runbook](../runbooks/update-event-repair.md#5-you-deal-with-what-could-not-be-repaired).

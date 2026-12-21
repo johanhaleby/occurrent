@@ -16,6 +16,7 @@
 
 package org.occurrent.eventstore.mongodb.spring.blocking;
 
+import com.mongodb.ReadConcern;
 import com.mongodb.WriteConcern;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
@@ -29,6 +30,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.occurrent.eventstore.api.dcb.DcbAppendResult;
 import org.occurrent.eventstore.api.dcb.DcbCriteria;
+import org.occurrent.eventstore.mongodb.dcb.internal.DcbMarkerModel;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 import org.occurrent.testsupport.mongodb.LaggingSecondaryReplicaSet;
 import org.springframework.data.mongodb.MongoTransactionManager;
@@ -40,7 +42,11 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
+import static com.mongodb.client.model.Filters.eq;
+import static com.mongodb.client.model.Updates.set;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.occurrent.cloudevents.OccurrentCloudEventExtension.POSITION;
 import static org.occurrent.eventstore.api.EventStoreCapability.DCB;
 import static org.occurrent.eventstore.api.EventStoreCapability.STREAM;
 import static org.occurrent.eventstore.api.dcb.DcbCriteria.tags;
@@ -48,8 +54,7 @@ import static org.occurrent.tck.eventstore.blocking.DcbConformanceEvents.tag;
 import static org.occurrent.tck.eventstore.blocking.DcbConformanceEvents.taggedEvent;
 
 /**
- * Runs against a client at write concern 1, below the majority a reservation waits for. The set is failed over by the
- * test, so each test gets its own.
+ * Each test gets its own replica set because it stops replication. The client uses write concern 1.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 class SpringMongoEventStoreReservationFailoverTest {
@@ -66,13 +71,17 @@ class SpringMongoEventStoreReservationFailoverTest {
     void start_a_replica_set_and_a_store_at_write_concern_1() {
         replicaSet = LaggingSecondaryReplicaSet.startForFailover();
         client = MongoClients.create(replicaSet.clientSettings().writeConcern(WriteConcern.W1).applicationName(WRITER).build());
+        store = openStore();
+    }
+
+    private SpringMongoEventStore openStore() {
         EventStoreConfig config = new EventStoreConfig.Builder()
                 .eventStoreCollectionName(COLLECTION)
                 .transactionConfig(new MongoTransactionManager(new SimpleMongoClientDatabaseFactory(client, DATABASE)))
                 .timeRepresentation(TimeRepresentation.RFC_3339_STRING)
                 .eventStoreCapabilities(STREAM, DCB)
                 .build();
-        store = new SpringMongoEventStore(new MongoTemplate(client, DATABASE), config);
+        return new SpringMongoEventStore(new MongoTemplate(client, DATABASE), config);
     }
 
     @AfterEach
@@ -101,6 +110,44 @@ class SpringMongoEventStoreReservationFailoverTest {
 
         // Then
         assertThat(store.read(criteria).events()).extracting(CloudEvent::getId).containsExactly(event.getId());
+    }
+
+    @Test
+    @Timeout(240)
+    void startup_rejects_a_counter_raise_that_has_not_reached_a_majority() {
+        assertStartupRejectsPendingCounterChange(1L, 100L);
+    }
+
+    @Test
+    @Timeout(240)
+    void startup_rejects_a_counter_reset_that_has_not_reached_a_majority() {
+        assertStartupRejectsPendingCounterChange(100L, 1L);
+    }
+
+    private void assertStartupRejectsPendingCounterChange(long majorityPosition, long primaryPosition) {
+        try (var direct = replicaSet.directClient(LaggingSecondaryReplicaSet.INITIAL_PRIMARY)) {
+            var database = direct.getDatabase(DATABASE);
+            var counter = database.getCollection(DcbMarkerModel.positionCollectionName(COLLECTION));
+            var counterId = eq("_id", DcbMarkerModel.POSITION_DOCUMENT_ID);
+            store.append(List.of(taggedEvent("First", "seed:1")));
+            counter.withWriteConcern(WriteConcern.MAJORITY).updateOne(counterId, set(POSITION, 99L));
+            store.append(List.of(taggedEvent("Hundredth", "seed:2")));
+            counter.withWriteConcern(WriteConcern.MAJORITY).updateOne(counterId, set(POSITION, majorityPosition));
+
+            replicaSet.stopReplicatingToSecondaries();
+            counter.withWriteConcern(WriteConcern.W1).updateOne(counterId, set(POSITION, primaryPosition));
+
+            assertThat(database.getCollection(COLLECTION).withReadConcern(ReadConcern.MAJORITY).find())
+                    .extracting(event -> ((Number) event.get(POSITION)).longValue())
+                    .containsExactlyInAnyOrder(1L, 100L);
+            assertThat(counter.withReadConcern(ReadConcern.MAJORITY).find(counterId).first().getLong(POSITION))
+                    .isEqualTo(majorityPosition);
+            assertThat(counter.withReadConcern(ReadConcern.LOCAL).find(counterId).first().getLong(POSITION))
+                    .isEqualTo(primaryPosition);
+            assertThatThrownBy(this::openStore)
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("below the highest position");
+        }
     }
 
     private long counterOnTheInitialPrimary() {
