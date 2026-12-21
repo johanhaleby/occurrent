@@ -78,8 +78,10 @@ source believes something that stopped being true.
    logs it at `info`, and the poll registers a new consumer on its next tick. The listeners come off when the source
    closes, stops for good or fails to build.
 2. **The source listens on the `AutorecoveringConnection` passed to the builder.** `Channel.getConnection()` on an
-   `AutorecoveringChannel` returns the plain connection underneath it. When a wrapped connection or its channel
-   implements `Recoverable`, the source logs at `warn` that it can't follow the connection's recoveries.
+   `AutorecoveringChannel` returns the plain connection underneath it. If the supplied connection or its channel
+   implements `Recoverable`, the source requires the client's own `AutorecoveringConnection`. For any other connection
+   in that case, the builder closes the channel and throws `IllegalArgumentException` before declaring topology,
+   installing listeners or consuming. A connection and channel that do not implement `Recoverable` pass this check.
 
    With a wrapped connection and topology recovery on, the client's topology replay can send a consumer tag that
    the recovered channel already accepted. RabbitMQ can then close the shared connection with 530. With topology
@@ -186,8 +188,8 @@ source believes something that stopped being true.
    A connection close the default condition recovers from, on that last kind of channel, may be one a recovery
    underneath reopens. Stopping on it would stop the source on every connection drop, so it doesn't stop the source,
    and the source logs at `warn` when it's built on such a channel. A release or an acknowledgement that fails during
-   a drop still stops it as above. When the connection isn't the `AutorecoveringConnection` itself either, the source
-   can't follow its recoveries, and with topology recovery turned off it stops consuming after one.
+   a drop still stops it as above. When both wrappers hide recovery, the startup check cannot detect it. The source
+   cannot follow a recovery through those wrappers.
 6. **A failure after a permanent stop doesn't stop the source again.** It is logged at `debug` when the handler was
    interrupted or `close()` has stopped waiting for it, and at `warn` otherwise, since nothing else reports an
    `Error`, a checked exception thrown from Kotlin or a failed acknowledgement then. An interrupt is passed on to the

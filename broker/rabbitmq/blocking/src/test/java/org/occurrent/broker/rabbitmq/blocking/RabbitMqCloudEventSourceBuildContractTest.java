@@ -57,7 +57,7 @@ class RabbitMqCloudEventSourceBuildContractTest extends AbstractRabbitMqSourceBu
         // Given
         Owner owner = owner();
         String queue = newQueue();
-        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection()).failNextOpenChannelCalls(1);
+        RabbitMqInstrumentedConnection wrapped = instrumentedPlainConnection().failNextOpenChannelCalls(1);
         AtomicInteger runs = new AtomicInteger();
         RetryStrategy retry = retryEverything().onAfterRetry((info, error) -> {
             if (info.wasSuccessfulRetryAttempt() && runs.incrementAndGet() == 1) {

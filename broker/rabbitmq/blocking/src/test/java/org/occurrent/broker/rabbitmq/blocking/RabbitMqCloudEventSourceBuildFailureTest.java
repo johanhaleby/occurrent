@@ -18,6 +18,7 @@ package org.occurrent.broker.rabbitmq.blocking;
 
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
+import com.rabbitmq.client.Recoverable;
 import org.junit.jupiter.api.Test;
 import org.occurrent.application.converter.typemapper.ReflectionCloudEventTypeMapper;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
@@ -36,7 +37,9 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
 
 /**
  * A failed {@link RabbitMqCloudEventSource.Builder#build()} must not leave a {@link Channel} or a parking sink open
@@ -46,6 +49,29 @@ import static org.mockito.Mockito.when;
 class RabbitMqCloudEventSourceBuildFailureTest {
 
     private static final String EXCHANGE = "test-exchange";
+
+    @Test
+    void a_recoverable_channel_from_a_wrapped_connection_is_refused_before_starting() throws Exception {
+        Connection connection = mock(Connection.class);
+        Channel channel = mock(Channel.class, withSettings().extraInterfaces(Recoverable.class));
+        when(connection.openChannel()).thenReturn(Optional.of(channel));
+        PushSubscriptionModel model = mock(PushSubscriptionModel.class);
+        RabbitMqCloudEventSource.Builder builder = RabbitMqCloudEventSource.builder(connection, model, "queue")
+                .declareTopology(false)
+                .retryStrategy(RetryStrategy.retry().maxAttempts(2));
+
+        assertThatThrownBy(() -> {
+            try (var source = builder.build()) {
+                // Close the source if the builder accepts the wrapper.
+            }
+        }).isExactlyInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("queue")
+                .hasMessageContaining("needs the Java client's own AutorecoveringConnection to follow automatic recovery");
+
+        verify(connection).openChannel();
+        verify(channel).close();
+        verifyNoMoreInteractions(connection, channel);
+    }
 
     @Test
     void onDeliveryFailure_PARK_without_a_parkingDestination_is_refused_before_any_channel_is_opened() throws Exception {

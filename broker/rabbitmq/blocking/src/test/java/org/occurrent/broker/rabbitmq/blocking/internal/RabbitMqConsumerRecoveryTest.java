@@ -715,17 +715,18 @@ class RabbitMqConsumerRecoveryTest {
     }
 
     @Test
-    void attachTo_logs_a_warning_naming_the_queue_for_a_connection_that_wraps_a_recovering_one() {
+    void attachTo_refuses_a_connection_that_wraps_a_recovering_one() {
+        Connection wrapped = mock(Connection.class);
         Channel recoveringChannel = mock(Channel.class, withSettings().extraInterfaces(Recoverable.class));
 
-        recovery.attachTo(mock(Connection.class), recoveringChannel);
-
-        assertThat(warnings()).singleElement().satisfies(event -> assertThat(event.getFormattedMessage())
-                .contains(QUEUE,
+        assertThatThrownBy(() -> recovery.attachTo(wrapped, recoveringChannel))
+                .isExactlyInstanceOf(IllegalArgumentException.class)
+                .hasMessageContainingAll(QUEUE,
+                        "needs the Java client's own AutorecoveringConnection to follow automatic recovery",
                         "With topology recovery on, the client can register a consumer tag twice",
                         "RabbitMQ can close the shared connection with 530",
-                        "With topology recovery off, the source stops consuming after a recovery",
-                        "Build the source with the client's own AutorecoveringConnection"));
+                        "With topology recovery off, the source stops consuming after a recovery");
+        verifyNoInteractions(wrapped, recoveringChannel);
     }
 
     /**

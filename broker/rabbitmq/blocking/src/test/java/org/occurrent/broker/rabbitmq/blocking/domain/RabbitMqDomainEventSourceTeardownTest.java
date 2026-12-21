@@ -28,6 +28,8 @@ import com.rabbitmq.client.Consumer;
 import com.rabbitmq.client.Delivery;
 import com.rabbitmq.client.Envelope;
 import com.rabbitmq.client.impl.recovery.AutorecoveringChannel;
+import com.rabbitmq.client.impl.recovery.AutorecoveringConnection;
+import com.rabbitmq.client.impl.recovery.RecordedConsumer;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
 import org.junit.jupiter.api.Test;
@@ -54,6 +56,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ScheduledExecutorService;
@@ -226,10 +229,14 @@ class RabbitMqDomainEventSourceTeardownTest {
     @ParameterizedTest
     @MethodSource("waitingCloseTimeouts")
     void close_with_any_close_timeout_that_waits_forgets_the_consumer_and_then_closes_the_channel_without_cancelling_it(Duration closeTimeout) throws Exception {
-        Connection connection = mock(Connection.class);
+        AutorecoveringConnection connection = mock(AutorecoveringConnection.class);
         AutorecoveringChannel channel = mock(AutorecoveringChannel.class);
+        Channel delegate = mock(Channel.class);
+        Map<String, RecordedConsumer> recordedConsumers = new ConcurrentHashMap<>();
         when(connection.openChannel()).thenReturn(Optional.of(channel));
-        when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class))).thenReturn("consumer-tag-1");
+        when(connection.getRecordedConsumers()).thenReturn(recordedConsumers);
+        when(channel.getDelegate()).thenReturn(delegate);
+        when(delegate.basicConsume(anyString(), anyBoolean(), any(Consumer.class))).thenReturn("consumer-tag-1");
         DomainEventFeed<Object> feed = mock(DomainEventFeed.class);
         when(feed.hasProjection()).thenReturn(true);
         when(feed.isReadyForLiveDelivery()).thenReturn(true);
@@ -238,7 +245,7 @@ class RabbitMqDomainEventSourceTeardownTest {
                 .pollInterval(Duration.ofMillis(20))
                 .closeTimeout(closeTimeout)
                 .build();
-        verify(channel, timeout(2000)).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
+        await().atMost(Duration.ofSeconds(2)).untilAsserted(() -> assertThat(recordedConsumers).containsKey("consumer-tag-1"));
 
         Throwable thrown = catchThrowable(source::close);
 

@@ -26,6 +26,7 @@ import com.rabbitmq.client.AMQP.BasicProperties;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.Delivery;
+import com.rabbitmq.client.Recoverable;
 import com.rabbitmq.client.ShutdownSignalException;
 import io.cloudevents.CloudEvent;
 import org.jspecify.annotations.Nullable;
@@ -1415,6 +1416,10 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
          * <p>
          * With {@link #declareTopology(boolean) declareTopology(false)} a queue that does not exist fails the build
          * with a {@link RabbitMqSourceException}.
+         *
+         * @throws IllegalArgumentException if the connection or its channel implements {@link Recoverable} and
+         *                                  the builder was given a connection other than the Java client's own
+         *                                  {@code AutorecoveringConnection}
          */
         public RabbitMqDomainEventSource<E> build() {
             if (declareTopology && bindings == null && resolver == null) {
@@ -1452,6 +1457,11 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
             RabbitMqDomainEventSource<E> source = null;
             RabbitMqAdmissionGate gate = RabbitMqAdmissionGate.pending();
             try {
+                try {
+                    RabbitMqConsumerRecovery.requireSupportedConnection(connection, channel, queue);
+                } catch (IllegalArgumentException unsupported) {
+                    throw holder.terminal(unsupported);
+                }
                 RabbitMqSourceListenerCalls listenerCalls = new RabbitMqSourceListenerCalls(listener, queue, log);
                 failureAction = RabbitMqDeliveryFailureAction.create(connection, channel, deliveryFailurePolicy, parkingDestination, log, listenerCalls);
                 scheduler = pollScheduler == null ? defaultPollScheduler(queue) : pollScheduler.get();

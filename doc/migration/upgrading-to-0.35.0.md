@@ -391,6 +391,9 @@ other sections compile fine and behave differently, so read them first.
 
 #### RabbitMQ
 
+- [Wrapped RabbitMQ connections with automatic recovery](#wrapped-rabbitmq-connections-with-automatic-recovery).
+  Both source builders throw `IllegalArgumentException` if a wrapped connection or its channel implements
+  `Recoverable`. Pass the Java client's own `AutorecoveringConnection` to the builder.
 - [A RabbitMQ source consumes again after a recovery without topology recovery](#a-rabbitmq-source-consumes-again-after-a-recovery-without-topology-recovery).
   A source on the Java client's own recovering connection can register a new consumer after a recovery with topology
   recovery turned off. A source stops in three cases where it kept running in 0.34.0. Two log lines change their text.
@@ -2222,6 +2225,22 @@ feeds. Once the type has no `accept(..)`, the call resolves to nothing and the r
 `acceptOrDefer(..)`. A recipe that runs after the upgrade has no type to match on, so `UpgradeToOccurrent_0_35` has
 nothing to add, and the four entries stay in `UpgradeToOccurrent_0_34`.
 
+## Wrapped RabbitMQ connections with automatic recovery
+
+`RabbitMqCloudEventSource.Builder.build()` and `RabbitMqDomainEventSource.Builder.build()` throw
+`IllegalArgumentException` if the connection or its channel implements `Recoverable` and the connection is a
+wrapper. The builder rejects the connection before declaring topology or starting a consumer and closes the
+channel it opened for the check.
+
+Pass the Java client's own `AutorecoveringConnection` from `ConnectionFactory.newConnection()` directly to the
+builder. A plain connection with automatic recovery disabled is also accepted. Make this change where you
+create the source or supply its connection bean. The OpenRewrite recipe cannot select the connection for you.
+
+With topology recovery on, the client can otherwise register the same consumer tag twice and RabbitMQ can
+close the shared connection with 530. With topology recovery off, the source can stop consuming after a
+recovery. See [the startup runbook](../runbooks/rabbitmq-source-startup.md) and
+[#1354](https://github.com/johanhaleby/occurrent/issues/1354).
+
 ## A RabbitMQ source consumes again after a recovery without topology recovery
 
 A `RabbitMqCloudEventSource` or `RabbitMqDomainEventSource` on a connection with automatic recovery and topology
@@ -2232,11 +2251,6 @@ and the report is [#1066](https://github.com/johanhaleby/occurrent/issues/1066).
 
 With topology recovery on, the source can keep the consumer the client registers again. When a registration overlaps
 recovery, the poll cancels any tag it retires before starting a new consumer.
-
-If you pass a wrapped `Connection` to the builder, the client can register the same consumer tag twice during
-topology recovery and RabbitMQ can close the shared connection with 530. With topology recovery off, the source
-stops consuming after a recovery. Pass the client's own `AutorecoveringConnection` to the builder to avoid both
-cases. [Issue #1354](https://github.com/johanhaleby/occurrent/issues/1354) describes the connection close.
 
 A source now stops, with a line at `error`, in three cases where 0.34.0 kept it running. Closing its channel puts the
 delivery back on the queue.
@@ -2256,9 +2270,9 @@ delivery back on the queue.
   closed the client's own channel. In 0.34.0 a source holding a delivery tried to release it again and logged a warning
   on every poll, and one holding none consumed nothing and logged nothing. A source holding none stops too, and when the
   application closed the channel or its connection, the line is at `warn`. On a channel that wraps the client's own and
-  isn't `Recoverable`, a connection close that amqp-client's default recovery-triggering condition accepts doesn't stop
-  the source, as in 0.34.0, whether or not the connection under the wrapper recovers, since a recovery there may reopen
-  the channel. The source logs a warning when it's built on such a channel, and if no recovery reopens it, the source
+  isn't `Recoverable`, a connection close that amqp-client's default recovery-triggering condition accepts can leave
+  the source running, since a recovery under the wrapper may reopen the channel. The source logs a startup warning
+  for that channel if the connection passed the startup check. If no recovery reopens that channel, the source
   stays up and consumes nothing.
 
 An `IOException` because the connection dropped doesn't stop the source. It keeps running and consumes again after the

@@ -116,30 +116,35 @@ public final class RabbitMqConsumerRecovery {
     }
 
     /**
-     * Starts following the recoveries of {@code connection}. Does nothing unless it is the client's own
-     * {@link AutorecoveringConnection}, since no other connection calls the listeners this needs, and nothing after
-     * {@link #detach()}. It has to be the connection the source was built with. The one a channel reports through
-     * {@link Channel#getConnection()} is the plain connection underneath, which never calls a recovery listener.
+     * Checks whether a source can follow the recoveries of the supplied connection before it sets up the channel.
+     */
+    public static void requireSupportedConnection(Connection connection, Channel channel, String queue) {
+        if (!(connection instanceof AutorecoveringConnection)
+                && (connection instanceof Recoverable || channel instanceof Recoverable)) {
+            throw new IllegalArgumentException("The RabbitMQ source on queue \"" + queue
+                    + "\" needs the Java client's own AutorecoveringConnection to follow automatic recovery. "
+                    + "With topology recovery on, the client can register a consumer tag twice and RabbitMQ can close "
+                    + "the shared connection with 530. With topology recovery off, the source stops consuming after "
+                    + "a recovery.");
+        }
+    }
+
+    /**
+     * Starts following the recoveries of the Java client's own {@link AutorecoveringConnection}. The connection must
+     * be the one passed to the source builder. On the client's recovering channel, {@link Channel#getConnection()}
+     * returns the plain connection underneath.
      * <p>
-     * Logs at {@code warn} when {@code connection} is not an {@code AutorecoveringConnection} but it or
-     * {@code channel} recovers. With a wrapped connection and topology recovery on, the client can register a
-     * consumer tag twice and RabbitMQ can close the shared connection with 530. With topology recovery off, the
-     * source stops consuming after a recovery. Build the source with the client's own
-     * {@code AutorecoveringConnection} to avoid both cases.
+     * A connection and channel that do not implement {@link Recoverable} need no listeners. A detached source adds none.
      *
      * @param channel The channel the source consumes on, created from {@code connection}.
+     * @throws IllegalArgumentException if the connection or channel implements {@code Recoverable} and the connection
+     *                                  is not the Java client's own {@code AutorecoveringConnection}
      */
     public void attachTo(Connection connection, Channel channel) {
         requireNonNull(connection, "connection cannot be null");
         requireNonNull(channel, "channel cannot be null");
+        requireSupportedConnection(connection, channel, queue);
         if (!(connection instanceof AutorecoveringConnection recovering)) {
-            if (connection instanceof Recoverable || channel instanceof Recoverable) {
-                log.warn("The source on queue \"{}\" gets its channel from a {} and can't follow the connection's recoveries. "
-                        + "With topology recovery on, the client can register a consumer tag twice and RabbitMQ can close "
-                        + "the shared connection with 530. With topology recovery off, the source stops consuming after "
-                        + "a recovery. Build the source with the client's own AutorecoveringConnection to avoid both cases.",
-                        queue, connection.getClass().getName());
-            }
             return;
         }
         synchronized (lock) {
