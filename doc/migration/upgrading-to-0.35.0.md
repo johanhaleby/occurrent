@@ -242,8 +242,8 @@ other sections compile fine and behave differently, so read them first.
   a present that `subscribe(..)` read earlier than right before its change stream opened, such as on a stopped model,
   counts as started once the change stream's first reply came, whatever that setting is. Compiles unchanged.
 - [A MongoDB subscription refuses a checkpoint with a missing operation time](#a-mongodb-subscription-refuses-a-checkpoint-with-a-missing-operation-time).
-  After a refused resume on either blocking model, use `resumeSubscription(id)` to continue from the position the
-  subscription reached before the pause. Compiles unchanged.
+  After a refused resume on either blocking model, use `resumeSubscription(id)` to continue after the last event the
+  paused run finished handling. Compiles unchanged.
 - [A subscription handle throws once the model gives the subscription up](#a-subscription-handle-throws-once-the-model-gives-the-subscription-up).
   A handle from `NativeMongoSubscriptionModel` or `SpringMongoSubscriptionModel` that answered `true` throws from
   `waitUntilStarted(..)` once the model refuses the subscription after a loss of history, or holds it paused after a
@@ -5354,10 +5354,11 @@ If a dynamic `StartAt` returns the checkpoint, `waitUntilStarted(..)` reports th
 ends without retrying. An unnamed reactor subscription reports the exception through its `Flux`. A
 `canResumeFrom(..)` check also reports the exception before it asks MongoDB.
 
-On the two blocking models, a resume at this checkpoint keeps the subscription paused at its previous position.
-`resumeSubscription(id, startAt)` throws for a fixed checkpoint. If a dynamic `StartAt` returns the checkpoint,
-`waitUntilStarted(..)` on the resume handle throws. Call `resumeSubscription(id)` to continue from the position the
-subscription had reached and receive the events written while it was paused.
+On the two blocking models, `resumeSubscription(id, startAt)` throws for a fixed checkpoint. If a dynamic `StartAt`
+returns this checkpoint, `waitUntilStarted(..)` on the resume handle throws. The subscription stays paused.
+
+Call `resumeSubscription(id)` to continue after the last event the paused run finished handling. That includes an
+event whose action returned successfully while the dynamic resume was pending.
 
 If a new subscription fails to start with this error, restore its last valid checkpoint or replay from the event
 store. Starting at the present can skip events the subscription still needs to handle.

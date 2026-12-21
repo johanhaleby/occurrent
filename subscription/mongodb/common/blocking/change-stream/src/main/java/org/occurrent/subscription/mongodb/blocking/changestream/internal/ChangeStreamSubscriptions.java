@@ -649,9 +649,7 @@ public final class ChangeStreamSubscriptions {
                     MongoCloudEventsToJsonDeserializer.deserializeToCloudEvent(changeStreamDocument, timeRepresentation)
                             .map(cloudEvent -> new CheckpointAwareCloudEvent(cloudEvent, new MongoResumeTokenCheckpoint(changeStreamDocument.getResumeToken())))
                             .ifPresent(executeWithRetry(attemptWhileOpen(internalSubscription, action), RETRYABLE.and(__ -> !internalSubscription.isIntentionallyClosed()), retryStrategy));
-                    // A run a pause closed while the action ran still moves the position, so a plain resume goes on
-                    // after the event. Not once a resume has replaced it, since that resume set the position to open at
-                    internalSubscription.movedUnlessReplacedTo(StartAt.checkpoint(new MongoResumeTokenCheckpoint(changeStreamDocument.getResumeToken())));
+                    internalSubscription.recordReadPosition(StartAt.checkpoint(new MongoResumeTokenCheckpoint(changeStreamDocument.getResumeToken())));
                 } finally {
                     internalSubscription.stoppedDelivering();
                 }
@@ -1415,7 +1413,7 @@ public final class ChangeStreamSubscriptions {
         }
     }
 
-    private record DynamicReposition(StartAt requested, StartAt fallback) {
+    private record DynamicReposition(StartAt requested, AtomicReference<StartAt> fallback) {
     }
 
     private @Nullable InternalSubscription runningRun(String subscriptionId) {
@@ -2083,6 +2081,7 @@ public final class ChangeStreamSubscriptions {
         private final Condition stoppedDelivering = lock.newCondition();
         // Set under lock once a resume has created the next run of the subscription
         private boolean replaced;
+        private @Nullable AtomicReference<StartAt> fallbackForReplacement;
         // Set under lock by a cancel or a shutdown
         private boolean cancelled;
         // Read and written under lock. The cursor the current attempt delivers from, and the thread running the action
@@ -2120,8 +2119,7 @@ public final class ChangeStreamSubscriptions {
             return answerItWaitedFor.getAndSet(false);
         }
 
-        // Under the same lock as movedUnlessReplacedTo, so an action of this run that returns after the pause waited
-        // for it cannot move the position once the run that replaces it exists
+        // Under the same lock as recordReadPosition, so the fallback starts at the last position this run reached.
         InternalSubscription replacedBy(@Nullable UnaryOperator<StartAt> reposition) {
             lock.lock();
             try {
@@ -2131,7 +2129,8 @@ public final class ChangeStreamSubscriptions {
                 StartAt requested = currentStartAt.get();
                 InternalSubscription next = new InternalSubscription(log, currentStartAt, refusedResumeTokens, action, pipeline, presentAtSubscribe, firstStart, number + 1);
                 if (reposition != null && requested.isDynamic()) {
-                    next.dynamicReposition = new DynamicReposition(requested, beforeResume);
+                    fallbackForReplacement = new AtomicReference<>(beforeResume);
+                    next.dynamicReposition = new DynamicReposition(requested, fallbackForReplacement);
                 } else if (dynamicReposition != null && requested == dynamicReposition.requested()) {
                     // A plain resume can inherit a reposition that was paused before it opened.
                     next.dynamicReposition = dynamicReposition;
@@ -2144,11 +2143,12 @@ public final class ChangeStreamSubscriptions {
             }
         }
 
-        void restoreAfterRefusedResume(StartAt fallback) {
+        void restoreAfterRefusedResume(AtomicReference<StartAt> fallback) {
             lock.lock();
             try {
-                currentStartAt.set(presentAtSubscribe.pinnedIfSubscribedAt(fallback));
+                currentStartAt.set(presentAtSubscribe.pinnedIfSubscribedAt(fallback.get()));
                 replaced = false;
+                fallbackForReplacement = null;
             } finally {
                 lock.unlock();
             }
@@ -2290,6 +2290,20 @@ public final class ChangeStreamSubscriptions {
             lock.lock();
             try {
                 return !replaced && !cancelled;
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        // A completed action can advance the paused run's fallback while its replacement is opening.
+        void recordReadPosition(StartAt position) {
+            lock.lock();
+            try {
+                if (!replaced) {
+                    currentStartAt.set(position);
+                } else if (fallbackForReplacement != null) {
+                    fallbackForReplacement.set(position);
+                }
             } finally {
                 lock.unlock();
             }

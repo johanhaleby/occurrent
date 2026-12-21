@@ -41,8 +41,10 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.Semaphore;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -52,27 +54,13 @@ class SpringMongoSubscriptionModelResumeRefusalTest {
     private static final String ID = "reader";
     private static final Duration START_TIMEOUT = Duration.ofSeconds(5);
     private final List<ChangeStreamDocument<Document>> events = new ArrayList<>();
+    private final CountDownLatch firstCursorClosed = new CountDownLatch(2);
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void a_refused_resume_leaves_the_paused_subscription_at_its_previous_position(boolean dynamic) throws InterruptedException {
-        MongoCollection<?> collection = proxy(MongoCollection.class, (self, method, args) -> switch (method.getName()) {
-            case "watch" -> changeStream();
-            default -> throw new AssertionError(method);
-        });
-        MongoDatabase database = proxy(MongoDatabase.class, (self, method, args) -> switch (method.getName()) {
-            case "runCommand" -> new Document("ok", 1);
-            case "getCollection" -> collection;
-            default -> throw new AssertionError(method);
-        });
         try (var executor = Executors.newCachedThreadPool()) {
-            MongoClient client = proxy(MongoClient.class, (self, method, args) -> switch (method.getName()) {
-                case "getDatabase" -> database;
-                default -> throw new AssertionError(method);
-            });
-            MongoTemplate template = new MongoTemplate(client, "events");
-            SpringMongoSubscriptionModel model = new SpringMongoSubscriptionModel(template,
-                    SpringMongoSubscriptionModelConfig.withConfig("events", TimeRepresentation.RFC_3339_STRING).executor(executor));
+            SpringMongoSubscriptionModel model = createModel(executor);
             try {
                 var delivered = new LinkedBlockingQueue<String>();
                 write("first");
@@ -95,6 +83,89 @@ class SpringMongoSubscriptionModelResumeRefusalTest {
             } finally {
                 model.shutdown();
             }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void a_refused_resume_keeps_an_action_that_completed_while_the_reposition_was_pending(boolean inheritReposition) throws InterruptedException {
+        var actionPaused = new CountDownLatch(1);
+        var finishAction = new CountDownLatch(1);
+        var resolvingPosition = new Semaphore(0);
+        var returnInvalidPosition = new CountDownLatch(1);
+        var delivered = new LinkedBlockingQueue<String>();
+        StartAt invalid = StartAt.checkpoint(new StringBasedCheckpoint("{\"operationTime\":null}"));
+        try (var executor = Executors.newCachedThreadPool()) {
+            SpringMongoSubscriptionModel model = createModel(executor);
+            try {
+                write("in-flight");
+                model.subscribe(ID, StartAt.checkpoint(new MongoResumeTokenCheckpoint(token(0))), event -> {
+                    if (actionPaused.getCount() != 0) {
+                        model.pauseSubscription(ID);
+                        actionPaused.countDown();
+                        await(finishAction, "release of the old action");
+                    }
+                    delivered.add(event.getId());
+                });
+                await(actionPaused, "pause from the first action");
+                write("during-pause");
+
+                Subscription attempted = model.resumeSubscription(ID, StartAt.dynamic(() -> {
+                    resolvingPosition.release();
+                    await(returnInvalidPosition, "release of the dynamic position");
+                    return invalid;
+                }));
+                assertThat(resolvingPosition.tryAcquire(5, SECONDS)).as("dynamic position requested").isTrue();
+                if (inheritReposition) {
+                    model.pauseSubscription(ID);
+                    attempted = model.resumeSubscription(ID);
+                    assertThat(resolvingPosition.tryAcquire(5, SECONDS)).as("inherited dynamic position requested").isTrue();
+                }
+                finishAction.countDown();
+                assertThat(delivered.poll(5, SECONDS)).isEqualTo("in-flight");
+                // The worker closes the cursor in its finally block after recording the read position.
+                await(firstCursorClosed, "first cursor closed by the pause and the worker");
+                returnInvalidPosition.countDown();
+
+                Subscription refused = attempted;
+                assertThat(catchThrowable(() -> refused.waitUntilStarted(START_TIMEOUT)))
+                        .isExactlyInstanceOf(UnsupportedStartAtException.class);
+                assertThat(model.isPaused(ID)).isTrue();
+                assertThat(model.resumeSubscription(ID).waitUntilStarted(START_TIMEOUT)).isTrue();
+                assertThat(delivered.poll(5, SECONDS)).as("first event after the refused resume").isEqualTo("during-pause");
+            } finally {
+                finishAction.countDown();
+                returnInvalidPosition.countDown();
+                model.shutdown();
+            }
+        }
+    }
+
+    private SpringMongoSubscriptionModel createModel(ExecutorService executor) {
+        MongoCollection<?> collection = proxy(MongoCollection.class, (self, method, args) -> switch (method.getName()) {
+            case "watch" -> changeStream();
+            default -> throw new AssertionError(method);
+        });
+        MongoDatabase database = proxy(MongoDatabase.class, (self, method, args) -> switch (method.getName()) {
+            case "runCommand" -> new Document("ok", 1);
+            case "getCollection" -> collection;
+            default -> throw new AssertionError(method);
+        });
+        MongoClient client = proxy(MongoClient.class, (self, method, args) -> switch (method.getName()) {
+            case "getDatabase" -> database;
+            default -> throw new AssertionError(method);
+        });
+        MongoTemplate template = new MongoTemplate(client, "events");
+        return new SpringMongoSubscriptionModel(template,
+                SpringMongoSubscriptionModelConfig.withConfig("events", TimeRepresentation.RFC_3339_STRING).executor(executor));
+    }
+
+    private static void await(CountDownLatch latch, String description) {
+        try {
+            assertThat(latch.await(5, SECONDS)).as(description).isTrue();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
         }
     }
 
@@ -123,7 +194,7 @@ class SpringMongoSubscriptionModelResumeRefusalTest {
         });
     }
 
-    private static MongoChangeStreamCursor<?> cursor(List<ChangeStreamDocument<Document>> readableEvents) {
+    private MongoChangeStreamCursor<?> cursor(List<ChangeStreamDocument<Document>> readableEvents) {
         var documents = readableEvents.iterator();
         CountDownLatch closed = new CountDownLatch(1);
         return proxy(MongoChangeStreamCursor.class, (self, method, args) -> switch (method.getName()) {
@@ -137,6 +208,7 @@ class SpringMongoSubscriptionModelResumeRefusalTest {
             case "getResumeToken" -> null;
             case "close" -> {
                 closed.countDown();
+                firstCursorClosed.countDown();
                 yield null;
             }
             default -> throw new AssertionError(method);

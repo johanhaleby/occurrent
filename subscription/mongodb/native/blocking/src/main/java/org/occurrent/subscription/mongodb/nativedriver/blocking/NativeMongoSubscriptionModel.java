@@ -626,9 +626,10 @@ public class NativeMongoSubscriptionModel implements CheckpointAwareSubscription
      * {@code DuplicateSubscriptionIdException} until {@code cancelSubscription(id)} frees it.
      * <p>
      * If the checkpoint's MongoDB operation time or resume token is null, the subscription stays paused at its
-     * previous position. The call throws {@code UnsupportedStartAtException} for a fixed checkpoint. When a dynamic
+     * tracked position. The call throws {@code UnsupportedStartAtException} for a fixed checkpoint. When a dynamic
      * start position returns that checkpoint, {@code waitUntilStarted(..)} on the resume handle throws the exception.
-     * {@link #resumeSubscription(String)} continues from the position the subscription had reached.
+     * {@link #resumeSubscription(String)} continues after the last event the paused run finished handling, including
+     * an event whose action returned successfully while the dynamic resume was pending.
      * <p>
      * The resumed subscription waits, with no deadline, until an action call from before the pause has returned, and
      * only then delivers. An action that pauses and resumes its own subscription and then waits for a later delivery
