@@ -42,9 +42,11 @@ import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -54,13 +56,11 @@ import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.assertj.core.api.SoftAssertions.assertSoftly;
 import static org.awaitility.Awaitility.await;
 
 /**
- * Each test makes two calls of the catch-up module's live-start fixture on one subscription at the same time, a resume
- * and a subscribe, two resumes, or a cancel and a pause, or lets a pause or a cancel take the place of an open in flight.
- * It reaches the interleaving with latches and the state of a thread, and asserts that a run that is no longer current
- * when it would publish changes nothing, and what the subscription shows afterwards.
+ * Tests how the live-start fixture handles overlapping subscription calls and what happens when an open fails.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 class LiveStartLosingSubscriptionModelTest {
@@ -153,6 +153,411 @@ class LiveStartLosingSubscriptionModelTest {
         String written = write();
         await().atMost(15, TimeUnit.SECONDS).untilAsserted(() -> assertThat(received).as("the events the resumed subscription got").contains(written));
         assertThat(received.stream().filter(written::equals).count()).as("how often the event written after the resume was delivered, got " + received).isEqualTo(1);
+    }
+
+    /**
+     * A resume without a position, asked to resume where the subscription is held, delivers what the delegate held back
+     * for the positioned open a pause took the place of, instead of dropping it by starting at the present.
+     */
+    @Test
+    @Timeout(60)
+    void a_resume_without_a_position_where_the_subscription_is_held_delivers_what_was_held_back_for_the_open_a_pause_took_the_place_of() throws Exception {
+        // Given a subscription a pause took the place of a positioned open of, and an event written while it is held paused
+        liveModel.resumingWhereItWasHeldOnceThisReturns(() -> {
+        });
+        holdThePositionedOpenPaused();
+        String written = write();
+
+        // When it is resumed without a position
+        Subscription resumed = liveModel.resumeSubscription(ID);
+
+        // Then the event written while it was held paused is delivered once
+        assertThat(resumed.waitUntilStarted(Duration.ofSeconds(15))).as("whether the handle of the resume started").isTrue();
+        await().atMost(15, TimeUnit.SECONDS).untilAsserted(() -> assertThat(received).as("the events the resumed subscription got").contains(written));
+        assertThat(received.stream().filter(written::equals).count()).as("how often the event written while it was held paused was delivered, got " + received).isEqualTo(1);
+    }
+
+    /**
+     * A start that resumes automatically, asked to resume where a subscription is held, sends it through resume, so
+     * what the delegate held back for it is delivered and its gate doesn't stay closed.
+     */
+    @Test
+    @Timeout(60)
+    void a_start_that_resumes_where_the_subscription_is_held_delivers_what_was_held_back_for_the_open_a_pause_took_the_place_of() throws Exception {
+        // Given a subscription a pause took the place of a positioned open of, and an event written while it is held paused
+        liveModel.startResumingWhereItWasHeldOnceThisReturns(() -> {
+        });
+        holdThePositionedOpenPaused();
+        String written = write();
+
+        // When the model is started and resumes subscriptions automatically
+        liveModel.start(true);
+
+        // Then the subscription runs and the event written while it was held paused is delivered once
+        await().atMost(15, TimeUnit.SECONDS).untilAsserted(() -> assertThat(received).as("the events the resumed subscription got").contains(written));
+        assertThat(liveModel.isPaused(ID)).as("whether the subscription reads paused after the start").isFalse();
+        assertThat(received.stream().filter(written::equals).count()).as("how often the event written while it was held paused was delivered, got " + received).isEqualTo(1);
+    }
+
+    /**
+     * A resume without a position of a subscription the delegate holds paused resumes it in the delegate, as the stream
+     * catch-up copy of the fixture does, instead of reporting that it isn't paused.
+     */
+    @Test
+    @Timeout(60)
+    void a_resume_without_a_position_resumes_in_the_delegate_a_subscription_the_delegate_holds_paused() throws Exception {
+        // Given a subscription that went live in the delegate and was paused there
+        String delegateId = "delegate-subscription";
+        liveModel.subscribe(delegateId, null, StartAt.now(), action()).waitUntilStarted(Duration.ofSeconds(15));
+        liveModel.pauseSubscription(delegateId);
+        assertThat(inMemory.isPaused(delegateId)).as("whether the delegate holds the subscription paused").isTrue();
+
+        // When it is resumed without a position
+        Throwable threw = catchThrowable(() -> liveModel.resumeSubscription(delegateId));
+
+        // Then it is resumed in the delegate, and delivers what is written afterwards
+        assertThat(threw).as("what the resume without a position threw").isNull();
+        assertThat(liveModel.resumedInTheDelegate).as("the subscriptions resumed in the delegate").containsExactly(delegateId);
+        String written = write();
+        await().atMost(15, TimeUnit.SECONDS).untilAsserted(() -> assertThat(received).as("the events the resumed subscription got").contains(written));
+    }
+
+    /**
+     * A cancel can remove a paused subscription before the start claims it. The start skips it and opens the other subscription.
+     */
+    @Test
+    @Timeout(60)
+    void a_start_that_resumes_where_subscriptions_are_held_skips_one_a_cancel_took_and_starts_the_other() throws Exception {
+        // Given a model of its own that opens on the calling thread, with two subscriptions held paused
+        String first = "first-subscription";
+        String second = "second-subscription";
+        InMemorySubscriptionModel delegate = new InMemorySubscriptionModel();
+        LiveStartLosingSubscriptionModel model = new LiveStartLosingSubscriptionModel(delegate, true, true, () -> {
+        }).losingEveryOpen();
+        try {
+            model.addHistoryLossListener(new Answering(() -> HistoryLossHandling.takeOver(() -> {
+            })));
+            model.subscribe(first, null, StartAt.checkpoint(HELD_AT), action());
+            model.subscribe(second, null, StartAt.checkpoint(GlobalCheckpoint.of(3)), action());
+            await().atMost(15, TimeUnit.SECONDS).until(() -> model.isPaused(first) && model.isPaused(second));
+            // And each is held paused, by a pause that took the place of a positioned open, at a position that is still resumable
+            model.neverLosingAnOpen();
+            for (String id : List.of(first, second)) {
+                CountDownLatch openHeld = new CountDownLatch(1);
+                CountDownLatch openGoes = new CountDownLatch(1);
+                CountDownLatch openEnded = new CountDownLatch(1);
+                model.beforeTheNextResumedOpen(() -> {
+                    openHeld.countDown();
+                    holdUntil(openGoes);
+                });
+                model.afterTheNextOpenEnds(openEnded::countDown);
+                Thread.ofVirtual().start(() -> model.resumeSubscription(id, StartAt.checkpoint(RESUMED_AT)));
+                assertThat(openHeld.await(15, TimeUnit.SECONDS)).as("whether the open of the resume of " + id + " is in flight").isTrue();
+                model.pauseSubscription(id);
+                openGoes.countDown();
+                assertThat(openEnded.await(15, TimeUnit.SECONDS)).as("whether the open the pause of " + id + " took the place of ended").isTrue();
+            }
+
+            // And the first resume of the start cancels the subscription it has not reached yet, whichever that is
+            AtomicReference<@Nullable String> cancelled = new AtomicReference<>();
+            model.startResumingWhereItWasHeldOnceThisReturns(() -> {
+            });
+            model.beforeTheNextResumedOpen(() -> {
+                String stillHeld = model.isRunning(first) ? second : first;
+                cancelled.set(stillHeld);
+                model.cancelSubscription(stillHeld);
+            });
+
+            // When the model is started and resumes subscriptions automatically
+            Throwable threw = catchThrowable(() -> model.start(true));
+
+            // Then the start doesn't throw, the cancelled subscription is gone, and the other runs and is not paused
+            assertThat(threw).as("what the start threw").isNull();
+            String cancelledId = cancelled.get();
+            assertThat(cancelledId).as("the subscription the hook cancelled").isNotNull();
+            String survivor = first.equals(cancelledId) ? second : first;
+            assertThat(model.isPaused(cancelledId)).as("whether the cancelled subscription reads paused").isFalse();
+            assertThat(model.isRunning(cancelledId)).as("whether the cancelled subscription reads running").isFalse();
+            assertThat(model.isPaused(survivor)).as("whether the subscription the start resumed reads paused").isFalse();
+            assertThat(model.isRunning(survivor)).as("whether the subscription the start resumed reads running").isTrue();
+        } finally {
+            delegate.shutdown();
+        }
+    }
+
+    @Test
+    void start_reports_synchronous_open_failures_and_still_opens_the_remaining_paused_subscription() {
+        InMemorySubscriptionModel delegate = new InMemorySubscriptionModel();
+        LiveStartLosingSubscriptionModel model = new LiveStartLosingSubscriptionModel(delegate, true, true, () -> {
+        }).neverLosingAnOpen();
+        List<String> subscriptionIds = List.of("first-subscription", "second-subscription", "third-subscription");
+        try {
+            for (String subscriptionId : subscriptionIds) {
+                AtomicBoolean pauseOnFirstOpen = new AtomicBoolean(true);
+                model.subscribe(subscriptionId, null, StartAt.dynamic(() -> {
+                    if (pauseOnFirstOpen.getAndSet(false)) {
+                        model.pauseSubscription(subscriptionId);
+                    }
+                    return StartAt.now();
+                }), action());
+                assertThat(model.isPaused(subscriptionId)).as("whether %s is held paused", subscriptionId).isTrue();
+            }
+            model.startResumingWhereItWasHeldOnceThisReturns(() -> {
+            });
+            IllegalStateException firstFailure = new IllegalStateException("First open failed");
+            IllegalStateException secondFailure = new IllegalStateException("Second open failed");
+            model.beforeTheNextResumedOpen(() -> {
+                model.beforeTheNextResumedOpen(() -> {
+                    throw secondFailure;
+                });
+                throw firstFailure;
+            });
+
+            Throwable failure = catchThrowable(() -> model.start(true));
+
+            assertThat(failure).as("what start reported").hasCause(firstFailure);
+            assertThat(failure.getSuppressed()).containsExactly(secondFailure);
+            assertThat(subscriptionIds).filteredOn(model::isLive).hasSize(1);
+            assertThat(subscriptionIds).filteredOn(id -> !model.isLive(id))
+                    .allSatisfy(id -> assertThat(failure).hasMessageContaining(id));
+        } finally {
+            delegate.shutdown();
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    void start_reports_an_asynchronous_open_failure_after_the_other_paused_subscription_opens() throws InterruptedException {
+        InMemorySubscriptionModel delegate = new InMemorySubscriptionModel();
+        LiveStartLosingSubscriptionModel model = new LiveStartLosingSubscriptionModel(delegate, true, false, () -> {
+        }).neverLosingAnOpen();
+        List<String> subscriptionIds = List.of("first-subscription", "second-subscription");
+        try {
+            for (String subscriptionId : subscriptionIds) {
+                CountDownLatch initialOpenEnded = new CountDownLatch(1);
+                AtomicBoolean pauseOnFirstOpen = new AtomicBoolean(true);
+                model.afterTheNextOpenEnds(initialOpenEnded::countDown);
+                model.subscribe(subscriptionId, null, StartAt.dynamic(() -> {
+                    if (pauseOnFirstOpen.getAndSet(false)) {
+                        model.pauseSubscription(subscriptionId);
+                    }
+                    return StartAt.now();
+                }), action());
+                assertThat(initialOpenEnded.await(15, TimeUnit.SECONDS)).as("whether the initial open of %s ended", subscriptionId).isTrue();
+                assertThat(model.isPaused(subscriptionId)).as("whether %s is held paused", subscriptionId).isTrue();
+            }
+
+            model.startResumingWhereItWasHeldOnceThisReturns(() -> {
+            });
+            CountDownLatch otherOpenEnded = new CountDownLatch(1);
+            IllegalStateException openFailed = new IllegalStateException("Resumed open failed");
+            model.afterTheNextOpenEnds(otherOpenEnded::countDown);
+            model.beforeTheNextResumedOpen(() -> {
+                holdUntil(otherOpenEnded);
+                assertThat(otherOpenEnded.getCount()).as("whether the other open ended while this one was held").isZero();
+                throw openFailed;
+            });
+
+            Throwable failure = catchThrowable(() -> model.start(true));
+
+            assertThat(failure).as("what start reported").hasCause(openFailed);
+            assertThat(subscriptionIds).filteredOn(model::isLive).hasSize(1);
+            assertThat(subscriptionIds).filteredOn(id -> !model.isLive(id))
+                    .singleElement().satisfies(id -> assertThat(failure).hasMessageContaining(id));
+        } finally {
+            delegate.shutdown();
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    void start_interrupted_during_an_automatic_open_reports_the_unfinished_subscription_and_the_completed_failure() throws Exception {
+        String stuckId = "stuck-subscription";
+        String failedId = "failed-subscription";
+        InMemorySubscriptionModel delegate = new InMemorySubscriptionModel();
+        LiveStartLosingSubscriptionModel model = new LiveStartLosingSubscriptionModel(delegate, true, false, () -> {
+        }).neverLosingAnOpen();
+        CountDownLatch releaseOpen = new CountDownLatch(1);
+        CompletableFuture<Thread> stuckOpen = new CompletableFuture<>();
+        CompletableFuture<Thread> failedOpen = new CompletableFuture<>();
+        IllegalStateException openFailed = new IllegalStateException("Resumed open failed");
+        AtomicReference<@Nullable Throwable> reported = new AtomicReference<>();
+        AtomicBoolean interrupted = new AtomicBoolean();
+        Thread starter = Thread.ofVirtual().unstarted(() -> {
+            reported.set(catchThrowable(() -> model.start(true)));
+            interrupted.set(Thread.currentThread().isInterrupted());
+        });
+        try {
+            subscribePausedOnFirstOpen(model, stuckId, () -> holdAutomaticOpen(stuckOpen, releaseOpen));
+            subscribePausedOnFirstOpen(model, failedId, () -> {
+                failedOpen.complete(Thread.currentThread());
+                throw openFailed;
+            });
+            model.startResumingWhereItWasHeldOnceThisReturns(() -> {
+            });
+            starter.start();
+            stuckOpen.get(5, TimeUnit.SECONDS);
+            assertThat(failedOpen.get(5, TimeUnit.SECONDS).join(Duration.ofSeconds(5)))
+                    .as("whether the failed open finished").isTrue();
+
+            starter.interrupt();
+
+            assertThat(starter.join(Duration.ofSeconds(2))).as("whether start exited while the open was held").isTrue();
+            assertThat(reported.get()).isInstanceOf(IllegalStateException.class)
+                    .hasCauseInstanceOf(InterruptedException.class)
+                    .hasMessageContaining("Unfinished subscriptions [" + stuckId + "]")
+                    .hasMessageContaining("Failed subscriptions [" + failedId + "]");
+            assertThat(reported.get().getSuppressed()).containsExactly(openFailed);
+            assertThat(interrupted).isTrue();
+        } finally {
+            releaseOpen.countDown();
+            starter.join(Duration.ofSeconds(5));
+            Thread open = stuckOpen.getNow(null);
+            if (open != null) {
+                open.join(Duration.ofSeconds(5));
+            }
+            delegate.shutdown();
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    void start_times_out_while_an_ordered_automatic_open_is_held_and_reports_its_subscription() throws Exception {
+        String stuckId = "stuck-subscription";
+        InMemorySubscriptionModel delegate = new InMemorySubscriptionModel();
+        LiveStartLosingSubscriptionModel model = new LiveStartLosingSubscriptionModel(delegate, true, true, () -> {
+        }).neverLosingAnOpen();
+        CountDownLatch releaseOpen = new CountDownLatch(1);
+        CompletableFuture<Thread> stuckOpen = new CompletableFuture<>();
+        AtomicReference<@Nullable Throwable> reported = new AtomicReference<>();
+        Thread starter = Thread.ofVirtual().unstarted(() -> reported.set(catchThrowable(() -> model.start(true))));
+        try {
+            subscribePausedOnFirstOpen(model, stuckId, () -> holdAutomaticOpen(stuckOpen, releaseOpen));
+            model.startResumingWhereItWasHeldOnceThisReturns(() -> {
+            });
+            starter.start();
+            Thread open = stuckOpen.get(5, TimeUnit.SECONDS);
+
+            try {
+                assertThat(starter.join(Duration.ofSeconds(20))).as("whether start timed out while the open was held").isTrue();
+                assertThat(reported.get()).isInstanceOf(IllegalStateException.class)
+                        .hasCauseInstanceOf(TimeoutException.class)
+                        .hasMessageContaining("Unfinished subscriptions [" + stuckId + "]")
+                        .hasMessageContaining("Failed subscriptions []");
+            } finally {
+                releaseOpen.countDown();
+                open.join(Duration.ofSeconds(5));
+            }
+            assertThat(model.isLive(stuckId)).as("whether the open reached live after the start timed out").isTrue();
+        } finally {
+            releaseOpen.countDown();
+            delegate.shutdown();
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    void stop_after_a_timed_out_start_prevents_the_next_automatic_resume() throws Exception {
+        String first = "first-subscription";
+        String second = "second-subscription";
+        InMemorySubscriptionModel delegate = new InMemorySubscriptionModel();
+        LiveStartLosingSubscriptionModel model = new LiveStartLosingSubscriptionModel(delegate, true, true, () -> {
+        }).neverLosingAnOpen();
+        CountDownLatch releaseOpen = new CountDownLatch(1);
+        CompletableFuture<Thread> heldOpen = new CompletableFuture<>();
+        try {
+            subscribePausedOnFirstOpen(model, first, () -> {
+            });
+            subscribePausedOnFirstOpen(model, second, () -> {
+            });
+            model.beforeTheNextResumedOpen(() -> holdAutomaticOpen(heldOpen, releaseOpen));
+            model.startResumingWhereItWasHeldOnceThisReturns(() -> {
+            });
+
+            Throwable failure = catchThrowable(() -> model.start(true));
+
+            assertThat(failure).hasCauseInstanceOf(TimeoutException.class);
+            Thread worker = heldOpen.get(5, TimeUnit.SECONDS);
+            String blocked = model.isRunning(first) ? first : second;
+            String waiting = blocked.equals(first) ? second : first;
+            assertThat(model.isPaused(waiting)).as("whether the worker has yet to claim the other subscription").isTrue();
+            model.cancelSubscription(blocked);
+            model.stop();
+            releaseOpen.countDown();
+            assertThat(worker.join(Duration.ofSeconds(5))).as("whether the automatic batch finished").isTrue();
+
+            assertSoftly(softly -> {
+                softly.assertThat(model.isPaused(waiting)).as("whether the other subscription stayed paused").isTrue();
+                softly.assertThat(delegate.isRunning()).as("whether the delegate restarted after stop").isFalse();
+            });
+        } finally {
+            releaseOpen.countDown();
+            Thread worker = heldOpen.getNow(null);
+            if (worker != null) {
+                worker.join(Duration.ofSeconds(5));
+            }
+            delegate.shutdown();
+        }
+    }
+
+    private void subscribePausedOnFirstOpen(LiveStartLosingSubscriptionModel model, String id, Runnable beforeReopen) throws InterruptedException {
+        CountDownLatch initialOpenEnded = new CountDownLatch(1);
+        AtomicBoolean firstOpen = new AtomicBoolean(true);
+        model.afterTheNextOpenEnds(initialOpenEnded::countDown);
+        model.subscribe(id, null, StartAt.dynamic(() -> {
+            if (firstOpen.getAndSet(false)) {
+                model.pauseSubscription(id);
+            } else {
+                beforeReopen.run();
+            }
+            return StartAt.now();
+        }), action());
+        assertThat(initialOpenEnded.await(5, TimeUnit.SECONDS)).as("whether the initial open of %s ended", id).isTrue();
+        assertThat(model.isPaused(id)).as("whether %s is held paused", id).isTrue();
+    }
+
+    private static void holdAutomaticOpen(CompletableFuture<Thread> open, CountDownLatch release) {
+        open.complete(Thread.currentThread());
+        try {
+            release.await();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("The automatic open was interrupted", interrupted);
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    void start_reports_an_open_replaced_by_a_pause_and_preserves_its_buffered_event() throws InterruptedException {
+        holdThePositionedOpenPaused();
+        String written = write();
+        liveModel.startResumingWhereItWasHeldOnceThisReturns(() -> {
+        });
+        liveModel.beforeTheNextResumedOpen(() -> liveModel.pauseSubscription(ID));
+
+        Throwable failure = catchThrowable(() -> liveModel.start(true));
+
+        assertThat(failure).as("what start reported").isInstanceOf(IllegalStateException.class).hasMessageContaining(ID);
+        assertThat(liveModel.isPaused(ID)).isTrue();
+        Subscription resumed = liveModel.resumeSubscription(ID, StartAt.checkpoint(RESUMED_AT));
+        assertThat(resumed.waitUntilStarted(Duration.ofSeconds(15))).isTrue();
+        await().atMost(15, TimeUnit.SECONDS).untilAsserted(() -> assertThat(received).containsExactly(written));
+    }
+
+    private void holdThePositionedOpenPaused() throws InterruptedException {
+        CountDownLatch openEnded = new CountDownLatch(1);
+        CountDownLatch openHeld = new CountDownLatch(1);
+        liveModel.beforeTheNextResumedOpen(() -> {
+            openHeld.countDown();
+            holdUntil(letTheOpenGo);
+        });
+        liveModel.afterTheNextOpenEnds(openEnded::countDown);
+        liveModel.resumeSubscription(ID, StartAt.checkpoint(RESUMED_AT));
+        assertThat(openHeld.await(15, TimeUnit.SECONDS)).as("whether the open of the resume is in flight").isTrue();
+        liveModel.pauseSubscription(ID);
+        letTheOpenGo.countDown();
+        assertThat(openEnded.await(15, TimeUnit.SECONDS)).as("whether the open the pause took the place of ended").isTrue();
+        assertThat(liveModel.isPaused(ID)).as("whether the subscription is held paused").isTrue();
     }
 
     /**

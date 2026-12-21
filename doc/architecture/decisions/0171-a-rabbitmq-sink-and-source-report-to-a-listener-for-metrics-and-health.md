@@ -59,10 +59,18 @@ delivered it. A recovery right after the acknowledgement was sent can leave that
 the client's own tells the source about a recovery underneath only through its shutdown listener, so on one of those
 a dropped acknowledgement can still be counted.
 
-**The sink and the sources say whether they work.** `RabbitMqCloudEventSink#isOpen()` is `false` once the sink is
-closed or its connection is. `status()` on both sources returns a `RabbitMqSourceStatus`, `OPEN`, `STOPPED` after a
-permanent stop, or `CLOSED`, and `isConnected()` says whether the connection is open. `OPEN` does not say a consumer
-is registered, since a source has none while what it delivers to is paused or not ready.
+**The sink and source status methods.** `RabbitMqCloudEventSink#isOpen()` is `false` once the sink is
+closed or its connection is. `status()` on both sources returns a `RabbitMqSourceStatus`, and `isConnected()` says
+whether the connection is open. A source can be `OPEN` while its subscription is paused, while it waits for readiness,
+or while the client is recovering. `STOPPED` means a permanent stop, and `CLOSED` means the application closed the
+source. `AWAITING_SHUTDOWN` means the source is waiting for an NIO shutdown notification.
+
+Source health reflects the shutdown and recovery information the client exposes. An executor rejection can stall
+delivery while the source still reports `OPEN` and the connection still reports itself open. Application-provided
+client executors must accept tasks while the connection is in use, as described in
+[ADR 153](0153-a-rabbitmq-source-registers-a-new-consumer-when-a-recovery-leaves-it-without-one.md#the-clients-connection-recovery-decision).
+The [upgrade guide](../../migration/upgrading-to-0.35.0.md#stalled-rabbitmq-delivery) covers stalls that report
+`OPEN` or `AWAITING_SHUTDOWN`.
 
 **The starter adds metrics and health only when their libraries are there.** `micrometer-core` and
 `spring-boot-health` are optional dependencies of the starter.

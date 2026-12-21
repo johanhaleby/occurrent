@@ -357,15 +357,16 @@ class CatchupOverDurableOverMongoResumeAtPositionStoresTest {
         );
     }
 
-    // A running subscription paused, with three events written while it was paused and a catch-up position stored for it
-    // that has a live start, as one a replay stores for a subscription it takes over from the live model
+    // A paused subscription with a catch-up position stored for it that has a live start, as one a replay stores for a
+    // subscription it takes over from the live model. The three events are written before the live start, so a resume
+    // that stores nothing has nothing to deliver that could overwrite the position.
     private Checkpoint pausedWithACatchupPositionStored() {
-        catchup.subscribe(subscriptionId, null, StartAt.subscriptionModelDefault(), delivered::add).waitUntilStarted();
-        catchup.pauseSubscription(subscriptionId);
-        Checkpoint liveStart = requireNonNull(mongoModel.globalCheckpoint());
         eventStore.write(streamId, serialize(new NameDefined("e1", LocalDateTime.of(2026, 1, 1, 0, 0), "name", "seed")));
         eventStore.write(streamId, serialize(new NameWasChanged("e2", LocalDateTime.of(2026, 1, 1, 0, 0, 1), "name", "one")));
         eventStore.write(streamId, serialize(new NameWasChanged("e3", LocalDateTime.of(2026, 1, 1, 0, 0, 2), "name", "two")));
+        catchup.subscribe(subscriptionId, null, StartAt.subscriptionModelDefault(), delivered::add).waitUntilStarted();
+        catchup.pauseSubscription(subscriptionId);
+        Checkpoint liveStart = requireNonNull(mongoModel.globalCheckpoint());
         Checkpoint stored = new StringBasedCheckpoint(CatchupCheckpoints.format(1, 0, 3, liveStart));
         checkpointStorage.save(subscriptionId, stored, CheckpointWriteCondition.any());
         return stored;

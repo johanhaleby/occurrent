@@ -121,9 +121,9 @@ public final class RabbitMqConsumerRecovery {
      * For automatic recovery, pass the Java client's own {@link AutorecoveringConnection} directly to the builder.
      * <p>
      * If both the connection and channel wrappers hide {@link Recoverable}, this check accepts them. The source starts
-     * without recovery listeners. With topology recovery off, the source stops consuming after a recovery. With topology
-     * recovery on, the client can send a consumer tag the recovered channel already accepted and RabbitMQ can close the
-     * shared connection with 530.
+     * without consumer recovery listeners. With topology recovery off, the source stops consuming after a recovery.
+     * With topology recovery on, the client can send a consumer tag the recovered channel already accepted and RabbitMQ
+     * can close the shared connection with 530.
      *
      * @throws IllegalArgumentException if the connection or channel implements {@code Recoverable} and the connection
      *                                  is not the Java client's own {@code AutorecoveringConnection}
@@ -144,7 +144,7 @@ public final class RabbitMqConsumerRecovery {
      * the source builder. On the client's recovering channel, {@link Channel#getConnection()} returns the plain
      * connection underneath.
      * <p>
-     * If both the connection and channel wrappers hide {@link Recoverable}, this method adds no recovery listeners.
+     * If both wrappers hide {@link Recoverable}, this method installs no consumer recovery listeners.
      * With topology recovery off, the source stops consuming after a recovery. With topology recovery on, the client can
      * send a consumer tag the recovered channel already accepted and RabbitMQ can close the shared connection with 530.
      * <p>
