@@ -141,12 +141,14 @@ other sections compile fine and behave differently, so read them first.
   on the primary, once at majority read concern and once at local read concern. At each read concern they refuse
   an unreadable counter or one below that position, including a missing counter when there are positioned events.
   The local counter must also cover the value read at majority, even if all positioned events have been deleted.
-  If you copied or renamed an event collection without its `<events>_position` collection, repair the counter
-  with the writers stopped. Before restarting them, read the counter at majority and confirm it covers the highest
-  stored position, every position a consumer recorded and every old counter value.
   A store with a valid counter at `Long.MAX_VALUE` can start, read and replay its events. If a batch needs more
   positions than remain, the store throws `IllegalStateException` before it changes the counter or writes an event.
-  [Update-event repair runbook](../runbooks/update-event-repair.md#5-you-deal-with-what-could-not-be-repaired).
+
+  If you copied or renamed an event collection without its `<events>_position` collection, repair the counter
+  with the writers stopped. Use trusted records to establish a minimum before changing the counter. It must cover
+  the highest stored position, every position a consumer recorded and every value the counter ever held.
+  Keep the writers stopped if you can't establish that minimum. After writing the counter, read it back at majority
+  and complete the restart checks in the [update-event repair runbook](../runbooks/update-event-repair.md#position-counter-repair).
 
 ### Subscriptions and catch-up
 

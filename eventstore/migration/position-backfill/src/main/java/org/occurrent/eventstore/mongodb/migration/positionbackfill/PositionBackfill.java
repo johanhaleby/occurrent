@@ -203,6 +203,9 @@ public final class PositionBackfill {
      * done. On a collection that is already backfilled, a release before 0.35.0 included, only the last step does
      * anything.
      *
+     * <p>If a previously positioned collection has a missing or damaged counter, repair the counter before
+     * running a backfill. Follow {@code doc/runbooks/update-event-repair.md}.
+     *
      * @return a summary of the work done by this call.
      * @throws IllegalStateException if a stream needs to be put back in order and this backfill was built without a
      *                               {@link MongoClient}. The positions assigned so far stay.
@@ -378,9 +381,13 @@ public final class PositionBackfill {
      * Raises the counter to at least {@link MongoCollection#countDocuments() the event count} plus
      * {@link PositionBackfillOptions#counterSeedSlack()}. The counter stays as it is if it already covers that sum.
      *
-     * <p>For a counter repair, the seed can fall below a stored event position, a position a consumer recorded or
-     * an old counter value. Keep the writers stopped until a majority read confirms an int32 or int64 counter that
-     * covers all three, following {@code doc/runbooks/update-event-repair.md}.
+     * <p>For a counter repair, keep the writers stopped and use trusted records to establish a minimum before
+     * calling this method. It must cover the highest stored position, every position a consumer recorded and
+     * every value the counter ever held. If you can't establish that minimum, keep the writers stopped.
+     *
+     * <p>Use majority write concern for a repair. Before restarting the writers, read back the counter at majority
+     * and make sure it is an int32 or int64 at or above the minimum you established. Follow the other restart
+     * checks in {@code doc/runbooks/update-event-repair.md}.
      *
      * <p>For a backfill, keep the application stopped until the backfill is verified as described in
      * {@code doc/runbooks/position-backfill.md}.

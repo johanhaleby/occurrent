@@ -39,5 +39,7 @@ matches only on `_id` and sets the position only on insert.
 If the counter already exists or another writer creates it first, the store repeats the increment with the range check.
 If the batch cannot fit, the store throws `IllegalStateException` before it changes the counter or writes an event.
 
-`requireRepairedEvents` checks event positions and tag fields. Repair a damaged counter before starting
-the store. [Update-event repair runbook](../../runbooks/update-event-repair.md#5-you-deal-with-what-could-not-be-repaired).
+`requireRepairedEvents` checks event positions and tag fields. Startup can accept a lowered counter once it
+reaches a majority and still covers the stored positions. A repair needs trusted records that bound every position
+a consumer recorded and every value the counter ever held before anyone changes the counter. If those records
+are missing, the writers stay stopped. [Update-event repair runbook](../../runbooks/update-event-repair.md#position-counter-repair).
