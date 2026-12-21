@@ -19,6 +19,7 @@ package org.occurrent.subscription.blocking.durable.catchup;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
 import org.awaitility.core.ConditionTimeoutException;
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayNameGeneration;
@@ -27,7 +28,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import org.occurrent.subscription.CatchupListener;
+import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
 
 import java.net.URI;
@@ -46,6 +49,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.awaitility.Awaitility.await;
+import static org.occurrent.subscription.blocking.durable.catchup.CheckpointStorageConfig.useCheckpointStorage;
 
 /**
  * A {@code start(true)} whose wrapped model throws after it started runs the replays a stop parked again and still
@@ -65,6 +69,9 @@ class StreamCatchupStartThatThrowsRunsParkedReplaysTest {
     private final AtomicBoolean throwAfterStarting = new AtomicBoolean();
     private final AtomicBoolean throwBeforeStarting = new AtomicBoolean();
     private final IllegalStateException failure = new IllegalStateException("the wrapped model failed to start");
+    private final CountDownLatch releaseCheckpointRead = new CountDownLatch(1);
+    private volatile boolean holdCheckpointRead;
+    private HookedSubscriptionModel wrapped;
     private InMemorySubscriptionModel inMemory;
     private InMemoryEventStore eventStore;
     private StreamCatchupSubscriptionModel model;
@@ -73,7 +80,7 @@ class StreamCatchupStartThatThrowsRunsParkedReplaysTest {
     void create_a_model_whose_wrapped_model_can_throw_from_its_start() {
         inMemory = new InMemorySubscriptionModel();
         eventStore = new InMemoryEventStore(inMemory).withoutStreamPosition();
-        HookedSubscriptionModel wrapped = new HookedSubscriptionModel(inMemory) {
+        wrapped = new HookedSubscriptionModel(inMemory) {
             @Override
             public void start(boolean resumeSubscriptionsAutomatically) {
                 if (throwBeforeStarting.get()) {
@@ -85,7 +92,16 @@ class StreamCatchupStartThatThrowsRunsParkedReplaysTest {
                 }
             }
         };
-        model = new StreamCatchupSubscriptionModel(wrapped, eventStore, new CatchupSubscriptionModelConfig(100));
+        InMemoryCheckpointStorage storage = new InMemoryCheckpointStorage() {
+            @Override
+            public @Nullable Checkpoint read(String subscriptionId) {
+                if (holdCheckpointRead && X.equals(subscriptionId)) {
+                    awaitLatch(releaseCheckpointRead);
+                }
+                return super.read(subscriptionId);
+            }
+        };
+        model = new StreamCatchupSubscriptionModel(wrapped, eventStore, new CatchupSubscriptionModelConfig(100, useCheckpointStorage(storage)));
         model.listenForCatchup(X, new CatchupListener() {
             @Override
             public void catchupStarted(Object episode) {
@@ -102,6 +118,7 @@ class StreamCatchupStartThatThrowsRunsParkedReplaysTest {
     @AfterEach
     void release_everything_and_shut_down() {
         releaseTheListener.countDown();
+        releaseCheckpointRead.countDown();
         CompletableFuture<Void> shutdown = CompletableFuture.runAsync(() -> {
             model.shutdown();
             inMemory.shutdown();
@@ -194,6 +211,50 @@ class StreamCatchupStartThatThrowsRunsParkedReplaysTest {
 
         model.resumeSubscription(X);
         eventually(10, () -> assertThat(idsDeliveredToX).containsExactlyElementsOf(idsOf(history)));
+    }
+
+    @Test
+    void start_true_relaunches_a_busy_parked_replay_without_waiting_for_its_checkpoint_read() throws Exception {
+        String other = "other";
+        model.subscribe(other, StartAt.now(), event -> {
+        });
+        model.pauseSubscription(other);
+        List<CloudEvent> history = writeEvents(2);
+        givenTheReplayOfXParkedByAStop();
+        holdCheckpointRead = true;
+        CompletableFuture<Void> start;
+
+        try (AbstractCatchupSubscriptionModel.Claim ignored = model.claim(X)) {
+            start = CompletableFuture.runAsync(() -> model.start(true), daemonExecutor("start-of-the-model"));
+            eventually(20, () -> assertThat(model.isRunning(other)).as("the other subscription resumes while x holds its claim").isTrue());
+            assertThat(model.hasParkedReplay(X)).isTrue();
+        }
+
+        assertThat(start).as("start returns after x's claim is released while its checkpoint read is still held").succeedsWithin(5, TimeUnit.SECONDS);
+        eventually(5, () -> assertThat(idsDeliveredToX).containsExactlyElementsOf(idsOf(history)));
+        assertThat(model.hasParkedReplay(X)).isFalse();
+    }
+
+    @Test
+    void a_nested_start_true_leaves_the_busy_parked_replay_until_the_outer_start_releases_the_lock() throws Exception {
+        List<CloudEvent> history = writeEvents(2);
+        givenTheReplayOfXParkedByAStop();
+        holdCheckpointRead = true;
+        AtomicBoolean nested = new AtomicBoolean();
+        wrapped.beforeStart = () -> {
+            if (nested.compareAndSet(false, true)) {
+                model.start(true);
+            }
+        };
+
+        try (AbstractCatchupSubscriptionModel.Claim ignored = model.claim(X)) {
+            CompletableFuture<Void> start = CompletableFuture.runAsync(() -> model.start(false), daemonExecutor("outer-start-of-the-model"));
+            assertThat(start).as("the outer start returns with x's claim and checkpoint read still held").succeedsWithin(5, TimeUnit.SECONDS);
+            assertThat(model.hasParkedReplay(X)).isTrue();
+        }
+
+        eventually(5, () -> assertThat(idsDeliveredToX).containsExactlyElementsOf(idsOf(history)));
+        assertThat(model.hasParkedReplay(X)).isFalse();
     }
 
     @Test

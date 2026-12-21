@@ -1447,7 +1447,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * subscription holds up that subscription's resume alone, which this start then waits for without the lock. On a
      * thread that already holds the lock, it reads nothing before the turn, and resumes every one it left until after
      * the turn on that thread, one after another. A resume with a busy claim and a takeover run on their own threads
-     * after the outer call releases the lock.
+     * after the outer call releases the lock. A parked replay whose claim is busy waits for that claim outside the
+     * lock and runs from the position it already holds. If the replay is gone and the same registration still needs
+     * a normal resume, that resume reads storage outside the lock.
      */
     final class StartResumes {
         private final Object model;
@@ -1528,23 +1530,23 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             Subscribed made = subscribed.get(subscriptionId);
             ResumeRead read = reads.get(subscriptionId);
             if (read == null) {
-                defer(subscriptionId, made, NOTHING_CHANGED);
+                defer(subscriptionId, made, null);
                 return;
             }
             try {
                 resumed(subscriptionId, alone.resume(subscriptionId, read, true, null));
             } catch (ReadAgain | StartResumeClaimBusy deferred) {
-                defer(subscriptionId, made, NOTHING_CHANGED);
+                defer(subscriptionId, made, null);
             } catch (IllegalStateException e) {
                 throw startTookEffect(e);
             }
         }
 
-        private void defer(String subscriptionId, @Nullable Subscribed registration, String claimTimeoutOutcome) {
-            afterTheTurn.putIfAbsent(subscriptionId, new DeferredResume(registration, claimTimeoutOutcome));
+        private void defer(String subscriptionId, @Nullable Subscribed registration, @Nullable AbstractCatchupSubscriptionModel parkedOn) {
+            afterTheTurn.putIfAbsent(subscriptionId, new DeferredResume(registration, parkedOn));
         }
 
-        private record DeferredResume(@Nullable Subscribed registration, String claimTimeoutOutcome) {
+        private record DeferredResume(@Nullable Subscribed registration, @Nullable AbstractCatchupSubscriptionModel parkedOn) {
         }
 
         // A resume that gives up says it changed nothing, which holds for the resume, while the start it belongs to has
@@ -1615,9 +1617,20 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             OwedResume owedResume = Objects.requireNonNull(owed.get(subscriptionId));
             BooleanSupplier stillOwed = () -> owedResume.stillOwed(AbstractCatchupSubscriptionModel.this)
                     && !shutDownSince(model, shutdownsBegunBefore) && !owedResume.droppedByAStop(AbstractCatchupSubscriptionModel.this);
+            AbstractCatchupSubscriptionModel parkedOn = afterTheTurn.get(subscriptionId).parkedOn();
             boolean deferred = false;
             try {
-                ResumeRead readBefore = lateReadOf(subscriptionId);
+                if (parkedOn != null) {
+                    if (modelLock.isHeldByCurrentThread()) {
+                        resumeOnceTheLockIsFree(subscriptionId, startCall);
+                        deferred = true;
+                        return;
+                    }
+                    if (!relaunchAfterTheTurn(parkedOn, subscriptionId, owedResume, stillOwed, startCall)) {
+                        return;
+                    }
+                }
+                ResumeRead readBefore = parkedOn == null ? lateReadOf(subscriptionId) : null;
                 while (stillOwed.getAsBoolean()) {
                     try {
                         resumeReadingFirst(model, subscriptionId, models, stopsAtTheTurn, shutdownsBegunBefore, handedShutdownsReturnedAtTheTurn,
@@ -1627,15 +1640,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                         return;
                     } catch (StartResumeClaimBusy busy) {
                         if (modelLock.isHeldByCurrentThread()) {
-                            // A nested start returns to the outer turn before the queued resume can wait.
-                            onceTheModelLockIsFree(model, subscriptionId, () -> {
-                                resumeEach(Set.of(subscriptionId), id -> resumeOwed(id, startCall));
-                                return keptFromRunning(subscriptionId);
-                            });
+                            resumeOnceTheLockIsFree(subscriptionId, startCall);
                             deferred = true;
                             return;
                         }
-                        awaitClaimForStartResume(subscriptionId, stillOwed, afterTheTurn.get(subscriptionId).claimTimeoutOutcome());
+                        awaitClaimForStartResume(subscriptionId, stillOwed, NOTHING_CHANGED);
                         readBefore = null;
                     }
                 }
@@ -1646,6 +1655,45 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                     owedResumes.remove(subscriptionId, owedResume);
                 }
             }
+        }
+
+        private void resumeOnceTheLockIsFree(String subscriptionId, LifecycleCall startCall) {
+            onceTheModelLockIsFree(model, subscriptionId, () -> {
+                resumeEach(Set.of(subscriptionId), id -> resumeOwed(id, startCall));
+                return keptFromRunning(subscriptionId);
+            });
+        }
+
+        // The claim was busy in the start's turn. A parked replay already has the position it needs.
+        // Only a subscription still paused in the live delegate needs a normal resume if the replay is gone.
+        private boolean relaunchAfterTheTurn(AbstractCatchupSubscriptionModel parkedOn, String subscriptionId, OwedResume owedResume,
+                                             BooleanSupplier stillOwed, LifecycleCall startCall) {
+            ShutdownSnapshot since = new ShutdownSnapshot(model, shutdownsBegunBefore);
+            while (stillOwed.getAsBoolean()) {
+                awaitClaimForStartResume(subscriptionId, stillOwed, STARTED_BUT_NOT_RUN_AGAIN);
+                if (!stillOwed.getAsBoolean()) {
+                    return false;
+                }
+                AtomicBoolean resumeNeeded = new AtomicBoolean();
+                try {
+                    resumeInTurn(subscriptionId, handedShutdownsReturnedAtTheTurn, () -> {
+                        try (Claim ignored = claimForStartResume(subscriptionId, STARTED_BUT_NOT_RUN_AGAIN)) {
+                            if (stillOwed.getAsBoolean() && !lastCallSince(startCall).liveDelegateStopped()) {
+                                if (!parkedOn.hasParkedReplay(subscriptionId)) {
+                                    resumeNeeded.set(liveDelegateIsPaused(subscriptionId));
+                                } else if (!owedResume.parksOn(parkedOn)) {
+                                    parkedOn.relaunchForStart(subscriptionId, owedResume, since);
+                                }
+                            }
+                        }
+                        return null;
+                    });
+                    return resumeNeeded.get();
+                } catch (StartResumeClaimBusy busy) {
+                    // Another call took the claim before this turn.
+                }
+            }
+            return false;
         }
 
         // Every handle a replay gives is a CatchupSubscription, so any other one is the live delegate's own
@@ -4776,22 +4824,27 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     private void relaunchEach(List<String> subscriptionIds, Predicate<String> runs, @Nullable StartResumes startResumes) {
         runEach(subscriptionIds, subscriptionId -> {
             Subscribed registered = subscribed.get(subscriptionId);
-            try (Claim ignored = startResumes == null ? claim(subscriptionId, STARTED_BUT_NOT_RUN_AGAIN) : claimForStartResume(subscriptionId)) {
+            try (Claim ignored = startResumes == null ? claim(subscriptionId, STARTED_BUT_NOT_RUN_AGAIN)
+                    : claimForStartResume(subscriptionId, STARTED_BUT_NOT_RUN_AGAIN)) {
                 if (!runs.test(subscriptionId)) {
                     return;
                 }
-                Subscribed made = subscribed.get(subscriptionId);
-                CatchupCannotResumeException lost = made == null || made.owner() != this ? null : made.historyLost().refusal(subscriptionId);
-                if (lost != null && hasParkedReplay(subscriptionId)) {
-                    throw lost;
-                }
-                relaunchParkedReplay(subscriptionId);
+                relaunchForStart(subscriptionId, null, null);
             } catch (StartResumeClaimBusy busy) {
                 if (runs.test(subscriptionId)) {
-                    Objects.requireNonNull(startResumes).defer(subscriptionId, registered, STARTED_BUT_NOT_RUN_AGAIN);
+                    Objects.requireNonNull(startResumes).defer(subscriptionId, registered, this);
                 }
             }
         });
+    }
+
+    private @Nullable Subscription relaunchForStart(String subscriptionId, @Nullable OwedResume owed, @Nullable ShutdownSnapshot since) {
+        Subscribed made = subscribed.get(subscriptionId);
+        CatchupCannotResumeException lost = made == null || made.owner() != this ? null : made.historyLost().refusal(subscriptionId);
+        if (lost != null && hasParkedReplay(subscriptionId)) {
+            throw lost;
+        }
+        return relaunchParkedReplay(subscriptionId, true, owed, since);
     }
 
     /**
@@ -5031,7 +5084,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     }
 
     Claim claimForStartResume(String subscriptionId) {
-        return claim(subscriptionId, NOTHING_CHANGED, () -> NOTHING_CHANGED, true, false);
+        return claimForStartResume(subscriptionId, NOTHING_CHANGED);
+    }
+
+    private Claim claimForStartResume(String subscriptionId, String whatChanged) {
+        return claim(subscriptionId, whatChanged, () -> whatChanged, true, false);
     }
 
     private static final class StartResumeClaimBusy extends RuntimeException {
