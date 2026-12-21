@@ -66,16 +66,16 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
 /**
- * The live delegate of a stopped catch-up model throws from its start, after a subscribe made while the start was
- * inside the delegate began a replay, and the action of that replay waits for the lease of a competing consumer. The
- * competing consumer model does not poll the catch-up model, so the only thing that ends that wait is the stage
- * {@link UnwantedDelivery} hands the action, which the catch-up model completes once it parks the replay. The failed
- * start stops the catch-up model again and parks that replay, which has to complete the stage as a stop does, and a
- * later start has to relaunch the replay without waiting for the action of the attempt that was parked.
+ * A start of a stopped catch-up model does not clear the stopped state until its live delegate has returned, so a
+ * subscribe made while the start is inside the delegate acts as on a stopped model and parks its replay, whose action
+ * is never called by that start. When the delegate's start throws, the model ends stopped with the replay still parked,
+ * and a later start whose delegate starts normally runs the parked replay once. The action of that replay waits for the
+ * lease of a competing consumer, so it is called once and receives the event only when the lease is granted.
  * <p>
- * The action here reads the stage as the competing consumer's wait for the lease does, instead of being made by a
- * {@link CompetingConsumerSubscriptionModel}, since that model's own subscribe resumes the subscription it made, and a
- * resume waits for a start under way, so no competing subscribe can begin a replay while the delegate starts.
+ * The action here reads the stage {@link UnwantedDelivery} hands it, as the competing consumer's wait for the lease
+ * does, instead of being made by a {@link CompetingConsumerSubscriptionModel}, since that model's own subscribe resumes
+ * the subscription it made, and a resume waits for a start under way, so no competing subscribe can reach the
+ * catch-up model while the delegate starts.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 @Timeout(60)
@@ -91,7 +91,6 @@ class CatchupWhoseStartFailsParksAReplayWhoseActionWaitsForTheLeaseTest {
     private final List<String> received = new CopyOnWriteArrayList<>();
     private final List<String> withdrawn = new CopyOnWriteArrayList<>();
     private final AtomicInteger callsOfTheActionWaitingForTheLease = new AtomicInteger();
-    private final CountDownLatch theActionHasExited = new CountDownLatch(1);
     // Streams closed by replays, the first being the one of the subscription made to give a dispatcher a catch-up model to stop
     private final AtomicInteger replaysClosed = new AtomicInteger();
     private final CompletableFuture<Void> theLeaseIsGranted = new CompletableFuture<>();
@@ -112,49 +111,57 @@ class CatchupWhoseStartFailsParksAReplayWhoseActionWaitsForTheLeaseTest {
 
     @ParameterizedTest
     @EnumSource(Catchup.class)
-    void a_start_that_fails_in_the_live_delegate_ends_the_wait_for_the_lease_of_a_replay_event_that_the_start_parked(Catchup kind) throws InterruptedException {
-        // Given
+    void a_subscribe_made_while_a_start_is_inside_the_live_delegate_parks_its_replay_and_a_failing_start_leaves_the_model_stopped_without_calling_the_action(Catchup kind) {
+        // Given a start of a stopped model that is inside a live delegate that fails
         Future<?> start = aStartWhoseLiveDelegateBlocks(kind);
-        aSubscribeWhoseReplayEventWaitsForTheLease(kind);
+        aSubscribeMadeWhileTheStartIsInsideTheLiveDelegate();
 
-        // When
+        // When the live delegate's start throws
         live.releaseTheStart.countDown();
 
         // Then
         assertThat(failureOf(start)).as("what the start threw").isSameAs(live.startFailure);
         assertThat(catchup.isRunning()).as("the catch-up model runs after the start that failed").isFalse();
-        assertThat(theActionHasExited.await(BOUND.toSeconds(), TimeUnit.SECONDS)).as("the action has left its wait for the lease within %s of the failed start", BOUND).isTrue();
-        assertThat(received).as("the events the action received").isEmpty();
-        assertThat(withdrawn).as("the events the action withdrew as unwanted").containsExactly("history1");
+        await().during(Duration.ofMillis(300)).atMost(BOUND).untilAsserted(() -> {
+            assertThat(callsOfTheActionWaitingForTheLease).as("the calls of the action after the failed start returned").hasValue(0);
+            assertThat(received).as("the events the action received after the failed start returned").isEmpty();
+        });
+        assertThat(withdrawn).as("the events the action withdrew as unwanted").isEmpty();
     }
 
     @ParameterizedTest
     @EnumSource(Catchup.class)
-    void a_start_after_a_failed_start_relaunches_the_parked_replay_without_waiting_for_the_action_of_the_parked_attempt_and_delivers_its_event(Catchup kind) {
-        // Given a start that failed while the replay event waited for the lease
+    void a_start_after_a_failed_start_runs_the_replay_that_the_failed_start_parked_and_delivers_its_event_once_the_lease_is_granted(Catchup kind) {
+        // Given a failed start that left a replay parked
         Future<?> failedStart = aStartWhoseLiveDelegateBlocks(kind);
-        aSubscribeWhoseReplayEventWaitsForTheLease(kind);
+        aSubscribeMadeWhileTheStartIsInsideTheLiveDelegate();
         live.releaseTheStart.countDown();
         assertThat(failureOf(failedStart)).as("what the first start threw").isSameAs(live.startFailure);
+        assertThat(catchup.isRunning()).as("the catch-up model runs after the start that failed").isFalse();
+        await().during(Duration.ofMillis(300)).atMost(BOUND).untilAsserted(() -> {
+            assertThat(callsOfTheActionWaitingForTheLease).as("the calls of the action after the failed start returned").hasValue(0);
+            assertThat(received).as("the events the action received after the failed start returned").isEmpty();
+        });
         live.failTheStart = false;
 
         // When the live delegate starts normally
         Future<?> secondStart = callers.submit(() -> catchup.start(true));
 
-        // Then
+        // Then the parked replay runs, and its action waits for the lease
         assertThat(secondStart).as("the second start").succeedsWithin(BOUND);
-        await().atMost(BOUND).untilAsserted(() -> assertThat(callsOfTheActionWaitingForTheLease).as("the calls of the action that wait for the lease, the relaunched replay being the second").hasValue(2));
+        await().atMost(BOUND).untilAsserted(() -> assertThat(callsOfTheActionWaitingForTheLease).as("the calls of the action that wait for the lease").hasValue(1));
+        assertThat(received).as("the events the action received before the lease is granted").isEmpty();
+
+        // And the event is delivered once the lease is granted
         theLeaseIsGranted.complete(null);
         await().atMost(BOUND).untilAsserted(() -> assertThat(received).as("the events the action received once the lease is granted").containsExactly("history1"));
+        assertThat(callsOfTheActionWaitingForTheLease).as("the calls of the action that wait for the lease").hasValue(1);
+        assertThat(withdrawn).as("the events the action withdrew as unwanted").isEmpty();
     }
 
     private Future<?> aStartWhoseLiveDelegateBlocks(Catchup kind) {
         CatchupSubscriptionModelConfig config = new CatchupSubscriptionModelConfig(100);
-        HistoryOfOneEvent history = new HistoryOfOneEvent(() -> {
-            if (replaysClosed.incrementAndGet() > 1) {
-                theActionHasExited.countDown();
-            }
-        });
+        HistoryOfOneEvent history = new HistoryOfOneEvent(replaysClosed::incrementAndGet);
         catchup = kind == Catchup.DISPATCHER ? new CatchupSubscriptionModel(live, history, config) : new StreamCatchupSubscriptionModel(live, history, config);
         // A catch-up model that was started and stopped again, so its next start is one that a failure takes back. A dispatcher
         // has a catch-up model to stop only once something was subscribed, hence the subscription whose replay completes first
@@ -168,20 +175,21 @@ class CatchupWhoseStartFailsParksAReplayWhoseActionWaitsForTheLeaseTest {
         return start;
     }
 
-    // The latch is counted down by the action itself once it has read its stage and is about to wait on it and on the
-    // lease, so the replay is in the wait before the live delegate is released
-    private void aSubscribeWhoseReplayEventWaitsForTheLease(Catchup kind) {
+    private void aSubscribeMadeWhileTheStartIsInsideTheLiveDelegate() {
         Future<?> subscribe = callers.submit(() -> catchup.subscribe(ID, StartAtTime.beginningOfTime(), this::waitForTheLeaseUnlessUnwanted));
         assertThat(subscribe).as("the subscribe made while the start is inside the live delegate").succeedsWithin(BOUND);
-        await().atMost(BOUND).until(() -> callsOfTheActionWaitingForTheLease.get() == 1);
+        await().during(Duration.ofMillis(500)).atMost(BOUND).untilAsserted(() -> {
+            assertThat(callsOfTheActionWaitingForTheLease).as("the calls of the action while the start is inside the live delegate").hasValue(0);
+            assertThat(received).as("the events the action received while the start is inside the live delegate").isEmpty();
+        });
     }
 
     private void waitForTheLeaseUnlessUnwanted(CloudEvent event) {
+        callsOfTheActionWaitingForTheLease.incrementAndGet();
         CompletionStage<Void> unwanted = UnwantedDelivery.ofTheCallOnThisThread(ID, model -> model == live);
         if (unwanted == null) {
             throw new AssertionError("the replay called the action without a stage for an unwanted delivery");
         }
-        callsOfTheActionWaitingForTheLease.incrementAndGet();
         try {
             CompletableFuture.anyOf(unwanted.toCompletableFuture(), theLeaseIsGranted).get(30, TimeUnit.SECONDS);
         } catch (InterruptedException e) {

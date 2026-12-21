@@ -698,9 +698,6 @@ These are disabled today:
 
 * [#1293](https://github.com/johanhaleby/occurrent/issues/1293) item 32, a catch-up that is cancelled once its history
   has been read still returns true and writes the marker. 2 handover properties and 2 examples.
-* [#1772](https://github.com/johanhaleby/occurrent/issues/1772), a `start(..)` on a stopped model clears its stopped
-  flag before the live model starts, so a subscribe and a pause made before then return normally even when the start then
-  fails before it took effect and the model stays stopped. The mixed serial-order property.
 
 A second `pauseSubscription(X)` of a paused subscription throws `SubscriptionNotRunningException`, since [#1524](https://github.com/johanhaleby/occurrent/issues/1524). Queued from an event action it returns at once, and the refusal is logged by the per-subscription worker the lifecycle thread dispatches to.
 

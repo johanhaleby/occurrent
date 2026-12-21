@@ -60,6 +60,9 @@ final class ControllableLiveModel implements CheckpointAwareSubscriptionModel, R
     // Runs at the start of shutdown(), before it is counted as done, so a test can hold a shutdown in the live model
     volatile Runnable beforeShutdown = () -> {
     };
+    // Runs at the start of start(..), before it fails or takes effect, so a test can hold a start in the live model
+    volatile Runnable beforeStart = () -> {
+    };
     final Map<String, FakeSubscription> subscriptions = new ConcurrentHashMap<>();
     final AtomicInteger shutdowns = new AtomicInteger();
 
@@ -105,6 +108,7 @@ final class ControllableLiveModel implements CheckpointAwareSubscriptionModel, R
 
     @Override
     public void start(boolean resumeSubscriptionsAutomatically) {
+        beforeStart.run();
         starts.incrementAndGet();
         FailNextStart once = failNextStart.getAndSet(null);
         StartFailure mode = once == null ? failStartOnThisThread.get() : once.when();

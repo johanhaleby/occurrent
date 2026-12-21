@@ -793,6 +793,44 @@ class SpringMongoEventStoreDcbMarkerVersionsTest {
     }
 
     @Test
+    void reads_without_the_confirmation_mark_in_the_bound_session_so_an_append_after_a_concurrent_write_fails_with_a_transient_conflict_since_1681() {
+        DcbReadOptions confirming = DcbReadOptions.fromBeginning().withVersions().confirmingAppendBeforeSaving();
+        DcbReadOptions unconfirmed = DcbReadOptions.fromBeginning().withVersions();
+        AtomicReference<DcbEventStream> unconfirmedRead = new AtomicReference<>();
+
+        Throwable thrown = catchThrowable(() -> inScopeWithoutTransaction(() -> {
+            eventStore.read(BOUNDARY_A, confirming);
+            CompletableFuture.runAsync(() -> eventStore.append(List.of(taggedEvent("concurrent", DEPOSITED, ACCOUNT_A)))).join();
+            unconfirmedRead.set(eventStore.read(BOUNDARY_A, unconfirmed));
+            eventStore.append(List.of(taggedEvent("in scope", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(BOUNDARY_A, unconfirmedRead.get().consistencyToken()));
+        }));
+
+        assertThat(unconfirmedRead.get().events()).as("the read without the mark runs at the session's snapshot, before the concurrent append").isEmpty();
+        assertThat(thrown).as("the append's check runs at the same snapshot as the read, so the concurrent append is a write conflict").isNotNull().isNotInstanceOf(DcbAppendConditionNotFulfilledException.class);
+        assertThat(Stream.iterate(thrown, Objects::nonNull, Throwable::getCause)).as("a transient conflict, not a condition failure, in the cause chain")
+                .anySatisfy(cause -> assertThat(cause).isInstanceOfSatisfying(MongoException.class, e -> {
+                    assertThat(e.getCode()).isEqualTo(112);
+                    assertThat(e.hasErrorLabel(MongoException.TRANSIENT_TRANSACTION_ERROR_LABEL)).isTrue();
+                }));
+        assertThat(eventStore.read(BOUNDARY_A).events()).extracting(CloudEvent::getId).containsExactly("concurrent");
+    }
+
+    @Test
+    void fails_an_append_in_a_session_bound_in_a_scope_without_a_transaction_with_a_condition_failure_when_its_token_predates_a_matching_append() {
+        eventStore.append(List.of(taggedEvent("before", DEPOSITED, ACCOUNT_A)));
+        DcbConsistencyToken stale = eventStore.read(BOUNDARY_A, DcbReadOptions.fromBeginning().withVersions()).consistencyToken();
+        eventStore.append(List.of(taggedEvent("concurrent", DEPOSITED, ACCOUNT_A)));
+
+        Throwable thrown = catchThrowable(() -> inScopeWithoutTransaction(() -> {
+            eventStore.read(BOUNDARY_A, DcbReadOptions.fromBeginning().withVersions().confirmingAppendBeforeSaving());
+            eventStore.append(List.of(taggedEvent("in scope", DEPOSITED, ACCOUNT_A)), failIfEventsMatch(BOUNDARY_A, stale));
+        }));
+
+        assertThat(thrown).as("the token's read is older than the matching append").isInstanceOf(DcbAppendConditionNotFulfilledException.class);
+        assertThat(eventStore.read(BOUNDARY_A).events()).extracting(CloudEvent::getId).containsExactly("before", "concurrent");
+    }
+
+    @Test
     void fails_a_stream_write_that_conflicts_in_a_session_bound_in_a_scope_without_a_transaction_at_once_instead_of_retrying_it_in_that_session() {
         String streamId = UUID.randomUUID().toString();
         eventStore.write(streamId, List.of(streamEvent("before")));
