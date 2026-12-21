@@ -257,10 +257,12 @@ the wrapped model's resume. A resume that was reading when a `stop()` took effec
 resume made once the stop had returned would.
 
 A `start(true)` checks for parked replays before it prepares resumes. It skips both checkpoint preparation and the
-stored position check in its turn for a replay it finds parked. If the claim is busy, the start queues the relaunch
-and waits for the claim outside the model lock. Once it can take the claim, it runs the replay from the position it
-already holds. If the replay is gone and the wrapped model still holds that registration paused, the normal resume
-reads its checkpoint outside the lock.
+stored position check in its turn for a replay it finds parked. A replay that parks during preparation releases the
+wait for its checkpoint read so other subscriptions can resume while that read is still blocked.
+
+If the claim is busy, the start queues the relaunch and waits for the claim outside the model lock. Once it can take
+the claim, it runs the replay from the position it already holds. If the replay is gone and the wrapped model still
+holds that registration paused, the normal resume reads its checkpoint outside the lock.
 
 A `start(true)` prepares normal resumes before its turn, one thread per subscription, and waits up to 10 seconds
 for those reads. In its turn it resumes each subscription whose read came in time and is still current, provided it

@@ -72,6 +72,7 @@ class StreamCatchupStartThatThrowsRunsParkedReplaysTest {
     private final AtomicBoolean throwBeforeStarting = new AtomicBoolean();
     private final AtomicBoolean failNextCatchupStarted = new AtomicBoolean();
     private final IllegalStateException failure = new IllegalStateException("the wrapped model failed to start");
+    private final CountDownLatch checkpointReadEntered = new CountDownLatch(1);
     private final CountDownLatch releaseCheckpointRead = new CountDownLatch(1);
     private final IllegalStateException checkpointReadFailure = new IllegalStateException("checkpoint storage failed for the parked replay");
     private volatile boolean holdCheckpointRead;
@@ -102,6 +103,7 @@ class StreamCatchupStartThatThrowsRunsParkedReplaysTest {
             @Override
             public @Nullable Checkpoint read(String subscriptionId) {
                 if (holdCheckpointRead && X.equals(subscriptionId)) {
+                    checkpointReadEntered.countDown();
                     awaitLatch(releaseCheckpointRead);
                 }
                 if (failCheckpointReadWhileParked && X.equals(subscriptionId) && model.hasParkedReplay(X)) {
@@ -266,6 +268,40 @@ class StreamCatchupStartThatThrowsRunsParkedReplaysTest {
         assertThat(start).as("start returns after x's claim is released while its checkpoint read is still held").succeedsWithin(5, TimeUnit.SECONDS);
         eventually(5, () -> assertThat(idsDeliveredToX).containsExactlyElementsOf(idsOf(history)));
         assertThat(model.hasParkedReplay(X)).isFalse();
+    }
+
+    @Test
+    void start_true_resumes_another_subscription_when_a_replay_parks_during_its_checkpoint_read() throws Exception {
+        String other = "other";
+        model.subscribe(other, StartAt.now(), event -> {
+        });
+        model.pauseSubscription(other);
+        writeEvents(1);
+        CountDownLatch inTheAction = new CountDownLatch(1);
+        CountDownLatch releaseTheAction = new CountDownLatch(1);
+        releaseTheListener.countDown();
+        model.subscribe(X, StartAtTime.beginningOfTime(), event -> {
+            inTheAction.countDown();
+            awaitLatch(releaseTheAction);
+        });
+
+        CompletableFuture<Void> start;
+        try {
+            assertThat(inTheAction.await(5, TimeUnit.SECONDS)).as("the replay of x has entered its action").isTrue();
+            holdCheckpointRead = true;
+            start = CompletableFuture.runAsync(() -> model.start(true), daemonExecutor("start-of-the-model"));
+            assertThat(checkpointReadEntered.await(5, TimeUnit.SECONDS)).as("the start has entered the checkpoint read for x").isTrue();
+            try (AbstractCatchupSubscriptionModel.Claim ignored = model.claim(X)) {
+                model.pauseSubscription(X);
+                assertThat(model.hasParkedReplay(X)).as("the pause has parked the replay of x").isTrue();
+                eventually(5, () -> assertThat(wrapped.isRunning(other))
+                        .as("the other subscription resumes while the checkpoint read for x is blocked").isTrue());
+            }
+        } finally {
+            releaseTheAction.countDown();
+        }
+
+        assertThat(start).as("start returns while the checkpoint read for x is blocked").succeedsWithin(5, TimeUnit.SECONDS);
     }
 
     @Test

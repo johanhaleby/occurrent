@@ -179,6 +179,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // Replays subscribed while this model was stopped, and replays a stop() cut short. The live delegate knows none of
     // them until start(true) or a resume runs the replay again.
     private final ConcurrentMap<String, ParkedReplay> parkedReplays = new ConcurrentHashMap<>();
+    private final Set<StartResumes> startsReading = ConcurrentHashMap.newKeySet();
     // The latest resume of each subscription made from inside a live start whose start hasn't run it yet, see
     // ResumeMadeInside. Put under the id's handover lock, taken by the start under the id's claim and by a pause under both
     private final ConcurrentMap<String, ResumeMadeInside> resumesMadeInside = new ConcurrentHashMap<>();
@@ -1184,6 +1185,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * made through this model. Such a delegate resumes a subscription registered directly on it itself.
      * The start resumes each paused subscription and each subscription whose cancel is in progress when it lists them.
      * A parked replay runs again from the position it already holds, so preparing its resume needs no checkpoint read.
+     * If a replay parks during checkpoint preparation, the start stops waiting for that read and other subscriptions
+     * can resume while the read is still blocked.
      * If a claim is busy, the start queues its resume and goes on to the other subscriptions. A cancel can hold the claim
      * for longer than ten seconds. Once it finishes, the queued resume applies if the same subscription is still registered.
      * One that replays does so from the stored position
@@ -1431,7 +1434,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * The resumes a {@code start(true)} makes one at a time, of {@code models}, all of them children of {@code model}
      * when {@code model} is a dispatcher. Before its turn, outside the model lock, it reads what each resume reads from
      * storage, as {@link ResumeRead} describes, for each subscription the live delegate lists or one of {@code models}
-     * made that has no parked replay. It waits for those reads up to {@link #LIFECYCLE_WAIT}. In its turn it resumes each one
+     * made that has no parked replay. It waits for those reads up to {@link #LIFECYCLE_WAIT} and stops waiting for a
+     * subscription's read when its replay parks. In its turn it resumes each one
      * whose read is in time and still current and whose claim is available. It resumes every other one once its turn is over, also
      * when the turn threw, as {@link #resumeReadingFirst} does, unless a {@link #stop()} or a shutdown came since the
      * turn, or a pause, a cancel or a new subscribe of that subscription came since the turn, as {@link OwedResume}
@@ -1499,27 +1503,31 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             }
             Map<String, CompletableFuture<@Nullable ResumeRead>> reading = new LinkedHashMap<>();
             for (String id : ids) {
-                if (parkedForStart.containsKey(id)) {
-                    continue;
+                if (!parkedForStart.containsKey(id)) {
+                    reading.put(id, new CompletableFuture<>());
                 }
-                CompletableFuture<@Nullable ResumeRead> read = new CompletableFuture<>();
-                Thread.ofVirtual().name("occurrent-catchup-start-read").start(() -> {
+            }
+            this.reading = reading;
+            // Register before the workers check for parked replays, so a replay that parks after that check releases its read.
+            try {
+                models.forEach(child -> child.startsReading.add(this));
+                reading.forEach((id, read) -> Thread.ofVirtual().name("occurrent-catchup-start-read").start(() -> {
                     try {
                         AbstractCatchupSubscriptionModel parkedOn = parkedOn(id);
                         if (parkedOn != null) {
-                            parkedForStart.put(id, parkedOn);
-                            read.complete(null);
-                        } else {
+                            replayParked(id, parkedOn);
+                        } else if (!read.isDone()) {
                             read.complete(ResumeRead.read(id, models, liveDelegate));
                         }
                     } catch (Throwable e) {
                         // Every Throwable, and left until after the turn, where the resume reads again and throws it
                         read.complete(null);
                     }
-                });
-                reading.put(id, read);
+                }));
+                completesWithin(CompletableFuture.allOf(reading.values().toArray(CompletableFuture<?>[]::new)), LIFECYCLE_WAIT);
+            } finally {
+                models.forEach(child -> child.startsReading.remove(this));
             }
-            completesWithin(CompletableFuture.allOf(reading.values().toArray(CompletableFuture<?>[]::new)), LIFECYCLE_WAIT);
             Map<String, ResumeRead> read = new HashMap<>();
             reading.forEach((id, future) -> {
                 ResumeRead inTime = future.getNow(null);
@@ -1527,8 +1535,15 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                     read.put(id, inTime);
                 }
             });
-            this.reading = reading;
             reads = read;
+        }
+
+        private void replayParked(String subscriptionId, AbstractCatchupSubscriptionModel owner) {
+            CompletableFuture<@Nullable ResumeRead> read = reading.get(subscriptionId);
+            if (read != null && !read.isDone()) {
+                parkedForStart.put(subscriptionId, owner);
+                read.complete(null);
+            }
         }
 
         Map<String, ResumeRead> reads() {
@@ -8389,6 +8404,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             parked.replay().result.cancel(false);
             return false;
         }
+        startsReading.forEach(start -> start.replayParked(subscriptionId, this));
         return true;
     }
 
