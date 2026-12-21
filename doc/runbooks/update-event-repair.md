@@ -53,11 +53,12 @@ db.events.countDocuments({ dcbtags: { $exists: true }, dcbTags: { $exists: false
 ```
 
 That second query is a collection scan, so run it during a quiet period on a large collection. If both return `0`,
-the collection holds none of the damage `updateEvent` left that this tool can find. The checks in step 6 also cover
-damage from elsewhere, a position or tag array edited by hand for instance. That is not quite the same as not being affected. An update function that returned a replacement event
-built from scratch, without the `dcbtags` extension, left a document that matches neither query and that nothing
-can tell apart from an ordinary stream event. If you know you ran one of those over DCB events, read "The damage
-this cannot find" below before you stop. Otherwise the rest of this runbook does not apply to you.
+the collection holds none of the damage these two queries look for. If an update or hand edit may have touched
+any events, follow [the restart rule](#the-restart-rule) before restarting writers even when both counts are `0`.
+
+An update function that returned a replacement event built from scratch, without the `dcbtags` extension, left a
+document that matches neither query and that looks like an ordinary stream event. If you ran one of those over
+DCB events, see [the damage this cannot find](#the-damage-this-cannot-find).
 
 From 0.34.0 a store that writes position also runs the first of these itself when it starts, and logs a warning
 naming this runbook when it finds something. It runs only the first, because that is the one that costs nothing, so
@@ -166,6 +167,9 @@ once, the same still-unrepairable event is counted again each time, so treat thi
 than an exact one whenever a run needed resuming, and more so the more times it did.
 `result.unrecoverableEvents()` names the findings by `_id`, and every one is also logged, so a truncated list is not
 a lost report. The reasons below are independent, so one event can produce two findings and still count once.
+
+If you leave an event as it is and turn off `requireRepairedEvents`, complete [the restart rule](#the-restart-rule)
+before starting writers.
 
 **`POSITION_LOST`.** The event's position was never stored, so there is nothing to restore it from. The tool does
 not assign a new one, because a position invented in `_id` order would look right and be wrong, and any consumer
@@ -428,7 +432,7 @@ Keep the writers stopped through every pass.
 
 A `POSITION_ABOVE_COUNTER` event whose position is still a string can stay above the final counter if you
 decided to leave it, as step 5 describes.
-If a check in step 6 finds damage, it sends you back to step 1 of this loop, as [the restart rule](#the-restart-rule) says.
+If step 6 finds damage, follow [the restart rule](#the-restart-rule) before repeating this loop.
 
 ### 6. [you] Verify
 
@@ -440,7 +444,7 @@ db.getMongo().setReadConcern("majority")
 ```
 
 If the repair or a hand fix was written at `w: 1`, a failover can roll it back. Use a majority read to verify the
-repair. If a count below is above `0`, follow [the restart rule](#the-restart-rule).
+repair and complete [the restart checks](#the-restart-rule) before starting writers.
 
 ```javascript
 const validPosition = { $cond: [{ $isNumber: "$position" }, { $and: [
@@ -498,7 +502,7 @@ hand, stop the writers first, recheck `<n>` before changing the counter, and app
 
 #### The restart rule
 
-The writers can restart when the counter has room for appends and all four checks hold.
+The writers can restart only when the counter has room for appends and all five checks pass.
 
 1. You established `<n>` from trusted evidence as described in [The minimum safe counter value](#the-minimum-safe-counter-value).
 2. The repair loop in step 5 is stable. Its last run reported no `POSITION_ABOVE_COUNTER` event at or below the counter
@@ -506,16 +510,28 @@ The writers can restart when the counter has room for appends and all four check
 3. The `findOne` above returns the counter at majority, with an int32 or int64 `position` at or above `<n>`.
 4. On a majority read, the four counts are `0` apart from the events you accepted in step 5, and the `find`
    returns no position above the counter.
+5. For every event an update or hand edit may have touched, use trusted records to establish its original
+   position and verify that it matches what you read at majority. Check every such event, including positions
+   below the maximum returned by the `find`. If the records show that an event had no position, verify that it
+   still has none.
+
+If you cannot identify all the events an update or hand edit may have touched, or if even one of their positions
+cannot be established from trusted records, keep the writers stopped and decide how to recover.
+
+If you find a mismatch, keep the writers stopped. If your records give you a position to restore, follow the
+hand-fix instructions in step 5 and repeat the restart checks.
 
 The four counts can be above `0` for events you accepted in step 5. Those include events with a position left
 as a string and plain stream events whose `position` holds `null`. The counter still has to cover every
-position that matches `validPosition`.
+position that matches `validPosition`, and the records check still applies to every event an update or hand
+edit may have touched.
 
-A repair that reported success is not enough for check 4. The repair and the hand fixes can be written at `w: 1`, and a
-failover can roll back a restored string position or a rebuilt tag array after the tool said it succeeded. The counter
-read-back and the `find` can both still pass then, because the `find` reads only valid numeric positions and the
-counter is a different document. Only the four counts see it, so a position-based or DCB consumer that started
-against such a store would read past events that are still invisible.
+If the repair or hand fixes were written at `w: 1`, a failover can roll back a restored position or a rebuilt tag
+array after the tool reported success. The counter read-back and the `find` can both pass because the counter is
+a different document and the `find` reads only valid numeric positions.
+
+The four counts check for this damage. A position-based or DCB consumer can skip events if the damage is still
+there when it starts.
 
 If a check finds damage you did not accept, or a failover happened since the last run, keep the writers stopped, go back
 to step 1 of the loop in step 5, keep every run's range and every hand-set position, and run this step again from its
@@ -524,7 +540,7 @@ first query. Do not start the writers on the argument that the damage is small.
 ### 7. [you] Recover consumers that read past a repaired position
 
 Use this step before resuming a consumer that may have read past an event repaired in step 5. The ranges below
-tell you which repaired events to check. The counter repair still requires the trusted minimum from step 5.
+tell you which repaired events to check. Use the positions you verified against trusted records in step 6.
 
 Repair fixes documents. It does not touch any subscription's stored checkpoint, so a consumer that had already
 resumed past a repaired event's position before the repair reached that event is still past it. A position-ordered
@@ -642,8 +658,8 @@ one that is zero or negative is reported as `POSITION_NOT_POSITIVE`, and one abo
 in the sequence for instance, and nothing distinguishes it from the event's own. The tool converts it to a number,
 counts a repair and reports nothing, because nothing in the store records what the position was.
 
-If an update function set `position` or someone edited it by hand, check the affected event's original position
-against your records. Step 6 checks the position as stored, including whether the counter covers it.
+The queries in step 6 can all pass with that wrong position. Before restarting writers, compare the affected
+events with trusted records as required by [the restart rule](#the-restart-rule).
 
 ## Rollback considerations
 

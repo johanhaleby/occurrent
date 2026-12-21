@@ -151,8 +151,11 @@ other sections compile fine and behave differently, so read them first.
   Use an event position for that minimum only if your records explain it. If you can't establish the minimum,
   keep the writers stopped and decide how to recover before changing the counter.
 
-  Confirm the counter write with a majority read-back and complete the restart checks in the
-  [update-event repair runbook](../runbooks/update-event-repair.md#position-counter-repair).
+  Before restarting writers, verify the position of every event an update or hand edit may have touched against
+  trusted records. If you can't establish a position, keep the writers stopped and decide how to recover.
+
+  Confirm the counter write with a majority read-back and complete
+  [the other restart checks](../runbooks/update-event-repair.md#the-restart-rule).
 
 ### Subscriptions and catch-up
 
