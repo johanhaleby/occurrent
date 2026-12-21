@@ -1724,7 +1724,7 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
     private static void warnOrFailOnEventsDamagedByUpdateEvent(String eventStoreCollectionName, String positionCollectionName, MongoTemplate mongoTemplate, boolean requireRepairedEvents) {
         // A negative counter is refused whatever requireRepairedEvents says, the next append would lose its event.
         // With it set, wrongCounter below refuses it with the repair message.
-        if (!requireRepairedEvents && UpdateEventDamage.negativeCounter(mongoTemplate.findById(DcbMarkerModel.POSITION_DOCUMENT_ID, Document.class, positionCollectionName))) {
+        if (!requireRepairedEvents && UpdateEventDamage.negativeCounter(mongoTemplate.findOne(startupCounterQuery(), Document.class, positionCollectionName))) {
             throw UpdateEventRepairValidator.negativeCounter(eventStoreCollectionName);
         }
         if (!mongoTemplate.collectionExists(eventStoreCollectionName)) {
@@ -1747,26 +1747,29 @@ public class SpringMongoEventStore implements EventStore, EventStoreOperations, 
         log.warn(UpdateEventRepairValidator.damagedEventsMessage(eventStoreCollectionName));
     }
 
-    /**
-     * Reads the highest position before the counter, which is what keeps an append in flight from looking like a
-     * position above it. Both reads go to the primary, so the counter read is never older than the position read.
-     * {@link UpdateEventDamage#wrongCounter(Document, Document)} says why.
-     */
+    // Writers reserve a position before inserting the event, so read the highest position first. Use majority
+    // reads on the primary so a counter raise awaiting replication cannot make the check pass.
     private static boolean wrongCounter(String eventStoreCollectionName, String positionCollectionName, MongoTemplate mongoTemplate) {
         // A numeric array element can match the number filter and sort above a scalar position.
         Bson scalarPositions = Filters.and(UpdateEventDamage.positionIsANumber(),
                 Filters.not(Filters.type(OccurrentCloudEventExtension.POSITION, BsonType.ARRAY)));
         Document highestPositioned = mongoTemplate.execute(eventStoreCollectionName, collection ->
-                collection.withReadPreference(ReadPreference.primary()).find(scalarPositions)
+                collection.withReadConcern(ReadConcern.MAJORITY).withReadPreference(ReadPreference.primary())
+                        .find(scalarPositions)
                         .sort(com.mongodb.client.model.Sorts.descending(OccurrentCloudEventExtension.POSITION))
                         .limit(1)
                         .projection(Projections.include(OccurrentCloudEventExtension.POSITION))
                         .first());
-        Document counter = mongoTemplate.findOne(Query.query(where(ID).is(DcbMarkerModel.POSITION_DOCUMENT_ID)).withReadPreference(ReadPreference.primary()), Document.class, positionCollectionName);
+        Document counter = mongoTemplate.findOne(startupCounterQuery(), Document.class, positionCollectionName);
         // Positive infinity and numbers too large for a double exceed every valid counter.
         Object position = highestPositioned == null ? null : highestPositioned.get(OccurrentCloudEventExtension.POSITION);
         return (position instanceof Number number && number.doubleValue() == Double.POSITIVE_INFINITY)
                 || UpdateEventDamage.wrongCounter(highestPositioned, counter);
+    }
+
+    private static Query startupCounterQuery() {
+        return Query.query(where(ID).is(DcbMarkerModel.POSITION_DOCUMENT_ID))
+                .withReadConcern(ReadConcern.MAJORITY).withReadPreference(ReadPreference.primary());
     }
 
     private void requireStreamCapability() {

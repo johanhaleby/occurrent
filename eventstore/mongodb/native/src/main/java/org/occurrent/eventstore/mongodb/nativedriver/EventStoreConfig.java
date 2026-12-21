@@ -350,8 +350,9 @@ public class EventStoreConfig {
          * with no position field at all is what {@code requireBackfilledPosition} checks.
          *
          * <p>{@code requireRepairedEvents} is off by default. A store that writes positions still checks the counter
-         * against the highest numeric position and warns about positions stored as strings. Turn this setting on
-         * to refuse startup when the collection contains any of the damaged events described above.
+         * against the highest numeric position, reading both on the primary with majority read concern.
+         * The store warns about positions stored as strings. Turn this setting on to refuse startup when the
+         * collection contains any of the damaged events described above.
          *
          * <p>A valid counter at {@link Long#MAX_VALUE} still allows startup, reads and replays. An append that needs
          * more positions throws {@link IllegalStateException} without changing the counter or events.

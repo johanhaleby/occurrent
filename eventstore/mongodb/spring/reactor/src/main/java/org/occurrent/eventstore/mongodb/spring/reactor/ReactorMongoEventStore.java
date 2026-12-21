@@ -1550,7 +1550,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
     private Mono<Void> warnOrFailOnEventsDamagedByUpdateEvent(String eventStoreCollectionName, ReactiveMongoTemplate mongoTemplate) {
         Bson damaged = requireRepairedEvents ? UpdateEventDamage.wrongPositionOrTagIndex() : UpdateEventDamage.positionStoredAsString();
         // A negative counter is refused whatever requireRepairedEvents says, the next append would lose its event.
-        return mongoTemplate.findById(DcbMarkerModel.POSITION_DOCUMENT_ID, Document.class, dcbPositionCollectionName)
+        return mongoTemplate.findOne(startupCounterQuery(), Document.class, dcbPositionCollectionName)
                 // With requireRepairedEvents set, wrongCounter below refuses it with the repair message.
                 .filter(counter -> !requireRepairedEvents && UpdateEventDamage.negativeCounter(counter))
                 .flatMap(negative -> Mono.<Void>error(UpdateEventRepairValidator.negativeCounter(eventStoreCollectionName)))
@@ -1585,15 +1585,15 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         });
     }
 
-    // Reads the highest position before the counter, which is what keeps an append in flight from looking like a
-    // position above it. Both reads go to the primary, so the counter read is never older than the position read.
-    // UpdateEventDamage.wrongCounter says why.
+    // Writers reserve a position before inserting the event, so read the highest position first. Use majority
+    // reads on the primary so a counter raise awaiting replication cannot make the check pass.
     private Mono<Boolean> wrongCounter(String eventStoreCollectionName, ReactiveMongoTemplate mongoTemplate) {
         // A numeric array element can match the number filter and sort above a scalar position.
         Bson scalarPositions = Filters.and(UpdateEventDamage.positionIsANumber(),
                 Filters.not(Filters.type(OccurrentCloudEventExtension.POSITION, BsonType.ARRAY)));
         return mongoTemplate.execute(eventStoreCollectionName, collection ->
-                        collection.withReadPreference(ReadPreference.primary()).find(scalarPositions)
+                        collection.withReadConcern(ReadConcern.MAJORITY).withReadPreference(ReadPreference.primary())
+                                .find(scalarPositions)
                                 .sort(com.mongodb.client.model.Sorts.descending(OccurrentCloudEventExtension.POSITION))
                                 .limit(1)
                                 .projection(Projections.include(OccurrentCloudEventExtension.POSITION))
@@ -1601,7 +1601,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
                 .next()
                 .map(Optional::of)
                 .defaultIfEmpty(Optional.empty())
-                .flatMap(highestPositioned -> mongoTemplate.findOne(Query.query(where(ID).is(DcbMarkerModel.POSITION_DOCUMENT_ID)).withReadPreference(ReadPreference.primary()), Document.class, dcbPositionCollectionName)
+                .flatMap(highestPositioned -> mongoTemplate.findOne(startupCounterQuery(), Document.class, dcbPositionCollectionName)
                         .map(Optional::of)
                         .defaultIfEmpty(Optional.empty())
                         .map(counter -> {
@@ -1610,6 +1610,11 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
                             return (position instanceof Number number && number.doubleValue() == Double.POSITIVE_INFINITY)
                                     || UpdateEventDamage.wrongCounter(highestPositioned.orElse(null), counter.orElse(null));
                         }));
+    }
+
+    private static Query startupCounterQuery() {
+        return Query.query(where(ID).is(DcbMarkerModel.POSITION_DOCUMENT_ID))
+                .withReadConcern(ReadConcern.MAJORITY).withReadPreference(ReadPreference.primary());
     }
 
     private static Mono<String> createIndex(String eventStoreCollectionName, ReactiveMongoTemplate mongoTemplate, Bson index, IndexOptions indexOptions) {

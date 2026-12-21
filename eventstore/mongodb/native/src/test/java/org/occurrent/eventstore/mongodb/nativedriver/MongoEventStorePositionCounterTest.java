@@ -17,6 +17,7 @@ package org.occurrent.eventstore.mongodb.nativedriver;
 
 import com.mongodb.MongoException;
 import com.mongodb.MongoNamespace;
+import com.mongodb.ReadConcern;
 import com.mongodb.WriteConcern;
 import com.mongodb.client.FindIterable;
 import com.mongodb.client.ListCollectionNamesIterable;
@@ -38,6 +39,7 @@ import org.bson.conversions.Bson;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.occurrent.cloudevents.OccurrentCloudEventExtension;
 import org.occurrent.eventstore.mongodb.dcb.internal.DcbMarkerModel;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 
@@ -51,10 +53,34 @@ import java.util.function.Function;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatNoException;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.occurrent.eventstore.api.EventStoreCapability.STREAM;
 
 class MongoEventStorePositionCounterTest {
+
+    @Test
+    void startup_rejects_a_counter_raise_that_is_only_visible_with_local_reads() {
+        String counterName = DcbMarkerModel.positionCollectionName("events");
+        List<String> majorityReads = new ArrayList<>();
+
+        assertThatThrownBy(() -> store((collection, concern) -> {
+            if (ReadConcern.MAJORITY.equals(concern)) {
+                majorityReads.add(collection);
+            }
+            if (collection.equals(counterName)) {
+                long counter = ReadConcern.MAJORITY.equals(concern) ? 1L : 2L;
+                return new Document(DcbMarkerModel.COUNTER_POSITION, counter);
+            }
+            return new Document(OccurrentCloudEventExtension.POSITION, 2L);
+        }, (filter, options) -> {
+            throw new AssertionError("Startup must not reserve a position");
+        }, creation -> {
+            throw new AssertionError("Startup must not create the counter");
+        })).isInstanceOf(IllegalStateException.class).hasMessageContaining("below the highest position");
+
+        assertThat(majorityReads).endsWith("events", counterName);
+    }
 
     @Test
     void startup_accepts_an_exhausted_counter_without_reserving_positions() {
@@ -103,10 +129,18 @@ class MongoEventStorePositionCounterTest {
 
     private static MongoEventStore store(long position, BiFunction<BsonDocument, FindOneAndUpdateOptions, Document> reserve,
                                          Function<CounterCreation, UpdateResult> createCounter) {
+        String counterName = DcbMarkerModel.positionCollectionName("events");
+        return store((name, concern) -> name.equals(counterName) ? new Document(DcbMarkerModel.COUNTER_POSITION, position) : null,
+                reserve, createCounter);
+    }
+
+    private static MongoEventStore store(BiFunction<String, ReadConcern, Document> read,
+                                         BiFunction<BsonDocument, FindOneAndUpdateOptions, Document> reserve,
+                                         Function<CounterCreation, UpdateResult> createCounter) {
         String eventsName = "events";
         String counterName = DcbMarkerModel.positionCollectionName(eventsName);
-        MongoCollection<Document> events = collection(eventsName, null, reserve, createCounter);
-        MongoCollection<Document> counter = collection(counterName, new Document(DcbMarkerModel.COUNTER_POSITION, position), reserve, createCounter);
+        MongoCollection<Document> events = collection(eventsName, ReadConcern.LOCAL, read, reserve, createCounter);
+        MongoCollection<Document> counter = collection(counterName, ReadConcern.LOCAL, read, reserve, createCounter);
         MongoClient client = proxy(MongoClient.class, (self, method, args) -> {
             throw new AssertionError("Unexpected client call " + method.getName());
         });
@@ -126,20 +160,22 @@ class MongoEventStorePositionCounterTest {
     }
 
     @SuppressWarnings("unchecked")
-    private static MongoCollection<Document> collection(String name, Document first,
+    private static MongoCollection<Document> collection(String name, ReadConcern readConcern,
+                                                         BiFunction<String, ReadConcern, Document> read,
                                                          BiFunction<BsonDocument, FindOneAndUpdateOptions, Document> reserve,
                                                          Function<CounterCreation, UpdateResult> createCounter) {
         return proxy(MongoCollection.class, (self, method, args) -> switch (method.getName()) {
             case "getNamespace" -> new MongoNamespace("test", name);
             case "createIndex" -> "index";
             case "find" -> proxy(FindIterable.class, (find, call, arguments) -> switch (call.getName()) {
-                case "first" -> first;
+                case "first" -> read.apply(name, readConcern);
                 case "sort", "limit", "projection" -> find;
                 default -> throw new AssertionError("Unexpected find call " + call.getName());
             });
             case "estimatedDocumentCount" -> 0L;
             case "getWriteConcern" -> WriteConcern.MAJORITY;
             case "getTimeout" -> null;
+            case "withReadConcern" -> collection(name, (ReadConcern) args[0], read, reserve, createCounter);
             case "withReadPreference", "withWriteConcern" -> self;
             case "findOneAndUpdate" -> reserve.apply(((Bson) args[0]).toBsonDocument(), (FindOneAndUpdateOptions) args[2]);
             case "updateOne" -> createCounter.apply(new CounterCreation(((Bson) args[0]).toBsonDocument(),

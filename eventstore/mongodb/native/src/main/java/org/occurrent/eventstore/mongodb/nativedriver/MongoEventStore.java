@@ -1499,7 +1499,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     private static void warnOrFailOnEventsDamagedByUpdateEvent(MongoCollection<Document> eventCollection, MongoCollection<Document> positionCollection, boolean requireRepairedEvents) {
         // A negative counter is refused whatever requireRepairedEvents says, the next append would lose its event.
         // With it set, wrongCounter below refuses it with the repair message.
-        if (!requireRepairedEvents && UpdateEventDamage.negativeCounter(positionCollection.find(eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID)).first())) {
+        if (!requireRepairedEvents && UpdateEventDamage.negativeCounter(readStartupCounter(positionCollection))) {
             throw UpdateEventRepairValidator.negativeCounter(eventCollection.getNamespace().getCollectionName());
         }
         if (wrongCounter(eventCollection, positionCollection)) {
@@ -1521,23 +1521,28 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         log.warn(UpdateEventRepairValidator.damagedEventsMessage(collectionName));
     }
 
-    // The highest position is read before the counter, which is what keeps an append in flight from looking like a
-    // position above it. Both reads go to the primary, so the counter read is never older than the position read.
-    // UpdateEventDamage.wrongCounter says why.
+    // Writers reserve a position before inserting the event, so read the highest position first. Use majority
+    // reads on the primary so a counter raise awaiting replication cannot make the check pass.
     private static boolean wrongCounter(MongoCollection<Document> eventCollection, MongoCollection<Document> positionCollection) {
         // A numeric array element can match the number filter and sort above a scalar position.
         Bson scalarPositions = and(UpdateEventDamage.positionIsANumber(),
                 not(type(OccurrentCloudEventExtension.POSITION, BsonType.ARRAY)));
-        Document highestPositioned = eventCollection.withReadPreference(ReadPreference.primary()).find(scalarPositions)
+        Document highestPositioned = eventCollection.withReadConcern(ReadConcern.MAJORITY).withReadPreference(ReadPreference.primary())
+                .find(scalarPositions)
                 .sort(descending(OccurrentCloudEventExtension.POSITION))
                 .limit(1)
                 .projection(Projections.include(OccurrentCloudEventExtension.POSITION))
                 .first();
-        Document counter = positionCollection.withReadPreference(ReadPreference.primary()).find(eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID)).first();
+        Document counter = readStartupCounter(positionCollection);
         // Positive infinity and numbers too large for a double exceed every valid counter.
         Object position = highestPositioned == null ? null : highestPositioned.get(OccurrentCloudEventExtension.POSITION);
         return (position instanceof Number number && number.doubleValue() == Double.POSITIVE_INFINITY)
                 || UpdateEventDamage.wrongCounter(highestPositioned, counter);
+    }
+
+    private static @Nullable Document readStartupCounter(MongoCollection<Document> positionCollection) {
+        return positionCollection.withReadConcern(ReadConcern.MAJORITY).withReadPreference(ReadPreference.primary())
+                .find(eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID)).first();
     }
 
     private static boolean collectionExists(MongoDatabase mongoDatabase, String collectionName) {
