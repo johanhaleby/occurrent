@@ -797,18 +797,19 @@ public final class ChangeStreamSubscriptions {
     // The failed attempt answers only its own handle. The paused run and its waiters still belong to the subscription.
     private boolean restorePausedResume(String subscriptionId, InternalSubscription attempted, RuntimeException refusal, boolean attemptedPendingRequest) {
         ResumeReplacement replacement = attempted.resumeReplacement;
-        InternalSubscription previous = attempted.previous;
-        if (replacement == null || previous == null) {
+        if (replacement == null) {
             return false;
         }
         held.computeIfPresent(subscriptionId, (__, current) -> {
             if (current.paused() || current.run() != attempted) {
                 return current;
             }
-            previous.restoreAfterRefusedResume(replacement, attemptedPendingRequest);
+            InternalSubscription paused = replacement.paused();
+            paused.restoreAfterRefusedResume(replacement, attemptedPendingRequest);
+            attempted.resumeReplacement = null;
             attempted.resumeFailure = refusal;
             attempted.firstStart.forgetResume(attempted.number);
-            return Held.paused(previous);
+            return Held.paused(paused);
         });
         if (attempted.resumeFailure != null) {
             attempted.startedLatch.countDown();
@@ -1455,7 +1456,8 @@ public final class ChangeStreamSubscriptions {
         }
     }
 
-    private record ResumeReplacement(@Nullable Reposition pending, StartAt previousOpeningPosition, AtomicReference<StartAt> tracked) {
+    private record ResumeReplacement(InternalSubscription paused, @Nullable Reposition pending, StartAt previousOpeningPosition,
+                                     AtomicReference<StartAt> tracked) {
     }
 
     private record DynamicResume(Dynamic supplier, Function<SubscriptionModelContext, StartAt> useTracked,
@@ -2164,6 +2166,7 @@ public final class ChangeStreamSubscriptions {
         // stop delivering
         private volatile @Nullable InternalSubscription previous;
         private @Nullable Reposition reposition;
+        // A history-loss retry can finish waiting for earlier deliveries before it opens a cursor.
         private @Nullable ResumeReplacement resumeReplacement;
         // The read this run makes of the present for itself, as a resume or a restart from the present does
         final ReadOfThePresent readOfThePresent;
@@ -2215,7 +2218,7 @@ public final class ChangeStreamSubscriptions {
                 } else {
                     next.reposition = new Reposition(currentStartAt.get(), tracked);
                 }
-                next.resumeReplacement = new ResumeReplacement(pending, beforeResume, tracked);
+                next.resumeReplacement = new ResumeReplacement(this, pending, beforeResume, tracked);
                 next.previous = this;
                 firstStart.resumed(next.number, next.startedLatch);
                 return next;

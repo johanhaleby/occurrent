@@ -16,6 +16,9 @@
 
 package org.occurrent.subscription.mongodb.nativedriver.blocking;
 
+import com.mongodb.MongoCommandException;
+import com.mongodb.MongoSocketOpenException;
+import com.mongodb.ServerAddress;
 import com.mongodb.client.ChangeStreamIterable;
 import com.mongodb.client.MongoChangeStreamCursor;
 import com.mongodb.client.MongoCollection;
@@ -30,13 +33,16 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
+import org.occurrent.retry.RetryStrategy;
 import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.UnsupportedStartAtException;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.mongodb.MongoResumeTokenCheckpoint;
+import org.occurrent.subscription.mongodb.internal.MongoCommons;
 
+import java.io.IOException;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Proxy;
 import java.time.Duration;
@@ -52,6 +58,7 @@ import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -64,6 +71,8 @@ class NativeMongoSubscriptionModelResumeRefusalTest {
     private final List<ChangeStreamDocument<Document>> events = new ArrayList<>();
     private final CountDownLatch firstCursorClosed = new CountDownLatch(2);
     private Runnable onWatch = () -> {};
+    private Runnable onOpen = () -> {};
+    private Runnable onReadRestartPosition = () -> {};
 
     @Test
     void a_resume_that_throws_a_catchup_position_refusal_frees_the_id_before_the_existing_handle_throws() {
@@ -114,6 +123,64 @@ class NativeMongoSubscriptionModelResumeRefusalTest {
                 assertThat(model.resumeSubscription(ID).waitUntilStarted(START_TIMEOUT)).isTrue();
                 assertThat(delivered.poll(5, SECONDS)).isEqualTo("during-pause");
             } finally {
+                model.shutdown();
+            }
+        }
+    }
+
+    @Test
+    void an_inherited_rewind_refused_after_a_failed_history_loss_lookup_keeps_the_subscription_paused() throws InterruptedException {
+        var resolvingRewind = new CountDownLatch(1);
+        var releaseRewind = new CountDownLatch(1);
+        var delivered = new LinkedBlockingQueue<String>();
+        var beforeFirstEvent = StartAt.checkpoint(new MongoResumeTokenCheckpoint(token(0)));
+        var invalid = StartAt.checkpoint(new StringBasedCheckpoint("{\"operationTime\":null}"));
+        var rewindPosition = new AtomicReference<StartAt>(beforeFirstEvent);
+        var rewindReads = new AtomicInteger();
+        StartAt rewind = StartAt.dynamic(() -> {
+            if (rewindReads.incrementAndGet() == 1) {
+                resolvingRewind.countDown();
+                await(releaseRewind, "release of the first rewind");
+            }
+            return rewindPosition.get();
+        });
+        try (var executor = Executors.newCachedThreadPool()) {
+            NativeMongoSubscriptionModel model = createModel(executor, NativeMongoSubscriptionModelConfig.withConfig()
+                    .restartSubscriptionsOnChangeStreamHistoryLost(true).retryStrategy(RetryStrategy.retry().maxAttempts(2)));
+            try {
+                write("first");
+                Subscription original = model.subscribe(ID, beforeFirstEvent, event -> delivered.add(event.getId()));
+                assertStarted(original);
+                assertThat(delivered.poll(5, SECONDS)).isEqualTo("first");
+                model.pauseSubscription(ID);
+                await(firstCursorClosed, "first worker recorded its position");
+                write("during-pause");
+
+                model.resumeSubscription(ID, rewind);
+                await(resolvingRewind, "first rewind supplier entered");
+                model.pauseSubscription(ID);
+                releaseRewind.countDown();
+
+                var loseHistory = new AtomicBoolean(true);
+                onOpen = () -> {
+                    if (loseHistory.getAndSet(false)) {
+                        var reply = new BsonDocument("code", new BsonInt32(MongoCommons.CHANGE_STREAM_HISTORY_LOST_ERROR_CODE));
+                        throw new MongoCommandException(reply, new ServerAddress());
+                    }
+                };
+                onReadRestartPosition = () -> {
+                    rewindPosition.set(invalid);
+                    throw new MongoSocketOpenException("Cannot read the restart position", new ServerAddress(), new IOException("Connection reset"));
+                };
+
+                assertRefused(model.resumeSubscription(ID), invalid);
+                assertThat(rewindReads).hasValue(3);
+                assertThat(model.isPaused(ID)).as("the subscription after the inherited rewind is refused").isTrue();
+                assertThat(original.waitUntilStarted(Duration.ZERO)).isTrue();
+                assertStarted(model.resumeSubscription(ID));
+                assertThat(delivered.poll(5, SECONDS)).as("first event after the refused rewind").isEqualTo("during-pause");
+            } finally {
+                releaseRewind.countDown();
                 model.shutdown();
             }
         }
@@ -444,6 +511,10 @@ class NativeMongoSubscriptionModelResumeRefusalTest {
     }
 
     private NativeMongoSubscriptionModel createModel(ExecutorService executor) {
+        return createModel(executor, NativeMongoSubscriptionModelConfig.withConfig());
+    }
+
+    private NativeMongoSubscriptionModel createModel(ExecutorService executor, NativeMongoSubscriptionModelConfig config) {
         MongoCollection<?> collection = proxy(MongoCollection.class, (self, method, args) -> switch (method.getName()) {
             case "watch" -> {
                 onWatch.run();
@@ -452,13 +523,16 @@ class NativeMongoSubscriptionModelResumeRefusalTest {
             default -> throw new AssertionError(method);
         });
         MongoDatabase database = proxy(MongoDatabase.class, (self, method, args) -> switch (method.getName()) {
-            case "runCommand" -> new Document("ok", 1);
+            case "runCommand" -> {
+                onReadRestartPosition.run();
+                yield new Document("ok", 1);
+            }
             default -> throw new AssertionError(method);
         });
         @SuppressWarnings("unchecked")
         MongoCollection<Document> eventCollection = (MongoCollection<Document>) collection;
         return new NativeMongoSubscriptionModel(database, eventCollection, TimeRepresentation.RFC_3339_STRING,
-                executor, NativeMongoSubscriptionModelConfig.withConfig());
+                executor, config);
     }
 
     private static void await(CountDownLatch latch, String description) {
@@ -488,7 +562,10 @@ class NativeMongoSubscriptionModelResumeRefusalTest {
                         startAfter = ((BsonDocument) args[0]).getInt32("event").getValue();
                         yield self;
                     }
-                    case "cursor" -> cursor(List.copyOf(events.subList(startAfter, events.size())));
+                    case "cursor" -> {
+                        onOpen.run();
+                        yield cursor(List.copyOf(events.subList(startAfter, events.size())));
+                    }
                     default -> throw new AssertionError(method);
                 };
             }

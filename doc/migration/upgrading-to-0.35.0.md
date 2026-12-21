@@ -5371,6 +5371,8 @@ checkpoint is refused.
   to resume without retrying the pending rewind.
 
 If a plain resume retries the pending rewind and its checkpoint is refused, that refusal ends the rewind.
+The subscription also stays paused if the supplier returns the refused checkpoint on a retry after the model
+couldn't read a restart position from MongoDB following a loss of change stream history.
 
 If the model gives up trying to dispatch a resume to its executor, it restores the prior paused state. If the call
 already returned a handle, `waitUntilStarted(..)` throws the executor failure.
