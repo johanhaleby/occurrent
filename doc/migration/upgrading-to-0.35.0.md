@@ -3699,6 +3699,11 @@ any position other than the beginning could skip that event.
 
 ### How to recover
 
+After a refused rewind or lost change stream history on a blocking MongoDB model, keep the old registration paused
+or stopped and confirm that all its handlers have finished. Do this before reading a replay position, changing a
+saved checkpoint, or replacing the registration, even with one instance.
+[MongoDB handler completion check](../runbooks/mongodb-subscription-refused-rewind.md#catch-up-recovery)
+
 Cancelling a subscription whose checkpoint Spring Boot stores deletes the checkpoint. When the subscription is
 registered again, it starts where its annotation says. So cancelling and subscribing again with `NOW` or `DEFAULT`
 skips every event since the lost token. For a `NOW` or `DEFAULT` subscription the only ways back without a gap are to
@@ -5375,8 +5380,10 @@ couldn't read a restart position from MongoDB following a loss of change stream 
 If the model gives up trying to dispatch a resume to its executor, it restores the prior paused state. If the call
 already returned a handle, `waitUntilStarted(..)` throws the executor failure.
 
-Decide whether you can skip events before trying a plain resume. If every event is needed, keep the subscription
-paused and use a catch-up subscription that replays the event store before it goes live.
+Decide whether you can skip events before trying a plain resume. If every event is needed, keep the old
+registration paused and confirm that all its handlers have finished before reading the replay position or
+replacing it. Use a catch-up subscription to replay the event store before live delivery.
+[Catch-up recovery steps](../runbooks/mongodb-subscription-refused-rewind.md#catch-up-recovery)
 
 With no rewind pending after the refusal, `resumeSubscription(id)` tries to open at the checkpoint of the last event
 the paused run finished handling. If an action is still running, the worker waits for it to return before choosing
@@ -5455,20 +5462,24 @@ for opening the change stream and for its `maxAwaitTime`, or the server's defaul
 
 Decide whether the subscription must deliver every event since the lost checkpoint.
 
-* If every event is needed, keep the subscription paused and recover with a catch-up replay before live delivery.
-  If a refusal already freed the id, start the replacement through the catch-up model.
+* If every event is needed, follow the catch-up recovery steps. Confirm that all old handlers have finished before
+  reading the replay position or starting the replacement, even if the refusal already freed the id.
+  [Catch-up recovery steps](../runbooks/mongodb-subscription-refused-rewind.md#catch-up-recovery)
 * If the subscription's configured start covers the events you need, you can remove its saved checkpoint from durable
-  storage so it uses that start again. With more than one instance, stop every instance before removing the
-  checkpoint and restart them with the same start. Deleting the saved checkpoint for a subscription configured to
-  start at the present or at the model default skips events since the lost checkpoint.
+  storage so it uses that start again. With one instance, keep the old registration paused if it still exists.
+  With several instances, stop them all. Confirm that all old handlers have finished, then remove the checkpoint
+  and restart with the same configured start on every instance.
+  Deleting the saved checkpoint for a subscription configured to start at the present or at the model default
+  skips events since the lost checkpoint.
+  [Handler completion check](../runbooks/mongodb-subscription-refused-rewind.md#catch-up-recovery) and
   [Changing a checkpoint or marker that several instances share](#changing-a-checkpoint-or-marker-that-several-instances-share)
 * If skipping events is acceptable, you can turn `restartSubscriptionsOnChangeStreamHistoryLost` on. When all
   listeners asked about the loss return normally without taking over or none is asked, the model tries to restart
   at the present. A successful restart skips the events between the lost checkpoint and the new start.
 
 If listener retries gave up, pause the registration for catch-up recovery. To retry the existing subscription
-when skipping is acceptable, fix the listener, pause the subscription and resume it. To reuse its id for a
-fresh subscription, cancel the existing registration first.
+when skipping is acceptable, fix the listener, pause the subscription and resume it. For a fresh subscription,
+keep the registration paused and confirm that all old handlers have finished before cancelling it and reusing its id.
 [Refused rewind runbook](../runbooks/mongodb-subscription-refused-rewind.md#listener-retries-that-give-up)
 
 ## A subscription handle throws once the model gives the subscription up

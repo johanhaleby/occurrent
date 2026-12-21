@@ -49,7 +49,8 @@ handle reports as not started.
   opens keeps its fallback even after the model reads the present for it. A plain resume retries the pending rewind.
   If that attempt is refused, it ends the rewind. This also applies if MongoDB reports lost history while the rewind
   opens, a history-loss listener or the restart position lookup fails, and the supplier returns a checkpoint the
-  model refuses on the retry. The model keeps the paused run while it waits for earlier deliveries to finish.
+  model refuses on the retry. The model restores the paused run so a later resume can wait for earlier deliveries
+  to finish.
 * The next plain resume tries to open at the last handled checkpoint and continues after it if MongoDB still has
   its history. If every listener asked about lost history returns normally without taking over or none is asked,
   `restartSubscriptionsOnChangeStreamHistoryLost` applies. With it on, the model tries to restart at the present.
@@ -58,8 +59,8 @@ handle reports as not started.
   `UnsupportedStartAtException` with the lost checkpoint.
 * If a history-loss listener throws before taking over, the retry strategy decides whether to try again. If it gives
   up, the worker keeps the id without recording a history-loss refusal. The application can pause it for catch-up
-  recovery or fix the listener before pausing and resuming when skipping events is acceptable. It can cancel the
-  registration to free the id. [Listener retry logs](../../runbooks/mongodb-subscription-refused-rewind.md#listener-retries-that-give-up)
+  recovery or fix the listener before pausing and resuming when skipping events is acceptable.
+  [Listener retry logs](../../runbooks/mongodb-subscription-refused-rewind.md#listener-retries-that-give-up)
 * A replacement start that returns the pending dynamic `StartAt` itself also ends the rewind if its checkpoint is
   refused. The earlier rewind stays pending if a replacement supplies the refused checkpoint directly or by calling
   `pending.get(ctx)`. A plain resume can encounter the same refusal when it retries that rewind. The application
@@ -76,6 +77,11 @@ handle reports as not started.
 
 ## Consequences
 
+* A fresh registration has no link to the earlier runs. Pause can return while an earlier handler is still running,
+  and cancel frees the id without waiting for it. For recovery by replay, keep the old registration paused or stopped
+  and confirm that all its handlers have finished before reading a replay position from the consumer's state or
+  replacing the registration. This applies with one instance too.
+  [Handler completion check](../../runbooks/mongodb-subscription-refused-rewind.md#catch-up-recovery)
 * A caller that waits on a kept handle, such as a readiness check that calls `waitUntilStarted(Duration.ZERO)`, gets an
   `UnsupportedStartAtException` when the model refuses or holds the subscription as described above. It has to
   catch it and decide what to do, as it already had to for a refused start.
