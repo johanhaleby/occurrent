@@ -1211,8 +1211,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * as that method describes. The live delegate's own
      * {@code start(..)} runs under the lock with whatever it reads. A start made on a thread that already holds the
      * lock, from code another start runs such as a {@code StartAt.dynamic} function or the live delegate's
-     * {@code start(..)}, reads those positions under the lock. A resume with a busy claim waits on its own thread once
-     * the outer call releases the lock.
+     * {@code start(..)}, starts each checkpoint read on a separate thread. A subscription whose read has returned can
+     * resume while other reads are still blocked. A resume with a pending read or a busy claim continues once the
+     * outer call releases the lock.
      * <p>
      * It runs alone, as {@link #runInTurn} describes, and waits with no deadline for a {@link #stop()},
      * {@code shutdown()} or {@link #resumeSubscription(String)} under way, unless code a caller supplied holds it up as
@@ -1445,9 +1446,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * together hold it up for that long at most, apart from the turn. It then goes on with the calls handed over after this start, and one still
      * waiting for its read resumes once that read answers, after those calls. The start waits for each subscription's
      * read without the lock until the read answers, the replay parks, or the resume is taken off. On a
-     * thread that already holds the lock, the start prepares ordinary checkpoints in the turn and uses them on that
-     * thread. A resume with a busy claim, a stale checkpoint, or a takeover continues on its own thread after the
-     * outer call releases the lock. A parked replay whose claim is busy waits for that claim outside the
+     * thread that already holds the lock, the start registers each ordinary resume before starting its checkpoint read.
+     * It uses reads that have returned. A resume with a pending read, a busy claim, a stale checkpoint, or a takeover
+     * continues on its own thread after the outer call releases the lock. A parked replay whose claim is busy waits for that claim outside the
      * lock and runs from the position it already holds. If the replay is gone and the same registration still needs
      * a normal resume, that resume reads storage outside the lock.
      */
@@ -1475,7 +1476,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             this.alone = alone;
         }
 
-        // A nested start records parked replays too. Its ordinary resumes read in their own turns.
+        // A nested start records parked replays too. It starts ordinary reads once it registers their resumes.
         void readBeforeTheTurn() {
             for (AbstractCatchupSubscriptionModel child : models) {
                 child.parkedReplays.keySet().forEach(id -> parkedForStart.put(id, child));
@@ -1573,12 +1574,6 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             }
             Subscribed made = subscribed.get(subscriptionId);
             ResumeRead read = reads.get(subscriptionId);
-            if (parkedOn == null && readsBegan == null) {
-                // A nested start prepares on the thread holding the outer lock, before it owes a deferred resume.
-                ResumeRead nestedRead = whileWaitingForOneSubscription(() -> ResumeRead.read(subscriptionId, models, getWrappedSubscriptionModel()));
-                defer(subscriptionId, made, null, nestedRead);
-                return;
-            }
             if (parkedOn != null || read == null) {
                 defer(subscriptionId, made, parkedOn);
                 return;
@@ -1597,12 +1592,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         }
 
         private void defer(String subscriptionId, @Nullable Subscribed registration, @Nullable AbstractCatchupSubscriptionModel parkedOn) {
-            defer(subscriptionId, registration, parkedOn, null);
-        }
-
-        private void defer(String subscriptionId, @Nullable Subscribed registration, @Nullable AbstractCatchupSubscriptionModel parkedOn,
-                           @Nullable ResumeRead nestedRead) {
             OwedResume reserve = new OwedResume(subscriptionId, registration);
+            CompletableFuture<@Nullable ResumeRead> nestedRead = readsBegan == null && parkedOn == null ? new CompletableFuture<>() : null;
             boolean checkLiveRegistration;
             synchronized (owedResumes) {
                 if (afterTheTurn.containsKey(subscriptionId) || !reserve.recordKept(AbstractCatchupSubscriptionModel.this)
@@ -1627,9 +1618,16 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                     }
                 }
             }
+            if (nestedRead != null) {
+                SubscriptionModel liveDelegate = getWrappedSubscriptionModel();
+                nestedRead.completeAsync(() -> reserve.stillOwed(AbstractCatchupSubscriptionModel.this) && parkedOn(subscriptionId) == null
+                                ? ResumeRead.read(subscriptionId, models, liveDelegate) : null,
+                        task -> Thread.ofVirtual().name("occurrent-catchup-start-read").start(task));
+            }
         }
 
-        private record DeferredResume(OwedResume resume, @Nullable AbstractCatchupSubscriptionModel parkedOn, @Nullable ResumeRead nestedRead) {
+        private record DeferredResume(OwedResume resume, @Nullable AbstractCatchupSubscriptionModel parkedOn,
+                                      @Nullable CompletableFuture<@Nullable ResumeRead> nestedRead) {
         }
 
         // A resume that gives up says it changed nothing, which holds for the resume, while the start it belongs to has
@@ -1674,15 +1672,20 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
 
         // Each on a thread of its own, all of them at once. On the lifecycle thread they run as runPerIdCallsInOrder
         // describes, so they keep their place among the calls handed over, and what each throws is logged. Elsewhere
-        // this waits for all of them, and the first failure is thrown. On a thread that still holds the model lock, such
-        // as a start made from code another start runs, they run here one after another, since a thread of their own
-        // would wait for that lock while this thread waits for them
+        // this waits for all of them, and the first failure is thrown. A thread that still holds the model lock uses
+        // reads that have returned and defers any waits until it releases the lock.
         void resumeAfterTheTurn(boolean onTheLifecycleThread) {
             LifecycleCall startCall = call;
             if (startCall == null) {
                 return;
             }
-            Consumer<String> resume = id -> resumeOwed(id, startCall, afterTheTurn.get(id).nestedRead());
+            Consumer<String> resume = id -> {
+                CompletableFuture<@Nullable ResumeRead> pending = afterTheTurn.get(id).nestedRead();
+                if (pending == null && !reads.containsKey(id)) {
+                    pending = reading.get(id);
+                }
+                resumeOwed(id, startCall, pending);
+            };
             // Neither waits for what the live delegate resumed. Under the model lock no pause or stop could end that wait,
             // and on the lifecycle thread no caller waits for this start, while the calls handed over after it would
             if (modelLock.isHeldByCurrentThread()) {
@@ -1709,7 +1712,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             waitForTheLiveResumes();
         }
 
-        private void resumeOwed(String subscriptionId, LifecycleCall startCall, @Nullable ResumeRead nestedRead) {
+        private void resumeOwed(String subscriptionId, LifecycleCall startCall, @Nullable CompletableFuture<@Nullable ResumeRead> late) {
             DeferredResume queued = afterTheTurn.get(subscriptionId);
             OwedResume owedResume = queued.resume();
             BooleanSupplier stillOwed = () -> owedResume.stillOwed(AbstractCatchupSubscriptionModel.this)
@@ -1720,25 +1723,25 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             }
             boolean deferred = false;
             try {
-                CompletableFuture<@Nullable ResumeRead> late = reads.containsKey(subscriptionId) ? null : reading.get(subscriptionId);
                 while (stillOwed.getAsBoolean()) {
                     try {
                         if (parkedOn != null) {
                             if (modelLock.isHeldByCurrentThread()) {
-                                resumeOnceTheLockIsFree(subscriptionId, startCall);
+                                resumeOnceTheLockIsFree(subscriptionId, startCall, null);
                                 deferred = true;
                                 return;
                             }
                             late = null;
-                            nestedRead = null;
                             if (!relaunchAfterTheTurn(parkedOn, subscriptionId, owedResume, stillOwed, startCall)) {
                                 return;
                             }
                             parkedOn = null;
                         }
                         CompletableFuture<@Nullable ResumeRead> pending = late;
-                        ResumeRead readBefore = pending == null ? nestedRead : awaitCheckpointRead(subscriptionId, owedResume, stillOwed, () -> pending);
-                        nestedRead = null;
+                        if (pending != null && !pending.isDone() && modelLock.isHeldByCurrentThread()) {
+                            throw CheckpointReadAfterUnlock.INSTANCE;
+                        }
+                        ResumeRead readBefore = pending == null ? null : awaitCheckpointRead(subscriptionId, owedResume, stillOwed, () -> pending);
                         late = null;
                         if (!stillOwed.getAsBoolean()) {
                             return;
@@ -1760,12 +1763,12 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                     } catch (ReplayParkedWhileReading parked) {
                         parkedOn = parked.owner;
                     } catch (CheckpointReadAfterUnlock ignored) {
-                        resumeOnceTheLockIsFree(subscriptionId, startCall);
+                        resumeOnceTheLockIsFree(subscriptionId, startCall, late);
                         deferred = true;
                         return;
                     } catch (StartResumeClaimBusy busy) {
                         if (modelLock.isHeldByCurrentThread()) {
-                            resumeOnceTheLockIsFree(subscriptionId, startCall);
+                            resumeOnceTheLockIsFree(subscriptionId, startCall, null);
                             deferred = true;
                             return;
                         }
@@ -1781,9 +1784,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             }
         }
 
-        private void resumeOnceTheLockIsFree(String subscriptionId, LifecycleCall startCall) {
+        private void resumeOnceTheLockIsFree(String subscriptionId, LifecycleCall startCall,
+                                             @Nullable CompletableFuture<@Nullable ResumeRead> pending) {
             onceTheModelLockIsFree(model, subscriptionId, () -> {
-                resumeEach(Set.of(subscriptionId), id -> resumeOwed(id, startCall, null));
+                resumeEach(Set.of(subscriptionId), id -> resumeOwed(id, startCall, pending));
                 return keptFromRunning(subscriptionId);
             });
         }

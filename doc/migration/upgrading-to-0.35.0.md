@@ -5015,6 +5015,10 @@ The start can return while a deferred checkpoint read is still blocked if a paus
 resume, a stop or a shutdown takes off the queued resume. A successful cancel can do this before the start
 finishes its turn.
 
+When code running inside a start calls `start(true)` again, a subscription whose checkpoint read has returned can
+resume while another read is still blocked. A pending resume continues after the outer start releases the model
+lock. A pause, a successful cancel or a park can reach that subscription while the read is still blocked.
+
 If another call holds the subscription's claim, the relaunch waits for it outside the model lock. If the replay is
 gone and the wrapped model still holds the same subscription paused, the normal resume reads the checkpoint outside
 the lock.

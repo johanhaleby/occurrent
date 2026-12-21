@@ -298,12 +298,13 @@ withdraws none of them, since the start they belong to has taken effect. One who
 that read answers, after the calls handed over after the start.
 
 A `start(true)` made on a thread that already holds the lock, from code another start runs such as a
-`StartAt.dynamic(..)` function or the wrapped model's `start(..)`, reads nothing before its turn. It queues a
-busy parked replay for a thread that starts once the outer call releases the lock. It prepares ordinary resumes
-in the nested turn under the outer lock and uses their checkpoints on the same thread after the turn. If an ordinary
-resume finds a busy claim or needs another read, it continues once the outer call releases the lock.
-A `shutdown()` from another thread that waits for the lock behind one of those reads shuts the wrapped model down without the lock, and throws after 10 seconds, as
-described below. When the wrapped model lost the history from the live start of one of those subscriptions and holds
+`StartAt.dynamic(..)` function or the wrapped model's `start(..)`, reads nothing before its turn. It registers
+each ordinary resume before starting its checkpoint read on a separate thread. It can use completed reads on
+the thread that holds the lock while other reads are still blocked. A pending read, a busy claim or a parked replay
+that still needs to run continues once the outer call releases the lock. A pause or cancel can end the resume while
+its read is still blocked, and a park can let the resume use the replay's position.
+
+When the wrapped model lost the history from the live start of one of those subscriptions and holds
 it paused for a takeover, the takeover stores the position its replay starts from, and that store doesn't run under
 the lock. So the takeover runs on a thread of its own once the thread that holds the lock has let go of it, and the
 `start(true)` returns without waiting for it. That thread runs the takeover and no other turn of the resume, because
@@ -349,8 +350,7 @@ wrapped model down again under the lock, as behind code the caller supplied, des
 
 The three cases that still hold the model lock across I/O or code the caller supplied are these:
 
-1. The wrapped model's own `start(..)`, `stop()` and `shutdown()`, and whatever they read. That includes the checkpoint
-   reads of a `start(true)` made inside the wrapped model's `start(..)`, described above.
+1. The wrapped model's own `start(..)`, `stop()` and `shutdown()`, and whatever they read.
 2. The wrapped model's `resumeSubscription(X)`, which the turn calls. A wrapped model that doesn't implement
    `PreparedResumeSubscriptions` reads in it. A wrapped model that isn't part of Occurrent and whose resume blocks holds
    the lock until it returns, also when a `DurableSubscriptionModel` around it prepared the resume. A
@@ -363,13 +363,12 @@ The three cases that still hold the model lock across I/O or code the caller sup
    returns. A `shutdown()` made meanwhile shuts the MongoDB model down without the lock, and the MongoDB model's
    `shutdown()` waits for the same monitor, so it returns once the close has.
 3. A `StartAt.dynamic(..)` function that a start's or a resume's turn asks, and a `CatchupListener` that a resume
-   relaunching a parked replay tells. Both run under the lock, bounded as follows. So do the checkpoint reads of a
-   `start(true)` made inside such a function, described above.
+   relaunching a parked replay tells. Both run under the lock, bounded as follows.
 
 For a `start(..)`, `stop()` or resume made on a thread that runs no action, the one bound on the wait for the lock
 comes from code the caller supplied. A call handed over from an action waits for the lock with no deadline. A
 `shutdown()` has a second bound, a wait for one subscription that has lasted 10 seconds, such as a resume that blocks
-in the wrapped model or the reads of a `start(true)` made inside another start, after which it throws. Code
+in the wrapped model, after which it throws. Code
 the caller supplied is also one of the two bounds on a resume's wait behind the handed calls. The other is the wait
 for the actions that handed those calls over, described under the lifecycle thread below. Such code can wait for
 a `start(..)` or `stop()` made on another thread, and that call waits for the lock the code holds. The catch-up marks
