@@ -26,6 +26,8 @@ import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import org.occurrent.subscription.CatchupListener;
 import org.occurrent.subscription.Checkpoint;
@@ -74,6 +76,7 @@ class StreamCatchupStartThatThrowsRunsParkedReplaysTest {
     private final IllegalStateException failure = new IllegalStateException("the wrapped model failed to start");
     private final CountDownLatch checkpointReadEntered = new CountDownLatch(1);
     private final CountDownLatch releaseCheckpointRead = new CountDownLatch(1);
+    private final AtomicBoolean holdNextCheckpointRead = new AtomicBoolean();
     private final IllegalStateException checkpointReadFailure = new IllegalStateException("checkpoint storage failed for the parked replay");
     private volatile boolean holdCheckpointRead;
     private volatile boolean failCheckpointReadWhileParked;
@@ -102,7 +105,7 @@ class StreamCatchupStartThatThrowsRunsParkedReplaysTest {
         storage = new InMemoryCheckpointStorage() {
             @Override
             public @Nullable Checkpoint read(String subscriptionId) {
-                if (holdCheckpointRead && X.equals(subscriptionId)) {
+                if (X.equals(subscriptionId) && (holdCheckpointRead || holdNextCheckpointRead.compareAndSet(true, false))) {
                     checkpointReadEntered.countDown();
                     awaitLatch(releaseCheckpointRead);
                 }
@@ -302,6 +305,99 @@ class StreamCatchupStartThatThrowsRunsParkedReplaysTest {
         }
 
         assertThat(start).as("start returns while the checkpoint read for x is blocked").succeedsWithin(5, TimeUnit.SECONDS);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void start_true_returns_when_a_pause_parks_the_replay_after_checkpoint_preparation_times_out(boolean resumeAfterTheDeadline) throws Exception {
+        // Given
+        String other = "other";
+        CountDownLatch inTheAction = new CountDownLatch(1);
+        CountDownLatch releaseTheAction = new CountDownLatch(1);
+        model.subscribe(other, StartAt.now(), event -> {
+        });
+        model.pauseSubscription(other);
+        model.subscribe(X, StartAt.now(), event -> {
+            inTheAction.countDown();
+            awaitLatch(releaseTheAction);
+        });
+        model.pauseSubscription(X);
+        writeEvents(1);
+        storage.save(X, TimeBasedCheckpoint.beginningOfTime());
+        releaseTheListener.countDown();
+        try {
+            if (!resumeAfterTheDeadline) {
+                model.resumeSubscription(X);
+                assertThat(inTheAction.await(5, TimeUnit.SECONDS)).as("the replay of x has entered its action").isTrue();
+            }
+            holdNextCheckpointRead.set(true);
+            CompletableFuture<Void> start = CompletableFuture.runAsync(() -> model.start(true), daemonExecutor("start-of-the-model"));
+            assertThat(checkpointReadEntered.await(5, TimeUnit.SECONDS)).as("the start has entered the checkpoint read for x").isTrue();
+            eventually(20, () -> assertThat(wrapped.isRunning(other))
+                    .as("the start resumes the other subscription after the preparation deadline").isTrue());
+            eventually(5, () -> assertThat(Thread.getAllStackTraces().keySet())
+                    .as("the deferred resume is waiting for its checkpoint read")
+                    .anyMatch(thread -> thread.getName().startsWith(OwedResumeStreamFixture.OWED_RESUME_THREAD_PREFIX)
+                            && thread.getState() == Thread.State.WAITING));
+            assertThat(start).as("the start still waits for the read of x").isNotDone();
+
+            // When
+            if (resumeAfterTheDeadline) {
+                model.stop();
+                model.resumeSubscription(X);
+                assertThat(inTheAction.await(5, TimeUnit.SECONDS)).as("the explicit resume starts a replay of x").isTrue();
+            }
+            CompletableFuture<Void> pause = CompletableFuture.runAsync(() -> model.pauseSubscription(X), daemonExecutor("pause-of-x"));
+            eventually(5, () -> assertThat(model.hasParkedReplay(X)).as("the pause parks the replay of x").isTrue());
+            releaseTheAction.countDown();
+            assertThat(pause).as("the pause of x returns").succeedsWithin(5, TimeUnit.SECONDS);
+
+            // Then
+            assertThat(start).as("start returns while the original checkpoint read of x is still blocked").succeedsWithin(5, TimeUnit.SECONDS);
+            assertThat(model.hasParkedReplay(X)).as("the replay stays parked").isTrue();
+        } finally {
+            releaseTheAction.countDown();
+        }
+    }
+
+    @Test
+    void start_true_stops_waiting_for_a_checkpoint_when_an_explicit_resume_completes_during_preparation() throws Exception {
+        // Given
+        model.subscribe(X, StartAt.now(), event -> {
+        });
+        model.pauseSubscription(X);
+        holdNextCheckpointRead.set(true);
+        CompletableFuture<Void> start = CompletableFuture.runAsync(() -> model.start(true), daemonExecutor("start-of-the-model"));
+        assertThat(checkpointReadEntered.await(5, TimeUnit.SECONDS)).as("the start has entered the checkpoint read for x").isTrue();
+
+        // When
+        model.resumeSubscription(X);
+
+        // Then
+        assertThat(start).as("start returns before the preparation deadline while the first read is still blocked").succeedsWithin(5, TimeUnit.SECONDS);
+        assertThat(model.isRunning(X)).as("the explicit resume leaves x running").isTrue();
+    }
+
+    @Test
+    void start_true_stops_waiting_for_a_fresh_checkpoint_read_when_a_pause_takes_off_the_resume() throws Exception {
+        // Given
+        model.subscribe(X, StartAt.now(), event -> {
+        });
+        model.pauseSubscription(X);
+        wrapped.beforeStart = () -> {
+            storage.save(X, TimeBasedCheckpoint.beginningOfTime());
+            model.positionMayHaveMoved(X);
+            holdNextCheckpointRead.set(true);
+        };
+        CompletableFuture<Void> start = CompletableFuture.runAsync(() -> model.start(true), daemonExecutor("start-of-the-model"));
+        assertThat(checkpointReadEntered.await(5, TimeUnit.SECONDS)).as("the start has entered its fresh checkpoint read for x").isTrue();
+
+        // When
+        model.pauseSubscription(X);
+
+        // Then
+        assertThat(start).as("start returns while its fresh checkpoint read is still blocked").succeedsWithin(5, TimeUnit.SECONDS);
+        assertThat(model.isPaused(X)).as("x stays paused").isTrue();
     }
 
     @Test

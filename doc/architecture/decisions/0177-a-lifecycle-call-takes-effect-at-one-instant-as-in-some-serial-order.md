@@ -257,8 +257,9 @@ the wrapped model's resume. A resume that was reading when a `stop()` took effec
 resume made once the stop had returned would.
 
 A `start(true)` checks for parked replays before it prepares resumes. It skips both checkpoint preparation and the
-stored position check in its turn for a replay it finds parked. A replay that parks during preparation releases the
-wait for its checkpoint read so other subscriptions can resume while that read is still blocked.
+stored position check in its turn for a replay it finds parked. When a replay parks while the start waits for a
+checkpoint outside the model lock, the wait ends even after the preparation deadline. The start relaunches the
+replay only if its resume is still due.
 
 If the claim is busy, the start queues the relaunch and waits for the claim outside the model lock. Once it can take
 the claim, it runs the replay from the position it already holds. If the replay is gone and the wrapped model still
@@ -267,7 +268,8 @@ holds that registration paused, the normal resume reads its checkpoint outside t
 A `start(true)` prepares normal resumes before its turn, one thread per subscription, and waits up to 10 seconds
 for those reads. In its turn it resumes each subscription whose read came in time and is still current, provided it
 can take the subscription's claim immediately. It queues the other resumes for after the turn even when a resume
-threw. A later `stop()` or `shutdown()` drops queued resumes and relaunches.
+threw. A later `stop()` or `shutdown()` drops queued resumes and relaunches. When a queued resume is dropped or
+replaced, its checkpoint wait outside the model lock ends without waiting for storage to answer.
 After a `stopReplay()` since the turn it reads again and resumes the subscription without starting the model again, and a replay it starts parks at
 once, as the replay the turn would have started was parked by that `stopReplay()`. It parks also after a
 `resumeReplay()` or `start(false)` that came since, and runs once a `start(true)` or a `resumeSubscription(X)` runs

@@ -203,6 +203,7 @@ class CatchupLifecycleStartThatThrowsTest {
     @ParameterizedTest(name = "when the model is a composite: {0}")
     @ValueSource(booleans = {false, true})
     void a_resume_of_an_unknown_id_throws_unknown_subscription_while_a_failed_start_finishes(boolean composite) throws Exception {
+        String paused = "paused";
         CountDownLatch cancelEntered = new CountDownLatch(1);
         CountDownLatch cancelMayFinish = new CountDownLatch(1);
         CountDownLatch startResumeEntered = new CountDownLatch(1);
@@ -217,13 +218,17 @@ class CatchupLifecycleStartThatThrowsTest {
 
             @Override
             public PreparedResume prepareResume(String subscriptionId) {
-                if (onAnOwedResumeThread()) {
+                if (A.equals(subscriptionId) && onAnOwedResumeThread()) {
                     startResumeEntered.countDown();
                     awaitLatch(startResumeMayFinish);
                 }
                 return super.prepareResume(subscriptionId);
             }
         });
+        model.subscribe(paused, StartAt.now(), event -> {
+        });
+        model.pauseSubscription(paused);
+        storage.hold(paused);
         InjectedStartFailure failure = new InjectedStartFailure("start failed after taking effect");
         live.failNextStart.set(new FailNextStart(StartFailure.AFTER_EFFECT, failure));
 
@@ -238,9 +243,11 @@ class CatchupLifecycleStartThatThrowsTest {
             assertThat(start).isNotDone();
             assertThatThrownBy(() -> model.resumeSubscription(A)).isInstanceOf(UnknownSubscriptionException.class);
 
-            startResumeMayFinish.countDown();
-            assertThat(start).failsWithin(BOUND).withThrowableOfType(ExecutionException.class).havingCause().isSameAs(failure);
+            storage.release();
+            assertThat(start).as("the start reports its failure while the cancelled subscription's read is blocked")
+                    .failsWithin(BOUND).withThrowableOfType(ExecutionException.class).havingCause().isSameAs(failure);
             assertThat(model.isRunning()).isTrue();
+            assertThat(model.isRunning(paused)).as("the start resumes the subscription that stayed paused during the cancel").isTrue();
         } finally {
             cancelMayFinish.countDown();
             startResumeMayFinish.countDown();

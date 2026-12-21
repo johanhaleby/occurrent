@@ -459,11 +459,8 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
         // Read before the wait for the lock, as a child's own start does
         long shutdownsBegunBefore = anyCatchupModel().shutdownsBegun(this);
         AbstractCatchupSubscriptionModel.StartResumes startResumes = anyCatchupModel().new StartResumes(this, presentCatchupModels().toList(), this::resumeFromStart);
-        anyCatchupModel().runInTurn(this, "start(..)", () -> {
-            if (resumeSubscriptionsAutomatically) {
-                startResumes.readBeforeTheTurn();
-            }
-        }, () -> startInTurn(resumeSubscriptionsAutomatically, startResumes, shutdownsBegunBefore, false), startResumes::resumeAfterTheTurn);
+        anyCatchupModel().runStartInTurn(this, resumeSubscriptionsAutomatically, startResumes,
+                () -> startInTurn(resumeSubscriptionsAutomatically, startResumes, shutdownsBegunBefore, false));
     }
 
     // start(false) for a resume, from the count of shutdowns the resume read as it began, so the resume's decision to
@@ -472,8 +469,7 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
     private boolean startForTheResume(long shutdownsBegunBefore) {
         AbstractCatchupSubscriptionModel.StartResumes startResumes = anyCatchupModel().new StartResumes(this, presentCatchupModels().toList(), this::resumeFromStart);
         AtomicBoolean began = new AtomicBoolean();
-        anyCatchupModel().runInTurn(this, "start(..)", () -> {
-        }, () -> began.set(startInTurn(false, startResumes, shutdownsBegunBefore, true)), startResumes::resumeAfterTheTurn);
+        anyCatchupModel().runStartInTurn(this, false, startResumes, () -> began.set(startInTurn(false, startResumes, shutdownsBegunBefore, true)));
         return began.get();
     }
 
