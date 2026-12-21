@@ -17,9 +17,14 @@
   },
   {
     "name": "dsl",
-    "paths": "dsl broker/rabbitmq/blocking broker/rabbitmq/spring-boot-starter",
+    "paths": "dsl",
     "inputs": "doc/migration/upgrading-to-0.35.0.md",
-    "note": "The RabbitMQ broker modules lodge here and the Kafka ones in eventstore-mongodb-spring. Misc ran into the 20 minute timeout with them, and so did this shard with eventstore/mongodb/spring."
+    "note": "Misc ran into the 20 minute timeout with the broker modules, and so did this shard with eventstore/mongodb/spring. The RabbitMQ modules moved out to their own shard, see its note."
+  },
+  {
+    "name": "rabbitmq",
+    "paths": "broker/rabbitmq/blocking broker/rabbitmq/spring-boot-starter",
+    "note": "These modules ran in the dsl shard until its java-25 job took 20.3 to 24.2 minutes in twelve runs and was cancelled at the 25 minute timeout on PR 1840 with every test passing. In that log the dsl classes took about 788 seconds of test time, broker/rabbitmq/blocking about 622 and the RabbitMQ starter about 24. The Kafka modules stay in eventstore-mongodb-spring."
   },
   {
     "name": "eventstore-mongodb-spring",
