@@ -30,6 +30,8 @@ import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import org.occurrent.subscription.CatchupListener;
 import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.api.blocking.RepositionableSubscriptions;
+import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
 
@@ -68,11 +70,15 @@ class StreamCatchupStartThatThrowsRunsParkedReplaysTest {
     private final CopyOnWriteArrayList<String> idsDeliveredToX = new CopyOnWriteArrayList<>();
     private final AtomicBoolean throwAfterStarting = new AtomicBoolean();
     private final AtomicBoolean throwBeforeStarting = new AtomicBoolean();
+    private final AtomicBoolean failNextCatchupStarted = new AtomicBoolean();
     private final IllegalStateException failure = new IllegalStateException("the wrapped model failed to start");
     private final CountDownLatch releaseCheckpointRead = new CountDownLatch(1);
+    private final IllegalStateException checkpointReadFailure = new IllegalStateException("checkpoint storage failed for the parked replay");
     private volatile boolean holdCheckpointRead;
+    private volatile boolean failCheckpointReadWhileParked;
     private HookedSubscriptionModel wrapped;
     private InMemorySubscriptionModel inMemory;
+    private InMemoryCheckpointStorage storage;
     private InMemoryEventStore eventStore;
     private StreamCatchupSubscriptionModel model;
 
@@ -80,7 +86,7 @@ class StreamCatchupStartThatThrowsRunsParkedReplaysTest {
     void create_a_model_whose_wrapped_model_can_throw_from_its_start() {
         inMemory = new InMemorySubscriptionModel();
         eventStore = new InMemoryEventStore(inMemory).withoutStreamPosition();
-        wrapped = new HookedSubscriptionModel(inMemory) {
+        wrapped = new RepositionableHookedModel(inMemory) {
             @Override
             public void start(boolean resumeSubscriptionsAutomatically) {
                 if (throwBeforeStarting.get()) {
@@ -92,11 +98,14 @@ class StreamCatchupStartThatThrowsRunsParkedReplaysTest {
                 }
             }
         };
-        InMemoryCheckpointStorage storage = new InMemoryCheckpointStorage() {
+        storage = new InMemoryCheckpointStorage() {
             @Override
             public @Nullable Checkpoint read(String subscriptionId) {
                 if (holdCheckpointRead && X.equals(subscriptionId)) {
                     awaitLatch(releaseCheckpointRead);
+                }
+                if (failCheckpointReadWhileParked && X.equals(subscriptionId) && model.hasParkedReplay(X)) {
+                    throw checkpointReadFailure;
                 }
                 return super.read(subscriptionId);
             }
@@ -105,6 +114,9 @@ class StreamCatchupStartThatThrowsRunsParkedReplaysTest {
         model.listenForCatchup(X, new CatchupListener() {
             @Override
             public void catchupStarted(Object episode) {
+                if (failNextCatchupStarted.compareAndSet(true, false)) {
+                    throw new IllegalStateException("the listener parks the first attempt at the resume replay");
+                }
                 inTheListener.countDown();
                 awaitLatch(releaseTheListener);
             }
@@ -214,6 +226,27 @@ class StreamCatchupStartThatThrowsRunsParkedReplaysTest {
     }
 
     @Test
+    void start_true_runs_a_parked_resume_replay_when_its_checkpoint_read_would_throw() {
+        List<CloudEvent> history = writeEvents(2);
+        model.subscribe(X, StartAt.now(), event -> idsDeliveredToX.add(event.getId()));
+        model.pauseSubscription(X);
+        storage.save(X, TimeBasedCheckpoint.beginningOfTime());
+
+        releaseTheListener.countDown();
+        failNextCatchupStarted.set(true);
+        model.resumeSubscription(X);
+        assertThat(model.hasParkedReplay(X)).as("the resume replay is parked").isTrue();
+        assertThat(wrapped.isPaused(X)).as("the live delegate still holds x paused").isTrue();
+        assertThat(idsDeliveredToX).isEmpty();
+
+        failCheckpointReadWhileParked = true;
+        assertThat(catchThrowable(() -> model.start(true))).as("start uses the position held by the parked resume replay").isNull();
+        eventually(5, () -> assertThat(idsDeliveredToX).containsExactlyElementsOf(idsOf(history)));
+        eventually(5, () -> assertThat(wrapped.isRunning(X)).as("the replay hands x back to the live delegate").isTrue());
+        assertThat(model.hasParkedReplay(X)).isFalse();
+    }
+
+    @Test
     void start_true_relaunches_a_busy_parked_replay_without_waiting_for_its_checkpoint_read() throws Exception {
         String other = "other";
         model.subscribe(other, StartAt.now(), event -> {
@@ -226,7 +259,7 @@ class StreamCatchupStartThatThrowsRunsParkedReplaysTest {
 
         try (AbstractCatchupSubscriptionModel.Claim ignored = model.claim(X)) {
             start = CompletableFuture.runAsync(() -> model.start(true), daemonExecutor("start-of-the-model"));
-            eventually(20, () -> assertThat(model.isRunning(other)).as("the other subscription resumes while x holds its claim").isTrue());
+            eventually(5, () -> assertThat(model.isRunning(other)).as("the other subscription resumes while x holds its claim").isTrue());
             assertThat(model.hasParkedReplay(X)).isTrue();
         }
 
@@ -337,6 +370,17 @@ class StreamCatchupStartThatThrowsRunsParkedReplaysTest {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException(e);
+        }
+    }
+
+    private static class RepositionableHookedModel extends HookedSubscriptionModel implements RepositionableSubscriptions {
+        RepositionableHookedModel(InMemorySubscriptionModel delegate) {
+            super(delegate);
+        }
+
+        @Override
+        public Subscription resumeSubscription(String subscriptionId, StartAt startAt) {
+            return resumeSubscription(subscriptionId);
         }
     }
 

@@ -256,10 +256,11 @@ over the same storage, isn't seen, and the turn uses what was read. So no `stop(
 the wrapped model's resume. A resume that was reading when a `stop()` took effect takes effect after that stop, as a
 resume made once the stop had returned would.
 
-A `start(true)` runs a parked replay from the position it already holds. If the claim is busy, the start queues
-the relaunch and starts the claim wait outside the model lock. Once it can take the claim, it runs the replay from
-the same retained state. The queued relaunch uses a normal resume only if the parked replay is gone and the
-wrapped model still holds that registration paused. The normal resume reads its checkpoint outside the lock.
+A `start(true)` checks for parked replays before it prepares resumes. It skips both checkpoint preparation and the
+stored position check in its turn for a replay it finds parked. If the claim is busy, the start queues the relaunch
+and waits for the claim outside the model lock. Once it can take the claim, it runs the replay from the position it
+already holds. If the replay is gone and the wrapped model still holds that registration paused, the normal resume
+reads its checkpoint outside the lock.
 
 A `start(true)` prepares normal resumes before its turn, one thread per subscription, and waits up to 10 seconds
 for those reads. In its turn it resumes each subscription whose read came in time and is still current, provided it

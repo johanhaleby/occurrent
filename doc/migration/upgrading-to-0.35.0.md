@@ -5007,9 +5007,10 @@ cancel. The resume stays pending even if the cancel takes longer than 10 seconds
 model keeps that subscription paused, the start resumes it. A successful cancel removes the subscription, and a
 shutdown drops any resume that still waits for the cancel.
 
-A parked replay uses the position it already holds. If another call holds the subscription's claim, the relaunch
-waits for it outside the model lock. If the replay is gone and the wrapped model still holds the same subscription
-paused, the queued relaunch uses the normal resume, which reads the checkpoint outside the lock.
+`start(true)` skips the checkpoint read for a parked replay. When it runs the replay again, it uses the position the
+replay already holds. If another call holds the subscription's claim, the relaunch waits for it outside the model lock.
+If the replay is gone and the wrapped model still holds the same subscription paused, the normal resume reads the
+checkpoint outside the lock.
 
 An explicit `resumeSubscription(id)` of an unknown or successfully cancelled id throws
 `UnknownSubscriptionException` even while a concurrent `start(true)` finishes.
