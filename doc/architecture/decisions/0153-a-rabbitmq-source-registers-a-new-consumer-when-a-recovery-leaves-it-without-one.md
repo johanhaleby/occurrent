@@ -209,6 +209,11 @@ information the client exposes. In amqp-client 5.37.0, `ConsumerWorkService` can
 an open channel when the shared executor rejects a worker's next task. A rejected NIO shutdown task after an I/O
 error or a missed heartbeat can also leave the channel open because the client has yet to record the close.
 
+The Spring Boot source health indicator reports `UP` when the source is `OPEN` and the connection still reports itself
+open, even if delivery has stalled. It reports `DOWN` while the source is `AWAITING_SHUTDOWN`.
+The [upgrade guide](../../migration/upgrading-to-0.35.0.md#stalled-rabbitmq-delivery) covers the queue and executor
+checks and when to recreate the connection and sources for both states.
+
 Every executor the application supplies to the client must accept tasks while the connection is in use. This includes
 the shared consumer executor, shutdown executor, the NIO I/O and connection shutdown executors, topology recovery
 executor, heartbeat executor, and any Netty event loop. Use the client's defaults unless you need your own executors.

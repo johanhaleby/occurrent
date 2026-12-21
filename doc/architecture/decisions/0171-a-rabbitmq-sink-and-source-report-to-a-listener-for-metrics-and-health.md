@@ -69,6 +69,8 @@ Source health reflects the shutdown and recovery information the client exposes.
 delivery while the source still reports `OPEN` and the connection still reports itself open. Application-provided
 client executors must accept tasks while the connection is in use, as described in
 [ADR 153](0153-a-rabbitmq-source-registers-a-new-consumer-when-a-recovery-leaves-it-without-one.md#the-clients-connection-recovery-decision).
+The [upgrade guide](../../migration/upgrading-to-0.35.0.md#stalled-rabbitmq-delivery) covers stalls that report
+`OPEN` or `AWAITING_SHUTDOWN`.
 
 **The starter adds metrics and health only when their libraries are there.** `micrometer-core` and
 `spring-boot-health` are optional dependencies of the starter.

@@ -2274,17 +2274,25 @@ When an automatically recovering NIO connection closes its channel, `status()` r
 the source waits for the client's connection shutdown notification. Once the client sends it, the source can report
 `OPEN` during recovery for as long as recovery takes.
 
-Source health reflects the shutdown and recovery information the RabbitMQ client exposes. If an executor rejects
-a task, the client can leave deliveries waiting on an open channel and the source can still report `OPEN`.
-
 Every executor you supply when configuring or opening the connection must accept tasks while the connection is in use.
 This includes the shared consumer executor, shutdown executor, the NIO I/O and connection shutdown executors,
 topology recovery executor, heartbeat executor, and any Netty event loop. Use the client's defaults unless you need
 your own executors.
 
-If a source stays in `AWAITING_SHUTDOWN`, check whether the NIO connection shutdown executor rejected the task.
-Check the NIO I/O executor if you haven't set a separate NIO connection shutdown executor. If you find a rejection,
-fix the executor and restart the application so it opens a new connection and builds its sources again.
+### Stalled RabbitMQ delivery
+
+If delivery stalls, check the queue for messages waiting to be delivered or acknowledged. The Spring Boot
+`rabbitMqBroker` health indicator for the source reports `status` and `connected`.
+
+| Source status | Spring Boot health | Executor checks |
+|---|---|---|
+| `OPEN` | `UP` if the connection reports itself open, `DOWN` otherwise | Check for rejected tasks in the executors you supplied to the RabbitMQ client, starting with the shared consumer executor. A rejected task can leave delivery callbacks waiting on an open channel. |
+| `AWAITING_SHUTDOWN` | `DOWN` | Check whether the NIO connection shutdown executor rejected the shutdown task. If you haven't set a separate one, check the NIO I/O executor. |
+
+If an executor rejected a task, correct its configuration so it accepts tasks while the connection is in use.
+If delivery stays stalled, close the affected sources and connection, then open a new connection and build the
+sources again. Restarting the application also works if it opens the connection and builds the sources at startup.
+When the connection closes, RabbitMQ requeues any deliveries for which it has yet to receive an acknowledgement.
 
 ## The reactive `executeAndReturnState` emits a non-null state
 

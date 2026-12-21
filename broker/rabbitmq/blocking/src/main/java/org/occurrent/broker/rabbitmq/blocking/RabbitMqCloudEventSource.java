@@ -426,8 +426,8 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
      * Every executor you supply when configuring or opening the connection must accept tasks while the connection
      * is in use. This includes the shared consumer executor, shutdown executor, the NIO I/O and connection shutdown
      * executors, topology recovery executor, heartbeat executor, and any Netty event loop. If an executor rejects a
-     * task, the client can leave deliveries waiting with the channel still open. Use the client's defaults unless
-     * you need your own executors.
+     * task, the client can leave deliveries waiting with the channel still open. See {@link #status()} for what
+     * to check if delivery stalls. Use the client's defaults unless you need your own executors.
      *
      * @param connection     The connection this source creates its own {@link Channel} on for consuming, declaring
      *                       topology, and acknowledging.
@@ -964,6 +964,14 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
      * its subscription to start or be ready or for the client to finish recovery.
      * A channel that closed for good stops the source on its next poll, so this can say {@code OPEN} for up to
      * one {@link Builder#pollInterval(Duration)} after it.
+     * <p>
+     * If delivery stalls, check the queue backlog and the RabbitMQ client executors for rejected tasks, even if
+     * the source reports {@code OPEN}. The Spring Boot source health indicator reports {@code UP} when the
+     * source is {@code OPEN} and {@link #isConnected()} returns {@code true}. It reports {@code DOWN} while the
+     * source is {@code AWAITING_SHUTDOWN}.
+     * <p>
+     * If an executor rejected a task, correct the executor. If delivery stays stalled, close the sources and
+     * their connection, then open a new connection and build the sources again.
      */
     public RabbitMqSourceStatus status() {
         // permanentlyStopped first, since close() sets closed before it, so a close in between reads as CLOSED

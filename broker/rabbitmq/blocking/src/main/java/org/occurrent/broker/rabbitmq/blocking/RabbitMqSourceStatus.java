@@ -19,6 +19,8 @@ package org.occurrent.broker.rabbitmq.blocking;
 /**
  * The state of a {@link RabbitMqCloudEventSource} or a {@code RabbitMqDomainEventSource}, based on its lifecycle
  * and the shutdown and recovery information from the RabbitMQ client.
+ *
+ * @see RabbitMqCloudEventSource#status() Troubleshooting stalled delivery
  */
 public enum RabbitMqSourceStatus {
 
