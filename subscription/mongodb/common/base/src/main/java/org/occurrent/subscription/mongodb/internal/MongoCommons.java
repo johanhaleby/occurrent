@@ -1319,14 +1319,23 @@ public class MongoCommons {
      * @return The position to open the change stream at, never {@code null}
      */
     public static StartAt resolveOpeningPosition(AtomicReference<StartAt> currentStartAt, SubscriptionModelContext ctx, Supplier<Checkpoint> currentPosition) {
+        return resolveOpeningPosition(currentStartAt, tracked -> tracked.get(ctx), currentPosition, currentStartAt::compareAndSet);
+    }
+
+    /**
+     * Resolves the opening position with the caller's resolver and records a position read at the present through
+     * the caller's compare-and-set operation.
+     */
+    public static StartAt resolveOpeningPosition(AtomicReference<StartAt> currentStartAt, Function<StartAt, @Nullable StartAt> resolve,
+                                                 Supplier<Checkpoint> currentPosition, BiPredicate<StartAt, StartAt> pinPosition) {
         while (true) {
             StartAt tracked = currentStartAt.get();
-            StartAt resolved = tracked.get(ctx);
+            StartAt resolved = resolve.apply(tracked);
             if (!opensAtThePresent(resolved)) {
                 return requireNonNull(resolved);
             }
             Checkpoint present = requireNonNull(currentPosition.get(), "currentPosition answered null");
-            if (currentStartAt.compareAndSet(tracked, pinnedTo(tracked, present))) {
+            if (pinPosition.test(tracked, pinnedTo(tracked, present))) {
                 return StartAt.checkpoint(present);
             }
         }

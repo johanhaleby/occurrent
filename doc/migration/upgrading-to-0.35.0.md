@@ -242,8 +242,9 @@ other sections compile fine and behave differently, so read them first.
   a present that `subscribe(..)` read earlier than right before its change stream opened, such as on a stopped model,
   counts as started once the change stream's first reply came, whatever that setting is. Compiles unchanged.
 - [A MongoDB subscription refuses a checkpoint with a missing operation time](#a-mongodb-subscription-refuses-a-checkpoint-with-a-missing-operation-time).
-  After a refused resume on either blocking model, use `resumeSubscription(id)` to continue after the last event the
-  paused run finished handling. Compiles unchanged.
+  If either blocking model refuses a resume because the checkpoint lacks an operation time, use
+  `resumeSubscription(id)` to retry a pending rewind or continue after the last event the paused run finished
+  handling. Compiles unchanged.
 - [A subscription handle throws once the model gives the subscription up](#a-subscription-handle-throws-once-the-model-gives-the-subscription-up).
   A handle from `NativeMongoSubscriptionModel` or `SpringMongoSubscriptionModel` that answered `true` throws from
   `waitUntilStarted(..)` once the model refuses the subscription after a loss of history, or holds it paused after a
@@ -5354,12 +5355,23 @@ If a dynamic `StartAt` returns the checkpoint, `waitUntilStarted(..)` reports th
 ends without retrying. An unnamed reactor subscription reports the exception through its `Flux`. A
 `canResumeFrom(..)` check also reports the exception before it asks MongoDB.
 
-On the two blocking models, `resumeSubscription(id, startAt)` throws for a fixed checkpoint. If a dynamic `StartAt`
-returns this checkpoint, `waitUntilStarted(..)` on the resume handle throws. The subscription stays paused.
+On the two blocking models, `resumeSubscription(id, startAt)` throws when a fixed checkpoint fails validation.
+When the worker finds the invalid checkpoint, such as when a dynamic `StartAt` returns it,
+`waitUntilStarted(..)` on the resume handle throws. The subscription stays paused.
 
-Call `resumeSubscription(id)` to continue after the last event the paused run finished handling. If an action is
-still running, the worker waits for it to return before choosing where to open the change stream. An action that
-returns successfully advances the position. If the action throws, its event is eligible for delivery again.
+If you pause a rewind while its checkpoint supplier is still running, that rewind is pending. If a later resume uses
+a different MongoDB checkpoint that lacks an operation time or resume token, call `resumeSubscription(id)` to retry
+the pending rewind.
+
+A plain resume can itself report an invalid checkpoint from the pending rewind. That finishes the request, as does a
+resume that delegates to the same dynamic `StartAt` and reports its checkpoint invalid.
+
+If the model gives up trying to dispatch a resume to its executor, it restores the prior paused state. If the call
+already returned a handle, `waitUntilStarted(..)` throws the executor failure.
+
+With no request pending after the refusal, `resumeSubscription(id)` continues after the last event the paused run
+finished handling. If an action is still running, the worker waits for it to return before choosing where to open the
+change stream. If the action throws, its event is eligible for delivery again.
 
 The recovery handle can report started while the action is still running. This lets an action resume its own
 subscription and wait for the handle before returning.
@@ -5455,6 +5467,10 @@ hold reaches the handles returned up to the held run, so a handle a later resume
 handle a `CompetingConsumerSubscriptionModel` returned over one of them asks the handle it wraps, so it throws too.
 [ADR 181](../architecture/decisions/0181-a-subscription-handle-throws-once-the-model-gives-the-subscription-up.md) has
 the reasons.
+
+If a dynamic `StartAt` throws `UnsupportedStartAtException` for a catch-up checkpoint while a blocking resume is
+opening the change stream, the model records the refusal and frees the id if that run is still marked running.
+The original subscription handle and the resume handle throw the refusal once the id is free.
 
 ### Who is affected
 

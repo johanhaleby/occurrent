@@ -24,10 +24,13 @@ import com.mongodb.client.model.changestream.ChangeStreamDocument;
 import org.bson.BsonDocument;
 import org.bson.BsonInt32;
 import org.bson.Document;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
+import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.UnsupportedStartAtException;
@@ -43,7 +46,12 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -55,6 +63,31 @@ class NativeMongoSubscriptionModelResumeRefusalTest {
     private static final Duration START_TIMEOUT = Duration.ofSeconds(5);
     private final List<ChangeStreamDocument<Document>> events = new ArrayList<>();
     private final CountDownLatch firstCursorClosed = new CountDownLatch(2);
+    private Runnable onWatch = () -> {};
+
+    @Test
+    void a_resume_that_throws_a_catchup_position_refusal_frees_the_id_before_the_existing_handle_throws() {
+        try (var executor = Executors.newCachedThreadPool()) {
+            NativeMongoSubscriptionModel model = createModel(executor);
+            try {
+                StartAt livePosition = StartAt.checkpoint(new MongoResumeTokenCheckpoint(token(0)));
+                Subscription original = model.subscribe(ID, livePosition, event -> {});
+                assertStarted(original);
+                model.pauseSubscription(ID);
+
+                StartAt catchupPosition = StartAt.checkpoint(GlobalCheckpoint.of(0));
+                Subscription resumed = model.resumeSubscription(ID, StartAt.dynamic(() -> {
+                    throw new UnsupportedStartAtException(catchupPosition, "Cannot open a change stream at a catch-up checkpoint");
+                }));
+
+                assertRefused(resumed, catchupPosition);
+                assertRefused(original, catchupPosition);
+                assertStarted(model.subscribe(ID, livePosition, event -> {}));
+            } finally {
+                model.shutdown();
+            }
+        }
+    }
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
@@ -246,6 +279,154 @@ class NativeMongoSubscriptionModelResumeRefusalTest {
         }
     }
 
+    private enum Refusal {
+        FIXED, DISTINCT_DYNAMIC, FIXED_BEFORE_OPEN, FIXED_DURING_OPEN, REJECTED_DISPATCH, REJECTED_DISPATCH_RETRY
+    }
+
+    @ParameterizedTest
+    @EnumSource(Refusal.class)
+    void plain_resume_replays_the_pending_rewind_after_a_refusal(Refusal refusal) throws InterruptedException {
+        var resolving = new CountDownLatch(1);
+        var returnRewind = new CountDownLatch(1);
+        var delivered = new LinkedBlockingQueue<String>();
+        StartAt rewind = StartAt.checkpoint(new MongoResumeTokenCheckpoint(token(0)));
+        var laterCheckpoint = new MongoResumeTokenCheckpoint(token(1));
+        StartAt later = StartAt.checkpoint(laterCheckpoint);
+        StartAt invalid = StartAt.checkpoint(new StringBasedCheckpoint("{\"operationTime\":null}"));
+        try (var executor = new RejectingExecutor()) {
+            NativeMongoSubscriptionModel model = createModel(executor);
+            try {
+                write("first");
+                assertStarted(model.subscribe(ID, rewind, event -> delivered.add(event.getId())));
+                assertThat(delivered.poll(5, SECONDS)).isEqualTo("first");
+                model.pauseSubscription(ID);
+                await(firstCursorClosed, "first worker recorded its position");
+                write("during-pause");
+
+                Subscription pending = model.resumeSubscription(ID, StartAt.dynamic(() -> {
+                    resolving.countDown();
+                    await(returnRewind, "release of the rewind");
+                    return rewind;
+                }));
+                await(resolving, "rewind supplier entered");
+                model.pauseSubscription(ID);
+
+                switch (refusal) {
+                    case FIXED -> assertRefusal(catchThrowable(() -> model.resumeSubscription(ID, invalid)), invalid);
+                    case DISTINCT_DYNAMIC -> assertRefused(model.resumeSubscription(ID, StartAt.dynamic(() -> invalid)), invalid);
+                    case FIXED_BEFORE_OPEN -> {
+                        Thread caller = Thread.currentThread();
+                        StartAt invalidOnWorker = StartAt.checkpoint(() -> Thread.currentThread() == caller
+                                ? laterCheckpoint.asString() : "{\"operationTime\":null}");
+                        assertRefused(model.resumeSubscription(ID, invalidOnWorker), invalidOnWorker);
+                    }
+                    case FIXED_DURING_OPEN -> {
+                        var opened = new AtomicBoolean();
+                        onWatch = () -> opened.set(true);
+                        StartAt invalidOnOpen = StartAt.checkpoint(() -> opened.get()
+                                ? "{\"operationTime\":null}" : laterCheckpoint.asString());
+                        assertRefused(model.resumeSubscription(ID, invalidOnOpen), invalidOnOpen);
+                    }
+                    case REJECTED_DISPATCH -> {
+                        executor.rejectNextDispatches(1);
+                        assertThat(catchThrowable(() -> model.resumeSubscription(ID, later)))
+                                .isInstanceOf(RejectedExecutionException.class);
+                    }
+                    case REJECTED_DISPATCH_RETRY -> {
+                        executor.rejectNextDispatches(2);
+                        Subscription rejected = model.resumeSubscription(ID, later);
+                        assertThat(catchThrowable(() -> rejected.waitUntilStarted(START_TIMEOUT)))
+                                .isInstanceOf(RejectedExecutionException.class);
+                    }
+                }
+                executor.acceptDispatches();
+                assertThat(model.isPaused(ID)).isTrue();
+                assertThat(pending.waitUntilStarted(Duration.ZERO)).isFalse();
+
+                Subscription inherited = model.resumeSubscription(ID);
+                returnRewind.countDown();
+                assertStarted(inherited);
+                assertStarted(pending);
+                assertThat(delivered.poll(5, SECONDS)).as("first event requested by the pending rewind").isEqualTo("first");
+                assertThat(delivered.poll(5, SECONDS)).as("event written during the pause").isEqualTo("during-pause");
+            } finally {
+                executor.acceptDispatches();
+                returnRewind.countDown();
+                model.shutdown();
+            }
+        }
+    }
+
+    @Test
+    void plain_resume_finishes_an_inherited_fixed_rewind_that_became_invalid() throws InterruptedException {
+        var watching = new CountDownLatch(1);
+        var returnFromWatch = new CountDownLatch(1);
+        var invalid = new AtomicBoolean();
+        var delivered = new LinkedBlockingQueue<String>();
+        var rewindCheckpoint = new MongoResumeTokenCheckpoint(token(0));
+        StartAt rewind = StartAt.checkpoint(() -> invalid.get() ? "{\"operationTime\":null}" : rewindCheckpoint.asString());
+        try (var executor = Executors.newCachedThreadPool()) {
+            NativeMongoSubscriptionModel model = createModel(executor);
+            try {
+                write("first");
+                assertStarted(model.subscribe(ID, StartAt.checkpoint(rewindCheckpoint), event -> delivered.add(event.getId())));
+                assertThat(delivered.poll(5, SECONDS)).isEqualTo("first");
+                model.pauseSubscription(ID);
+                await(firstCursorClosed, "first worker recorded its position");
+                write("during-pause");
+
+                onWatch = () -> {
+                    watching.countDown();
+                    await(returnFromWatch, "release of the first rewind attempt");
+                };
+                Subscription pending = model.resumeSubscription(ID, rewind);
+                await(watching, "first rewind opening");
+                model.pauseSubscription(ID);
+                invalid.set(true);
+                onWatch = () -> {};
+
+                assertRefused(model.resumeSubscription(ID), rewind);
+                assertThat(model.isPaused(ID)).isTrue();
+                returnFromWatch.countDown();
+                assertStarted(model.resumeSubscription(ID));
+                assertStarted(pending);
+                assertThat(delivered.poll(5, SECONDS)).isEqualTo("during-pause");
+            } finally {
+                returnFromWatch.countDown();
+                model.shutdown();
+            }
+        }
+    }
+
+    private static final class RejectingExecutor extends ThreadPoolExecutor {
+        private final AtomicInteger rejectionsRemaining = new AtomicInteger(-1);
+
+        private RejectingExecutor() {
+            super(0, Integer.MAX_VALUE, 60, SECONDS, new SynchronousQueue<>());
+        }
+
+        void rejectNextDispatches(int count) {
+            rejectionsRemaining.set(count);
+        }
+
+        void acceptDispatches() {
+            rejectionsRemaining.set(-1);
+        }
+
+        @Override
+        public void execute(Runnable task) {
+            if (rejectionsRemaining.getAndUpdate(remaining -> remaining > 0 ? remaining - 1 : remaining) > 0) {
+                throw new RejectedExecutionException("Test executor rejected the resume");
+            }
+            super.execute(task);
+        }
+
+        @Override
+        public boolean isShutdown() {
+            return rejectionsRemaining.get() == 0 || super.isShutdown();
+        }
+    }
+
     private static void assertStarted(Subscription resumed) {
         assertThatCode(() -> assertThat(resumed.waitUntilStarted(START_TIMEOUT)).isTrue())
                 .as("plain resume handle can start")
@@ -264,7 +445,10 @@ class NativeMongoSubscriptionModelResumeRefusalTest {
 
     private NativeMongoSubscriptionModel createModel(ExecutorService executor) {
         MongoCollection<?> collection = proxy(MongoCollection.class, (self, method, args) -> switch (method.getName()) {
-            case "watch" -> changeStream();
+            case "watch" -> {
+                onWatch.run();
+                yield changeStream();
+            }
             default -> throw new AssertionError(method);
         });
         MongoDatabase database = proxy(MongoDatabase.class, (self, method, args) -> switch (method.getName()) {

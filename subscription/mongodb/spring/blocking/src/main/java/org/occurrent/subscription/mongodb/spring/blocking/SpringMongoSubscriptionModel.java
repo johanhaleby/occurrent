@@ -413,8 +413,8 @@ public class SpringMongoSubscriptionModel implements CheckpointAwareSubscription
     }
 
     /**
-     * Resume a paused subscription from the change-stream position it had read to, so that nothing written while it
-     * was paused is lost.
+     * Resume a paused subscription. If a pause interrupted an earlier resume before it opened the change stream,
+     * retry that pending position. Otherwise continue from the change-stream position the subscription reached.
      * <p>
      * Delivery is <i>at least once</i> across a pause: an event whose handler had not finished when the subscription
      * was paused, and every event another consumer of the same subscription id handled in the meantime, is handed to
@@ -466,6 +466,10 @@ public class SpringMongoSubscriptionModel implements CheckpointAwareSubscription
      * stream at the present would skip what was written while the subscription was paused. So does a dynamic
      * {@code startAt} each time it resolves to such a checkpoint.
      * <p>
+     * If a dynamic {@code startAt} throws {@code UnsupportedStartAtException} for a catch-up checkpoint while
+     * the resume is opening the stream, the model removes the subscription if that run is still marked running.
+     * The original subscription handle and the resume handle throw the refusal once the id is free.
+     * <p>
      * A {@code startAt} at the present records its position when the resumed change stream opens, from MongoDB's
      * operation time or from one read of the change stream, as a subscription started at the present does. When that
      * read returns neither an event nor a resume token, {@code waitUntilStarted(..)} on the handle this call returns
@@ -474,12 +478,17 @@ public class SpringMongoSubscriptionModel implements CheckpointAwareSubscription
      * {@code DuplicateSubscriptionIdException} until {@code cancelSubscription(id)} frees it.
      * <p>
      * If the checkpoint's MongoDB operation time or resume token is null, the subscription stays paused.
-     * The call throws {@code UnsupportedStartAtException} for a fixed checkpoint. When a dynamic start position
-     * returns that checkpoint, {@code waitUntilStarted(..)} on the resume handle throws the exception.
+     * The call throws {@code UnsupportedStartAtException} for a fixed checkpoint that fails validation.
+     * When the worker finds the invalid checkpoint, {@code waitUntilStarted(..)} on the resume handle throws.
      * <p>
-     * After this refusal, {@link #resumeSubscription(String)} waits for any action from the paused run before
-     * choosing where to open the change stream. An action that finishes successfully advances that position.
-     * The recovery handle can report started while the action is still running.
+     * If you paused an earlier rewind while it was opening, {@link #resumeSubscription(String)} retries it
+     * after a different MongoDB checkpoint is refused for a missing operation time or resume token.
+     * A resume that uses the pending rewind or delegates to its dynamic {@code StartAt} finishes that request
+     * if the supplier gives an invalid checkpoint.
+     * <p>
+     * With no request pending after the refusal, {@link #resumeSubscription(String)} continues after the last event
+     * the paused run finished handling. It waits for any action still running before choosing where to open the
+     * change stream. The recovery handle can report started during that wait.
      * <p>
      * The resumed subscription waits, with no deadline, until an action call from before the pause has returned, and
      * only then delivers. An action that pauses and resumes its own subscription and then waits for a later delivery
