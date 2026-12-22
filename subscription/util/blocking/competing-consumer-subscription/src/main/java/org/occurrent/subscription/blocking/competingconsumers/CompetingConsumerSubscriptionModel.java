@@ -117,7 +117,10 @@ import static java.util.Objects.requireNonNull;
  * refusal from {@code waitUntilStarted}. Every node whose start is refused gives up the lease this way once, and
  * doesn't compete for the subscription again, so when every node subscribed with a refused start, the subscription runs
  * on no node and its lease stays free. It runs again once {@code subscribe} is called with the same id, on any node,
- * with a start position the wrapped model accepts. They refuse a start at the present the same way when MongoDB gives
+ * with a start position the wrapped model accepts. On the node that was refused, a {@code subscribe} right after the
+ * handle threw the refusal can still throw {@code DuplicateSubscriptionIdException} while another call, such as a
+ * resume, is still working on that subscription. Calling {@code subscribe} again once that call has returned works.
+ * They refuse a start at the present the same way when MongoDB gives
  * neither an operation time nor a change stream position to start from, and this model handles that refusal as above.
  * They also refuse a subscription whose change stream history is lost while
  * {@code restartSubscriptionsOnChangeStreamHistoryLost} is off, as it opens or on a later read after it ran for a while,
@@ -855,13 +858,18 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
     }
 
     // A handle stops waiting for a refusal to be acted on after 2 seconds and throws it, so a caller that subscribes the id
-    // again at once can come before the report, which waits for the subscription's lock. The subscribe acts on the
-    // report first, so the id is free unless the wrapped model holds the subscription again.
+    // again at once can come before the report is acted on. With the subscription's lock free the subscribe acts on it
+    // first, so the id is free unless the wrapped model holds the subscription again. The lock is only tried, since the
+    // call holding it can be stalled, and the subscribe then finds the id in use and throws at once.
     private void actOnARefusedStartNotActedOnYet(String subscriptionId) {
         if (startRefusals.entrySet().stream().noneMatch(e -> e.getKey().subscriptionId().equals(subscriptionId) && e.getValue().reported.get() != null)) {
             return;
         }
-        SubscriptionLock lock = lockSubscription(subscriptionId);
+        @Nullable SubscriptionLock lock = tryLockSubscription(subscriptionId);
+        if (lock == null) {
+            return;
+        }
+        applyWhatWasHandedOverOrUnlock(subscriptionId, lock);
         try {
             startRefusals.keySet().stream().filter(key -> key.subscriptionId().equals(subscriptionId)).toList().forEach(this::forgetIfItsStartWasRefused);
         } finally {
@@ -2659,6 +2667,12 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
         SubscriptionLock lock = useSubscriptionLock(subscriptionId);
         lock.lock.lock();
         taken(lock);
+        applyWhatWasHandedOverOrUnlock(subscriptionId, lock);
+        return lock;
+    }
+
+    // For a call that has just taken the lock and must not go on if what came before it could not be applied
+    private void applyWhatWasHandedOverOrUnlock(String subscriptionId, SubscriptionLock lock) {
         try {
             applyWhatWasHandedOverFirst(subscriptionId, lock);
         } catch (RuntimeException e) {
@@ -2669,7 +2683,6 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
             lock.unlock();
             throw e;
         }
-        return lock;
     }
 
     /**

@@ -28,6 +28,7 @@ import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.occurrent.subscription.DuplicateSubscriptionIdException;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.UnsupportedStartAtException;
@@ -238,7 +239,7 @@ class CompetingConsumerStartRefusedByTheWrappedModelTest {
     }
 
     @Test
-    void the_id_can_be_subscribed_again_when_the_handle_gave_up_waiting_and_threw_before_the_report_was_acted_on() throws Exception {
+    void subscribing_the_id_again_throws_without_waiting_while_the_lock_is_held_and_succeeds_once_it_is_let_go() throws Exception {
         // Given a resume of the subscription holds its lock for longer than a handle waits for a refusal to be acted on
         strategy.grantOnRegister = true;
         Subscription refused = subscribe();
@@ -249,36 +250,70 @@ class CompetingConsumerStartRefusedByTheWrappedModelTest {
             letGoOfTheLock.join();
         });
         Thread holder = startThread(() -> catchThrowable(() -> model.resumeSubscription(ID)));
-        await().atMost(EVENTUALLY).until(lockIsHeld::isDone);
-        wrapped.dropAndThrowFromTheHandle(ID);
-        wrapped.report(ID);
-        assertThatThrownBy(() -> refused.waitUntilStarted(Duration.ofSeconds(30)))
-                .as("thrown by the handle of the refused consumer").isInstanceOf(UnsupportedStartAtException.class);
-        assertThat(model.subscriptionIds()).as("subscription ids when the handle threw").contains(ID);
+        @Nullable Thread caller = null;
+        try {
+            await().atMost(EVENTUALLY).until(lockIsHeld::isDone);
+            wrapped.dropAndThrowFromTheHandle(ID);
+            wrapped.report(ID);
+            assertThatThrownBy(() -> refused.waitUntilStarted(Duration.ofSeconds(30)))
+                    .as("thrown by the handle of the refused consumer").isInstanceOf(UnsupportedStartAtException.class);
+            assertThat(model.subscriptionIds()).as("subscription ids when the handle threw").contains(ID);
 
-        // When the id is subscribed again, with a start the wrapped model accepts, before the report is acted on
-        wrapped.handlesThatThrow.remove(ID);
-        AtomicReference<@Nullable Subscription> subscribedAgain = new AtomicReference<>();
-        AtomicReference<@Nullable Throwable> thrown = new AtomicReference<>();
-        Thread caller = startThread(() -> {
-            try {
-                subscribedAgain.set(subscribe());
-            } catch (Throwable e) {
-                thrown.set(e);
+            // When the id is subscribed again, with a start the wrapped model accepts, while the lock is still held
+            wrapped.handlesThatThrow.remove(ID);
+            AtomicReference<@Nullable Throwable> thrown = new AtomicReference<>();
+            caller = startThread(() -> thrown.set(catchThrowable(this::subscribe)));
+            caller.join(EVENTUALLY);
+
+            // Then
+            assertThat(caller.isAlive()).as("subscribing the same id still waits for the lock after %s", EVENTUALLY).isFalse();
+            assertThat(thrown.get()).as("thrown by subscribing the same id while the lock is held")
+                    .isInstanceOf(DuplicateSubscriptionIdException.class);
+        } finally {
+            letGoOfTheLock.complete(null);
+            holder.join(EVENTUALLY);
+            if (caller != null) {
+                caller.join(EVENTUALLY);
             }
+        }
+
+        // When the lock is let go, after which a try acts on the report and may hold the lock for a moment
+        AtomicReference<@Nullable Subscription> subscribedAgain = new AtomicReference<>();
+        await().atMost(EVENTUALLY).ignoreExceptionsInstanceOf(DuplicateSubscriptionIdException.class).until(() -> {
+            subscribedAgain.set(subscribe());
+            return true;
         });
-        await().atMost(EVENTUALLY).until(() -> caller.getState() == Thread.State.WAITING || !caller.isAlive());
-        letGoOfTheLock.complete(null);
-        caller.join(EVENTUALLY);
-        holder.join(EVENTUALLY);
 
         // Then
-        assertThat(thrown.get()).as("thrown by subscribing the same id again").isNull();
         Subscription subscription = requireNonNull(subscribedAgain.get());
         assertAll(
                 () -> assertThat(subscription.waitUntilStarted(Duration.ofSeconds(2))).as("started").isTrue(),
                 () -> assertThat(model.isRunning(ID)).as("running").isTrue()
         );
+    }
+
+    @Test
+    void subscribing_the_id_again_acts_on_a_reported_refusal_first_when_it_can_take_the_lock() {
+        // Given a refusal reported and not yet acted on. The report and the subscribe are made on the thread that holds
+        // the reentrant lock, so the subscribe can take it and no try can act on the report before the subscribe does
+        strategy.grantOnRegister = true;
+        subscribe();
+        AtomicBoolean reportedAndSubscribed = new AtomicBoolean();
+        AtomicReference<@Nullable Throwable> thrown = new AtomicReference<>();
+        wrapped.whileAskedIfRunning.set(() -> {
+            wrapped.drop(ID);
+            wrapped.report(ID);
+
+            // When
+            thrown.set(catchThrowable(this::subscribe));
+            reportedAndSubscribed.set(true);
+        });
+        catchThrowable(() -> model.resumeSubscription(ID));
+
+        // Then
+        assertThat(reportedAndSubscribed).as("subscribed while the lock was held").isTrue();
+        assertThat(thrown.get()).as("thrown by subscribing the same id again").isNull();
+        assertThat(model.subscriptionIds()).as("subscription ids").contains(ID);
     }
 
     @Test
