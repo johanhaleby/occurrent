@@ -68,21 +68,14 @@ mapper and tag decoder, so a repaired event is what a running store would have w
 
 `run()` is:
 
-- **Idempotent.** It only touches events that still look damaged, so running it twice is safe. A second run repairs
-  nothing.
+- **Repeatable.** Each run only touches events that still look damaged.
 - **Resumable.** It records the last processed `_id` in a checkpoint document (`_id: "updateEventRepair"` in the
-  `<events>_update_event_repair_checkpoint` collection). If the process is killed, running it again continues from
-  where it stopped, and the events it already repaired stay repaired. On completion the checkpoint document is
-  removed.
+  `<events>_update_event_repair_checkpoint` collection). After an interruption, a run resumes from the checkpoint.
+  The tool deletes the checkpoint when it completes.
 - **Atomic across what it can restore.** The fields it can restore are written in one update, so a partly applied
   write cannot happen. That is not a promise that both fields always come back. When one is beyond saving and the
   other is not, the recoverable one is restored and the other is reported, so an event can end up with its position
   back and its tag array still missing. Only a rejected write keeps both exactly as they were found.
-- **Throttled.** You can make it sleep between batches so it does not compete with production traffic.
-
-Get every instance writing to the collection onto 0.34.0 before you start. The repair walks `_id` order once and
-never goes back, so an instance still on 0.33.0 or earlier that calls `updateEvent` on an event the walk has already
-passed damages it again, and the run finishes reporting a collection it has left broken.
 
 Run one instance at a time. Two concurrent runs share one checkpoint document, and the first to finish deletes it
 while the other is still going, so a later resume would start from the wrong place. If you run this as a Kubernetes
@@ -98,8 +91,8 @@ instance, and so does finding no server before the driver's server selection tim
 resumes from the checkpoint. Pass a `RetryStrategy` to the four-argument constructor to change how those errors are
 retried.
 
-`report()` writes nothing, but it is not cheap. Finding an event whose tag array does not hold its tags cannot use an index, so
-both `report()` and `run()` read the whole collection. On a large store, run them during a quiet period.
+Both `report()` and `run()` scan the collection because finding an event whose tag array does not hold its tags
+cannot use an index. You can run the read-only report while the store is online.
 
 ## What the tool cannot do
 
@@ -169,7 +162,14 @@ tag array from the replacement tags, since that is all the document has.
 
 ## How to run the module
 
+Use the [repair runbook](../../../doc/runbooks/update-event-repair.md#the-repair-sequence) for backups, manual fixes,
+position verification and offline consumer recovery.
+
 ### From Java
+
+Read `report()` to size the repair. Before calling `run()`, stop every writer and consumer of the affected store
+and wait for in-flight work to finish and checkpoints to be saved. Keep them stopped through position verification
+and consumer recovery, including any retries or manual fixes.
 
 ```java
 try (MongoClient mongoClient = MongoClients.create("mongodb://localhost:27017")) {
@@ -201,17 +201,18 @@ java -jar eventstore/migration/update-event-repair/target/occurrent-eventstore-m
   "mongodb://localhost:27017" my-database events report
 ```
 
-Pass `repair` once you have read the report and want the events fixed. A repair that could not fix every event
-exits with status `2`, so a job scheduler does not record it as a clean run when a person still has to look at
-something. For a large collection, run it as a long-lived job (a Kubernetes Job or a one-off ECS task) rather than a
-script on your laptop.
+After reading the report, stop every writer and consumer of the affected store and wait for in-flight work to finish
+and checkpoints to be saved. Then pass `repair`. Keep them stopped through position verification and consumer recovery,
+including any retries or manual fixes.
+
+The command exits with status `2` if it reports an event it couldn't repair or a DCB event still missing its position.
 
 ## Options
 
 | Option | Default | What it does |
 | --- | --- | --- |
 | `batchSize` | 500 | How many events to read and repair per batch. Larger batches finish faster but hold more in memory each iteration. |
-| `throttleMillis` | 0 | How long to sleep between batches. Raise this to leave more room for production traffic. `0` means no pause. |
+| `throttleMillis` | 0 | How long to sleep between batches. `0` means no pause. |
 | `maxReportedUnrecoverable` | 1000 | How many unrepairable findings the result keeps. One event can produce two, so this bounds findings rather than events. `unrecoverableEventCount()` is not capped by this and every finding is logged, so the cap only bounds the returned list, not what a run reports or logs. |
 
 ## More detail

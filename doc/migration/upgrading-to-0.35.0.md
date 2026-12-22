@@ -144,21 +144,18 @@ other sections compile fine and behave differently, so read them first.
   A store with a valid counter at `Long.MAX_VALUE` can start, read and replay its events. If a batch needs more
   positions than remain, the store throws `IllegalStateException` before it changes the counter or writes an event.
 
-  If you copied or renamed an event collection without its `<events>_position` collection, repair the counter
-  with the writers stopped. Use trusted records to establish a minimum before changing the counter. It must cover
-  the highest stored position, every position a consumer recorded and every value the counter ever held.
+  If you copied or renamed an event collection without its `<events>_position` collection, repair the counter offline.
+  Stop every writer and consumer of the affected store before the first repair write, including the automated run.
+  Wait for in-flight work to finish and checkpoints to be saved. Keep writers and consumers stopped through position
+  verification and consumer recovery.
 
-  Use an event position for that minimum only if your records explain it. If you can't establish the minimum,
-  keep the writers stopped and decide how to recover before changing the counter.
+  Use trusted records to establish a minimum before changing the counter. It must cover the highest stored position,
+  every position a consumer recorded and every value the counter ever held. Use an event position for that minimum
+  only if your records explain it.
 
-  Before restarting writers, verify the position of every event an update or hand edit may have touched against
-  trusted records. If you can't establish a position, keep the writers stopped and decide how to recover.
-
-  Confirm the counter write with a majority read-back and complete
-  [the other restart checks](../runbooks/update-event-repair.md#the-restart-rule).
-
-  Pause and drain affected consumers before the first repair write, including the automated run. Keep them paused
-  through position verification and recovery.
+  Confirm the counter write with a majority read-back. Verify the position of every event an update or hand edit
+  may have touched against trusted records and complete
+  [the restart checks](../runbooks/update-event-repair.md#the-restart-rule).
 
   For each correction, record the CloudEvent ID and source and both positions. Check whether the move changes the
   order in which the consumer applied events, even if the restored position is above its checkpoint. If state

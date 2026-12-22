@@ -111,6 +111,10 @@ import static org.occurrent.cloudevents.OccurrentCloudEventExtension.POSITION;
  * A kill between the two still has the wider one on disk for a later run to load, so {@link #run()}'s own returned
  * range can be wider than what it actually repaired once a run has resumed past an interruption. See
  * {@link UpdateEventRepairResult}.
+ * <p>
+ * Before calling {@link #run()}, stop every writer and consumer of the affected store and wait for in-flight work to
+ * finish and checkpoints to be saved. Keep them stopped through position verification and consumer recovery,
+ * including any retries or manual fixes. {@code doc/runbooks/update-event-repair.md} has the whole procedure.
  *
  * <pre>{@code
  * MongoDatabase database = mongoClient.getDatabase("my-database");

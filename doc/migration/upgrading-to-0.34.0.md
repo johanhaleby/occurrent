@@ -1040,13 +1040,10 @@ messages names the repair runbook for that reason.
 
 ### What to do about it
 
-Run the `occurrent-eventstore-mongodb-update-event-repair` module. You can run the read-only report while consumers
-are active. Before running the repair or making a hand fix, pause consumers of the affected streams and wait for
-in-flight work to finish. Upgrade all writers to 0.34.0 or later or stop them before running the repair.
-
-Keep affected consumers paused through position verification and recovery. Check whether each corrected position
-changes the order in which the consumer applied events. If its state depends on that order, rebuild from before
-the earlier position or reconcile against the corrected order without repeating effects.
+The `occurrent-eventstore-mongodb-update-event-repair` module can run its read-only report while the store is online.
+Before running the repair or making a hand fix, stop every writer and consumer of the affected store and wait for
+in-flight work to finish and checkpoints to be saved. Keep them stopped through position verification and consumer
+recovery.
 [Repair runbook](../runbooks/update-event-repair.md) and [module options](../../eventstore/migration/update-event-repair/README.md).
 
 ```java
@@ -1056,7 +1053,7 @@ UpdateEventRepairReport report = repair.report();   // counts the damage, writes
 UpdateEventRepairResult result = repair.run();      // repairs it
 ```
 
-If the repair is interrupted, keep affected consumers paused and run it again. It resumes from its own checkpoint.
+If the repair is interrupted, keep writers and consumers stopped and run it again. It resumes from its checkpoint.
 
 ### What it will not fix, and you should know before you run it
 
