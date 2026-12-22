@@ -1120,6 +1120,7 @@ class ReactorCatchupRunBoundHistoryLossTest {
         takeOver.afterPause().run();
         boolean catchingUpBeforeThePause = catchup.isCatchingUp(ID);
         Throwable pause = catchThrowable(() -> catchup.pauseSubscription(ID));
+        List<String> deliveredBeforeTheReads = List.copyOf(delivered);
 
         // And a wrapped model whose start throws once the subscription was resumed during it, which the replay in flight refuses
         AtomicReference<Throwable> resumeDuringTheStart = new AtomicReference<>();
@@ -1129,21 +1130,31 @@ class ReactorCatchupRunBoundHistoryLossTest {
             throw refusal;
         };
 
-        // When the model is started, resuming every subscription, and the replay then reads on and hands over
+        // When the model is started, resuming every subscription, the replay then reads on, and the subscription is resumed
         Throwable start = catchThrowable(() -> catchup.start(true));
         boolean pausedAfterTheStart = catchup.isPaused(ID);
         reads.tryEmitEmpty();
+        boolean catchingUpAfterTheReads = catchup.isCatchingUp(ID);
+        boolean pausedAfterTheReads = catchup.isPaused(ID);
+        boolean wrappedRunningAfterTheReads = wrapped.isRunning(ID);
+        List<String> deliveredWhilePaused = List.copyOf(delivered);
+        catchup.resumeSubscription(ID);
         awaitNoReplayInFlight(catchup);
 
-        // Then the pause the start cleared is set again, since the refused resume changed nothing, and the replay hands over paused
+        // Then the pause the start cleared is set again, since the refused resume changed nothing, and the replay is held until the resume
         assertAll(
                 () -> assertThat(catchingUpBeforeThePause).as("whether a replay of the id is in flight before the pause").isTrue(),
                 () -> assertThat(pause).as("what the pause throws").isNull(),
                 () -> assertThat(resumeDuringTheStart.get()).as("what the resume during the start throws").isInstanceOf(SubscriptionAlreadyRunningException.class),
                 () -> assertThat(start).as("what the start throws").isSameAs(refusal),
                 () -> assertThat(pausedAfterTheStart).as("whether the subscription is paused after the start threw").isTrue(),
-                () -> assertThat(catchup.isPaused(ID)).as("whether the subscription is paused after the replay handed over").isTrue(),
-                () -> assertThat(wrapped.isRunning(ID)).as("whether the wrapped model runs the subscription").isFalse()
+                () -> assertThat(catchingUpAfterTheReads).as("whether the replay is held in flight").isTrue(),
+                () -> assertThat(pausedAfterTheReads).as("whether the subscription is paused once the replay has read").isTrue(),
+                () -> assertThat(wrappedRunningAfterTheReads).as("whether the wrapped model runs the paused subscription").isFalse(),
+                () -> assertThat(deliveredWhilePaused).as("events the action received before the resume").isEqualTo(deliveredBeforeTheReads),
+                () -> assertThat(delivered).as("events the action received in all").containsExactly("e1", "e2", "e3", "e1", "e2", "e3"),
+                () -> assertThat(catchup.isPaused(ID)).as("whether the subscription is paused after the resume").isFalse(),
+                () -> assertThat(wrapped.isRunning(ID)).as("whether the wrapped model runs the subscription after the resume").isTrue()
         );
     }
 
