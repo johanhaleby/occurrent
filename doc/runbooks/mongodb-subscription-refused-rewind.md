@@ -6,12 +6,11 @@ nor a resume token, the rewind ends and the subscription stays paused.
 
 ## Recovery prerequisites
 
-Before recovering, disable the old registration and verify that every instance that ran it has exited. Verify
-that work the handlers handed off has finished or can no longer run. Check queues, scheduled retries and requests
-in flight with the services that run them. Stop if you can't account for that work.
+Disable the old registration and verify that every instance that ran it has exited. Check with each service that
+received work from a handler, including queued jobs, scheduled retries and requests in flight. Continue only
+when that work has finished or can no longer run. A pause can return while the handler still runs.
 
-`pauseSubscription(id)` can return while the handler still runs. Before resuming from a checkpoint, verify that
-all work through that checkpoint finished.
+To keep the state and change its checkpoint, follow the [checkpoint edit procedure](../migration/upgrading-to-0.35.0.md#changing-a-checkpoint-or-marker-that-several-instances-share).
 
 ## Fresh state under a new subscription id
 
@@ -32,9 +31,8 @@ returns `null` for each rebuild id throughout the replay.
 For a push subscription, enable catch-up. Build every source before the catch-up starts. Verify the RabbitMQ
 queue bindings and use `auto.offset.reset=earliest` for new Kafka groups.
 
-Before replay, check that each new id has no checkpoint or catch-up marker and that its catch-up will read
-the full history from the event store. Stop if any check fails or the handler can't safely repeat its effects
-outside the read model.
+Verify that each new id has no checkpoint or marker and that its catch-up will read the full event history.
+Continue only if these checks pass and the handler can safely repeat its effects outside the read model.
 
 ## Replay verification
 

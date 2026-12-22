@@ -78,9 +78,10 @@ handle reports as not started.
 * A fresh registration can deliver while an old handler is still running because cancel frees the id without
   waiting for it. Before recovering, stop every application instance that ran the old registration and verify
   that no old handler or work it handed off can still run.
-  Rebuild a shared read model once under one unused id. Use a separate unused id for each per-instance model.
-  Verify each replay starts with the first matching event before switching readers.
-  [Recovery runbook](../../runbooks/mongodb-subscription-refused-rewind.md#fresh-state-under-a-new-subscription-id)
+  A checkpoint ahead of the retained state can skip events. Follow the
+  [checkpoint edit procedure](../../migration/upgrading-to-0.35.0.md#changing-a-checkpoint-or-marker-that-several-instances-share)
+  when keeping that state. For a rebuild, use the
+  [rebuild procedure for shared and per-instance read models](../../runbooks/mongodb-subscription-refused-rewind.md#fresh-state-under-a-new-subscription-id).
 * A caller that waits on a kept handle, such as a readiness check that calls `waitUntilStarted(Duration.ZERO)`, gets an
   `UnsupportedStartAtException` when the model refuses or holds the subscription as described above. It has to
   catch it and decide what to do, as it already had to for a refused start.

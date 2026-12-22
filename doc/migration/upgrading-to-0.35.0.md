@@ -3039,15 +3039,10 @@ the event store nor the subscription model reports a live start.
 subscription doesn't start on that node. During a rolling upgrade, a 0.34 node that resumes a subscription a 0.35 node
 stored in the new form fails to start it until it runs 0.35 too.
 
-To roll back to 0.34, stop every instance of the application, delete the stored checkpoint of every subscription whose
-checkpoint starts with `position:` and has `;v:2;` after its first value, and start every instance again on 0.34 with
-the same start, as
-[Changing a checkpoint or marker that several instances share](#changing-a-checkpoint-or-marker-that-several-instances-share) describes.
-Each of those subscriptions then starts from the start it is configured with. Deleting the checkpoint of a subscription
-with `startAt = NOW` or `startAt = DEFAULT` skips the events since that checkpoint, even with every instance stopped,
-because the first instance to start finds nothing stored and starts at the present. The same goes for a subscription in
-code that starts from `StartAt.now()` or `StartAt.subscriptionModelDefault()`. A 0.35 instance that still runs after the
-delete can take such a subscription over and store a checkpoint in the new form again.
+Before rolling back to 0.34, find every stored checkpoint that starts with `position:` and has `;v:2;` after its
+first value. For each of those subscriptions, use the [checkpoint edit procedure](#changing-a-checkpoint-or-marker-that-several-instances-share)
+with the 0.34 registration and configuration. If you can't verify a 0.34 start that covers every event the retained
+state still needs, stay on 0.35.
 
 ### When a catch-up loses its live start on every replay
 
@@ -3064,20 +3059,17 @@ A blocking catch-up and a named reactor catch-up then hold the subscription paus
 level, and the `Flux` of an unnamed reactor catch-up fails with the exception. In 0.34.0 a blocking subscription ended
 when its subscribe started the replay, and the replay ran again after a backoff when a resume started it. A named
 reactor subscription ended and freed its id unless a takeover started the replay. `waitUntilStarted()` fails with the
-exception, and the id stays taken, so a subscribe of the same id throws `DuplicateSubscriptionIdException` until you
-cancel the subscription. With more than one instance, stop every instance and delete or replace the checkpoint stored
-for the subscription, if there is one, instead of cancelling, as
-[Changing a checkpoint or marker that several instances share](#changing-a-checkpoint-or-marker-that-several-instances-share)
-describes. Resuming the subscription replays again from the beginning, and so does `start(true)`. Over a
+exception, and a subscribe of the same id on that model throws `DuplicateSubscriptionIdException` while the id stays
+registered. Resuming the subscription replays again from the beginning, and so does `start(true)`. Over a
 `CompetingConsumerSubscriptionModel` around a blocking catch-up the node gives up the lease and stops competing for it
 until you resume the subscription.
 
 A replay that started later and loses its live start is held paused the same way. A replay again from its start would
-skip events, so `resumeSubscription(id)` throws `CatchupCannotResumeException` until you cancel the subscription, and so
-does `start(true)` on the blocking stack. With more than one instance, stop every instance and delete or replace the
-checkpoint stored for the subscription, if there is one, instead of cancelling, as
-[Changing a checkpoint or marker that several instances share](#changing-a-checkpoint-or-marker-that-several-instances-share)
-describes. A reactor `start(true)` keeps it held paused and replays nothing.
+skip events, so `resumeSubscription(id)` throws `CatchupCannotResumeException`, and so does `start(true)` on the
+blocking stack. A reactor `start(true)` keeps it held paused and replays nothing.
+
+To recover after either refusal by editing a stored checkpoint while keeping the state it serves, follow the
+[checkpoint edit procedure](#changing-a-checkpoint-or-marker-that-several-instances-share).
 
 On a blocking catch-up subscription model you call directly, `resumeSubscription(id, startAt)` at a position the change
 stream history still reaches resumes it. With checkpoint storage that position replaces the one the catch-up stored
@@ -3099,13 +3091,8 @@ model answers one.
 
 A `CompetingConsumerSubscriptionModel`, which the blocking Spring Boot starter puts around its catch-up, can't resume a
 subscription at a position, and its `cancelSubscription(id)` acts only on the instance you call it on. With checkpoint
-storage every instance that gets the lease refuses the same stored checkpoint. Stop every instance of the application,
-delete that checkpoint or replace it with a checkpoint you kept that the subscription model still has the history back
-to, and start every instance again with the same start, as
-[Changing a checkpoint or marker that several instances share](#changing-a-checkpoint-or-marker-that-several-instances-share) describes
-and the `ERROR` the competing consumer logs says. Without checkpoint storage, stop every instance and start them all
-again subscribed from the beginning, or from a checkpoint you kept that the subscription model still has the history
-back to.
+storage every instance that gets the lease refuses the same stored checkpoint. Follow the
+[checkpoint edit procedure](#changing-a-checkpoint-or-marker-that-several-instances-share) when keeping the state.
 
 A DCB catch-up and the reactor catch-ups replay only by position, and throw the same exception when you start them from
 a time replay's checkpoint in the new form.
@@ -3308,19 +3295,10 @@ does, a start from it is refused when the replay that delivered the event starte
 replay that started above position 0. A checkpoint from a replay that started at position 0 or at the beginning
 replays again from there instead.
 
-A subscription that is refused, and has no such checkpoint stored with its state, can only start from the beginning
-again: `StartPosition.BEGINNING`, `DcbStartAt.beginning()` or `StartAt.checkpoint(GlobalCheckpoint.of(0))`.
-
-When the subscription stores its checkpoint, cancel it first with `cancelSubscription(id)`, which deletes that
-checkpoint. With more than one instance, stop every instance instead, delete the stored checkpoint, and start them all
-again with the same start, as
-[Changing a checkpoint or marker that several instances share](#changing-a-checkpoint-or-marker-that-several-instances-share) describes.
-
-A blocking catch-up holds a refused resume, and holds the stored checkpoint it read with it, so deleting the checkpoint
-and resuming is refused again. Deleting the stored checkpoint with every instance of the application stopped, and
-starting them all again with the same start, is enough, as
-[Changing a checkpoint or marker that several instances share](#changing-a-checkpoint-or-marker-that-several-instances-share) describes. After that the subscription delivers a checkpoint with every event. For a refused replay whose live start was
-lost, size the change stream history to reach back across the replay. On MongoDB that is the oplog.
+If you can't verify a safe resume from the retained state, follow the
+[rebuild procedure for shared and per-instance read models](../runbooks/mongodb-subscription-refused-rewind.md#fresh-state-under-a-new-subscription-id).
+For a refused replay whose live start was lost, size the change stream history to reach back across the replay.
+On MongoDB that is the oplog.
 
 `startAtGlobalPosition`, `startAtDcbPosition` and `DcbStartAt.afterPosition(long)` are deprecated for removal, since
 every value above 0 is refused. Use `StartPosition.BEGINNING` or `DcbStartAt.beginning()` instead of 0.
@@ -3450,11 +3428,9 @@ returns `DcbStartAt.beginning()`, subscribe through a model composed with `DcbCa
 `ReactorDcbCatchupSubscriptionModel`, which replays the history before going live, or return `DcbStartAt.now()` when
 the subscription doesn't need the history.
 
-For a subscription behind a catch-up whose `CheckpointStorage` holds a catch-up's checkpoint, restore the start it had
-when the replay stopped, so the catch-up finishes the replay, or remove the stored checkpoint to start from the new
-start position without the history. With more than one instance, stop every instance before you remove it, and start
-them all again with the same start, as
-[Changing a checkpoint or marker that several instances share](#changing-a-checkpoint-or-marker-that-several-instances-share) describes.
+For a subscription whose `CheckpointStorage` holds a catch-up checkpoint, register through the catch-up that wrote
+it. To change the record while keeping the state, follow the
+[checkpoint edit procedure](#changing-a-checkpoint-or-marker-that-several-instances-share).
 A Spring Boot starter subscription at `DEFAULT` waits for its start by default, so the exception can stop the
 application from starting.
 
@@ -3694,34 +3670,39 @@ Follow the [rebuild procedure for shared and per-instance read models](../runboo
 
 #### Resume from a saved live token
 
-For a shared read model, resume from a saved live token only if MongoDB still has its history and you can verify
-that all work for every matching event through that token finished. With every old instance stopped, save a copy
-of the checkpoint before replacing it, and check that the registration will use the intended token. In Spring,
-a non-null `SubscriptionResumePoints` answer takes precedence over the checkpoint.
-[Recovery prerequisites](../runbooks/mongodb-subscription-refused-rewind.md#recovery-prerequisites)
+To use a saved live token with a shared read model, verify that MongoDB still has its history and that all work for
+every matching event through the token finished. Follow the
+[checkpoint edit procedure](#changing-a-checkpoint-or-marker-that-several-instances-share) before replacing the record.
 
 #### Changing a checkpoint or marker that several instances share
 
-When more than one instance of the application runs a subscription, every instance reads what is stored under its id.
-For a durable or catch-up subscription that is its checkpoint, and for a subscription with `source = PUSH` it is its
-catch-up marker. Two things about how the application runs decide how to change it, and what else a new subscription
-id needs:
+Follow these steps before deleting or replacing a checkpoint or marker for a subscription whose state you keep,
+even with one instance. For a rebuild, use the
+[rebuild procedure for shared and per-instance read models](../runbooks/mongodb-subscription-refused-rewind.md#fresh-state-under-a-new-subscription-id).
 
-- Where the handler keeps what it builds. Either every instance writes to one store, such as a read model in MongoDB,
-  or each instance keeps its own, for example in memory.
-- For a subscription with `source = PUSH`, which RabbitMQ queue or Kafka consumer group each instance consumes.
-  Instances that consume one queue or group share its events, and each event goes to one of them. The application
-  names the queue or the group when it builds the source, and a new subscription id doesn't change it.
-
-Spring Boot stores checkpoints and markers in the collection `occurrent.subscription.mongodb.collection` names,
-`subscriptions` by default, as the document whose `_id` is the subscription id. When one instance stores a
-checkpoint or marker, another instance starting with the same id can start after it. On blocking `PUSH`, a stored
-marker skips the replay.
-
-Deleting the checkpoint of a subscription with `startAt = NOW` or `startAt = DEFAULT` skips the events since that
-checkpoint, even with every instance stopped, because the first instance to start finds nothing stored and starts at
-the present. The same goes for a subscription in code that starts from `StartAt.now()` or
-`StartAt.subscriptionModelDefault()`.
+1. Stop every writer for the id and prevent it from restarting. Complete the
+   [recovery prerequisites](../runbooks/mongodb-subscription-refused-rewind.md#recovery-prerequisites) for the handlers
+   and any work they handed off.
+2. Save the exact stored record, including its type and write version. With the Spring Boot MongoDB checkpoint
+   storage, save the whole BSON document whose `_id` is the subscription id, from the database and collection
+   the application uses. Check `occurrent.subscription.mongodb.collection` and its older name,
+   `occurrent.subscription.collection`. The default is `subscriptions`.
+3. Before editing, work out where the subscription will actually start with the record removed or replaced. Use
+   the version and start configuration that every instance will restart with. For an annotated Spring subscription,
+   check what `SubscriptionResumePoints.resumePointFor(id)` returns in that configuration. A non-null answer can
+   override the stored checkpoint and configured start. For broker delivery, include where the queue or consumer
+   group will start reading.
+4. Compare that start with the retained state. Verify that every matching event the start would skip has finished
+   all its work, that the history needed from that start is still readable, and that any matching event delivered
+   again can safely be handled twice. Verify that recovery stops if it would fall back to a later start, such as a
+   restart at the present on history loss. Leave the record alone if you can't verify all of these checks.
+5. Apply the edit while all writers are stopped. Start one instance and compare the events it applies with the
+   events selected by the subscription's filter in the event store. Verify that it applies every matching event the
+   state still needs through catch-up before starting the other instances.
+6. If the start is refused, skips an event or can't be verified, repeat step 1 before restoring the saved record.
+   Put it back under the same id, replacing any record the restart wrote. In MongoDB, replace or insert the entire
+   saved BSON document by `_id` and read it back to verify the restore. Keep the subscription stopped until you
+   reconcile any work the restart already did and verify where the next attempt should start.
 
 A `resumeSubscription(id, startAt)` at a position, on a blocking catch-up subscription model you call directly,
 resumes the subscription only on the instance you call it on. At a resume token, through a `DurableSubscriptionModel`
@@ -3766,7 +3747,7 @@ instance writes it under the one id. A start at `NOW` doesn't read it, and a lat
 Otherwise give each instance a subscription id of its own:
 
 - The checkpoint and the catch-up marker are stored under the subscription id, so each instance then reads only what
-  it stored itself, and a change to it needs only that instance stopped.
+  it stored itself.
 - Under the blocking starter the lease is taken per subscription id too, so each instance holds the lease of its own
   id and runs its subscription.
 - For a subscription with `source = PUSH` the broker decides which live events reach an instance, not the id. Each
@@ -3780,8 +3761,8 @@ before it. Store nothing for it then, so every start replays from its start. For
 `source = PUSH`, `resumeBehavior = SAME_AS_START_AT` on a start that replays, or on the blocking starter on `NOW`,
 stores nothing once the subscription is live, as above, so its instances don't need an id of their own.
 
-`cancelSubscription(id)` deletes what every instance shares, and the other instances keep running and can store it
-again before the instance you recover subscribes again:
+`cancelSubscription(id)` can delete the shared record while other instances are still running. They can write it
+again before the instance you recover subscribes.
 
 - On the blocking starter, the instance that holds the lease runs the subscription. A cancel gives up the lease only
   on the instance you call it on, so another instance waiting for the lease can take it, start from its own start, at
@@ -3809,11 +3790,8 @@ the new id starts. Building the `RabbitMqCloudEventSource` creates the queue and
 `declareTopology(false)`.
 
 A step in this guide that says "with one instance" means that one process runs the subscription and nothing else
-writes to its checkpoint storage under that id. A subscription model that the application calls directly doesn't
-make that so. Two `DurableSubscriptionModel`s can share one `CheckpointStorage`, and a cancel on one deletes the
-checkpoint the other one keeps writing. A subscription that stores nothing can always be cancelled and subscribed again
-without stopping anything, such as one on a `SynchronousSubscriptionModel`, which takes no `CheckpointStorage`, or an
-unnamed reactor `Flux`.
+writes to its checkpoint storage under that id. Two `DurableSubscriptionModel`s can share one `CheckpointStorage`,
+so a cancel on one can delete the checkpoint the other keeps writing.
 
 ### How to keep it from happening
 
@@ -3957,10 +3935,9 @@ registers with no stored checkpoint, and refuses the registration when it cannot
 
 On the blocking starter, set `resumeBehavior = DEFAULT` on a `NOW` subscription that relied on resuming from its
 checkpoint after a restart, or on competing with the other instances. Without it the subscription now misses the events
-written while the application was down, and runs on every instance. Delete the old checkpoint of a subscription you
-later switch to `DEFAULT`, or it resumes from that position. Delete it with every instance stopped, and start them all
-again with the same start, as
-[Changing a checkpoint or marker that several instances share](#changing-a-checkpoint-or-marker-that-several-instances-share) describes.
+written while the application was down, and runs on every instance. If you later switch to `DEFAULT`, check whether
+the subscription will read an old checkpoint. If you need to change that record while keeping the state, follow the
+[checkpoint edit procedure](#changing-a-checkpoint-or-marker-that-several-instances-share).
 
 ## A subscription with no start position resumes from a catch-up's checkpoint
 
@@ -4009,9 +3986,7 @@ The reactive starter, a `@DcbSubscription`, and a projection or snapshot over DC
 
 Nothing, unless the handler can't take the events the replay delivers. The replay can run long when the checkpoint is
 far behind, and the application doesn't finish starting until it's done. Set `startupMode = BACKGROUND` on the
-annotation to start the application first. To start at the present instead, delete the stored checkpoint with every
-instance stopped, and start them all again with the same start, as
-[Changing a checkpoint or marker that several instances share](#changing-a-checkpoint-or-marker-that-several-instances-share) describes.
+annotation to start the application first.
 
 A subscription whose live checkpoint MongoDB no longer has stops the application from starting. Set
 `startupMode = BACKGROUND` to have it paused instead, and see
@@ -4323,13 +4298,8 @@ longer than the oplog window to start, from the event store bean to the handler'
 the starter runs through a catch-up subscription, which both starters do by default, then refuses to start instead of
 skipping the events since that position. The blocking starter throws `CatchupCannotResumeException` and the
 application doesn't start. With `startupMode = BACKGROUND`, and on the reactor starter, the handler is paused with an
-error in the log that names it. With every instance of the application stopped, delete its stored checkpoint, or
-replace it with a checkpoint the application kept that the subscription model still has the history back to, and start
-every instance again with the same start, as
-[Changing a checkpoint or marker that several instances share](#changing-a-checkpoint-or-marker-that-several-instances-share) describes.
-Deleting the checkpoint of a subscription with `startAt = NOW` or `startAt = DEFAULT` skips the events since that
-checkpoint, even with every instance stopped, because the first instance to start finds nothing stored and starts at
-the present.
+error in the log that names it. To change the stored checkpoint while keeping the state, follow the
+[checkpoint edit procedure](#changing-a-checkpoint-or-marker-that-several-instances-share).
 A handler at `NOW` with `resumeBehavior = SAME_AS_START_AT` stores no checkpoint on the blocking starter, and doesn't
 read the one it stores on the reactive starter, so it is paused with an error in the log, and the next start of the
 application reads a new position. Without a catch-up subscription, the
@@ -5543,10 +5513,10 @@ would time out for it. Once the replay has ended, a write waits for the catch-up
 adding to the buffer, unless a handler makes it, as [the section above](#a-blocking-catch-up-holds-live-events-until-it-has-delivered-what-it-held)
 describes.
 
-There is no code to change, unless a writer retries a write that threw. A subscription that fails this way stays
-failed until you cancel it and subscribe again, and that replay delivers every event the failed one missed, from the
-store. A history too large to replay while the writers fill the buffer needs a larger `maxBufferedEvents` in its
-`CatchupThenLiveOptions`.
+There is no code to change, unless a writer retries a write that threw. Follow the
+[rebuild procedure for shared and per-instance read models](../runbooks/mongodb-subscription-refused-rewind.md#fresh-state-under-a-new-subscription-id)
+to recover the missed events from the store. A history too large to replay while the writers fill the buffer needs
+a larger `maxBufferedEvents` in its `CatchupThenLiveOptions`.
 
 ## A write to a stopped blocking catch-up subscription throws
 
@@ -6097,10 +6067,6 @@ Use a fresh model or feed and build every source before its catch-up starts. Rec
 that still holds the full history. A paired `InMemoryEventStore` loses its history when the application restarts.
 
 Follow the [rebuild procedure for shared and per-instance read models](../runbooks/mongodb-subscription-refused-rewind.md#fresh-state-under-a-new-subscription-id).
-One instance rebuilds a shared model under one unused id. For a model on each instance, give each instance its own
-unused id and queue or consumer group. Verify that each model replayed from the first matching event before
-switching readers.
-[Broker and storage setup](#changing-a-checkpoint-or-marker-that-several-instances-share)
 
 Replaying only the events the late source missed is [#1634](https://github.com/johanhaleby/occurrent/issues/1634).
 
@@ -6193,11 +6159,13 @@ Four things change for code that runs on this stack:
    position. A `CheckpointStorage` of your own gets a `Checkpoint` whose `asString()` holds that field as one more JSON
    member, and has to store and read back the whole string.
 2. **A changed collection.** A subscription that starts from a checkpoint holding such events, stored for another event
-   collection, fails with an `IllegalArgumentException`. To change the collection, cancel the subscription and subscribe it
-   again from a position that is safe to start from, such as the beginning. A subscription restarted with another filter
-   starts as before, from the stored position. It misses the events before that position that only the new filter
-   matches, as in 0.34.0, so subscribe under a new subscription id when you need them. When the new filter doesn't
-   match the event of the stored resume token, the change stream opens at the time inside the token instead, see
+   collection, fails with an `IllegalArgumentException`. To change the collection while keeping the state, use the
+   [checkpoint edit procedure](#changing-a-checkpoint-or-marker-that-several-instances-share) with the new registration.
+   A subscription restarted with another filter starts from the stored position and misses earlier events that only
+   the new filter matches. To apply those events, use the
+   [rebuild procedure for shared and per-instance read models](../runbooks/mongodb-subscription-refused-rewind.md#fresh-state-under-a-new-subscription-id).
+   When the new filter doesn't match the event of the stored resume token, the change stream opens at the time inside
+   the token, see
    [the resume token section](#a-resume-token-that-mongodb-cant-find-reopens-at-its-time), and still skips the
    stored events.
 3. **A checkpoint write of an earlier run.** After a pause, a stop or a resume, the next run of the subscription id
