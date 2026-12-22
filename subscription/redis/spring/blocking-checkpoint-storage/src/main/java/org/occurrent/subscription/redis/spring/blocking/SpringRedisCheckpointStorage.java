@@ -77,7 +77,7 @@ import static org.occurrent.retry.internal.RetryExecution.executeWithRetry;
  * runs one Lua script too, and stores the version alone when a checkpoint is stored and the stored version isn't
  * newer.
  * <p>
- * A version key can hold something that isn't a version, for example a checkpoint that 0.32.0 stored for a
+ * A version key can hold something that isn't a version, for example a checkpoint that 0.32.0 or earlier stored for a
  * subscription id equal to that key. A call that reads the version then throws an {@link IllegalStateException}
  * naming the subscription id and the key, writes nothing and isn't retried. A checkpoint stored as a whole number
  * from 0 to 9223372036854775807 without leading zeros reads as a version, so it isn't reported.

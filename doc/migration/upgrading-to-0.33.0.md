@@ -246,28 +246,27 @@ the checkpoint's plain `GET` already makes.
 reserved prefix (`occurrent:checkpoint-version:`), with an `IllegalArgumentException`. This is a Cluster-independent
 guard, since a caller-chosen id equal to another subscription's version key would let a write against it corrupt
 that other subscription's stored version on a standalone or replicated server too. Nothing this library or a
-realistic caller produces starts with that prefix by accident, but 0.32.0 had no version key at all, so an id of
-that exact shape worked there like any other, and this is a behaviour change for one that already exists.
+realistic caller produces starts with that prefix by accident, but 0.32.0 and earlier releases had no version key at
+all, so an id that starts with it worked there like any other, and this is a behaviour change for one that already
+exists.
 
 If a read model uses such an id, rebuild it under an unused id outside the reserved prefix before upgrading, following
-the [recovery runbook](../runbooks/mongodb-subscription-refused-rewind.md). The runbook keeps existing checkpoints,
-but these keys are the exception, and what to do with them depends on which releases have written to the Redis database:
+the [recovery runbook](../runbooks/mongodb-subscription-refused-rewind.md). The runbook keeps existing checkpoints.
+Whether you can move or remove these keys anyway depends on whether 0.33.0 or later has written to the Redis database:
 
-- If only 0.32.0 has written to it, stop every application that writes checkpoints to it. Before 0.33.0 or later writes
-  to it, move or remove every key that 0.32.0 wrote as a checkpoint under an id with the reserved prefix, whatever value
-  it holds.
-- If 0.33.0 or later has already written to it, leave these keys in place. A key can now hold a version that a
-  subscription needs, and nothing in Redis tells that version apart from an old checkpoint with the same bytes. If you
-  move or remove a version, a later `notOlderThan` save can store an older checkpoint. If a subscription's version key
-  may hold an old checkpoint, rebuild that subscription's read model under an unused id, which gets a version key of its
-  own.
-- The one exception to leaving them is a value that 0.35.0 reports with the `IllegalStateException` below. It isn't a
-  version, so you can move or remove that key while the applications are stopped.
+- If no release from 0.33.0 on has written to it, stop every application that writes checkpoints to it. Before 0.33.0
+  or later writes to it, move or remove every key that 0.32.0 or earlier wrote as a checkpoint under an id with the
+  reserved prefix, whatever value it holds.
+- If 0.33.0 or later has written to it, never move or remove a key with the reserved prefix, also when 0.35.0 reports it
+  with the `IllegalStateException` below. The key can hold a version that a subscription needs, or get one before you
+  change it, and a later `notOlderThan` save can then store an older checkpoint. If a subscription's version key may
+  hold an old checkpoint, or 0.35.0 reports it, rebuild that subscription's read model under an unused id, which gets a
+  version key of its own.
 
 The write version of a subscription lives at
-`occurrent:checkpoint-version:{<hash tag>}<SHA-256 of the subscription id in hex>`, so the storage reads whatever
-0.32.0 left at that key as the version. From 0.35.0, a call that reads the version there and finds something that isn't
-a version throws an `IllegalStateException` saying
+`occurrent:checkpoint-version:{<hash tag>}<SHA-256 of the subscription id in hex>`, so the storage reads an old
+checkpoint that 0.32.0 or earlier left at that key as the version. From 0.35.0, a call that reads the version there and
+finds something that isn't a version throws an `IllegalStateException` saying
 `Cannot read the write version of subscription "<id>", since what the key "<key>" holds isn't a version. Nothing was written.`
 The storage can't report a checkpoint that Redis holds as a whole number from 0 to 9223372036854775807 without leading
 zeros, since a version looks exactly like that.
