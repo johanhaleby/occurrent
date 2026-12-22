@@ -197,6 +197,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // without threading it through every method signature; safe because startCatchupAsync gives each attempt its
     // own dedicated virtual thread, never reused, and clears the value in a finally block.
     private final ConcurrentMap<String, CatchupAttempt> currentAttempt;
+    // The attempts whose handover subscribes in the live delegate, which may not know the subscription until its
+    // subscribe(..) has returned. isRunning(id) reads this. Written under the handover lock
+    private final ConcurrentMap<String, CatchupAttempt> subscribingLive;
     private static final ThreadLocal<@Nullable CatchupAttempt> CURRENT_ATTEMPT = new ThreadLocal<>();
     // The actions of live calls and replays that run on this thread, so a start(..), stop() or shutdown() from inside
     // one doesn't wait for a call that can be waiting for the action
@@ -398,6 +401,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         this.handoverLocks = sharedState.handoverLocks;
         this.currentAttempt = sharedState.currentAttempt;
         this.runningCatchupSubscriptions = sharedState.runningCatchupSubscriptions;
+        this.subscribingLive = sharedState.subscribingLive;
         this.subscribed = sharedState.subscribed;
         this.lifecycleClaims = sharedState.lifecycleClaims;
         this.repositioning = sharedState.repositioning;
@@ -439,6 +443,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         private final ConcurrentMap<String, CountedLock> handoverLocks = new ConcurrentHashMap<>();
         private final ConcurrentMap<String, CatchupAttempt> currentAttempt = new ConcurrentHashMap<>();
         private final ConcurrentMap<String, Boolean> runningCatchupSubscriptions = new ConcurrentHashMap<>();
+        private final ConcurrentMap<String, CatchupAttempt> subscribingLive = new ConcurrentHashMap<>();
         private final ConcurrentMap<String, Subscribed> subscribed = new ConcurrentHashMap<>();
         private final ConcurrentMap<String, CountedLock> lifecycleClaims = new ConcurrentHashMap<>();
         private final Set<String> repositioning = ConcurrentHashMap.newKeySet();
@@ -2196,12 +2201,20 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     }
 
     // Running while a resume replays for it, also while that replay hands over and isn't catching up any more, since
-    // isPaused ignores the live delegate's pause until then, and while a resume at a given position runs for it
+    // isPaused ignores the live delegate's pause until then, and while a resume at a given position runs for it. Also
+    // while a replay a subscribe started hands over. The live delegate is asked last, since it has the subscription by
+    // the time isSubscribingLive answers false
     @Override
     public boolean isRunning(String subscriptionId) {
         return runningCatchupSubscriptions.containsKey(subscriptionId) || isReplayingToResume(subscriptionId)
                 || isRepositioning(subscriptionId) || isHeldByAPauseWhileItsActionRuns(subscriptionId)
-                || getWrappedSubscriptionModel().isRunning(subscriptionId);
+                || isSubscribingLive(subscriptionId) || getWrappedSubscriptionModel().isRunning(subscriptionId);
+    }
+
+    // Not once a shutdown has begun, which doesn't wait for the handover
+    private boolean isSubscribingLive(String subscriptionId) {
+        CatchupAttempt attempt = subscribingLive.get(subscriptionId);
+        return attempt != null && !attempt.owner.shuttingDown;
     }
 
     // A replay a pause held reads as running until the action it was in then has returned, as it read while the pause
@@ -3517,6 +3530,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             positionMayHaveMoved(subscriptionId);
         }
         attempt.wentLive = true;
+        // Before a pending pause is applied, so the subscription reads as the live delegate says from here on
+        subscribingLive.remove(subscriptionId, attempt);
         markDidNotGoLive(subscriptionId, false);
         live.complete(subscription);
         applyPendingPauseIfAny(subscriptionId);
@@ -3558,6 +3573,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 attempt.decidedFailure = new DecidedFailure(failure, runAgainAfter(subscriptionId, attempt, failure));
                 throw failure;
             } finally {
+                // Still there when the handover failed
+                subscribingLive.remove(subscriptionId, CURRENT_ATTEMPT.get());
                 synchronized (handoversUnderWay) {
                     handoversUnderWay.remove(subscriptionId);
                 }
@@ -4871,9 +4888,13 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             runningCatchupSubscriptions.remove(subscriptionId);
             return true;
         }
+        attempt.handingOver = !attempt.abandoned();
+        if (attempt.handingOver) {
+            // Put before the removes, so isRunning(id) finds the subscription in one or both, never in neither
+            subscribingLive.put(subscriptionId, attempt);
+        }
         currentAttempt.remove(subscriptionId, attempt);
         runningCatchupSubscriptions.remove(subscriptionId);
-        attempt.handingOver = !attempt.abandoned();
         return attempt.handingOver;
     }
 
