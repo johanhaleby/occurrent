@@ -287,6 +287,115 @@ class BlockingHandoverCatchUpAskedDuringAMarkerTest {
         }
     }
 
+    // The thread the asks go to is held unstarted until the marker has returned and a payload is fed after it
+    @Nested
+    class When_the_marker_returns_before_the_thread_the_asks_go_to_starts {
+
+        @Test
+        void a_payload_fed_after_the_marker_is_applied_after_the_replay_of_a_catch_up_asked_during_it() {
+            // Given
+            holdTheAskedCatchUpThread();
+            TestSource asked = new TestSource("r2");
+            folds.put("p", () -> handover.catchUp(asked));
+            TestSource marking = new TestSource("r1");
+            Marker marker = marker(marking, List.of(asked), List.of(feeding("p")));
+            assertThat(start(() -> handover.catchUp(marking)).result()).as("the catch-up whose marker waits")
+                    .succeedsWithin(WAIT.multipliedBy(2)).isEqualTo(true);
+
+            // When
+            Call<?> after = feedUntilAppliedOrWaiting("after");
+            startTheHeldAskedCatchUpThread();
+
+            // Then
+            assertThat(after.result()).as("the accept(..) of the payload fed after the marker").succeedsWithin(WAIT);
+            assertSoftly(softly -> {
+                softly.assertThat(marker.acceptsReturnedWhileItWaited).as("the accept(..) returned while the marker waited for it").isTrue();
+                softly.assertThat(asked.replays).as("asked replays").hasValue(1);
+                softly.assertThat(applied).containsExactly("r1", "p", "r2", "after");
+                softly.assertThat(handover.isReadyForLiveDelivery()).as("live once the asked catch-up ended").isTrue();
+            });
+        }
+
+        @Test
+        void a_payload_fed_after_the_marker_is_applied_after_the_replay_of_a_catch_up_that_stepped_aside_from_its_wait() {
+            // Given
+            goLive();
+            holdTheAskedCatchUpThread();
+            TestSource marking = new TestSource("r1");
+            AskAfterTheFold ask = askedByTheFoldOf("p", marking, false);
+            Call<?> accept = start(() -> handover.accept("p"));
+            awaitLatch(ask.asking());
+            marking.whileReplaying = () -> awaitWaiting(accept);
+            Marker marker = marker(marking, List.of(ask.source()), List.of(() -> accept));
+            assertThat(start(() -> handover.catchUp(marking)).result()).as("the catch-up whose marker waits")
+                    .succeedsWithin(WAIT.multipliedBy(2)).isEqualTo(true);
+
+            // When
+            Call<?> after = feedUntilAppliedOrWaiting("after");
+            startTheHeldAskedCatchUpThread();
+
+            // Then
+            assertThat(after.result()).as("the accept(..) of the payload fed after the marker").succeedsWithin(WAIT);
+            assertSoftly(softly -> {
+                softly.assertThat(marker.acceptsReturnedWhileItWaited).as("the accept(..) returned while the marker waited for it").isTrue();
+                softly.assertThat(ask.source().replays).as("asked replays").hasValue(1);
+                softly.assertThat(applied).containsExactly("p", "r1", "r2", "after");
+                softly.assertThat(handover.isReadyForLiveDelivery()).as("live once the asked catch-up ended").isTrue();
+            });
+        }
+
+        @Test
+        void an_asked_source_caught_up_meanwhile_replays_nothing_and_the_payload_fed_after_the_marker_is_delivered() {
+            // Given
+            holdTheAskedCatchUpThread();
+            TestSource asked = new TestSource("r2");
+            folds.put("p", () -> handover.catchUp(asked));
+            TestSource marking = new TestSource("r1");
+            marker(marking, List.of(asked), List.of(feeding("p")));
+            assertThat(start(() -> handover.catchUp(marking)).result()).as("the catch-up whose marker waits")
+                    .succeedsWithin(WAIT.multipliedBy(2)).isEqualTo(true);
+            asked.markerWritten.set(true);
+            Call<?> after = feedUntilAppliedOrWaiting("after");
+
+            // When
+            startTheHeldAskedCatchUpThread();
+
+            // Then
+            assertThat(after.result()).as("the accept(..) of the payload fed after the marker").succeedsWithin(WAIT);
+            assertSoftly(softly -> {
+                softly.assertThat(asked.replays).as("asked replays").hasValue(0);
+                softly.assertThat(handover.acceptIfLive("later")).as("live after the asked catch-up").isTrue();
+                softly.assertThat(applied).containsExactly("r1", "p", "after", "later");
+            });
+        }
+
+        @Test
+        void a_stop_for_the_asked_source_meanwhile_leaves_its_history_unapplied_and_delivers_the_payload_fed_after_the_marker() {
+            // Given
+            holdTheAskedCatchUpThread();
+            TestSource asked = new TestSource("r2");
+            folds.put("p", () -> handover.catchUp(asked));
+            TestSource marking = new TestSource("r1");
+            marker(marking, List.of(asked), List.of(feeding("p")));
+            assertThat(start(() -> handover.catchUp(marking)).result()).as("the catch-up whose marker waits")
+                    .succeedsWithin(WAIT.multipliedBy(2)).isEqualTo(true);
+            asked.keepReplaying = () -> false;
+            handover.stopIfNotCatchingUp();
+            Call<?> after = feedUntilAppliedOrWaiting("after");
+
+            // When
+            startTheHeldAskedCatchUpThread();
+
+            // Then
+            assertThat(after.result()).as("the accept(..) of the payload fed after the marker").succeedsWithin(WAIT);
+            assertSoftly(softly -> {
+                softly.assertThat(asked.markerWritten).as("asked marker written").isFalse();
+                softly.assertThat(handover.acceptIfLive("later")).as("live after the stopped catch-up").isTrue();
+                softly.assertThat(applied).containsExactly("r1", "p", "after", "later");
+            });
+        }
+    }
+
     @Nested
     class When_the_thread_the_asks_go_to_does_not_start {
 
@@ -315,6 +424,31 @@ class BlockingHandoverCatchUpAskedDuringAMarkerTest {
                 softly.assertThat(asked.replayThreads).as("the threads the asked catch-up replayed on").containsExactly(catchUp.thread());
                 softly.assertThat(asked.markerWritten).as("asked marker written").isTrue();
                 softly.assertThat(applied).containsExactly("r1", "p", "r2");
+            });
+        }
+
+        @Test
+        void a_payload_fed_after_the_marking_catch_up_returns_is_applied_live() {
+            // Given
+            startAskedCatchUpThread = thread -> {
+                throw new IllegalStateException("no thread for you");
+            };
+            TestSource asked = new TestSource("r2");
+            folds.put("p", () -> handover.catchUp(asked));
+            TestSource marking = new TestSource("r1");
+            marker(marking, List.of(asked), List.of(feeding("p")));
+            assertThat(start(() -> handover.catchUp(marking)).result()).as("the catch-up whose marker waits")
+                    .succeedsWithin(WAIT.multipliedBy(2)).isEqualTo(true);
+
+            // When
+            Call<?> after = start(() -> handover.accept("after"));
+
+            // Then
+            assertThat(after.result()).as("the accept(..) of the payload fed after the marking catch-up").succeedsWithin(WAIT);
+            assertSoftly(softly -> {
+                softly.assertThat(asked.replays).as("asked replays").hasValue(1);
+                softly.assertThat(applied).containsExactly("r1", "p", "r2", "after");
+                softly.assertThat(handover.acceptIfLive("later")).as("live after the marking catch-up").isTrue();
             });
         }
     }
@@ -430,6 +564,27 @@ class BlockingHandoverCatchUpAskedDuringAMarkerTest {
                 throw new IllegalStateException(e);
             }
         }
+    }
+
+    private void holdTheAskedCatchUpThread() {
+        startAskedCatchUpThread = thread -> {
+        };
+    }
+
+    private void startTheHeldAskedCatchUpThread() {
+        assertThat(askedCatchUpThreads).as("threads the asks were handed to").hasSize(1);
+        Thread held = askedCatchUpThreads.getFirst();
+        assertThat(held.getState()).as("the thread the asks went to, held until now").isEqualTo(Thread.State.NEW);
+        held.start();
+        awaitAskedCatchUpThreadsEnded();
+    }
+
+    // Returns once the payload is applied or its accept(..) waits inside the handover for it to be
+    private Call<?> feedUntilAppliedOrWaiting(String payload) {
+        Call<?> call = start(() -> handover.accept(payload));
+        awaitUntil("the accept(..) of " + payload + " returns or waits inside the handover",
+                () -> call.result().isDone() || call.thread().getState() == Thread.State.WAITING);
+        return call;
     }
 
     private Call<?> start(Runnable call) {
