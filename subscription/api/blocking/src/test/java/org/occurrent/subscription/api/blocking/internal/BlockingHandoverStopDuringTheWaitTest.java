@@ -36,8 +36,10 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.stream.IntStream;
@@ -244,6 +246,9 @@ class BlockingHandoverStopDuringTheWaitTest {
                 awaitLatch(releaseReplay);
             };
             firstSource.whileMarkingCaughtUp = () -> {
+                // Delivered live during the marker and still running when the first returns, so the second waits for it
+                start(() -> handover.accept(HELD));
+                awaitLatch(deliveringHeld);
                 marking.countDown();
                 awaitLatch(releaseMarker);
             };
@@ -253,13 +258,14 @@ class BlockingHandoverStopDuringTheWaitTest {
             Call<CatchUpOutcome> second = waitingCatchUp(secondSource);
             assertThat(handover.acceptReportingDelivery("during")).isTrue();
 
-            // The first has drained and still holds the replay turn while it writes its marker
             releaseReplay.countDown();
             awaitLatch(marking);
-            Call<?> later = feedLater();
             releaseMarker.countDown();
-
             assertThat(first.result()).as("the first catch-up").succeedsWithin(WAIT).isEqualTo(CatchUpOutcome.CAUGHT_UP);
+
+            // Fed after the first finished while the second still waits, so it buffers behind the second's replay
+            Call<?> later = feedLater();
+            releaseHeld.countDown();
             awaitUntil("the second catch-up replays while the later delivery has not ended",
                     () -> secondSource.replays.get() == 1);
             releaseLater.countDown();
@@ -268,7 +274,47 @@ class BlockingHandoverStopDuringTheWaitTest {
             assertSoftly(softly -> {
                 softly.assertThat(secondSource.markedCaughtUp).isTrue();
                 softly.assertThat(handover.isReadyForLiveDelivery()).as("live once both catch-ups ended").isTrue();
-                softly.assertThat(applied).containsExactlyInAnyOrder("r1", "during", "r2", LATER);
+                softly.assertThat(applied).containsExactlyInAnyOrder("r1", "during", HELD, "r2", LATER);
+            });
+        }
+
+        @Test
+        void it_delivers_what_the_marker_of_the_first_feeds_and_waits_for_on_another_thread() {
+            TestSource nothingToReplay = new TestSource();
+            nothingToReplay.alreadyCaughtUp = true;
+            assertThat(handover.catchUp(nothingToReplay)).isTrue();
+            CountDownLatch replaying = new CountDownLatch(1);
+            CountDownLatch releaseReplay = new CountDownLatch(1);
+            AtomicReference<Call<?>> markersAccept = new AtomicReference<>();
+            AtomicBoolean markersAcceptEndedInTheMarker = new AtomicBoolean();
+            TestSource firstSource = new TestSource("r1");
+            firstSource.whileReplaying = () -> {
+                replaying.countDown();
+                awaitLatch(releaseReplay);
+            };
+            firstSource.whileMarkingCaughtUp = () -> {
+                Call<?> accept = start(() -> handover.accept("marked"));
+                markersAccept.set(accept);
+                markersAcceptEndedInTheMarker.set(endsWithinTheWait(accept));
+            };
+            TestSource secondSource = new TestSource("r2");
+            Call<CatchUpOutcome> first = start(() -> handover.catchUpReportingOutcome(firstSource));
+            awaitLatch(replaying);
+            Call<CatchUpOutcome> second = waitingCatchUp(secondSource);
+            assertThat(handover.acceptReportingDelivery("during")).isTrue();
+
+            releaseReplay.countDown();
+
+            assertThat(first.result()).as("the first catch-up").succeedsWithin(WAIT.multipliedBy(2))
+                    .isEqualTo(CatchUpOutcome.CAUGHT_UP);
+            assertThat(second.result()).as("the second catch-up").succeedsWithin(WAIT).isEqualTo(CatchUpOutcome.CAUGHT_UP);
+            assertThat(markersAccept.get().result()).as("the marker's accept(..)").succeedsWithin(WAIT);
+            assertSoftly(softly -> {
+                softly.assertThat(markersAcceptEndedInTheMarker).as("the marker's accept(..) ended while the marker waited for it")
+                        .isTrue();
+                softly.assertThat(secondSource.markedCaughtUp).isTrue();
+                softly.assertThat(handover.isReadyForLiveDelivery()).as("live once both catch-ups ended").isTrue();
+                softly.assertThat(applied).containsExactlyInAnyOrder("r1", "during", "marked", "r2");
             });
         }
 
@@ -646,6 +692,21 @@ class BlockingHandoverStopDuringTheWaitTest {
             return String.valueOf(call.result().get(WAIT.toMillis(), TimeUnit.MILLISECONDS));
         } catch (Exception e) {
             return e.toString();
+        }
+    }
+
+    // A call that throws has ended too, which the caller's own check of its result reports
+    private static boolean endsWithinTheWait(Call<?> call) {
+        try {
+            call.result().get(WAIT.toMillis(), TimeUnit.MILLISECONDS);
+            return true;
+        } catch (ExecutionException e) {
+            return true;
+        } catch (TimeoutException e) {
+            return false;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
         }
     }
 

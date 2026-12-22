@@ -101,6 +101,11 @@ public final class BlockingHandover<T, K> {
          * Record that the catch-up completed. Called after the replay has been consumed and the live buffer has been
          * drained, so an implementation that reads "the current head" reads it <em>after</em> the replay, not before.
          * Called only when {@link #keepReplaying()} answered {@code true} right before the handover went live.
+         * <p>
+         * The handover is live while this runs, also when another catch-up waits to replay next. A payload
+         * this method feeds is delivered before {@code accept(..)} returns, whether it feeds it on its own thread or on
+         * another thread it waits for. A live payload fed after this method returns, while another catch-up still
+         * waits, is buffered and delivered after that catch-up's replay.
          */
         void markCaughtUp();
 
@@ -353,6 +358,13 @@ public final class BlockingHandover<T, K> {
     // or an activation that would have gone live during that wait, and by a waiting catch-up that found it live.
     // Taken by the waiting catch-up that replays or drains next, and the last one to give up without either opens it.
     private boolean liveOwedToAwaiting = false;
+    // Set by the drain a replay's marker runs after, which goes live even while a catch-up waits for live deliveries
+    // to end, and cleared once the marker returns. A delivery the marker makes, or makes on another thread and waits
+    // for, is delivered then the way it was before the wait kept live closed, rather than refused or left in a buffer
+    // that only the waiting catch-up drains, after the marker it waits for. A catch-up that starts to wait meanwhile
+    // keeps live open too. When the marker returns, live closes for the waiting catch-ups, which replay before what
+    // is fed after that.
+    private boolean liveHeldOpenForMarker = false;
     // Source.alreadyDeliveredByReplay(..) calls running outside the lock, waited for before a replay starts.
     private int replayCallbacksRunning = 0;
     private @Nullable Throwable catchUpFailure = null;
@@ -1224,9 +1236,12 @@ public final class BlockingHandover<T, K> {
                 failureBeforeWaiting = catchUpFailure;
                 // Stops a further live delivery from starting, which is what the wait below waits out. Nothing opens
                 // it again while this call waits, so the deliveries it waits for only end. That it was live is kept
-                // for whichever waiting catch-up replays or gives up first.
-                liveOwedToAwaiting |= live;
-                live = false;
+                // for whichever waiting catch-up replays or gives up first. A marker running after its drain keeps
+                // live open until it returns, and the waiting catch-up cannot replay before that anyway.
+                if (!liveHeldOpenForMarker) {
+                    liveOwedToAwaiting |= live;
+                    live = false;
+                }
                 catchUpsAwaitingLiveDeliveries++;
                 awaitsLiveDeliveries = true;
             }
@@ -1419,11 +1434,17 @@ public final class BlockingHandover<T, K> {
                 replayRunning = false;
                 draining = true;
             }
-            if (!deliverBufferAndGoLive(source)) {
-                // Stopped after the history was read. No marker, so the next catch-up replays the history again.
-                return CatchUpOutcome.STOPPED;
+            try {
+                if (!deliverBufferAndGoLive(source, null, false, true)) {
+                    // Stopped after the history was read. No marker, so the next catch-up replays the history again.
+                    return CatchUpOutcome.STOPPED;
+                }
+                runUser(source::markCaughtUp);
+            } finally {
+                synchronized (lock) {
+                    endLiveHeldOpenForMarkerUnderLock();
+                }
             }
-            runUser(source::markCaughtUp);
             return CatchUpOutcome.CAUGHT_UP;
         } catch (Throwable e) {
             // Record the failure so a live payload fed after a failed catch-up fails fast instead of buffering until
@@ -1593,6 +1614,19 @@ public final class BlockingHandover<T, K> {
         }
         draining = true;
         return true;
+    }
+
+    // Assumes lock is held. Ends live held open for a marker. A catch-up still waiting for live deliveries to end takes
+    // going live from here, after what the marker delivered, so live traffic cannot keep it from replaying.
+    private void endLiveHeldOpenForMarkerUnderLock() {
+        if (!liveHeldOpenForMarker) {
+            return;
+        }
+        liveHeldOpenForMarker = false;
+        if (live && catchUpsAwaitingLiveDeliveries > 0) {
+            live = false;
+            liveOwedToAwaiting = true;
+        }
     }
 
     // Assumes lock is held. A going live still owed when the last waiting catch-up leaves without taking it is dropped.
@@ -1938,10 +1972,15 @@ public final class BlockingHandover<T, K> {
 
     private boolean deliverBufferAndGoLive(@Nullable Source<T> source, @Nullable Throwable failure,
                                            boolean stopOnCancellation) {
+        return deliverBufferAndGoLive(source, failure, stopOnCancellation, false);
+    }
+
+    private boolean deliverBufferAndGoLive(@Nullable Source<T> source, @Nullable Throwable failure,
+                                           boolean stopOnCancellation, boolean marksCaughtUpAfter) {
         Drain<T> drain = null;
         Throwable thrown = null;
         try {
-            drain = new Drain<>(source, failure, stopOnCancellation);
+            drain = new Drain<>(source, failure, stopOnCancellation, marksCaughtUpAfter);
             if (source != null) {
                 // Every drain with a source runs through here, including the one for a source that was already
                 // caught up and ran no replay at all, which is why the signal sits here rather than beside
@@ -2024,11 +2063,15 @@ public final class BlockingHandover<T, K> {
         private final @Nullable Throwable failure;
 
         private final boolean stopOnCancellation;
+        // The drain of a replay whose marker runs after it, which holds live open for the marker.
+        private final boolean marksCaughtUpAfter;
 
-        private Drain(@Nullable Source<T> checked, @Nullable Throwable failure, boolean stopOnCancellation) {
+        private Drain(@Nullable Source<T> checked, @Nullable Throwable failure, boolean stopOnCancellation,
+                      boolean marksCaughtUpAfter) {
             this.checked = checked;
             this.failure = failure;
             this.stopOnCancellation = stopOnCancellation;
+            this.marksCaughtUpAfter = marksCaughtUpAfter;
         }
     }
 
@@ -2205,12 +2248,14 @@ public final class BlockingHandover<T, K> {
             // whose drain is over. A catch-up interrupted after this finds no drain to leave going live to. While a
             // catch-up waits for live deliveries to end, going live is left to it, since a delivery started now would
             // be one more to wait for. Not from inside this handover's own code, a fold the waiting catch-up waits
-            // for, which goes live so that what it feeds next is delivered rather than refused.
+            // for, which goes live so that what it feeds next is delivered rather than refused. Nor before a marker,
+            // which holds live open until it returns, so that what it delivers is delivered rather than refused.
             Integer depth = callDepth.get();
-            if (catchUpsAwaitingLiveDeliveries > 0 && (depth == null || depth <= 1)) {
+            if (catchUpsAwaitingLiveDeliveries > 0 && (depth == null || depth <= 1) && !drain.marksCaughtUpAfter) {
                 liveOwedToAwaiting = true;
             } else {
                 live = true;
+                liveHeldOpenForMarker |= drain.marksCaughtUpAfter;
             }
             endDrainUnderLock(drain, drain.failure);
             return true;
