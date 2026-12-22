@@ -37,6 +37,7 @@ import org.occurrent.subscription.CheckpointWriteConditionNotFulfilledException;
 import org.occurrent.subscription.DuplicateSubscriptionIdException;
 import org.occurrent.subscription.HistoryLossHandling;
 import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.StartAt.Dynamic;
 import org.occurrent.subscription.StartAt.StartAtCheckpoint;
 import org.occurrent.subscription.StartAt.SubscriptionModelContext;
 import org.occurrent.subscription.SubscriptionAlreadyRunningException;
@@ -433,10 +434,20 @@ public final class ChangeStreamSubscriptions {
     }
 
     /**
-     * Throws when the model can't open a change stream at {@code startAt}.
+     * Checks a resume position before replacing the paused run.
      */
-    public void checkStartPosition(StartAt startAt) {
-        MongoCommons.checkStartPosition(startAt, subscriptionModelContext());
+    public void checkResumePosition(String subscriptionId, StartAt startAt) {
+        try {
+            MongoCommons.checkStartPosition(startAt, subscriptionModelContext());
+        } catch (UnsupportedStartAtException refusal) {
+            if (subscriptionId != null && MongoCommons.isMissingStartPosition(refusal)) {
+                InternalSubscription paused = pausedRun(subscriptionId);
+                if (paused != null) {
+                    paused.fixedResumeRefused();
+                }
+            }
+            throw refusal;
+        }
     }
 
     // Records the present for a subscription started at the present on a running model, so the events written from
@@ -536,7 +547,15 @@ public final class ChangeStreamSubscriptions {
             // question that ended without a position isn't asked again. A position that is fixed
             // and isn't the present needs no answer, such as one a resume was given, so the run doesn't wait for the
             // question or take its give-up. A dynamic one is only known once resolved, so it waits.
-            if (needsThePresent(internalSubscription.currentStartAt.get()) && !awaitedThePresent(subscriptionId, internalSubscription)) {
+            try {
+                if (needsThePresent(internalSubscription.currentStartAt.get()) && !awaitedThePresent(subscriptionId, internalSubscription)) {
+                    return;
+                }
+            } catch (UnsupportedStartAtException refusal) {
+                if (!MongoCommons.isStartPositionRefusal(refusal)) {
+                    throw refusal;
+                }
+                refuseOpeningPosition(subscriptionId, internalSubscription, refusal, internalSubscription.inheritedPendingReposition());
                 return;
             }
             executeWithRetry(() -> {
@@ -600,19 +619,40 @@ public final class ChangeStreamSubscriptions {
         // What this opening's own cursor threw, when it threw. A listener, an action or a checkpoint write can throw an
         // exception with the same code, and that one says nothing about the resume token
         RuntimeException raisedByCursor = null;
+        AtomicBoolean attemptedPendingRequest = new AtomicBoolean(internalSubscription.inheritedPendingReposition());
         try {
-            ChangeStreamIterable<Document> changeStreamDocuments = configured(model.watch(internalSubscription.pipeline));
+            if (internalSubscription.recoveryPosition != null
+                    && (!waitedForThePreviousRuns(subscriptionId, internalSubscription) || !internalSubscription.useRecoveryPosition())) {
+                return false;
+            }
+            // Creating the change stream and setting its start position are part of opening it, so what they throw counts
+            // as raised by the cursor too. Reading the present between them doesn't. The pipeline was built when
+            // subscribing, so no filter conversion runs here.
+            final ChangeStreamIterable<Document> changeStreamDocuments;
+            try {
+                changeStreamDocuments = configured(model.watch(internalSubscription.pipeline));
+            } catch (RuntimeException e) {
+                raisedByCursor = e;
+                throw e;
+            }
             SubscriptionModelContext subscriptionModelContext = subscriptionModelContext();
             AtomicReference<@Nullable Checkpoint> presentToOpenAt = new AtomicReference<>();
-            StartAt openingPosition = MongoCommons.resolveOpeningPosition(currentStartAt, subscriptionModelContext, () -> {
+            StartAt openingPosition = MongoCommons.resolveOpeningPosition(currentStartAt,
+                    tracked -> internalSubscription.resolve(tracked, subscriptionModelContext, attemptedPendingRequest), () -> {
                 Checkpoint present = presentToOpenAt(internalSubscription);
                 presentToOpenAt.set(present);
                 return present;
-            });
+            }, internalSubscription::pinOpeningPosition);
+            if (internalSubscription.isIntentionallyClosed()) {
+                return false;
+            }
             openedAt = OpenedAt.of(openingPosition, currentStartAt.get(), internalSubscription.refusedResumeTokens);
             boolean startsOnceTheFirstReplyCame = startsOnceTheFirstReplyCame(subscriptionId, internalSubscription, openingPosition, presentToOpenAt.get(), answerCameForThisOpen);
-            ChangeStreamIterable<Document> changeStreamDocumentsAtPosition = MongoCommons.applyStartPosition(changeStreamDocuments, ChangeStreamIterable::startAfter, ChangeStreamIterable::startAtOperationTime, openedAt.changeStreamPosition(), subscriptionModelContext);
+            // Decoded outside what counts as raised by the cursor, since a custom checkpoint's asString is the caller's
+            // code and a 286 from it says nothing about this change stream's history. Only the driver runs inside.
+            MongoCommons.DecodedStartPosition decodedPosition = MongoCommons.decodeStartPosition(openedAt.changeStreamPosition(), subscriptionModelContext);
             try {
+                ChangeStreamIterable<Document> changeStreamDocumentsAtPosition = decodedPosition.applyTo(changeStreamDocuments, ChangeStreamIterable::startAfter, ChangeStreamIterable::startAtOperationTime);
                 cursor = changeStreamDocumentsAtPosition.cursor();
             } catch (RuntimeException e) {
                 raisedByCursor = e;
@@ -664,9 +704,7 @@ public final class ChangeStreamSubscriptions {
                     MongoCloudEventsToJsonDeserializer.deserializeToCloudEvent(changeStreamDocument, timeRepresentation)
                             .map(cloudEvent -> new CheckpointAwareCloudEvent(cloudEvent, new MongoResumeTokenCheckpoint(changeStreamDocument.getResumeToken())))
                             .ifPresent(executeWithRetry(attemptWhileOpen(internalSubscription, action), RETRYABLE.and(__ -> !internalSubscription.isIntentionallyClosed()), retryStrategy));
-                    // A run a pause closed while the action ran still moves the position, so a plain resume goes on
-                    // after the event. Not once a resume has replaced it, since that resume set the position to open at
-                    internalSubscription.movedUnlessReplacedTo(StartAt.checkpoint(new MongoResumeTokenCheckpoint(changeStreamDocument.getResumeToken())));
+                    internalSubscription.recordReadPosition(StartAt.checkpoint(new MongoResumeTokenCheckpoint(changeStreamDocument.getResumeToken())));
                 } finally {
                     internalSubscription.stoppedDelivering();
                 }
@@ -696,11 +734,16 @@ public final class ChangeStreamSubscriptions {
                 // Read by this run for a position a resume gave, or for a restart after a loss of history. Held paused,
                 // since a retry asks the same server and a run left neither running nor paused can't be resumed
                 heldPausedWithoutAPosition(subscriptionId, internalSubscription, noPosition);
-            } else if (cursor == null && e instanceof UnsupportedStartAtException unsupportedStartAt && MongoCommons.isCatchupPosition(unsupportedStartAt.startAt())) {
-                // Only a catch-up's position before the cursor exists, since an action can throw this type too, as can
-                // the function with another position, and those restart like any other failure
-                refuseStart(subscriptionId, internalSubscription, unsupportedStartAt);
-            } else if (isChangeStreamHistoryLost(e)) {
+            } else if (cursor == null && e instanceof UnsupportedStartAtException unsupportedStartAt
+                    && MongoCommons.isStartPositionRefusal(unsupportedStartAt)) {
+                // Only a catch-up's position or a checkpoint that holds no position before the cursor exists, since an
+                // action can throw this type too, as can the function with another position, and those restart like
+                // any other failure.
+                refuseOpeningPosition(subscriptionId, internalSubscription, unsupportedStartAt, attemptedPendingRequest.get());
+            } else if (e == raisedByCursor && isChangeStreamHistoryLost(e)) {
+                // Only what this opening's own cursor threw, since a 286 from a listener, an action or a checkpoint
+                // write says nothing about this change stream's history, and restarting at the present for it would
+                // skip events the oplog still holds. That one restarts below from the unchanged position.
                 // A loss reported as the change stream opens comes before the wait above, and a listener that takes
                 // the subscription over can call the action, as a catch-up replay does
                 if (!waitedForThePreviousRuns(subscriptionId, internalSubscription)) {
@@ -753,19 +796,53 @@ public final class ChangeStreamSubscriptions {
     // What a handle of the subscription throws, whichever run it was returned for. A refusal of any run reaches every
     // handle, and a hold reaches the handles returned for the held run and the runs before it, so a resume handle
     // whose run hasn't opened yet doesn't throw the hold that run ends. A run that starts after a hold clears it for
-    // all of them. On finding a failure it passes through the map's update for the id first, since refuseStart(..)
-    // records the refusal inside that update and the run is gone only once it ends, so a subscribe right after the
-    // throw finds the id free
+    // all of them. A refused reposition fails only its own handle. A handle that finds a failure waits for the map
+    // update to end, so the ID is already free after a refused start or paused again after a refused reposition.
     private Supplier<@Nullable RuntimeException> failureOf(String subscriptionId, InternalSubscription returnedFor) {
         FirstStart firstStart = returnedFor.firstStart;
         int number = returnedFor.number;
         return () -> {
-            RuntimeException failure = firstStart.failure(number);
+            RuntimeException failure = switch (returnedFor.resumeFailure) {
+                case null -> firstStart.failure(number);
+                case UnsupportedStartAtException refusal -> copyOf(refusal);
+                case RuntimeException refusal -> refusal;
+            };
             if (failure != null) {
                 held.computeIfPresent(subscriptionId, (__, current) -> current);
             }
             return failure;
         };
+    }
+
+    private void refuseOpeningPosition(String subscriptionId, InternalSubscription attempted, UnsupportedStartAtException refusal, boolean attemptedPendingRequest) {
+        if (!MongoCommons.isMissingStartPosition(refusal) || !attempted.isRepositioning()
+                || !restorePausedResume(subscriptionId, attempted, refusal, attemptedPendingRequest)) {
+            refuseStart(subscriptionId, attempted, refusal);
+        }
+    }
+
+    // The failed attempt answers only its own handle. The paused run and its waiters still belong to the subscription.
+    private boolean restorePausedResume(String subscriptionId, InternalSubscription attempted, RuntimeException refusal, boolean attemptedPendingRequest) {
+        ResumeReplacement replacement = attempted.resumeReplacement;
+        if (replacement == null) {
+            return false;
+        }
+        held.computeIfPresent(subscriptionId, (__, current) -> {
+            if (current.paused() || current.run() != attempted) {
+                return current;
+            }
+            InternalSubscription paused = replacement.paused();
+            paused.restoreAfterRefusedResume(replacement, attemptedPendingRequest);
+            attempted.resumeReplacement = null;
+            attempted.resumeFailure = refusal;
+            attempted.firstStart.forgetResume(attempted.number);
+            return Held.paused(paused);
+        });
+        if (attempted.resumeFailure != null) {
+            attempted.startedLatch.countDown();
+            log.error("Cannot resume subscription {}. The subscription is still paused.", subscriptionId, refusal);
+        }
+        return true;
     }
 
     // Refused rather than retried, since a retry runs without end by default and the start never ends. Whoever takes
@@ -1428,6 +1505,39 @@ public final class ChangeStreamSubscriptions {
         }
     }
 
+    private record Reposition(StartAt requested, AtomicReference<StartAt> tracked) {
+        private @Nullable Dynamic supplier() {
+            return requested instanceof Dynamic dynamic && dynamic.function instanceof DynamicResume resume
+                    ? resume.supplier() : null;
+        }
+    }
+
+    private record ResumeReplacement(InternalSubscription paused, @Nullable Reposition pending, StartAt previousOpeningPosition,
+                                     AtomicReference<StartAt> tracked) {
+    }
+
+    private record DynamicResume(Dynamic supplier, Function<SubscriptionModelContext, StartAt> useTracked,
+                                 Consumer<Checkpoint> ignoredCheckpoint)
+            implements Function<SubscriptionModelContext, @Nullable StartAt> {
+        @Override
+        public @Nullable StartAt apply(SubscriptionModelContext context) {
+            return resolve(context, __ -> {});
+        }
+
+        private @Nullable StartAt resolve(SubscriptionModelContext context, Consumer<Dynamic> resolving) {
+            StartAt position = supplier;
+            while (position instanceof Dynamic dynamic) {
+                resolving.accept(dynamic);
+                position = dynamic.function.apply(context);
+            }
+            if (notAChangeStreamPosition(position) instanceof Checkpoint unreadable) {
+                ignoredCheckpoint.accept(unreadable);
+                return useTracked.apply(context);
+            }
+            return position;
+        }
+    }
+
     private @Nullable InternalSubscription runningRun(String subscriptionId) {
         Held current = held.get(subscriptionId);
         return current == null || current.paused() ? null : current.run();
@@ -1487,7 +1597,15 @@ public final class ChangeStreamSubscriptions {
         if (internalSubscription == null) {
             throw new SubscriptionNotRunningException(subscriptionId);
         }
-        UnaryOperator<StartAt> reposition = repositioning(subscriptionId, repositionTo, internalSubscription.presentAtSubscribe);
+        UnaryOperator<StartAt> reposition;
+        try {
+            reposition = repositioning(subscriptionId, repositionTo, internalSubscription.presentAtSubscribe);
+        } catch (UnsupportedStartAtException refusal) {
+            if (MongoCommons.isMissingStartPosition(refusal)) {
+                internalSubscription.fixedResumeRefused();
+            }
+            throw refusal;
+        }
         running = true;
 
         // Shares the same currentStartAt reference so a resume continues from the last change-stream document
@@ -1496,22 +1614,27 @@ public final class ChangeStreamSubscriptions {
         // One write replaces the paused run with the resumed one, so the subscription is paused or running at every moment
         held.put(subscriptionId, Held.running(resumed));
         try {
-            model.execute(() -> runUntilStopped(subscriptionId, resumed));
-        } catch (RejectedExecutionException e) {
-            if (model.executorIsShutDown()) {
-                pausedAgain(subscriptionId, internalSubscription);
-                throw e;
-            }
-            log.warn("The executor has no thread for resumed subscription {}, so it is handed to the executor again until it takes it. The subscription counts as running meanwhile.", subscriptionId, e);
-            Thread.ofVirtual().name("occurrent-resume-" + subscriptionId).start(() -> handToTheExecutorAgain(subscriptionId, resumed));
+            dispatchResume(subscriptionId, resumed);
         } catch (RuntimeException e) {
-            pausedAgain(subscriptionId, internalSubscription);
+            restorePausedResume(subscriptionId, resumed, e, false);
             throw e;
         }
 
         Subscription handle = model.subscription(subscriptionId, resumed.startedLatch, failureOf(subscriptionId, resumed));
         resumedRuns.put(handle, resumed);
         return handle;
+    }
+
+    private void dispatchResume(String subscriptionId, InternalSubscription resumed) {
+        try {
+            model.execute(() -> runUntilStopped(subscriptionId, resumed));
+        } catch (RejectedExecutionException e) {
+            if (model.executorIsShutDown()) {
+                throw e;
+            }
+            log.warn("The executor has no thread for resumed subscription {}, so it is handed to the executor again until it takes it. The subscription counts as running meanwhile.", subscriptionId, e);
+            Thread.ofVirtual().name("occurrent-resume-" + subscriptionId).start(() -> handToTheExecutorAgain(subscriptionId, resumed));
+        }
     }
 
     // Replaces the position the subscription has read to with repositionTo, or keeps it when repositionTo is a
@@ -1526,28 +1649,22 @@ public final class ChangeStreamSubscriptions {
             logResumingFromTheTrackedPosition(subscriptionId, unreadable);
             return null;
         }
-        if (!repositionTo.isDynamic()) {
+        if (!(repositionTo instanceof Dynamic dynamic)) {
             return __ -> repositionTo;
         }
-        return tracked -> StartAt.dynamic(ctx -> {
-            StartAt resolved = repositionTo.get(ctx);
-            if (notAChangeStreamPosition(resolved) instanceof Checkpoint unreadable) {
-                logResumingFromTheTrackedPosition(subscriptionId, unreadable);
-                StartAt fallback = present.pinnedIfSubscribedAt(tracked);
-                NoPositionAtThePresent noPosition = present.noPositionAt(tracked);
-                if (noPosition == null) {
-                    return fallback;
-                }
-                // Resolved here, since the run's own position isn't the one the subscription was made with, so opening
-                // at the present would read a later present rather than be refused as that position is
-                StartAt resolvedFallback = fallback.get(ctx);
-                if (MongoCommons.opensAtThePresent(resolvedFallback)) {
-                    throw noPosition;
-                }
-                return resolvedFallback;
+        return tracked -> StartAt.dynamic(new DynamicResume(dynamic, ctx -> {
+            StartAt fallback = present.pinnedIfSubscribedAt(tracked);
+            NoPositionAtThePresent noPosition = present.noPositionAt(tracked);
+            if (noPosition == null) {
+                return fallback;
             }
-            return resolved;
-        });
+            // Opening at the present here would skip the position the original subscription tried to record.
+            StartAt resolvedFallback = fallback.get(ctx);
+            if (MongoCommons.opensAtThePresent(resolvedFallback)) {
+                throw noPosition;
+            }
+            return requireNonNull(resolvedFallback);
+        }, unreadable -> logResumingFromTheTrackedPosition(subscriptionId, unreadable)));
     }
 
     // The checkpoint in position when the change stream can't open at it and would open at the present instead
@@ -1560,15 +1677,10 @@ public final class ChangeStreamSubscriptions {
                 subscriptionId, unreadable.asString());
     }
 
-    // Replaces the resumed run in one write. The executor never took the resumed run, so nothing else removed it
-    private void pausedAgain(String subscriptionId, InternalSubscription paused) {
-        held.put(subscriptionId, Held.paused(paused));
-    }
-
     // With a backoff, until the executor takes the run, a pause or a cancel closes it, or the model or the executor
     // shuts down. A resume can come from a lease handover or from start(true), which nothing repeats, so a rejection
-    // thrown to its caller would leave the subscription paused for good. A run the executor never took stops
-    // start(true) from waiting for it
+    // thrown to its caller would leave the subscription paused for good. If dispatch fails and this is still the
+    // running attempt, the previous paused run is restored and only the failed attempt's handle throws.
     private void handToTheExecutorAgain(String subscriptionId, InternalSubscription resumed) {
         AtomicBoolean taken = new AtomicBoolean();
         try {
@@ -1583,6 +1695,9 @@ public final class ChangeStreamSubscriptions {
                 }
             }, e -> e instanceof RejectedExecutionException && !resumed.isIntentionallyClosed() && !shutdown && !model.executorIsShutDown());
         } catch (RuntimeException e) {
+            if (!shutdown) {
+                restorePausedResume(subscriptionId, resumed, e, false);
+            }
             log.debug("Stopped handing resumed subscription {} to the executor, since it was paused or cancelled, or the model or the executor shut down.", subscriptionId, e);
         } finally {
             if (!taken.get()) {
@@ -1979,6 +2094,10 @@ public final class ChangeStreamSubscriptions {
             runsNotYetAnswered.put(run, startedLatch);
         }
 
+        synchronized void forgetResume(int run) {
+            runsNotYetAnswered.remove(run);
+        }
+
         // A run that recorded a failure releases the waiters itself, once the id is free. So a run that starts after
         // that, such as an older run a resume replaced, releases nobody, and the monitor makes that one decision with
         // recordFailure
@@ -2082,6 +2201,7 @@ public final class ChangeStreamSubscriptions {
         final CountDownLatch startedLatch = new CountDownLatch(1);
         // Set when this run failed for good or is held paused, before startedLatch is released when it hadn't started
         private volatile @Nullable UnsupportedStartAtException startFailure;
+        private volatile @Nullable RuntimeException resumeFailure;
         // Set when this run is held paused, and never cleared, since a resume replaces the run
         private volatile @Nullable UnsupportedStartAtException heldFor;
         // Shared by every run of the subscription
@@ -2101,6 +2221,10 @@ public final class ChangeStreamSubscriptions {
         private final Condition stoppedDelivering = lock.newCondition();
         // Set under lock once a resume has created the next run of the subscription
         private boolean replaced;
+        // The position an action on this run can advance while a replacement tries to open.
+        private @Nullable AtomicReference<StartAt> fallbackForReplacement;
+        // A plain resume after refusal reads this checkpoint once the earlier actions have returned.
+        private @Nullable AtomicReference<StartAt> recoveryPosition;
         // Set under lock by a cancel or a shutdown
         private boolean cancelled;
         // Read and written under lock. The cursor the current attempt delivers from, and the thread running the action
@@ -2110,6 +2234,9 @@ public final class ChangeStreamSubscriptions {
         // The run a resume replaced to create this run, until this run has waited for it and every run before it to
         // stop delivering
         private volatile @Nullable InternalSubscription previous;
+        private @Nullable Reposition reposition;
+        // A history-loss retry can finish waiting for earlier deliveries before it opens a cursor.
+        private @Nullable ResumeReplacement resumeReplacement;
         // The read this run makes of the present for itself, as a resume or a restart from the present does
         final ReadOfThePresent readOfThePresent;
         // Set when the answer to the subscribe's question for the present came while this run waited for it, and
@@ -2137,20 +2264,107 @@ public final class ChangeStreamSubscriptions {
             return answerItWaitedFor.getAndSet(false);
         }
 
-        // Under the same lock as movedUnlessReplacedTo, so an action of this run that returns after the pause waited
-        // for it cannot move the position once the run that replaces it exists
-        InternalSubscription replacedBy(@Nullable UnaryOperator<StartAt> reposition) {
+        // Under the same lock as recordReadPosition, so the fallback starts at the last position this run reached.
+        InternalSubscription replacedBy(@Nullable UnaryOperator<StartAt> changePosition) {
             lock.lock();
             try {
                 replaced = true;
-                if (reposition != null) {
-                    // In one step, since the operation time asked for at subscribe can be recorded meanwhile
-                    currentStartAt.updateAndGet(reposition);
+                // In one step, since the operation time asked for at subscribe can be recorded meanwhile
+                Reposition pending = reposition;
+                AtomicReference<StartAt> tracked = pending == null ? recoveryPosition : pending.tracked();
+                AtomicReference<StartAt> fallback = tracked;
+                StartAt beforeResume = changePosition == null ? currentStartAt.get()
+                        : currentStartAt.getAndUpdate(position -> changePosition.apply(fallback == null ? position : fallback.get()));
+                if (tracked == null) {
+                    tracked = new AtomicReference<>(beforeResume);
+                    fallbackForReplacement = tracked;
                 }
                 InternalSubscription next = new InternalSubscription(log, currentStartAt, refusedResumeTokens, action, pipeline, presentAtSubscribe, firstStart, number + 1);
+                if (changePosition == null) {
+                    // A plain resume can inherit a reposition that was paused before it opened.
+                    next.reposition = pending;
+                    next.recoveryPosition = recoveryPosition;
+                } else {
+                    next.reposition = new Reposition(currentStartAt.get(), tracked);
+                }
+                next.resumeReplacement = new ResumeReplacement(this, pending, beforeResume, tracked);
                 next.previous = this;
                 firstStart.resumed(next.number, next.startedLatch);
                 return next;
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        private boolean isRepositioning() {
+            return reposition != null;
+        }
+
+        private boolean inheritedPendingReposition() {
+            return reposition != null && resumeReplacement != null && reposition == resumeReplacement.pending();
+        }
+
+        private @Nullable StartAt resolve(StartAt tracked, SubscriptionModelContext context, AtomicBoolean attemptedPendingRequest) {
+            attemptedPendingRequest.set(false);
+            ResumeReplacement replacement = resumeReplacement;
+            Reposition pending = replacement == null ? null : replacement.pending();
+            if (pending == null) {
+                return tracked.get(context);
+            }
+            if (inheritedPendingReposition()) {
+                attemptedPendingRequest.set(true);
+                return tracked.get(context);
+            }
+            Dynamic pendingSupplier = pending.supplier();
+            if (pendingSupplier != null && tracked instanceof Dynamic dynamic && dynamic.function instanceof DynamicResume resume) {
+                return resume.resolve(context, supplier -> {
+                    if (supplier.function == pendingSupplier.function) {
+                        attemptedPendingRequest.set(true);
+                    }
+                });
+            }
+            return tracked.get(context);
+        }
+
+        void restoreAfterRefusedResume(ResumeReplacement replacement, boolean attemptedPendingRequest) {
+            lock.lock();
+            try {
+                replaced = false;
+                Reposition pending = replacement.pending();
+                if (pending != null && !attemptedPendingRequest) {
+                    currentStartAt.set(replacement.previousOpeningPosition());
+                } else {
+                    AtomicReference<StartAt> tracked = replacement.tracked();
+                    currentStartAt.set(presentAtSubscribe.pinnedIfSubscribedAt(tracked.get()));
+                    reposition = null;
+                    recoveryPosition = tracked;
+                }
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        void fixedResumeRefused() {
+            lock.lock();
+            try {
+                if (recoveryPosition == null && !isRepositioning()) {
+                    fallbackForReplacement = new AtomicReference<>(currentStartAt.get());
+                    recoveryPosition = fallbackForReplacement;
+                }
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        private boolean useRecoveryPosition() {
+            lock.lock();
+            try {
+                if (intentionallyClosed) {
+                    return false;
+                }
+                currentStartAt.set(presentAtSubscribe.pinnedIfSubscribedAt(requireNonNull(recoveryPosition).get()));
+                recoveryPosition = null;
+                return true;
             } finally {
                 lock.unlock();
             }
@@ -2254,7 +2468,19 @@ public final class ChangeStreamSubscriptions {
                 }
                 this.cursor = cursor;
                 MongoCommons.recordWhereItOpened(openedAt, currentStartAt::compareAndSet);
+                reposition = null;
+                resumeReplacement = null;
                 return true;
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        // A paused opening cannot pin the present after a later refusal restores the same request.
+        boolean pinOpeningPosition(StartAt expected, StartAt pinned) {
+            lock.lock();
+            try {
+                return intentionallyClosed || currentStartAt.compareAndSet(expected, pinned);
             } finally {
                 lock.unlock();
             }
@@ -2291,6 +2517,21 @@ public final class ChangeStreamSubscriptions {
             lock.lock();
             try {
                 return !replaced && !cancelled;
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        // A completed action can advance the paused run's fallback while its replacement is opening.
+        void recordReadPosition(StartAt position) {
+            lock.lock();
+            try {
+                if (!replaced) {
+                    currentStartAt.set(position);
+                }
+                if (fallbackForReplacement != null) {
+                    fallbackForReplacement.set(position);
+                }
             } finally {
                 lock.unlock();
             }

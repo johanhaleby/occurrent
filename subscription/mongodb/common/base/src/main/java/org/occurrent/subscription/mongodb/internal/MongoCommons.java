@@ -326,6 +326,8 @@ public class MongoCommons {
         if (refusedTime == null) {
             return resolved;
         }
+        // Before comparing, since a missing resume token has no time to compare
+        refuseMissingPosition(resolved);
         boolean replace = applyResolvedStartPosition(false,
                 (none, resumeToken) -> {
                     BsonTimestamp time = clusterTimeOf(resumeToken);
@@ -1018,7 +1020,9 @@ public class MongoCommons {
     }
 
     private static @Nullable Checkpoint catchupPositionIn(@Nullable StartAt startAt) {
-        return startAt instanceof StartAtCheckpoint position
+        // A checkpoint that holds no position is not a catch-up's, and reading it as one calls its asString, which throws
+        // for an operation time checkpoint without a time
+        return startAt instanceof StartAtCheckpoint position && !isMissingPosition(startAt)
                 && (GlobalCheckpoint.isGlobalCheckpoint(position.checkpoint) || CatchupTimeCheckpoint.isCatchupTimeCheckpoint(position.checkpoint))
                 ? position.checkpoint : null;
     }
@@ -1029,8 +1033,98 @@ public class MongoCommons {
      */
     private static final Object NOTHING = new Object();
 
+    /**
+     * A start position that is already decoded, so applying it to a driver object runs none of the caller's code.
+     * Decoding calls {@link Checkpoint#asString()} of a custom checkpoint and the function of a dynamic {@link StartAt},
+     * and a MongoDB exception such as error 286 that code throws says nothing about the change stream's history. A
+     * subscription model decodes before the boundary that counts what it throws as raised by the cursor, and applies
+     * inside it.
+     */
+    public record DecodedStartPosition(@Nullable BsonDocument resumeToken, @Nullable BsonTimestamp operationTime) {
+        public <T> T applyTo(T t, BiFunction<T, BsonDocument, T> applyResumeToken, BiFunction<T, BsonTimestamp, T> applyOperationTime) {
+            if (resumeToken != null) {
+                return applyResumeToken.apply(t, resumeToken);
+            }
+            return operationTime == null ? t : applyOperationTime.apply(t, operationTime);
+        }
+    }
+
+    /**
+     * Decodes {@code startAt} for a subscription model to apply later.
+     *
+     * @throws UnsupportedStartAtException If a typed MongoDB checkpoint has a null payload or a checkpoint string
+     *                                     decodes to a null operation time.
+     */
+    public static DecodedStartPosition decodeStartPosition(@Nullable StartAt startAt, SubscriptionModelContext ctx) {
+        AtomicReference<@Nullable BsonDocument> resumeToken = new AtomicReference<>();
+        AtomicReference<@Nullable BsonTimestamp> operationTime = new AtomicReference<>();
+        applyStartPosition(NOTHING, (nothing, token) -> {
+            resumeToken.set(token);
+            return nothing;
+        }, (nothing, time) -> {
+            operationTime.set(time);
+            return nothing;
+        }, startAt, ctx);
+        return new DecodedStartPosition(resumeToken.get(), operationTime.get());
+    }
+
+    /**
+     * Applies {@code startAt} to {@code t}.
+     *
+     * @throws UnsupportedStartAtException If a typed MongoDB checkpoint has a null payload or a checkpoint string
+     *                                     decodes to a null operation time.
+     */
     public static <T> T applyStartPosition(T t, BiFunction<T, BsonDocument, T> applyResumeToken, BiFunction<T, BsonTimestamp, T> applyOperationTime, @Nullable StartAt startAt, SubscriptionModelContext ctx) {
-        return applyResolvedStartPosition(t, applyResumeToken, applyOperationTime, startAt == null ? null : startAt.get(ctx));
+        StartAt resolved = startAt == null ? null : startAt.get(ctx);
+        refuseMissingPosition(resolved);
+        return applyResolvedStartPosition(t, applyResumeToken, applyOperationTime, resolved);
+    }
+
+    /**
+     * Whether {@code startAt} is a typed MongoDB checkpoint whose resume token or operation time is
+     * {@code null}. It has a position, a missing one, so it opens at none: the driver rejects the {@code null}, and
+     * treating it as no position would open the change stream at the present and skip every event after the
+     * checkpoint. A subscription model refuses it as it refuses any position it cannot open at, which ends the start
+     * with an error instead of a retry of the same checkpoint.
+     */
+    static boolean isMissingPosition(@Nullable StartAt startAt) {
+        if (!(startAt instanceof StartAtCheckpoint position)) {
+            return false;
+        }
+        Checkpoint changeStreamPosition = AcknowledgedCheckpoint.cursorOf(position.checkpoint);
+        // The fields are not null by their declaration, but a caller of the public constructors can still pass one
+        return changeStreamPosition instanceof MongoResumeTokenCheckpoint resumeTokenCheckpoint && ((Object) resumeTokenCheckpoint.resumeToken) == null
+                || changeStreamPosition instanceof MongoOperationTimeCheckpoint operationTimeCheckpoint && ((Object) operationTimeCheckpoint.operationTime) == null;
+    }
+
+    private static void refuseMissingPosition(@Nullable StartAt resolved) {
+        if (isMissingPosition(resolved)) {
+            // Names the class and not the position, since the string of an operation time checkpoint without a time throws
+            Checkpoint checkpoint = AcknowledgedCheckpoint.cursorOf(((StartAtCheckpoint) requireNonNull(resolved)).checkpoint);
+            throw new UnsupportedStartAtException(resolved, "Cannot open a change stream at a " + checkpoint.getClass().getSimpleName() + " that holds no resume token or operation time. "
+                    + "Opening it at the present instead would skip every event written after the checkpoint.");
+        }
+    }
+
+    /**
+     * Whether a refusal while resolving or decoding a start position should end the start. The decoder records
+     * a missing operation time in the cause so callers can recognize it without reading the checkpoint string again.
+     */
+    public static boolean isStartPositionRefusal(UnsupportedStartAtException refusal) {
+        return isMissingStartPosition(refusal) || isCatchupPosition(refusal.startAt());
+    }
+
+    /**
+     * Whether the refusal is for a checkpoint without an operation time or resume token.
+     */
+    public static boolean isMissingStartPosition(UnsupportedStartAtException refusal) {
+        return refusal.getCause() instanceof MissingOperationTime || isMissingPosition(refusal.startAt());
+    }
+
+    private static final class MissingOperationTime extends IllegalArgumentException {
+        private MissingOperationTime() {
+            super("The checkpoint string has no operation time.");
+        }
     }
 
     private static <T> T applyResolvedStartPosition(T t, BiFunction<T, BsonDocument, T> applyResumeToken, BiFunction<T, BsonTimestamp, T> applyOperationTime, @Nullable StartAt startAtValue) {
@@ -1060,6 +1154,12 @@ public class MongoCommons {
                 withStartPositionApplied = applyResumeToken.apply(t, resumeToken);
             } else if (changeStreamPositionString.contains(OPERATION_TIME)) {
                 BsonTimestamp operationTime = OperationTimeLiveStart.parse(changeStreamPositionString);
+                if (operationTime == null) {
+                    UnsupportedStartAtException refusal = new UnsupportedStartAtException(startAtValue,
+                            "Cannot open a change stream because the checkpoint string has no operation time.");
+                    refusal.initCause(new MissingOperationTime());
+                    throw refusal;
+                }
                 withStartPositionApplied = applyOperationTime.apply(t, operationTime);
             } else {
                 // Unrecognized start position: return t (subscription model default/now) instead of throwing,
@@ -1219,14 +1319,23 @@ public class MongoCommons {
      * @return The position to open the change stream at, never {@code null}
      */
     public static StartAt resolveOpeningPosition(AtomicReference<StartAt> currentStartAt, SubscriptionModelContext ctx, Supplier<Checkpoint> currentPosition) {
+        return resolveOpeningPosition(currentStartAt, tracked -> tracked.get(ctx), currentPosition, currentStartAt::compareAndSet);
+    }
+
+    /**
+     * Resolves the opening position with the caller's resolver and records a position read at the present through
+     * the caller's compare-and-set operation.
+     */
+    public static StartAt resolveOpeningPosition(AtomicReference<StartAt> currentStartAt, Function<StartAt, @Nullable StartAt> resolve,
+                                                 Supplier<Checkpoint> currentPosition, BiPredicate<StartAt, StartAt> pinPosition) {
         while (true) {
             StartAt tracked = currentStartAt.get();
-            StartAt resolved = tracked.get(ctx);
+            StartAt resolved = resolve.apply(tracked);
             if (!opensAtThePresent(resolved)) {
                 return requireNonNull(resolved);
             }
             Checkpoint present = requireNonNull(currentPosition.get(), "currentPosition answered null");
-            if (currentStartAt.compareAndSet(tracked, pinnedTo(tracked, present))) {
+            if (pinPosition.test(tracked, pinnedTo(tracked, present))) {
                 return StartAt.checkpoint(present);
             }
         }
