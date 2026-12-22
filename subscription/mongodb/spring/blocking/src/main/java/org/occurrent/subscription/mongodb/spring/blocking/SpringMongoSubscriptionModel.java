@@ -89,9 +89,9 @@ import static org.occurrent.subscription.mongodb.spring.blocking.SpringMongoSubs
 public class SpringMongoSubscriptionModel implements CheckpointAwareSubscriptionModel, IntrospectableSubscriptions, RepositionableSubscriptions, HistoryLossReportingSubscriptions, QuietPositionReportingSubscriptions, StartRefusalReportingSubscriptions, CommitOrderedSubscriptions, RedeliveringSubscriptions, RetryExhaustingSubscriptions, SmartLifecycle {
 
     /**
-     * {@code true} while {@code restartSubscriptionsOnChangeStreamHistoryLost} is off. With it on, a restart after the
-     * change stream's history was lost opens at the present and skips the events written in between, so the answer is
-     * {@code false}.
+     * {@code true} while {@code restartSubscriptionsOnChangeStreamHistoryLost} is off. With it on, the answer is
+     * {@code false} because the model can skip events when it restarts at the present after losing history.
+     * {@link #resumeSubscription(String)} describes when the model uses that setting.
      * <p>
      * A resumed subscription calls its action only once the call from before the pause has returned, however long that
      * takes, so no two calls for one subscription run at once. The pause itself still returns after a second.
@@ -393,8 +393,8 @@ public class SpringMongoSubscriptionModel implements CheckpointAwareSubscription
 
     /**
      * Pause an individual subscription. The change stream behind it is closed, but the position it has read to is
-     * kept, so {@link #resumeSubscription(String)} continues from there and events written while it was paused are
-     * delivered rather than skipped.
+     * kept, so {@link #resumeSubscription(String)} can deliver events written while it was paused if MongoDB
+     * still has its history. That method describes what happens when the history is gone.
      * <p>
      * An action call that is still running when this method returns holds back a resume of the subscription, which
      * waits for that call with no deadline before it delivers. An action that pauses and resumes its own subscription
@@ -414,8 +414,8 @@ public class SpringMongoSubscriptionModel implements CheckpointAwareSubscription
     }
 
     /**
-     * Resume a paused subscription from the change-stream position it had read to, so that nothing written while it
-     * was paused is lost.
+     * Resume a paused subscription. If a pause interrupted an earlier resume before it opened the change stream,
+     * retry that pending position. Otherwise continue from the change-stream position the subscription reached.
      * <p>
      * Delivery is <i>at least once</i> across a pause: an event whose handler had not finished when the subscription
      * was paused, and every event another consumer of the same subscription id handled in the meantime, is handed to
@@ -425,9 +425,8 @@ public class SpringMongoSubscriptionModel implements CheckpointAwareSubscription
      * {@code subscribe(..)} returns otherwise, or reads the change stream once when
      * the reply has none, and records the answer as that subscription's position before its change stream opens. A
      * pause doesn't stop the question, so one paused before it handled any event, even before MongoDB answered, resumes
-     * from that position, and the events written since are delivered too, as long as the oplog still holds it. When it
-     * no longer does, the resume gets the handling that {@code restartSubscriptionsOnChangeStreamHistoryLost}
-     * configures. When the read returns neither an event nor a resume token, the subscription can't start at the
+     * from that position, and the events written since are delivered too, as long as the oplog still holds it.
+     * When the read returns neither an event nor a resume token, the subscription can't start at the
      * present. {@code subscribe(..)} still returns, and {@code waitUntilStarted(..)} and {@code start(true)} throw an
      * {@code UnsupportedStartAtException}. A resume at {@link StartAt#now()} through
      * {@link #resumeSubscription(String, StartAt)} records its own position the same way, when its change stream opens.
@@ -437,10 +436,29 @@ public class SpringMongoSubscriptionModel implements CheckpointAwareSubscription
      * the strategy gives up asking MongoDB where the present is for a subscription started at the present, or for one
      * whose {@code StartAt.dynamic(..)} position then resolves to the present, its change stream doesn't open and its
      * start is refused, as when MongoDB gives no position. {@code waitUntilStarted(..)} and {@code start(true)} then
-     * throw an {@code UnsupportedStartAtException} whose cause is the last error, and the id can be subscribed again. A
-     * dynamic position that resolves to a checkpoint opens there. A
-     * subscription whose change stream history was lost with {@code restartSubscriptionsOnChangeStreamHistoryLost}
-     * turned off is removed from this model, so its id can be subscribed again.
+     * throw an {@code UnsupportedStartAtException} whose cause is the last error, and the id can be subscribed again.
+     * A dynamic position that resolves to a checkpoint opens there.
+     * <p>
+     * If a rewind was paused before its change stream opened, this call retries that rewind. If the rewind
+     * returns a checkpoint with no MongoDB operation time or resume token, the resume handle throws
+     * {@code UnsupportedStartAtException} from {@code waitUntilStarted(..)} and the subscription stays paused.
+     * This ends the pending rewind. The next plain resume tries the last handled checkpoint and continues after it
+     * if MongoDB still has its history. If every event is needed, keep the subscription paused and recover with
+     * a catch-up replay before live delivery.
+     * <p>
+     * If MongoDB reports lost change stream history, a history-loss listener can take over. When all listeners asked
+     * about the loss return normally without taking over or none is asked,
+     * {@code restartSubscriptionsOnChangeStreamHistoryLost} applies. With it on, the model tries to restart at the
+     * present. A restart there skips the events between the lost checkpoint and the new start. With it off, the
+     * model frees the id and {@code waitUntilStarted(..)} on the original subscription handle and the new resume
+     * handle throws {@code UnsupportedStartAtException} with the lost checkpoint.
+     * <p>
+     * If a listener throws before taking over, look for the warning that a listener failed when asked about the
+     * loss. If the retry strategy gives up, the worker stops and the id stays in {@link #subscriptionIds()} without
+     * a history-loss refusal.
+     * <p>
+     * Pause the registration for catch-up recovery. If skipping events is acceptable, fix the listener before
+     * pausing and resuming it. To reuse the id, call {@link #cancelSubscription(String)} before subscribing again.
      * <p>
      * That is what this call does on its own. A {@code DurableSubscriptionModel} wrapping this model calls
      * {@link #resumeSubscription(String, StartAt)} with a stored checkpoint instead whenever one exists, so a
@@ -467,12 +485,31 @@ public class SpringMongoSubscriptionModel implements CheckpointAwareSubscription
      * stream at the present would skip what was written while the subscription was paused. So does a dynamic
      * {@code startAt} each time it resolves to such a checkpoint.
      * <p>
+     * If a dynamic {@code startAt} throws {@code UnsupportedStartAtException} for a catch-up checkpoint while
+     * the resume is opening the stream, the model removes the subscription if that run is still marked running.
+     * The original subscription handle and the resume handle throw the refusal once the id is free.
+     * <p>
      * A {@code startAt} at the present records its position when the resumed change stream opens, from MongoDB's
      * operation time or from one read of the change stream, as a subscription started at the present does. When that
      * read returns neither an event nor a resume token, {@code waitUntilStarted(..)} on the handle this call returns
      * throws an {@code UnsupportedStartAtException}, and the subscription stays in this model, paused. A later
      * {@link #resumeSubscription(String)} reads the change stream again, and a subscribe with the same id throws a
      * {@code DuplicateSubscriptionIdException} until {@code cancelSubscription(id)} frees it.
+     * <p>
+     * If the checkpoint's MongoDB operation time or resume token is null, the subscription stays paused.
+     * The call throws {@code UnsupportedStartAtException} for a fixed checkpoint that fails validation.
+     * When the worker finds the invalid checkpoint, {@code waitUntilStarted(..)} on the resume handle throws.
+     * <p>
+     * A rewind stays pending if you pause it before its change stream opens, even if the model has read the
+     * present for it. If this call's start returns the pending dynamic {@code StartAt} itself, a refusal of
+     * its checkpoint ends the rewind. If this call's start supplies the refused checkpoint directly or by
+     * calling the pending rewind's {@code get(..)}, the earlier rewind stays pending. A plain resume retries
+     * it and can report the same refusal. Pass a start with a valid checkpoint to resume without retrying the rewind.
+     * <p>
+     * With no rewind pending after the refusal, {@link #resumeSubscription(String)} waits for any action still
+     * running before it tries to open at the last handled checkpoint. The recovery handle can report started
+     * during that wait. If MongoDB has lost that checkpoint's history, the history-loss handling described in
+     * {@link #resumeSubscription(String)} applies.
      * <p>
      * The resumed subscription waits, with no deadline, until an action call from before the pause has returned, and
      * only then delivers. An action that pauses and resumes its own subscription and then waits for a later delivery
@@ -483,7 +520,7 @@ public class SpringMongoSubscriptionModel implements CheckpointAwareSubscription
     @Override
     public synchronized Subscription resumeSubscription(String subscriptionId, StartAt startAt) {
         requireNonNull(startAt, "StartAt cannot be null");
-        subscriptions.checkStartPosition(startAt);
+        subscriptions.checkResumePosition(subscriptionId, startAt);
         requireNotShutdown(subscriptionId);
         return subscriptions.resumeSubscription(subscriptionId, startAt);
     }
@@ -543,10 +580,13 @@ public class SpringMongoSubscriptionModel implements CheckpointAwareSubscription
      * this method returns also when that action call is the one that called it.
      * <p>
      * A wait throws for a start position the model refuses, for a subscription at the present when MongoDB gives
-     * neither an operation time nor a change stream position, and for a subscription whose change stream history was
-     * lost as it opened, or with its first reply through a mongos, while
-     * {@code restartSubscriptionsOnChangeStreamHistoryLost} is off. Through a mongos, a subscription that starts at a
-     * stored position, or at the present that {@code subscribe(..)} read for it before this call, counts as started
+     * neither an operation time nor a change stream position, and for a history-loss refusal as the stream opens
+     * or with its first reply through a mongos. That refusal happens with restarts off if all listeners asked
+     * about the loss return normally without taking over or none is asked.
+     * {@link #resumeSubscription(String)} describes how to recover if listener retries give up.
+     * <p>
+     * Through a mongos, a subscription that starts at a stored position, or at the present that
+     * {@code subscribe(..)} read for it before this call, counts as started
      * once its change stream's first reply came, so the wait can take up to
      * {@code maxAwaitTime} longer, or the server's default wait when none is configured. When a resume or a wait
      * throws, every other subscription
