@@ -36,6 +36,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
 import org.slf4j.Logger;
@@ -105,14 +106,22 @@ class RabbitMqDeliveryFailureActionTest {
         RabbitMqDestination parkingDestination = RabbitMqDestination.of("exchange", "routingKey");
         doThrow(new RabbitMqPublishException("publish failed"))
                 .when(parkingPublisher).publish("exchange", "routingKey", new BasicProperties(), new byte[0]);
+        Logger log = LoggerFactory.getLogger("RabbitMqDeliveryFailureActionTest.noCopyParked");
+        ListAppender<ILoggingEvent> logged = captureLogOf(log);
         RabbitMqDeliveryFailureAction action = new RabbitMqDeliveryFailureAction(consumeChannel, DeliveryFailurePolicy.PARK,
-                parkingPublisher, parkingDestination, LoggerFactory.getLogger(getClass()));
+                parkingPublisher, parkingDestination, log);
 
         RabbitMqHeldWindow.Outcome outcome = action.apply(42L, new BasicProperties(), new byte[0], () -> true);
 
         assertThat(outcome).isEqualTo(RabbitMqHeldWindow.Outcome.FAILED);
         verify(consumeChannel, never()).basicNack(anyLong(), anyBoolean(), anyBoolean());
         verify(consumeChannel, never()).basicAck(anyLong(), anyBoolean());
+        assertThat(logged.list).singleElement().satisfies(event -> assertAll(
+                () -> assertThat(event.getLevel()).isEqualTo(Level.WARN),
+                () -> assertThat(event.getFormattedMessage())
+                        .contains("Failed to park delivery tag 42", "no copy was parked",
+                                "The original was not acknowledged here")
+                        .doesNotContain("Holding", "try again", "next poll")));
     }
 
     /**
@@ -158,10 +167,12 @@ class RabbitMqDeliveryFailureActionTest {
 
     /**
      * A confirmed park says what was done. A copy went to the parking destination and the acknowledgement for the
-     * original was sent. It does not claim anything about what the broker did with that acknowledgement.
+     * original was handed to the client. It does not claim the acknowledgement was sent, since the client drops it
+     * when a connection recovery replaced the delivery's channel, which {@code acknowledgementSent} reports as false.
      */
-    @Test
-    void apply_logs_that_a_copy_was_parked_and_the_acknowledgement_sent_without_claiming_nothing_consumed_it() {
+    @ParameterizedTest(name = "acknowledgement sent: {0}")
+    @ValueSource(booleans = {true, false})
+    void apply_logs_that_a_copy_was_parked_and_the_acknowledgement_handed_to_the_client_without_claiming_it_was_sent(boolean acknowledgementSent) {
         // Given
         Channel consumeChannel = mock(Channel.class);
         RabbitMqConfirmPublisher parkingPublisher = mock(RabbitMqConfirmPublisher.class);
@@ -172,22 +183,25 @@ class RabbitMqDeliveryFailureActionTest {
                 parkingPublisher, parkingDestination, log);
 
         // When
-        action.apply(42L, new BasicProperties(), new byte[0], () -> true);
+        action.apply(42L, new BasicProperties(), new byte[0], () -> acknowledgementSent);
 
         // Then
         assertThat(logged.list).singleElement().satisfies(event -> assertAll(
                 () -> assertThat(event.getLevel()).isEqualTo(Level.WARN),
                 () -> assertThat(event.getFormattedMessage())
-                        .contains("42", "\"exchange\"", "\"routingKey\"", "sent the acknowledgement for the original")
-                        .doesNotContain("nothing consumed")));
+                        .contains("42", "\"exchange\"", "\"routingKey\"",
+                                "handed the acknowledgement for the original to the client",
+                                "drops it if a connection recovery replaced the delivery's channel")
+                        .doesNotContain("sent the acknowledgement", "nothing consumed")));
     }
 
     /**
-     * A failed delivery that is put back says that a negative acknowledgement with requeue was sent for it. It does
-     * not claim the delivery was redelivered or that nothing consumed it, since the broker decides that.
+     * A failed delivery that is put back says that a negative acknowledgement with requeue was handed to the client,
+     * which drops it when a connection recovery replaced the delivery's channel. It does not claim the negative
+     * acknowledgement was sent, that the delivery was redelivered or that nothing consumed it.
      */
     @Test
-    void redeliverFailure_logs_that_a_negative_acknowledgement_with_requeue_was_sent_without_claiming_a_redelivery() {
+    void redeliverFailure_logs_that_a_negative_acknowledgement_with_requeue_was_handed_to_the_client_without_claiming_it_was_sent() {
         // Given
         Channel consumeChannel = mock(Channel.class);
         Logger log = LoggerFactory.getLogger("RabbitMqDeliveryFailureActionTest.redeliver");
@@ -202,8 +216,9 @@ class RabbitMqDeliveryFailureActionTest {
         assertThat(logged.list).singleElement().satisfies(event -> assertAll(
                 () -> assertThat(event.getLevel()).isEqualTo(Level.WARN),
                 () -> assertThat(event.getFormattedMessage())
-                        .contains("42", "negative acknowledgement with requeue")
-                        .doesNotContain("Redelivered", "nothing consumed")));
+                        .contains("Handed a negative acknowledgement with requeue for delivery tag 42 to the client",
+                                "drops it if a connection recovery replaced the delivery's channel")
+                        .doesNotContain("Sent a negative acknowledgement", "Redelivered", "nothing consumed")));
     }
 
     /**
