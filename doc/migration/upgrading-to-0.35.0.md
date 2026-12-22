@@ -1061,9 +1061,10 @@ strategies, needs no change. The Spring Boot starter builds one.
 * A blocking catch-up replay that a subscribe started, and whose action withdrew an event, runs again once the
   subscription is resumed or `start(true)` is called.
 * A blocking catch-up replay that runs again starts from the checkpoint another node stored meanwhile, so it no longer
-  delivers again what that node delivered. When that node had already gone live, this node goes live from the stored
-  checkpoint without a replay. When no other node stored a later checkpoint, the replay starts from the last position
-  it stored itself.
+  reads the history before that checkpoint again. When that node had already gone live, this node goes live from the
+  stored checkpoint without a replay. When no other node stored a later checkpoint, the replay starts from the last
+  position it stored itself. An event written while the history was read can still be delivered again once this node is
+  live, as after a restart.
 * `AttemptNotMade` moves from the nested `RetryExecution.AttemptNotMade` to `org.occurrent.retry.AttemptNotMade`.
 
 The event is delivered again from the stored checkpoint only on a stack with a `DurableSubscriptionModel`, directly or

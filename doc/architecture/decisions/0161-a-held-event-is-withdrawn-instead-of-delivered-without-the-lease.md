@@ -127,8 +127,10 @@ I rejected three other designs.
   that the event is no longer wanted, as a stop tells it, and withdraws it. When this node gets the lease back, the
   replay runs again. Until #1256 the replay went on until the handover and handed the next event to the action after the
   pause had returned (#1528).
-- **A catch-up replay that runs again delivers again only what the checkpoint it starts from doesn't cover.** That is up
-  to 999 events with the Spring Boot starter, which stores a position every 1,000 events. In the cases above where the
+- **A catch-up replay that runs again delivers again what the checkpoint it starts from doesn't cover.** That is up
+  to 999 events with the Spring Boot starter, which stores a position every 1,000 events. An event written while the
+  history was read can also be delivered again once this node is live, as after a restart, see
+  [ADR 144](0144-a-catch-up-checkpoint-keeps-the-live-start-it-read-before-the-replay.md). In the cases above where the
   replay starts from this node's own position, it also delivers again what another node delivered meanwhile. A replay
   built with `dontUseCheckpointStorage()` has stored no position, so it starts again from where the subscription asked
   to start, and this node delivers again the events it replayed before the withdrawn one.
