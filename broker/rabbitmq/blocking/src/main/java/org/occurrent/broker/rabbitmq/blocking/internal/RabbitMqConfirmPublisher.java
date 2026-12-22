@@ -102,6 +102,16 @@ public final class RabbitMqConfirmPublisher implements AutoCloseable {
                 }
             }));
 
+    /**
+     * RabbitMQ answered the publish with a negative acknowledgement. When the exchange routes to several queues and
+     * one of them refuses the message, the others can still have got it.
+     */
+    public static final class NackedException extends RabbitMqPublishException {
+        NackedException(String message) {
+            super(message);
+        }
+    }
+
     public RabbitMqConfirmPublisher(Connection connection, Duration acknowledgementTimeout) {
         this.connection = connection;
         this.acknowledgementTimeout = acknowledgementTimeout;
@@ -210,7 +220,7 @@ public final class RabbitMqConfirmPublisher implements AutoCloseable {
             // the boolean return instead.
             boolean acknowledged = channel.waitForConfirms(acknowledgementTimeout.toMillis());
             if (!acknowledged) {
-                throw new RabbitMqPublishException("Broker sent a negative acknowledgement for a publish to exchange \"" +
+                throw new NackedException("Broker sent a negative acknowledgement for a publish to exchange \"" +
                         exchange + "\" with routing key \"" + routingKey + "\"");
             }
             if (returnedTokens.remove(token)) {

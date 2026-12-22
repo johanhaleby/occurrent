@@ -6405,7 +6405,7 @@ Both RabbitMQ sources hand no later delivery from a queue to the model or the fe
 A delivery is held when:
 
 * it fails under `DeliveryFailurePolicy.REDELIVER`
-* parking it under `DeliveryFailurePolicy.PARK` fails and no copy was parked
+* parking it under `DeliveryFailurePolicy.PARK` fails and no copy was parked, or RabbitMQ refuses the copy with a negative acknowledgement (nack)
 * the model or the feed answers `DEFERRED` or `UNAVAILABLE`
 
 The source offers a held delivery to the model or the feed again on each poll, once per second by default, without a negative acknowledgement, so a local attempt doesn't count toward RabbitMQ's delivery limit. In 0.34.0 a failed delivery under `REDELIVER` and a `DEFERRED` one went back to the queue on the next poll. A park that fails with an unknown outcome, a publish that timed out say, stops the source, since a retry could park a second copy.
@@ -6426,7 +6426,7 @@ When the application pauses the subscription, the source returns the held delive
 
 With the client's automatic connection recovery, which is on by default, the source starts no attempt of a delivery once the channel that delivered it has closed, and RabbitMQ delivers it again on the recovered channel. A custom `RabbitMqInboundMapper` gets its own copy of the properties, their headers and the body on every attempt, so a change it makes to them doesn't reach the next attempt or a parked delivery.
 
-Use `DeliveryFailurePolicy.PARK` if you want to send a failed delivery to a separate destination and keep consuming.
+Use `DeliveryFailurePolicy.PARK` if you want to send a failed delivery to a separate destination and keep consuming. When the parking exchange routes to several queues, a park that RabbitMQ refuses with a nack can still put a copy in some of them, and each new attempt can add one more.
 
 ### `PositionOrderedEventStores` moves to an internal package
 
