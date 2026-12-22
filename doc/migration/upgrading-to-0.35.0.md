@@ -2115,6 +2115,15 @@ attempt, whatever the strategy retries, since it's as large on every attempt. 0.
 by default. A write that timed out can still be on the primary. Reads
 at read concern `majority` don't return it until a majority has it, so the saga doesn't act on it before then.
 
+The insert of a new instance writes an `instanceId` field, an `ObjectId` that every later write of the instance keeps,
+and `delete` matches the instance it read by that field. A validator on the saga collection that refuses fields it
+doesn't list has to allow `instanceId`.
+
+A document 0.34.0 wrote has no `instanceId`, and keeps none when 0.35.0 replaces it, so the field adds no bytes to it. `delete`
+matches such a document on its `createdAt` instead. A replacement that fits in 16 MiB only without the field matches
+only a document that has none, so when the document is deleted and an instance with an `instanceId` takes its place at
+the same version, the replacement loses its compare-and-set rather than going over 16 MiB.
+
 `find` and `findWithoutState` read an instance they don't find at `majority` again at read concern `linearizable`,
 with a `maxTimeMS` of 10 seconds. MongoDB documents that such a read returns every write a majority acknowledged before
 it started, in [read concern "linearizable"](https://www.mongodb.com/docs/manual/reference/read-concern-linearizable/). Right after a failover, a

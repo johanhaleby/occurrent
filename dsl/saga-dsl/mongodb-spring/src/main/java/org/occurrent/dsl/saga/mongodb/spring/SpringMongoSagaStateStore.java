@@ -43,8 +43,11 @@ import io.cloudevents.core.data.PojoCloudEventData;
 import io.cloudevents.core.format.EventFormat;
 import io.cloudevents.core.provider.EventFormatProvider;
 import io.cloudevents.jackson.JsonFormat;
+import org.bson.BsonArray;
 import org.bson.BsonDocument;
 import org.bson.BsonMaximumSizeExceededException;
+import org.bson.BsonType;
+import org.bson.BsonValue;
 import org.bson.Document;
 import org.bson.RawBsonDocument;
 import org.bson.codecs.Codec;
@@ -108,6 +111,7 @@ import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 
+import static org.occurrent.dsl.saga.codec.SagaCodec.CREATED_AT;
 import static org.springframework.data.mongodb.core.query.Criteria.where;
 
 /**
@@ -120,7 +124,11 @@ import static org.springframework.data.mongodb.core.query.Criteria.where;
  * store. A flow saga's state is written by {@link SagaCodec}, field by field, with its received events as CloudEvent JSON.
  * <p>
  * {@link #compareAndSave} is atomic: a new instance is inserted (a duplicate {@code _id} loses), and an update replaces
- * the document only when its stored {@code version} still equals the expected one, in a single {@code replaceOne}.
+ * the document only when its stored {@code version} still equals the expected one, in a single {@code updateOne} that
+ * replaces every field but {@code instanceId}. An insert writes {@code instanceId}, an {@code ObjectId} that every later
+ * write keeps, so a {@link #delete} can tell the instance it read from one inserted under the same saga id after it.
+ * A replacement that fits in 16 MiB only without an {@code instanceId}, as {@link #fits} answers for a document written
+ * before 0.35.0, also requires the stored document to have none, so it never writes to an instance that holds one.
  * {@link #compareAndSaveWithoutState} is an {@code updateOne} that sets or removes the fields of
  * {@link SagaCodec#fieldsExceptState()} and does not touch the state, so an instance whose state no longer decodes can
  * still be quarantined and still has that state afterwards. {@link #findWithoutState} is a projection that excludes the
@@ -233,7 +241,8 @@ import static org.springframework.data.mongodb.core.query.Criteria.where;
  * {@code QUARANTINED}, and both read back as {@link SagaStatus#QUARANTINED}. In the same way an active instance that holds
  * stream marks is stored with the status {@value #ACTIVE_MARKED}, and reads back as {@link SagaStatus#ACTIVE}. A document
  * written before 0.35.0 has none of the fields a release adds, and reads back as not releasing, with no quarantine id
- * and no count.
+ * and no count. It has no {@code instanceId} either, keeps none when the store replaces it, and a {@link #delete}
+ * matches it on its {@code createdAt}.
  *
  * @param <S> the user state type
  */
@@ -265,6 +274,9 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
     // from MongoDB 8.3 on and the unnamed 17419 before it
     private static final int BSON_OBJECT_TOO_LARGE_ERROR_CODE = 10334;
     private static final int UPDATE_RESULT_TOO_LARGE_ERROR_CODE = 17419;
+    // The server's refusal of a replacement that holds a string of 16 MiB or more, sent before it checks the size of the
+    // resulting document
+    private static final int STRING_TOO_LARGE_ERROR_CODE = 16493;
     private static final String QUARANTINE_NEEDS_TRANSACTIONS = "SpringMongoSagaStateStore needs a MongoDB replica set or sharded cluster for quarantine, since it writes a quarantined saga instance and the inputs it skips in one transaction. ";
     private static final String WAYS_TO_RUN_THE_SAGA = "Run MongoDB as a replica set, which can have a single member, or as a sharded cluster, or turn quarantine off for the saga with occurrent.saga.quarantine-enabled=false on Spring Boot "
                                                        + "or SagaRunnerConfig.disableQuarantine() on a SagaRunner.";
@@ -284,6 +296,9 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
     private static final String UPDATED_AT = SagaCodec.UPDATED_AT;
     private static final String FAILURE_RELEASED_AT = SagaCodec.FAILURE_RELEASED_AT;
     private static final String FAILURE_QUARANTINE_ID = SagaCodec.FAILURE_QUARANTINE_ID;
+    // Written by the insert of an instance and kept by every later write, so a delete can tell the instance it read from
+    // one inserted under the same saga id after it
+    private static final String INSTANCE_ID = "instanceId";
 
     /** The status of an instance quarantined with a quarantine id, see {@link SagaCodec#QUARANTINED_RECORDING}. */
     public static final String QUARANTINED_RECORDING = SagaCodec.QUARANTINED_RECORDING;
@@ -592,7 +607,8 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
     private static boolean isTooLarge(Throwable cause) {
         return cause instanceof BsonMaximumSizeExceededException
                || cause instanceof MongoServerException serverException
-                  && (serverException.getCode() == BSON_OBJECT_TOO_LARGE_ERROR_CODE || serverException.getCode() == UPDATE_RESULT_TOO_LARGE_ERROR_CODE);
+                  && (serverException.getCode() == BSON_OBJECT_TOO_LARGE_ERROR_CODE || serverException.getCode() == UPDATE_RESULT_TOO_LARGE_ERROR_CODE
+                      || serverException.getCode() == STRING_TOO_LARGE_ERROR_CODE);
     }
 
     // A transaction is bound to the factory, the caller's, the store's own or one a template with
@@ -622,6 +638,8 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
             Objects.requireNonNull(saga, "saga cannot be null");
             Document document = toDocument(saga);
             if (expectedVersion == 0) {
+                // One instance id for every attempt, since each sends the same document
+                document.append(INSTANCE_ID, new ObjectId());
                 // Caught inside the retried supplier, because another writer getting there first is an outcome and
                 // retrying it would lose the same race nine more times. A failure arriving after MongoDB already stored
                 // the document hits this catch on the next attempt and reports the save as lost. The caller reads again,
@@ -641,7 +659,9 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
                 return retried(insert);
             }
             // A lost compare-and-set matches nothing rather than throwing, so the retry never sees it
-            return retried(() -> writeDurably(collectionName, collection -> collection.replaceOne(versionIs(saga.sagaId(), expectedVersion), document)).getMatchedCount() > 0);
+            List<Bson> replacement = replacing(document);
+            Bson filter = replacementFilter(document, expectedVersion);
+            return retried(() -> writeDurably(collectionName, collection -> collection.updateOne(filter, replacement)).getMatchedCount() > 0);
         });
     }
 
@@ -1217,7 +1237,7 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
             // quarantined. Written as an upsert that only sets on insert, so an instance that exists already is a lost
             // compare-and-set and not a duplicate key error, which would abort the transaction
             Function<MongoDatabase, Boolean> writeInstance = expectedVersion == 0
-                    ? database -> instances(database).updateOne(Filters.eq(ID, saga.sagaId()), setOnInsert(toDocument(saga)), new UpdateOptions().upsert(true)).getUpsertedId() != null
+                    ? database -> instances(database).updateOne(Filters.eq(ID, saga.sagaId()), setOnInsert(toDocument(saga).append(INSTANCE_ID, new ObjectId())), new UpdateOptions().upsert(true)).getUpsertedId() != null
                     : database -> instances(database).updateOne(versionIs(saga.sagaId(), expectedVersion), withoutState(saga)).getMatchedCount() > 0;
             Document filter = skippedInputFilter(saga.sagaId(), quarantineId, input.key());
             HeldRecord held = checkedRecord(saga.sagaId(), filter, input, skippedInputCodecs());
@@ -1262,14 +1282,16 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
             Objects.requireNonNull(saga, "saga cannot be null");
             Objects.requireNonNull(replayed, "replayed cannot be null");
             Document document = toDocument(saga);
+            List<Bson> replacement = replacing(document);
+            Bson instanceFilter = replacementFilter(document, expectedVersion);
             Document filter = skippedInputFilter(saga.sagaId(), quarantineId, replayed.key()).append(SKIPPED_SEQ, replayed.seq());
             // A record already gone was applied by another release, so applying it again here would apply it twice. A
-            // release that deletes it meanwhile writes the instance too, so the replaceOne then conflicts and the
+            // release that deletes it meanwhile writes the instance too, so the replacement then conflicts and the
             // transaction runs again. A replayed input that completes the instance ends its quarantine, so every record
             // under it is deleted
             boolean completes = SagaStatus.COMPLETED.name().equals(saga.index().storedStatus());
             return transition(database -> skippedInputs(database).find(filter).first() != null
-                                          && instances(database).replaceOne(versionIs(saga.sagaId(), expectedVersion), document).getMatchedCount() > 0,
+                                          && instances(database).updateOne(instanceFilter, replacement).getMatchedCount() > 0,
                     database -> completes
                             ? deleteRecords(database, quarantineFilter(saga.sagaId(), quarantineId))
                             : deleteRecords(database, filter, skippedInputFilter(saga.sagaId(), quarantineId, replayed.key())));
@@ -1314,22 +1336,62 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
      * filter together with the replacement or the update, takes at most {@link #MAX_STATEMENT_SIZE} bytes. The saga
      * replaces the instance whole or updates every field but the state, so this checks the document and both statements. The filter holds the saga
      * id, so an instance of exactly 16 MiB fits only when its id takes less than about 16 KiB. The check encodes the
-     * writes the way the driver does and reads nothing from the database.
+     * writes the way the driver does. It measures the instance with the 24 bytes of the {@code instanceId} that an
+     * insert writes and a replacement keeps. A document written before 0.35.0 has no {@code instanceId}, and a
+     * replacement keeps it without one, so a candidate that fits only without those 24 bytes fits when the stored
+     * document has none. Only for such a candidate does the check read the database, on the primary.
+     * <p>
+     * The stored document can change between that read and the write. A write of such a candidate matches only a
+     * document without an {@code instanceId}, so when the document was deleted since and an instance inserted under the
+     * same saga id has reached the version the write expects, the write is a compare-and-set conflict.
      */
     @Override
     public boolean fits(StoredSaga candidate) {
         Objects.requireNonNull(candidate, "candidate cannot be null");
-        return fitsDocument(toDocument(candidate));
+        Document document = toDocument(candidate);
+        return fitsWithInstanceId(document)
+               || fitsDocument(document, true) && joiningCallersTransaction(() -> storedWithoutInstanceId(candidate.sagaId()));
+    }
+
+    private boolean fitsWithInstanceId(Document document) {
+        return fitsDocument(new Document(document).append(INSTANCE_ID, new ObjectId()), false);
+    }
+
+    // The compare-and-set filter of a replacement. One that fits only without an instance id matches only a document
+    // without one, as fits measured it, so an instance inserted under the same saga id since is a lost compare-and-set.
+    // One that fits neither way matches by version alone, so the server refuses it as too large
+    private Bson replacementFilter(Document document, long expectedVersion) {
+        Bson filter = versionIs(document.getString(ID), expectedVersion);
+        return fitsWithInstanceId(document) || !fitsDocument(document, true) ? filter : withoutInstanceId(filter);
+    }
+
+    private static Bson withoutInstanceId(Bson filter) {
+        return Filters.and(filter, Filters.exists(INSTANCE_ID, false));
+    }
+
+    // A document from before 0.35.0, which a replacement keeps without an instance id
+    private boolean storedWithoutInstanceId(String sagaId) {
+        return findOnPrimary(Filters.and(Filters.eq(ID, sagaId), Filters.exists(INSTANCE_ID, false))) != null;
     }
 
     private boolean fitsDocument(Document candidate) {
+        return fitsDocument(candidate, false);
+    }
+
+    // A replacement without an instance id is sent with the filter that requires none
+    private boolean fitsDocument(Document candidate, boolean replacedWithoutInstanceId) {
         CodecRegistry codecs = instances(databaseFactory.getMongoDatabase()).getCodecRegistry();
         RawBsonDocument document = new RawBsonDocument(candidate, codecs.get(Document.class));
         // The write compares the stored version, a long like the candidate's, so the filter encodes to the same size
-        BsonDocument filter = versionIs(candidate.getString(ID), ((Number) candidate.get(VERSION)).longValue()).toBsonDocument(BsonDocument.class, codecs);
+        Bson versionFilter = versionIs(candidate.getString(ID), ((Number) candidate.get(VERSION)).longValue());
+        BsonDocument filter = versionFilter.toBsonDocument(BsonDocument.class, codecs);
+        BsonDocument replacementFilter = replacedWithoutInstanceId ? withoutInstanceId(versionFilter).toBsonDocument(BsonDocument.class, codecs) : filter;
+        Document written = new Document(candidate);
+        written.remove(INSTANCE_ID);
+        BsonArray replacement = new BsonArray(replacing(written).stream().<BsonValue>map(stage -> stage.toBsonDocument(BsonDocument.class, codecs)).toList());
         BsonDocument update = withoutState(candidate).toBsonDocument(BsonDocument.class, codecs);
         return document.getByteBuffer().remaining() <= MAX_DOCUMENT_SIZE
-               && encodedSize(statement(filter, document), codecs) <= MAX_STATEMENT_SIZE
+               && encodedSize(statement(replacementFilter, replacement), codecs) <= MAX_STATEMENT_SIZE
                && encodedSize(statement(filter, update), codecs) <= MAX_STATEMENT_SIZE;
     }
 
@@ -1581,8 +1643,17 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
     }
 
     // An update or replacement as the driver writes it into the update command, see SplittablePayload
-    private static BsonDocument statement(BsonDocument filter, BsonDocument updateOrReplacement) {
+    private static BsonDocument statement(BsonDocument filter, BsonValue updateOrReplacement) {
         return new BsonDocument("q", filter).append("u", updateOrReplacement);
+    }
+
+    // Replaces the instance whole with replacement, as replaceOne does, and keeps the instance id the stored document
+    // holds. The replacement is a literal, so a value in it that starts with $ is not read as a field path. A document
+    // from before 0.35.0 holds no instance id and keeps none, since a field path to a missing field adds no field, so
+    // the replacement stores no more than the document it is given
+    private static List<Bson> replacing(Document replacement) {
+        return List.of(new Document("$replaceWith", new Document("$mergeObjects",
+                List.of(new Document("$literal", replacement), new Document(INSTANCE_ID, "$" + INSTANCE_ID)))));
     }
 
     private static int encodedSize(BsonDocument document, CodecRegistry codecs) {
@@ -1769,6 +1840,14 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
     /**
      * {@inheritDoc}
      * <p>
+     * The store reads the instance before its first delete, and each attempt matches the {@code instanceId} from that
+     * read. An instance inserted under the same saga id after the read has another {@code instanceId}, so a retry doesn't
+     * delete it. A document written before 0.35.0 has no {@code instanceId}, and keeps none when the store replaces it.
+     * Each attempt matches such a document on its creation time instead, so a replacement made after the read doesn't
+     * stop the delete. A retry then also deletes an instance that 0.34.0 inserted under the same saga id after the read,
+     * when it has the same stored creation time.
+     * If the read finds no instance, the store still sends a majority write that matches nothing.
+     * <p>
      * For an instance with a quarantine id, the store logs a warning that names the instance, the quarantine id and the
      * number of records it deletes with it. Inside a MongoDB transaction of the caller's, it logs it before the caller
      * commits, so a rollback can leave a warning for a delete that was never kept. Outside such a transaction, it logs
@@ -1779,17 +1858,19 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
     public void delete(String sagaId) {
         joiningCallersTransaction(() -> {
             Objects.requireNonNull(sagaId, "sagaId cannot be null");
+            Bson byId = Filters.eq(ID, sagaId);
+            Document selected = findOnPrimary(byId);
+            Bson selectedInstance = selected == null
+                    ? Filters.and(byId, Filters.exists(ID, false))
+                    : Filters.and(byId, instanceOf(selected));
             // An instance without a quarantine id has no skipped inputs, so it goes in a write of its own, which needs no
             // replica set. A retry after a timed out attempt that deleted the document on the primary deletes nothing, and
             // MongoDB still waits for a majority to have everything the primary has before it returns, that deletion included
-            Bson withoutQuarantineId = Filters.and(Filters.eq(ID, sagaId), Filters.eq(FAILURE_QUARANTINE_ID, null));
+            Bson withoutQuarantineId = Filters.and(selectedInstance, Filters.eq(FAILURE_QUARANTINE_ID, null));
             if (retried(() -> writeDurably(collectionName, collection -> collection.deleteOne(withoutQuarantineId)).getDeletedCount()) > 0) {
                 return null;
             }
-            // Read at the local read concern, so an instance whose insert is on the primary alone is still deleted
-            Query exists = Query.query(where(ID).is(sagaId));
-            exists.fields().include(ID);
-            if (retried(() -> mongoOperations.findOne(primary(exists), Document.class, collectionName)) == null) {
+            if (selected == null || findOnPrimary(selectedInstance) == null) {
                 return null;
             }
             FindOneAndDeleteOptions quarantineIdOnly = new FindOneAndDeleteOptions().projection(Projections.include(FAILURE_QUARANTINE_ID));
@@ -1797,7 +1878,7 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
             AtomicReference<String> deletedQuarantineId = new AtomicReference<>();
             AtomicLong deletedRecords = new AtomicLong();
             inTransaction(database -> {
-                Document removed = instances(database).findOneAndDelete(Filters.eq(ID, sagaId), quarantineIdOnly);
+                Document removed = instances(database).findOneAndDelete(selectedInstance, quarantineIdOnly);
                 String quarantineId = removed == null ? null : removed.getString(FAILURE_QUARANTINE_ID);
                 deletedQuarantineId.set(quarantineId);
                 deletedRecords.set(quarantineId == null ? 0 : deleteRecords(database, quarantineFilter(sagaId, quarantineId)));
@@ -1813,6 +1894,32 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
         });
     }
 
+    private @Nullable Document findOnPrimary(Bson filter) {
+        // Read at local concern so an insert that only the primary has can still be deleted, and fits sees it too.
+        return retried(() -> mongoOperations.execute(database -> instances(database)
+                .withReadPreference(ReadPreference.primary()).withReadConcern(ReadConcern.LOCAL)
+                .find(filter).projection(Projections.include(INSTANCE_ID, CREATED_AT)).first()));
+    }
+
+    // Every write after the insert keeps the instance id, so an update made after the read still matches, and an
+    // instance inserted under the same saga id after a delete does not. A document from before 0.35.0 holds none, keeps
+    // none when 0.35.0 replaces it, and is matched on its creation time, so a replacement made after the read still
+    // matches. An instance 0.35.0 inserted holds an instance id, so it doesn't match
+    private static Bson instanceOf(Document selected) {
+        Object instanceId = selected.get(INSTANCE_ID);
+        return instanceId == null
+                ? Filters.and(Filters.exists(INSTANCE_ID, false), creationTimeOf(selected))
+                : Filters.eq(INSTANCE_ID, instanceId);
+    }
+
+    private static Bson creationTimeOf(Document selected) {
+        if (!selected.containsKey(CREATED_AT)) {
+            return Filters.exists(CREATED_AT, false);
+        }
+        Object createdAt = selected.get(CREATED_AT);
+        return createdAt == null ? Filters.type(CREATED_AT, BsonType.NULL) : Filters.eq(CREATED_AT, createdAt);
+    }
+
     private static Document toDocument(StoredSaga saga) {
         Document document = new Document(ID, saga.sagaId());
         saga.encoded().fields().forEach((field, value) -> document.append(field, STATE.equals(field) ? stateToBson(value) : toBson(value)));
@@ -1822,7 +1929,7 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
     private StoredSaga toStoredSaga(Document document) {
         Map<String, Object> fields = new LinkedHashMap<>();
         document.forEach((field, value) -> {
-            if (!ID.equals(field)) {
+            if (!ID.equals(field) && !INSTANCE_ID.equals(field)) {
                 fields.put(field, STATE.equals(field) ? stateFromBson(value) : fromBson(value));
             }
         });

@@ -19,8 +19,12 @@ package org.occurrent.dsl.saga.mongodb.spring;
 import org.occurrent.dsl.saga.internal.SagaEnvelopes;
 import com.mongodb.ConnectionString;
 import com.mongodb.MongoClientSettings;
+import com.mongodb.ReadConcern;
+import com.mongodb.ReadPreference;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
+import com.mongodb.client.model.Filters;
+import com.mongodb.client.model.Updates;
 import com.mongodb.event.CommandListener;
 import com.mongodb.event.CommandStartedEvent;
 import org.junit.jupiter.api.AfterEach;
@@ -37,6 +41,7 @@ import org.occurrent.dsl.saga.SagaStatus;
 import org.occurrent.retry.Backoff;
 import org.occurrent.retry.RetryStrategy;
 import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.data.mongodb.core.CollectionCallback;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -54,16 +59,8 @@ import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.junit.jupiter.api.Assertions.assertAll;
 
 /**
- * Docker-based. Every test here injects a transient failure and then lets the call go through a second time, except
- * the one with an outage that never clears. A read by id fails on the wire, where the store reads through the driver
- * and not the template, with a {@code failCommand} fail point on {@code find}. Every other call fails with one
- * {@link DataAccessResourceFailureException} in a named method of a {@link FlakyMongoTemplate}, a real
- * {@code MongoTemplate}.
- * <p>
- * Tests 1 through 6 build the store with the plain, no-{@link RetryStrategy} constructor, so a test passing is itself
- * the evidence that a default retry strategy is applied without the caller asking for one. The last test builds the
- * store with the constructor that takes a {@link RetryStrategy} and passes {@link RetryStrategy#none()}, where the
- * same single failure reaches the caller instead, which is what makes the earlier tests' claim mean something.
+ * Tests retry behaviour with MongoDB running in Docker. A fail point or a {@link FlakyMongoTemplate} makes a call fail.
+ * The delete tests also check what happens when another write reaches MongoDB during the delete.
  */
 @Testcontainers
 @DisplayNameGeneration(ReplaceUnderscores.class)
@@ -77,20 +74,25 @@ class SpringMongoSagaStateStoreRetryTest {
     private static final String COLLECTION = "saga-retry";
 
     private static final int HOST_UNREACHABLE = 6;
+    private static final int WRITE_CONCERN_FAILED = 64;
 
     private final AtomicInteger finds = new AtomicInteger();
+    private final AtomicInteger deletes = new AtomicInteger();
     private MongoClient client;
     private String database;
 
     @BeforeEach
     void connect() {
         ConnectionString connectionString = new ConnectionString(mongoDBContainer.getReplicaSetUrl("saga-retry-" + UUID.randomUUID().toString().substring(0, 8)));
-        // retryReads is off so a failed read reaches the store and the driver does not retry it first
-        client = MongoClients.create(MongoClientSettings.builder().applyConnectionString(connectionString).retryReads(false).addCommandListener(new CommandListener() {
+        // Let the store handle the first failed read or write.
+        client = MongoClients.create(MongoClientSettings.builder().applyConnectionString(connectionString).retryReads(false).retryWrites(false).addCommandListener(new CommandListener() {
             @Override
             public void commandStarted(CommandStartedEvent event) {
                 if (event.getCommandName().equals("find") && event.getCommand().getString("find").getValue().equals(COLLECTION)) {
                     finds.incrementAndGet();
+                }
+                if (event.getCommandName().equals("delete") && event.getCommand().getString("delete").getValue().equals(COLLECTION)) {
+                    deletes.incrementAndGet();
                 }
             }
         }).build());
@@ -118,6 +120,11 @@ class SpringMongoSagaStateStoreRetryTest {
     private static SagaEnvelope<Payment> replacementPayment(String sagaId) {
         return new SagaEnvelope<>(sagaId, new Payment(99L), SagaStatus.ACTIVE, 2,
                 List.of(new TimerEntry("payment", NOW.toEpochMilli())), Map.of(), null, NOW.minusSeconds(600),
+                NOW, null, null, true, null, Map.of(), null);
+    }
+
+    private static SagaEnvelope<Payment> newPayment(String sagaId) {
+        return new SagaEnvelope<>(sagaId, new Payment(99L), SagaStatus.ACTIVE, 1, List.of(), Map.of(), null, NOW,
                 NOW, null, null, true, null, Map.of(), null);
     }
 
@@ -185,6 +192,174 @@ class SpringMongoSagaStateStoreRetryTest {
         store.delete("order-5");
 
         assertThat(SagaEnvelopes.of(store, null).find("order-5")).isEmpty();
+    }
+
+    @Test
+    void a_delete_retried_after_the_first_remove_took_effect_keeps_the_new_instance() {
+        String sagaId = "order-9";
+        var envelopes = SagaEnvelopes.of(new SpringMongoSagaStateStore<>(healthy(), COLLECTION, Payment.class), null);
+        assertThat(envelopes.compareAndSave(sagaId, payment(sagaId), 0)).isTrue();
+        AtomicInteger retries = new AtomicInteger();
+        RetryStrategy retry = RetryStrategy.retry().maxAttempts(2).onBeforeRetry(failure -> {
+            retries.incrementAndGet();
+            // Local read since the delete did not wait for a majority
+            assertThat(client.getDatabase(database).getCollection(COLLECTION)
+                    .withReadPreference(ReadPreference.primary()).withReadConcern(ReadConcern.LOCAL)
+                    .find(Filters.eq("_id", sagaId)).first()).as("the first remove took effect").isNull();
+            assertThat(envelopes.compareAndSave(sagaId, newPayment(sagaId), 0)).isTrue();
+        });
+        var store = new SpringMongoSagaStateStore<>(healthy(), COLLECTION, Payment.class, null, retry);
+
+        try (FailPoint failure = FailPoint.answeringWithAWriteConcernError(client, "delete", 1, WRITE_CONCERN_FAILED)) {
+            store.delete(sagaId);
+        }
+
+        assertThat(retries.get()).isEqualTo(1);
+        assertThat(deletes.get()).as("delete commands sent, including the retry").isEqualTo(2);
+        assertThat(envelopes.find(sagaId)).as("the instance created before the retry")
+                .hasValueSatisfying(instance -> assertThat(instance.state()).isEqualTo(new Payment(99L)));
+    }
+
+    @Test
+    void a_delete_retried_after_the_first_remove_took_effect_keeps_a_new_instance_with_the_same_creation_time() {
+        // Given
+        String sagaId = "order-12";
+        var envelopes = SagaEnvelopes.of(new SpringMongoSagaStateStore<>(healthy(), COLLECTION, Payment.class), null);
+        assertThat(envelopes.compareAndSave(sagaId, payment(sagaId), 0)).isTrue();
+        var sameCreationTime = new SagaEnvelope<>(sagaId, new Payment(99L), SagaStatus.ACTIVE, 1, List.of(), Map.of(), null,
+                payment(sagaId).createdAt(), NOW, null, null, true, null, Map.of(), null);
+        AtomicInteger retries = new AtomicInteger();
+        RetryStrategy retry = RetryStrategy.retry().maxAttempts(2).onBeforeRetry(failure -> {
+            retries.incrementAndGet();
+            assertThat(client.getDatabase(database).getCollection(COLLECTION)
+                    .withReadPreference(ReadPreference.primary()).withReadConcern(ReadConcern.LOCAL)
+                    .find(Filters.eq("_id", sagaId)).first()).as("the first remove took effect").isNull();
+            assertThat(envelopes.compareAndSave(sagaId, sameCreationTime, 0)).isTrue();
+        });
+        var store = new SpringMongoSagaStateStore<>(healthy(), COLLECTION, Payment.class, null, retry);
+
+        // When
+        try (FailPoint failure = FailPoint.answeringWithAWriteConcernError(client, "delete", 1, WRITE_CONCERN_FAILED)) {
+            store.delete(sagaId);
+        }
+
+        // Then
+        assertAll(
+                () -> assertThat(retries.get()).isEqualTo(1),
+                () -> assertThat(deletes.get()).as("delete commands sent, including the retry").isEqualTo(2),
+                () -> assertThat(envelopes.find(sagaId)).as("the instance created before the retry")
+                        .hasValueSatisfying(instance -> assertThat(instance.state()).isEqualTo(new Payment(99L)))
+        );
+    }
+
+    @Test
+    void a_delete_that_selected_no_instance_keeps_an_instance_created_before_its_write() {
+        String sagaId = "order-10";
+        var envelopes = SagaEnvelopes.of(new SpringMongoSagaStateStore<>(healthy(), COLLECTION, Payment.class), null);
+        AtomicInteger readsBeforeWrite = new AtomicInteger();
+        var store = deletingAfter(() -> {
+            readsBeforeWrite.set(finds.get());
+            assertThat(envelopes.compareAndSave(sagaId, newPayment(sagaId), 0)).isTrue();
+        });
+        finds.set(0);
+
+        store.delete(sagaId);
+
+        assertThat(deletes.get()).as("a delete command is still sent").isEqualTo(1);
+        assertThat(envelopes.find(sagaId)).as("the instance created before the write").isPresent();
+        assertThat(readsBeforeWrite.get()).as("the read before the delete command").isEqualTo(1);
+    }
+
+    @Test
+    void a_save_between_selection_and_removal_still_leaves_the_instance_deleted() {
+        String sagaId = "order-11";
+        var envelopes = SagaEnvelopes.of(new SpringMongoSagaStateStore<>(healthy(), COLLECTION, Payment.class), null);
+        assertThat(envelopes.compareAndSave(sagaId, payment(sagaId), 0)).isTrue();
+        var store = deletingAfter(() -> assertThat(envelopes.compareAndSave(sagaId, replacementPayment(sagaId), 1)).isTrue());
+
+        store.delete(sagaId);
+
+        assertThat(deletes.get()).isEqualTo(1);
+        assertThat(envelopes.find(sagaId)).as("the selected instance after a save").isEmpty();
+    }
+
+    // Saves an instance and removes its instance id, so the document is stored as 0.34.0 wrote it
+    private void saveAsFrom0_34(SagaEnvelope<Payment> instance) {
+        var envelopes = SagaEnvelopes.of(new SpringMongoSagaStateStore<>(healthy(), COLLECTION, Payment.class), null);
+        assertThat(envelopes.compareAndSave(instance.sagaId(), instance, 0)).isTrue();
+        client.getDatabase(database).getCollection(COLLECTION).updateOne(Filters.eq("_id", instance.sagaId()), Updates.unset("instanceId"));
+    }
+
+    @Test
+    void a_delete_that_read_a_0_34_0_document_still_deletes_it_after_a_replacement() {
+        // Given
+        String sagaId = "order-13";
+        var envelopes = SagaEnvelopes.of(new SpringMongoSagaStateStore<>(healthy(), COLLECTION, Payment.class), null);
+        saveAsFrom0_34(payment(sagaId));
+        var store = deletingAfter(() -> assertThat(envelopes.compareAndSave(sagaId, replacementPayment(sagaId), 1)).isTrue());
+
+        // When
+        store.delete(sagaId);
+
+        // Then
+        assertThat(envelopes.find(sagaId)).as("the selected instance after a replacement").isEmpty();
+    }
+
+    @Test
+    void a_delete_that_read_a_0_34_0_document_keeps_an_instance_inserted_since_with_the_same_creation_time() {
+        // Given
+        String sagaId = "order-14";
+        var envelopes = SagaEnvelopes.of(new SpringMongoSagaStateStore<>(healthy(), COLLECTION, Payment.class), null);
+        saveAsFrom0_34(payment(sagaId));
+        var sameCreationTime = new SagaEnvelope<>(sagaId, new Payment(99L), SagaStatus.ACTIVE, 1, List.of(), Map.of(), null,
+                payment(sagaId).createdAt(), NOW, null, null, true, null, Map.of(), null);
+        var store = deletingAfter(() -> {
+            client.getDatabase(database).getCollection(COLLECTION).deleteOne(Filters.eq("_id", sagaId));
+            assertThat(envelopes.compareAndSave(sagaId, sameCreationTime, 0)).isTrue();
+        });
+
+        // When
+        store.delete(sagaId);
+
+        // Then
+        assertThat(envelopes.find(sagaId)).as("the instance inserted after the read")
+                .hasValueSatisfying(instance -> assertThat(instance.state()).isEqualTo(new Payment(99L)));
+    }
+
+    @Test
+    void a_delete_that_read_a_replaced_0_34_0_document_keeps_a_later_replaced_one_with_another_creation_time() {
+        // Given
+        String sagaId = "order-15";
+        var envelopes = SagaEnvelopes.of(new SpringMongoSagaStateStore<>(healthy(), COLLECTION, Payment.class), null);
+        saveAsFrom0_34(payment(sagaId));
+        assertThat(envelopes.compareAndSave(sagaId, replacementPayment(sagaId), 1)).isTrue();
+        var later = new SagaEnvelope<>(sagaId, new Payment(7L), SagaStatus.ACTIVE, 1, List.of(), Map.of(), null,
+                NOW, NOW, null, null, true, null, Map.of(), null);
+        var laterReplaced = new SagaEnvelope<>(sagaId, new Payment(8L), SagaStatus.ACTIVE, 2, List.of(), Map.of(), null,
+                NOW, NOW, null, null, true, null, Map.of(), null);
+        var store = deletingAfter(() -> {
+            client.getDatabase(database).getCollection(COLLECTION).deleteOne(Filters.eq("_id", sagaId));
+            saveAsFrom0_34(later);
+            assertThat(envelopes.compareAndSave(sagaId, laterReplaced, 1)).isTrue();
+        });
+
+        // When
+        store.delete(sagaId);
+
+        // Then
+        assertThat(envelopes.find(sagaId)).as("the instance created after the read")
+                .hasValueSatisfying(instance -> assertThat(instance.state()).isEqualTo(new Payment(8L)));
+    }
+
+    private SpringMongoSagaStateStore<Payment> deletingAfter(Runnable beforeWrite) {
+        MongoTemplate template = new MongoTemplate(client, database) {
+            @Override
+            public <T> T execute(String collectionName, CollectionCallback<T> callback) {
+                beforeWrite.run();
+                return super.execute(collectionName, callback);
+            }
+        };
+        return new SpringMongoSagaStateStore<>(template, COLLECTION, Payment.class, null, RetryStrategy.none());
     }
 
     @Test

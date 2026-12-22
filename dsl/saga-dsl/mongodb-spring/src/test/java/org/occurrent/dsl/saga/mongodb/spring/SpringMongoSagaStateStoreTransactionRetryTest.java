@@ -25,9 +25,12 @@ import io.cloudevents.core.data.PojoCloudEventData;
 import com.mongodb.ConnectionString;
 import com.mongodb.MongoClientSettings;
 import com.mongodb.MongoException;
+import com.mongodb.ReadConcern;
+import com.mongodb.ReadPreference;
 import com.mongodb.WriteConcern;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
+import com.mongodb.client.model.Filters;
 import com.mongodb.event.CommandListener;
 import com.mongodb.event.CommandStartedEvent;
 import org.junit.jupiter.api.AfterEach;
@@ -368,6 +371,8 @@ class SpringMongoSagaStateStoreTransactionRetryTest {
     @Nested
     class TheCommitOfTheStoresOwnTransaction {
         private static final int BAD_VALUE = 2;
+        private static final int SHUTDOWN_IN_PROGRESS = 91;
+        private static final int WRITE_CONFLICT = 112;
         private static final String UNKNOWN_COMMIT_RESULT = "UnknownTransactionCommitResult";
 
         private StoredSaga anInstanceToSkipAnInputOf(String sagaId) {
@@ -453,6 +458,20 @@ class SpringMongoSagaStateStoreTransactionRetryTest {
 
         private long records() {
             return template.getCollection(SKIPPED_INPUTS).countDocuments();
+        }
+
+        private SkippedInput saveNewQuarantinedInstance(String sagaId, SpringMongoSagaStateStore<Payment> store) {
+            return saveNewQuarantinedInstance(sagaId, store, NOW);
+        }
+
+        private SkippedInput saveNewQuarantinedInstance(String sagaId, SpringMongoSagaStateStore<Payment> store, Instant createdAt) {
+            String quarantineId = "q-new";
+            var failure = new SagaFailure(sagaId + "@10", 10L, NOW, IllegalStateException.class.getName(), "boom", null, quarantineId);
+            var instance = new SagaEnvelope<>(sagaId, new Payment(99L), SagaStatus.QUARANTINED, 1, List.of(),
+                    Map.of(), null, createdAt, NOW, null, null, true, failure, Map.of(), 1L);
+            var skipped = new SkippedInput(0, sagaId + "@10", heldEvent(sagaId + "@10"));
+            assertThat(SagaEnvelopes.of(store, null).compareAndSaveSkipped(store, instance, 0, quarantineId, skipped)).isTrue();
+            return skipped;
         }
 
         private void assertSkipAndItsWarningsAreNotKept(String sagaId, long recordsBefore, Logged skipped) {
@@ -541,6 +560,81 @@ class SpringMongoSagaStateStoreTransactionRetryTest {
                     () -> assertThat(deleted.warnings()).as("the warnings logged").isEmpty(),
                     () -> assertThat(store.find("order-16")).as("the instance").isPresent(),
                     () -> assertThat(records()).as("the records kept").isEqualTo(2)
+            );
+        }
+
+        @Test
+        void retrying_the_commit_of_a_delete_that_took_effect_keeps_the_new_quarantined_instance_and_its_skipped_input() {
+            String sagaId = "order-17";
+            // The retry callback runs before Spring unbinds the delete's session.
+            var otherTemplate = new MongoTemplate(client, template.getDb().getName());
+            var setup = aQuarantinedInstanceWithTwoRecords(sagaId, storeOn(otherTemplate, RetryStrategy.none()));
+            List<SkippedInput> newInputs = new ArrayList<>();
+            var store = storeOn(template, RetryStrategy.retry().maxAttempts(2).onBeforeRetry(failure -> {
+                // Local reads since the commit did not wait for a majority
+                var database = client.getDatabase(template.getDb().getName()).withReadPreference(ReadPreference.primary()).withReadConcern(ReadConcern.LOCAL);
+                assertThat(database.getCollection(COLLECTION).find(Filters.eq("_id", sagaId)).first()).as("the first commit deleted the old instance").isNull();
+                assertThat(database.getCollection(SKIPPED_INPUTS).find().first()).as("the first commit deleted its skipped inputs").isNull();
+                newInputs.add(saveNewQuarantinedInstance(sagaId, setup));
+            }));
+            int commitsBefore = commits.get();
+
+            try (FailPoint failure = FailPoint.answeringWithAWriteConcernError(client, "commitTransaction", 2, SHUTDOWN_IN_PROGRESS)) {
+                store.delete(sagaId);
+            }
+
+            assertThat(newInputs).hasSize(1);
+            assertThat(commits.get() - commitsBefore).as("the first commit, the driver's retry, the insert's commit and the store's retry").isEqualTo(4);
+            assertThat(sentOf("findAndModify")).as("the commit retry leaves the transaction body alone").isEqualTo(1);
+            assertThat(setup.find(sagaId)).as("the new quarantined instance").isPresent();
+            assertThat(setup.findSkippedInputs(sagaId, "q-new", 10)).containsExactlyElementsOf(newInputs);
+        }
+
+        @Test
+        void retrying_the_delete_transaction_keeps_a_new_quarantined_instance_with_the_same_creation_time() {
+            // Given
+            String sagaId = "order-19";
+            var setup = aQuarantinedInstanceWithTwoRecords(sagaId, storeOn(template, RetryStrategy.none()));
+            List<SkippedInput> newInputs = new ArrayList<>();
+            var store = storeOn(template, RetryStrategy.retry().maxAttempts(2).onBeforeRetry(failure -> {
+                setup.delete(sagaId);
+                newInputs.add(saveNewQuarantinedInstance(sagaId, setup, quarantined(sagaId, 1).createdAt()));
+            }));
+
+            // When
+            try (FailPoint failure = FailPoint.failing(client, "findAndModify", 1, WRITE_CONFLICT, MongoException.TRANSIENT_TRANSACTION_ERROR_LABEL)) {
+                store.delete(sagaId);
+            }
+
+            // Then
+            assertThat(newInputs).hasSize(1);
+            assertAll(
+                    () -> assertThat(setup.find(sagaId)).as("the new quarantined instance").isPresent(),
+                    () -> assertThat(setup.findSkippedInputs(sagaId, "q-new", 10)).as("the new instance's skipped input").containsExactlyElementsOf(newInputs)
+            );
+        }
+
+        @Test
+        void retrying_the_delete_transaction_keeps_the_new_quarantined_instance_and_its_skipped_input() {
+            String sagaId = "order-18";
+            var setup = aQuarantinedInstanceWithTwoRecords(sagaId, storeOn(template, RetryStrategy.none()));
+            List<SkippedInput> newInputs = new ArrayList<>();
+            var store = storeOn(template, RetryStrategy.retry().maxAttempts(2).onBeforeRetry(failure -> {
+                assertThat(sentOf("findAndModify")).as("the first transaction sent its delete").isEqualTo(1);
+                setup.delete(sagaId);
+                assertThat(records()).as("the intervening delete removed the old skipped inputs").isZero();
+                newInputs.add(saveNewQuarantinedInstance(sagaId, setup));
+            }));
+
+            try (FailPoint failure = FailPoint.failing(client, "findAndModify", 1, WRITE_CONFLICT, MongoException.TRANSIENT_TRANSACTION_ERROR_LABEL)) {
+                store.delete(sagaId);
+            }
+
+            assertThat(newInputs).hasSize(1);
+            assertThat(sentOf("findAndModify")).as("the first delete, the intervening delete and the transaction retry").isEqualTo(3);
+            assertAll(
+                    () -> assertThat(setup.find(sagaId)).as("the new quarantined instance").isPresent(),
+                    () -> assertThat(setup.findSkippedInputs(sagaId, "q-new", 10)).as("the new instance's skipped input").containsExactlyElementsOf(newInputs)
             );
         }
     }

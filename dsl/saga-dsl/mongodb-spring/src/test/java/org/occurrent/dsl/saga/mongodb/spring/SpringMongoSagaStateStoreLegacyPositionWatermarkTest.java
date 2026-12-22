@@ -208,13 +208,13 @@ class SpringMongoSagaStateStoreLegacyPositionWatermarkTest {
 
     @Test
     void the_document_written_by_0_34_has_the_fields_the_store_writes_for_an_instance_with_a_position_watermark() {
-        // Checks the fixture used below against what the store really writes.
+        // Checks the fixture used below against what the store really writes, which adds an instance id 0.34.0 did not
         SagaEnvelopes.of(stateStore, null).compareAndSave(SAGA_ID, new SagaEnvelope<>(SAGA_ID, "awaiting-payment", SagaStatus.ACTIVE, 1, List.of(),
                 Map.of(SAGA_ID, 1L), 7L, NOW, NOW, null, null, true, null, Map.of(), null), 0);
 
         Document writtenByTheStore = rawDocument();
 
-        assertThat(documentWrittenBy0_34(7L)).isEqualTo(writtenByTheStore);
+        assertThat(documentWrittenBy0_34(7L)).isEqualTo(StoredInstanceIds.withoutInstanceId(writtenByTheStore));
     }
 
     @Test
