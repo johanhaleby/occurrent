@@ -17,7 +17,6 @@ package org.occurrent.rewrite;
 
 import org.junit.jupiter.api.Test;
 import org.openrewrite.test.RecipeSpec;
-import org.openrewrite.test.RewriteTest;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.openrewrite.maven.Assertions.pomXml;
@@ -29,7 +28,7 @@ import static org.openrewrite.maven.Assertions.pomXml;
  * {@code occurrent-spring-boot-autoconfigure}. A renamed coordinate and an unrelated Occurrent coordinate (left
  * alone) are both exercised for each.
  */
-class CoordinateRename_0_31Test implements RewriteTest {
+class CoordinateRename_0_31Test implements OfflineMavenRewriteTest {
 
     @Override
     public void defaults(RecipeSpec spec) {
@@ -67,7 +66,7 @@ class CoordinateRename_0_31Test implements RewriteTest {
                         """,
                         // The after is a function rather than a literal so the assertion tolerates the
                         // "unable to download POM" marker rewrite-maven injects for the new coordinates,
-                        // which do not exist on Maven Central until 0.31.0 is published.
+                        // which have no stub POM.
                         spec -> spec.after(actual -> {
                             assertThat(actual)
                                     .contains("<artifactId>occurrent-subscription-mongodb-native-blocking-checkpoint-storage</artifactId>")
