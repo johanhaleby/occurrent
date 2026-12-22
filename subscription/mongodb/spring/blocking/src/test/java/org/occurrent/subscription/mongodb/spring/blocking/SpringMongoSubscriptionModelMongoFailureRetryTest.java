@@ -307,6 +307,7 @@ class SpringMongoSubscriptionModelMongoFailureRetryTest {
             assertThat(event.getLevel()).isEqualTo(Level.DEBUG);
             assertThat(event.getFormattedMessage()).contains("shutting down");
         });
+        assertThat(appender.list).noneMatch(event -> event.getLevel().isGreaterOrEqual(Level.WARN));
         assertThat(started("hostInfo")).isEqualTo(1);
     }
 
