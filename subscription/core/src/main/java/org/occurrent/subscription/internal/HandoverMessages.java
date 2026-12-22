@@ -222,6 +222,19 @@ public final class HandoverMessages {
     }
 
     /**
+     * Refuses a live event fed and waited on, while the handover is not live, from a callback that has asked for its
+     * catch-up or go-live. That request is queued until the callback returns, so the wait would never end.
+     *
+     * @param noun The noun describing what was fed, e.g. {@code "projection feed"}.
+     */
+    public static String acceptedBeforeOwnActivationRan(String noun) {
+        return "A live event was fed to this " + noun + " and waited on from a callback that had called catchUp() or "
+                + "goLive() on it. That call is queued until the callback returns, so the wait would never end, and the "
+                + "event is refused instead. Call catchUp() or goLive() and feed the event after the callback has "
+                + "returned.";
+    }
+
+    /**
      * The documentation section on what to do with an event one of the two refusals above turned away.
      */
     static final String REFUSED_EVENT_SECTION =

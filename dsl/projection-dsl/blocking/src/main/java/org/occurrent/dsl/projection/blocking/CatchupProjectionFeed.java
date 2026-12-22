@@ -625,6 +625,10 @@ public final class CatchupProjectionFeed<E> {
         goLive(this);
     }
 
+    void activatedThrough(Object target) {
+        handover.activatedThrough(target);
+    }
+
     void goLive(Object target) {
         if (handover.deferForeignGoLive(target, () -> goLive(target))) {
             return;

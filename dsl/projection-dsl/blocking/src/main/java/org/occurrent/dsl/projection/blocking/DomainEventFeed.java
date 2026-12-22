@@ -190,6 +190,8 @@ public final class DomainEventFeed<E> {
         // Built before the slot is claimed, so a registration that fails validation (an unpositioned reader, say)
         // leaves the feed free rather than permanently taken by a projection that never existed.
         CatchupProjectionFeed<E> registering = CatchupProjectionFeed.create(id, view, replayFilter, reader, converter, eventId, catchupMarker, options, liveFeedFence);
+        // The Spring starter queues this projection's activation under this feed
+        registering.activatedThrough(this);
         Registered<E> registration = new Registered<>(registering, registrationKey, replayFilter);
         // The claim and the attach of a live-only registration run together through the key, if it is a PublicationGuard.
         // If the context is closing, the key has the registration withdrawn and stopped before the claim makes it visible,

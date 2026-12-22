@@ -6151,7 +6151,9 @@ This applies to `CatchupProjectionFeed.catchUp()` and `goLive()`, and to `Domain
 
 A `goLive()` or `goLive(id)` on a target that has no request queued, no replay or delivery of held events running and no events held goes live before the call returns, so the callback can deliver to the target right after it. A `goLive()` made while the last request queued for the target is a `goLive()` adds nothing to the queue. A call that finds 1000 requests already queued for its target throws an `IllegalStateException` and queues nothing, which fails the event the callback was applying.
 
-See [#1605](https://github.com/johanhaleby/occurrent/issues/1605).
+A callback that has queued a request for a target that isn't live can't call `acceptAndWait(..)` on it. The request runs only after the callback returns, so the call would never return, and it throws an `IllegalStateException` instead. This includes an event ID extractor. It doesn't throw while a catch-up of the target is running, since that catch-up applies the event. Feed the event after the callback has returned.
+
+See [#1605](https://github.com/johanhaleby/occurrent/issues/1605) and [#1686](https://github.com/johanhaleby/occurrent/issues/1686).
 
 ## A catch-up subscription on an in-memory event store reads the store itself
 
