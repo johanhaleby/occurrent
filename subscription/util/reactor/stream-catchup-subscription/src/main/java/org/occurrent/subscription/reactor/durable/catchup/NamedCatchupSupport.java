@@ -620,14 +620,19 @@ final class NamedCatchupSupport {
             AtomicReference<PositionCatchupPipeline.ReplayStart> resolved = new AtomicReference<>();
             // Asked as a pause holds the replay and once it clears. A live start the history lost while the replay was
             // held doesn't count against the replays run again, since a fresh replay started at the resume can still
-            // finish in time. Set to whether the replay was held once the live start is found lost.
+            // finish in time. Set to whether the replay was held once the live start is found lost. A check that fails
+            // finds nothing out, so the replay still waits for the resume.
             AtomicReference<Boolean> lostWhileHeld = new AtomicReference<>();
-            Function<Boolean, Mono<Void>> checkLiveStart = held -> Mono.defer(() -> {
+            Function<Boolean, Mono<Void>> checkLiveStart = held -> Mono.<Void>defer(() -> {
                 PositionCatchupPipeline.ReplayStart replayStart = resolved.get();
                 if (replayStart == null || lostWhileHeld.get() != null || !keepReplaying.getAsBoolean()) {
                     return Mono.empty();
                 }
                 return wrapped.canResumeFrom(replayStart.liveFrom()).filter(holds -> !holds).doOnNext(lost -> lostWhileHeld.compareAndSet(null, held)).then();
+            }).onErrorResume(e -> {
+                log.warn("Could not tell whether the wrapped model {} can still resume subscription {} from the live start of its replay, so the replay goes on.",
+                        wrapped.getClass().getName(), subscriptionId, e);
+                return Mono.empty();
             });
             // Also checked for an event the replay read before that, so a launch that a stop, a start or a cancel has
             // replaced starts the action for none of the events it still has queued

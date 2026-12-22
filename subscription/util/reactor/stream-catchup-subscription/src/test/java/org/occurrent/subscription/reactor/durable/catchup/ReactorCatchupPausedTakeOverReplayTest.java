@@ -274,6 +274,57 @@ class ReactorCatchupPausedTakeOverReplayTest {
     }
 
     @Test
+    void a_takeover_replay_whose_live_start_probe_fails_as_a_pause_holds_it_delivers_every_event_and_goes_live_once_resumed() throws Exception {
+        RunReportingModel wrapped = new RunReportingModel();
+        ReactorStreamCatchupSubscriptionModel catchup = new ReactorStreamCatchupSubscriptionModel(wrapped, history);
+        try {
+            // Given a takeover replay paused while its action is inside its first event, and a wrapped model that fails
+            // the next time it is asked about the live start, which is as the pause holds the second event
+            subscribeAndHandOver(catchup);
+            history.append("e1", "e2", "e3");
+            history.hold("e1");
+            action.blockOn("e1");
+            HistoryLossHandling.TakeOver takeOver = report(wrapped, ID, wrapped.positionOf(ID));
+            wrapped.pauseSubscription(ID);
+            takeOver.afterPause().run();
+            history.awaitRead("e1");
+            Thread release = releaseOnAnotherThread("e1");
+            awaitLatch(action.blocked, "the action never got e1");
+            catchup.pauseSubscription(ID);
+            CountDownLatch probeFailed = new CountDownLatch(1);
+            wrapped.resumableFrom = checkpoint -> {
+                if (probeFailed.getCount() > 0) {
+                    probeFailed.countDown();
+                    throw new IllegalStateException("the wrapped model could not tell whether it can resume");
+                }
+                return true;
+            };
+            action.release.countDown();
+            awaitLatch(probeFailed, "the paused replay never asked about its live start");
+            Thread.sleep(SETTLE.toMillis());
+            List<String> whilePaused = List.copyOf(action.received);
+
+            // When
+            Throwable resume = catchThrowable(() -> catchup.resumeSubscription(ID).waitUntilStarted().block(DEADLINE));
+            release.join(DEADLINE.toMillis());
+            awaitNoReplayInFlight(catchup);
+
+            // Then
+            assertAll(
+                    () -> assertThat(whilePaused).as("events delivered before the resume").containsExactly("e1"),
+                    () -> assertThat(resume).as("what the resume throws").isNull(),
+                    () -> assertThat(catchup.isRunning(ID)).as("whether the subscription went live").isTrue(),
+                    () -> assertThat(wrapped.resumedAt).as("where the wrapped model resumed the subscription").last().isEqualTo(wrapped.issued.getLast()),
+                    () -> assertThat(action.received).as("events delivered in all").containsExactly("e1", "e2", "e3")
+            );
+        } finally {
+            action.release.countDown();
+            history.releaseAll();
+            catchup.shutdown();
+        }
+    }
+
+    @Test
     void a_takeover_replay_launched_after_the_wrapped_start_of_a_successful_start_returned_delivers_everything_without_a_resume() throws Exception {
         RunReportingModel wrapped = new RunReportingModel();
         ReactorStreamCatchupSubscriptionModel catchup = new ReactorStreamCatchupSubscriptionModel(wrapped, history);
