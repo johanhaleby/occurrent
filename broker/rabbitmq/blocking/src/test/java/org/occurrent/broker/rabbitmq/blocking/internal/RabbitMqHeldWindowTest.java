@@ -37,6 +37,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
@@ -277,6 +278,38 @@ class RabbitMqHeldWindowTest {
         drained.reconcile();
         await().atMost(Duration.ofSeconds(5)).until(worker::isIdle);
         assertThat(handled).as("handled once e2 succeeded").containsExactly(1L, 1L, 2L, 2L, 3L, 4L);
+    }
+
+    @Test
+    void a_retry_named_by_the_handler_runs_on_every_later_poll_instead_of_the_handler_and_only_for_that_delivery() throws Exception {
+        List<String> calls = new CopyOnWriteArrayList<>();
+        AtomicInteger retries = new AtomicInteger();
+        AtomicReference<RabbitMqHeldWindow> named = new AtomicReference<>();
+        named.set(new RabbitMqHeldWindow(worker, RabbitMqDeliveryFence.withoutShutdownCount(), () -> 0,
+                Duration.ofMinutes(1), RabbitMqHeldWindow.DEFAULT_STOP_AT_DELIVERY_COUNT, System::nanoTime, delivery -> {
+            calls.add("handle " + delivery.tag());
+            if (delivery.tag() != 1) {
+                return RabbitMqHeldWindow.Outcome.TERMINAL;
+            }
+            named.get().retryWith(delivery, retried -> {
+                calls.add("retry " + retried.tag());
+                return retries.incrementAndGet() == 1 ? RabbitMqHeldWindow.Outcome.FAILED : RabbitMqHeldWindow.Outcome.TERMINAL;
+            });
+            return RabbitMqHeldWindow.Outcome.FAILED;
+        }, (delivery, deliveryCount) -> {
+        }));
+        Consumer consumer = named.get().consumer(tag -> {
+        });
+        deliver(consumer, 1);
+        deliver(consumer, 2);
+        await().atMost(Duration.ofSeconds(5)).until(worker::isIdle);
+
+        named.get().reconcile();
+        await().atMost(Duration.ofSeconds(5)).until(worker::isIdle);
+        named.get().reconcile();
+        await().atMost(Duration.ofSeconds(5)).until(worker::isIdle);
+
+        assertThat(calls).containsExactly("handle 1", "retry 1", "retry 1", "handle 2");
     }
 
     @Test

@@ -39,6 +39,7 @@ import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryWorker;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqHeldWindow;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
 import java.lang.reflect.Field;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -56,6 +57,7 @@ import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
+import static org.junit.jupiter.api.Assertions.assertAll;
 
 public abstract class AbstractRabbitMqSourceCallbackOrderContract extends RabbitMqClientCallbackOrderTestSupport {
     private static final List<String> FOUR_EVENTS = List.of("e1", "e2", "e3", "e4");
@@ -507,29 +509,54 @@ public abstract class AbstractRabbitMqSourceCallbackOrderContract extends Rabbit
     }
 
     @Test
-    void a_failed_delivery_whose_park_comes_back_unroutable_stays_held_with_the_one_behind_it_until_it_succeeds() throws Exception {
+    void a_failed_delivery_whose_park_keeps_coming_back_unroutable_is_handled_once_and_stays_held_with_the_one_behind_it() throws Exception {
         String parkingExchange = "test-parking-" + UUID.randomUUID();
-        try (Connection admin = plainConnectionFactory().newConnection(); Channel channel = admin.createChannel()) {
+        probe.failuresLeft.put("e1", new AtomicInteger(Integer.MAX_VALUE));
+        publishAll(List.of("e1", "e2"));
+
+        try (Connection admin = plainConnectionFactory().newConnection(); Channel channel = admin.createChannel();
+             Connection connection = plainConnectionFactory().newConnection()) {
             channel.exchangeDeclare(parkingExchange, "topic", false, false, null);
+            RabbitMqInstrumentedConnection instrumented = RabbitMqInstrumentedConnection.around(connection);
+            try (AutoCloseable ignored = startSource(instrumented.connection(), SourceOptions.prefetch(3).withParkingDestination(RabbitMqDestination.of(parkingExchange, "parked")))) {
+                await().atMost(TIMEOUT).untilAsserted(() -> assertThat(publishes(instrumented)).as("parks of e1").isGreaterThanOrEqualTo(4));
+
+                assertAll(
+                        () -> assertThat(probe.attempted).as("handled").containsExactly("e1"),
+                        () -> assertThat(probe.applied).as("applied").isEmpty(),
+                        () -> assertThat(acknowledgedTags(instrumented)).as("acknowledged").isEmpty());
+                await().atMost(TIMEOUT).untilAsserted(() -> assertThat(unacknowledged()).as("e1 held with e2 behind it").isEqualTo(2));
+            } finally {
+                channel.exchangeDelete(parkingExchange);
+            }
         }
+    }
+
+    @Test
+    void a_failed_delivery_whose_park_succeeds_after_coming_back_unroutable_is_parked_and_acknowledged_once_without_being_handled_again() throws Exception {
+        String parkingExchange = "test-parking-" + UUID.randomUUID();
         AtomicInteger e1Failures = new AtomicInteger(Integer.MAX_VALUE);
         probe.failuresLeft.put("e1", e1Failures);
         publishAll(List.of("e1", "e2"));
 
-        try (Connection connection = plainConnectionFactory().newConnection();
-             AutoCloseable ignored = startSource(connection, SourceOptions.prefetch(3).withParkingDestination(RabbitMqDestination.of(parkingExchange, "parked")))) {
-            await().atMost(TIMEOUT).untilAsserted(() -> assertThat(probe.attempted).as("attempts at e1").filteredOn("e1"::equals).hasSizeGreaterThanOrEqualTo(3));
-            assertThat(probe.applied).as("applied while the park of e1 is unroutable").isEmpty();
-            assertThat(probe.attempted).as("handled while the park of e1 is unroutable").doesNotContain("e2");
-            await().atMost(TIMEOUT).untilAsserted(() -> assertThat(unacknowledged()).as("e1 held with e2 behind it").isEqualTo(2));
-            assertThat(probe.applied).as("applied while the park of e1 is unroutable").isEmpty();
-            e1Failures.set(0);
+        try (Connection admin = plainConnectionFactory().newConnection(); Channel channel = admin.createChannel();
+             Connection connection = plainConnectionFactory().newConnection()) {
+            channel.exchangeDeclare(parkingExchange, "topic", false, false, null);
+            String parkingQueue = channel.queueDeclare().getQueue();
+            RabbitMqInstrumentedConnection instrumented = RabbitMqInstrumentedConnection.around(connection);
+            try (AutoCloseable ignored = startSource(instrumented.connection(), SourceOptions.prefetch(3).withParkingDestination(RabbitMqDestination.of(parkingExchange, "parked")))) {
+                await().atMost(TIMEOUT).untilAsserted(() -> assertThat(publishes(instrumented)).as("parks of e1").isGreaterThanOrEqualTo(2));
+                // Handling e1 again from here on would succeed and acknowledge it without a parked copy
+                e1Failures.set(0);
+                channel.queueBind(parkingQueue, parkingExchange, "parked");
 
-            await().atMost(TIMEOUT).untilAsserted(() -> assertThat(probe.applied).hasSize(2));
-            assertThat(probe.applied).as("applied").containsExactly("e1", "e2");
-            await().atMost(TIMEOUT).untilAsserted(() -> assertThat(unacknowledged()).isZero());
-        } finally {
-            try (Connection admin = plainConnectionFactory().newConnection(); Channel channel = admin.createChannel()) {
+                await().atMost(TIMEOUT).untilAsserted(() -> assertThat(acknowledgedTags(instrumented)).as("acknowledged").hasSize(2));
+                assertAll(
+                        () -> assertThat(probe.attempted).as("handled").containsExactly("e1", "e2"),
+                        () -> assertThat(probe.applied).as("applied").containsExactly("e2"),
+                        () -> assertThat(takeEverythingOn(channel, parkingQueue)).as("parked").containsExactly("e1"),
+                        () -> assertThat(acknowledgedTags(instrumented)).as("acknowledged").containsExactly(1L, 2L));
+            } finally {
                 channel.exchangeDelete(parkingExchange);
             }
         }
@@ -611,13 +638,26 @@ public abstract class AbstractRabbitMqSourceCallbackOrderContract extends Rabbit
         return connection.channels().stream().flatMap(channel -> channel.negativelyAcknowledgedTags().stream()).toList();
     }
 
+    private static List<Long> acknowledgedTags(RabbitMqInstrumentedConnection connection) {
+        return connection.channels().stream().flatMap(channel -> channel.acknowledgedTags().stream()).toList();
+    }
+
+    // Only the parking publisher publishes on the source's connection
+    private static long publishes(RabbitMqInstrumentedConnection connection) {
+        return connection.channels().stream().mapToLong(channel -> channel.calls("basicPublish")).sum();
+    }
+
     private List<String> takeEverythingOnTheQueue() throws Exception {
-        List<String> ids = new ArrayList<>();
         try (Connection admin = plainConnectionFactory().newConnection(); Channel channel = admin.createChannel()) {
-            GetResponse response;
-            while ((response = channel.basicGet(queue, true)) != null) {
-                ids.add(RabbitMqInboundMapper.cloudEventHeaders().toCloudEvent(response.getProps(), response.getBody()).getId());
-            }
+            return takeEverythingOn(channel, queue);
+        }
+    }
+
+    private static List<String> takeEverythingOn(Channel channel, String queueName) throws IOException {
+        List<String> ids = new ArrayList<>();
+        GetResponse response;
+        while ((response = channel.basicGet(queueName, true)) != null) {
+            ids.add(RabbitMqInboundMapper.cloudEventHeaders().toCloudEvent(response.getProps(), response.getBody()).getId());
         }
         return ids;
     }
