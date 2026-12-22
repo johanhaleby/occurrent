@@ -57,7 +57,15 @@ The model frees the id only once the lease strategy's unregister has returned or
 one the subscription had when the model forgot it, with the refusal as the failure, and a subscribe of the id throws
 `DuplicateSubscriptionIdException` at once. The model stores that status whole when it forgets the subscription, and
 one that ran is `STANDBY`, so reading it doesn't call `hasLock`. A lease strategy that answers `hasLock` only once the
-unregister has answered therefore can't hold up a status read or the health response. With the id free during the
+unregister has answered therefore can't hold up a status read that begins after the model forgot the subscription.
+
+A read that began before that, for a subscription that ran, can still call `hasLock` while the unregister runs. It
+calls `hasLock` outside the monitor and returns as fast as `hasLock` does. The contract of
+`CompetingConsumerStrategy#hasLock` is that it returns without waiting for another call to the strategy to finish, so a
+strategy that keeps it never holds a read behind an unregister
+([#1895](https://github.com/johanhaleby/occurrent/issues/1895)).
+
+With the id free during the
 unregister, a subscribe of the id would reserve it and then wait for the subscription's lock, which the model holds while it
 forgets the subscription, for as long as the lease store takes to answer. Giving the lease back without that lock
 instead would let a subscribe register a lease under the same subscriber id that the old unregister then removes.
@@ -68,10 +76,10 @@ that frees the id meanwhile, or a subscribe that takes the id again, can make th
 `hasLock`, with a retry when it moved, would close that gap, at the cost of a loop around a call into the lease strategy,
 for a status a health endpoint shows already out of date.
 
-**`CompetingConsumerStrategy` is unchanged.** The two MongoDB lease strategies get `leaseRefreshFailure()`, which
+**`CompetingConsumerStrategy` gets no new method.** Its `hasLock` javadoc states the contract above. The two MongoDB lease strategies get `leaseRefreshFailure()`, which
 returns the failure of the latest refresh attempt and when the failures began, or empty once an attempt refreshed every
 lease. The model records its own failures, so the strategy doesn't have to report them through the interface, and a
-strategy written by an application needs nothing new.
+strategy written by an application has no new method to implement.
 
 **The MongoDB starter adds two health contributors when `spring-boot-health` is on the classpath.**
 
