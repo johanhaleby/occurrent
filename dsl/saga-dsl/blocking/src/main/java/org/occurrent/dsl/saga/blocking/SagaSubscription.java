@@ -20,7 +20,6 @@ import org.jspecify.annotations.Nullable;
 import org.occurrent.dsl.saga.SagaInstances;
 import org.occurrent.subscription.api.blocking.CompetingConsumerStrategy;
 import org.occurrent.subscription.api.blocking.Subscription;
-import org.occurrent.subscription.internal.ExecutorShutdown;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -40,6 +39,8 @@ import static java.util.Objects.requireNonNull;
  */
 public final class SagaSubscription implements AutoCloseable {
     private static final Logger log = LoggerFactory.getLogger(SagaSubscription.class);
+    private static final Duration POLL_GRACE = Duration.ofSeconds(5);
+    private static final Duration INTERRUPTED_POLL_GRACE = Duration.ofSeconds(5);
 
     private final Subscription subscription;
     private final ExecutorService timerPoller;
@@ -211,21 +212,50 @@ public final class SagaSubscription implements AutoCloseable {
     }
 
     /**
-     * Stop the poller and then release the timer lease (if gated), so no other instance takes the lease while a poll is
-     * running here. A running poll gets 5 seconds to finish before it is interrupted. If it is still running when this
-     * method returns, the lease is released from a daemon thread once the poll ends.
+     * Stop the poller and then release the timer lease (if gated). A running poll finishes the timer fire or replayed
+     * input it is on and starts no other. It gets 5 seconds before it is interrupted, and 5 more after that.
+     * <p>
+     * The lease is released even if the poll is still running then, since it would otherwise be renewed for as long as
+     * the application runs and no instance would fire this saga's timers. Another instance can then dispatch that
+     * timer's or input's commands again, and a warning says so. Interrupting the calling thread interrupts the poll at
+     * once, the lease is still released, and the thread's interrupt status is set when this returns.
      */
     @Override
     public void close() {
-        ExecutorShutdown.shutdownSafely(timerPoller, 5, TimeUnit.SECONDS);
-        if (timerPoller.isTerminated()) {
-            releaseTimerLease();
-        } else {
-            Thread.ofPlatform().daemon().name("occurrent-saga-timer-lease-release-" + subscription.id()).start(() -> {
-                // ExecutorService.close() returns only when the executor has terminated, also if this thread is interrupted
-                timerPoller.close();
-                releaseTimerLease();
-            });
+        timerPoller.shutdown();
+        boolean interrupted = false;
+        try {
+            if (!timerPoller.awaitTermination(POLL_GRACE.toNanos(), TimeUnit.NANOSECONDS)) {
+                timerPoller.shutdownNow();
+            }
+        } catch (InterruptedException e) {
+            interrupted = true;
+            timerPoller.shutdownNow();
+        }
+        interrupted |= awaitInterruptedPoll();
+        if (!timerPoller.isTerminated()) {
+            log.warn("The timer poll of saga subscription '{}' is still running, so another instance can dispatch that timer's commands again", subscription.id());
+        }
+        // Released before the interrupt status is set again, since the strategy's store client may refuse to work on an
+        // interrupted thread
+        releaseTimerLease();
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    // Returns whether the calling thread was interrupted while waiting. An interrupt does not cut the wait short, since
+    // the poll has only just been interrupted itself
+    private boolean awaitInterruptedPoll() {
+        long deadline = System.nanoTime() + INTERRUPTED_POLL_GRACE.toNanos();
+        boolean interrupted = false;
+        while (true) {
+            try {
+                timerPoller.awaitTermination(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
+                return interrupted;
+            } catch (InterruptedException e) {
+                interrupted = true;
+            }
         }
     }
 
