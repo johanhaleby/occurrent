@@ -548,6 +548,132 @@ class BlockingHandoverCallerCodeOutsideTheLockTest {
         THROWS, RETURNS_NULL
     }
 
+    @Test
+    void a_waiting_payload_whose_key_the_drain_cannot_check_is_refused() {
+        Hold replaying = new Hold();
+        BlockingHandover<String, CheckedKey> handover = checkedKeyHandover(holdingOn("h", replaying), payload ->
+                new CheckedKey(payload, payload.equals("k") ? BlockingHandoverCallerCodeOutsideTheLockTest::failKey : () -> {
+                }));
+        Future<Boolean> catchUp = executor.submit(() -> handover.catchUp(new Source(List.of("h"), false)));
+        replaying.awaitEntered();
+        Caller caller = startCaller(() -> handover.accept("k"));
+        awaitWaiting(new AtomicReference<>(caller.thread()));
+
+        replaying.release();
+
+        try {
+            assertRefused(caller);
+            assertThat(catchUp).failsWithin(WAIT)
+                    .withThrowableOfType(ExecutionException.class)
+                    .havingRootCause()
+                    .withMessage("bad key");
+            assertThat(delivered).containsExactly("h");
+        } finally {
+            caller.thread().interrupt();
+        }
+    }
+
+    @Test
+    void a_waiting_repeat_whose_key_cannot_be_checked_after_the_delivery_is_refused() {
+        Hold replaying = new Hold();
+        BlockingHandover<String, CheckedKey> handover = checkedKeyHandover(holdingOn("h", replaying), payload ->
+                new CheckedKey(payload.substring(0, 1), () -> {
+                    // Fails from the first check made once the earlier payload with this key was delivered
+                    if (payload.equals("a2") && delivered.contains("a1")) {
+                        failKey();
+                    }
+                }));
+        Future<Boolean> catchUp = executor.submit(() -> handover.catchUp(new Source(List.of("h"), false)));
+        replaying.awaitEntered();
+        Caller first = startCaller(() -> handover.accept("a1"));
+        awaitWaiting(new AtomicReference<>(first.thread()));
+        Caller repeat = startCaller(() -> handover.accept("a2"));
+        awaitWaiting(new AtomicReference<>(repeat.thread()));
+
+        replaying.release();
+
+        try {
+            assertRefused(repeat);
+            assertThat(first.outcome()).succeedsWithin(WAIT);
+            assertThat(catchUp).failsWithin(WAIT)
+                    .withThrowableOfType(ExecutionException.class)
+                    .havingRootCause()
+                    .withMessage("bad key");
+            assertThat(delivered).containsExactly("h", "a1");
+        } finally {
+            first.thread().interrupt();
+            repeat.thread().interrupt();
+        }
+    }
+
+    @Test
+    void a_round_interrupted_while_checking_keys_leaves_its_payloads_for_a_later_catch_up() {
+        Hold replaying = new Hold();
+        AtomicBoolean failed = new AtomicBoolean();
+        BlockingHandover<String, CheckedKey> handover = checkedKeyHandover(holdingOn("h", replaying), payload ->
+                new CheckedKey(payload, () -> {
+                    if (payload.equals("bad") && failed.compareAndSet(false, true)) {
+                        Thread.currentThread().interrupt();
+                        failKey();
+                    }
+                }));
+        Future<Boolean> catchUp = executor.submit(() -> handover.catchUp(new Source(List.of("h"), false)));
+        replaying.awaitEntered();
+        assertThat(executor.submit(() -> {
+            handover.acceptReportingDelivery("a");
+            handover.acceptReportingDelivery("bad");
+        })).succeedsWithin(WAIT);
+        replaying.release();
+        assertThat(catchUp).failsWithin(WAIT)
+                .withThrowableOfType(ExecutionException.class)
+                .havingRootCause()
+                .withMessage("bad key");
+        assertThat(delivered).containsExactly("h");
+
+        Future<Boolean> later = executor.submit(() -> handover.catchUp(new Source(List.of(), true)));
+
+        assertThat(later).succeedsWithin(WAIT).isEqualTo(true);
+        assertThat(delivered).containsExactly("h", "a", "bad");
+    }
+
+    private static void assertRefused(Caller caller) {
+        assertThat(caller.outcome()).failsWithin(WAIT)
+                .withThrowableOfType(ExecutionException.class)
+                .havingCause()
+                .isInstanceOf(BlockingHandover.PreDispatchRefusalException.class);
+    }
+
+    private static void failKey() {
+        throw new IllegalStateException("bad key");
+    }
+
+    private static BlockingHandover<String, CheckedKey> checkedKeyHandover(Consumer<String> deliver,
+                                                                           Function<String, CheckedKey> dedupId) {
+        return BlockingHandover.create(deliver, dedupId, CatchupThenLiveOptions.defaults(), NOUN);
+    }
+
+    // A dedup key whose hashCode runs the test's check before it hashes
+    private static final class CheckedKey {
+        private final String id;
+        private final Runnable check;
+
+        private CheckedKey(String id, Runnable check) {
+            this.id = id;
+            this.check = check;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            return other instanceof CheckedKey key && id.equals(key.id);
+        }
+
+        @Override
+        public int hashCode() {
+            check.run();
+            return id.hashCode();
+        }
+    }
+
     private record Caller(Thread thread, Future<?> outcome) {
     }
 

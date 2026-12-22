@@ -28,14 +28,12 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Queue;
-import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -304,11 +302,9 @@ public final class BlockingHandover<T, K> {
     // for neither: it is dropped rather than raced, and the first attempt's own success or failure is what decides
     // deliveredIds. Without this a key could be marked delivered before deliver.accept(payload) actually succeeds,
     // and a delivery that then throws would leave a broker redelivery of the same payload silently skipped.
-    private final Set<K> inFlight = new HashSet<>();
-    // Payloads fed through acceptReportingDelivery(..) that a drain took while a live delivery of the same key was still
-    // running, by key. Their caller was told they were handled and offers nothing again, so the running attempt owes
-    // them. Its success applies the event and drops the entry, and its failure delivers the payload again (#1677).
-    private final Map<K, T> owedByInFlight = new HashMap<>();
+    // Each entry maps to itself, so a lookup by key finds the reservation that holds it. Released through that
+    // reservation, which calls none of the key's methods, so a key that throws cannot stay reserved.
+    private final Map<Reservation, Reservation> inFlight = new HashMap<>();
     private boolean live = false;
     private boolean stopped = false;
     // While a replay runs, live payloads buffer even on a handover that was already live, because a view that buffers
@@ -561,7 +557,7 @@ public final class BlockingHandover<T, K> {
     // the payload is then offered again with it, since the handover can have changed state meanwhile.
     private Answer offer(T payload, boolean waitUntilApplied, @Nullable K key) {
         Objects.requireNonNull(payload, "payload cannot be null");
-        K deliverKey = null;
+        Reservation reserved = null;
         Source<T> replayedBy = null;
         Answer notHandled = null;
         boolean needsKey = false;
@@ -599,7 +595,7 @@ public final class BlockingHandover<T, K> {
                     if (replayedBy != null) {
                         replayCallbacksRunning++;
                     }
-                } else if (!inFlight.add(key)) {
+                } else if ((reserved = reserve(key)) == null) {
                     // A concurrent delivery of the same key is running right now, outside this lock, and its own
                     // success or failure is what decides deliveredIds (see the inFlight field javadoc). This call
                     // cannot wait for that attempt without blocking under the lock, and reporting delivered would
@@ -607,8 +603,6 @@ public final class BlockingHandover<T, K> {
                     // will if that attempt throws. Reporting it dropped is always safe to retry, since a
                     // redelivery of the same key lands on deliveredIds once the in-flight attempt actually finishes.
                     notHandled = Answer.STILL_DELIVERING;
-                } else {
-                    deliverKey = key;
                 }
             } else if (stopped) {
                 // Dropped rather than buffered: the replay that would have drained this buffer was stopped, so
@@ -651,7 +645,7 @@ public final class BlockingHandover<T, K> {
         if (notHandled != null) {
             return notHandled;
         }
-        deliverLive(payload, deliverKey, replayedBy);
+        deliverLive(payload, reserved, replayedBy);
         return Answer.APPLIED;
     }
 
@@ -714,7 +708,7 @@ public final class BlockingHandover<T, K> {
     // The key is null until a live handover needs it, the same as in offer(..)
     private boolean acceptIfLive(T payload, @Nullable K key) {
         Objects.requireNonNull(payload, "payload cannot be null");
-        K deliverKey = null;
+        Reservation reserved = null;
         Source<T> replayedBy = null;
         boolean needsKey = false;
         boolean landed;
@@ -740,11 +734,9 @@ public final class BlockingHandover<T, K> {
                         replayCallbacksRunning++;
                     }
                     landed = true;
-                } else if (!inFlight.add(key)) {
-                    landed = false;
                 } else {
-                    deliverKey = key;
-                    landed = true;
+                    reserved = reserve(key);
+                    landed = reserved != null;
                 }
             }
         }
@@ -752,8 +744,8 @@ public final class BlockingHandover<T, K> {
             return acceptIfLive(payload, dedupKeyToDecideWith(payload));
         }
         try {
-            if (deliverKey != null) {
-                deliverOutsideLock(payload, deliverKey);
+            if (reserved != null) {
+                deliverOutsideLock(payload, reserved);
             } else if (replayedBy != null) {
                 reportAlreadyDeliveredByReplay(replayedBy, payload);
             }
@@ -1817,10 +1809,10 @@ public final class BlockingHandover<T, K> {
         return true;
     }
 
-    private void deliverLive(T payload, @Nullable K deliverKey, @Nullable Source<T> replayedBy) {
+    private void deliverLive(T payload, @Nullable Reservation reserved, @Nullable Source<T> replayedBy) {
         try {
-            if (deliverKey != null) {
-                deliverOutsideLock(payload, deliverKey);
+            if (reserved != null) {
+                deliverOutsideLock(payload, reserved);
             } else if (replayedBy != null) {
                 reportAlreadyDeliveredByReplay(replayedBy, payload);
             }
@@ -2266,13 +2258,13 @@ public final class BlockingHandover<T, K> {
     // Answers true when the drain ended, live or stopped, false once it delivered a round.
     private boolean deliverRound(Drain<T> drain) {
         List<Held<T>> toDeliver;
-        List<K> keysToDeliver;
+        List<Reservation> reservations;
         List<Held<T>> alreadyReplayed;
         // Payloads whose key an earlier one in this drain, or a live delivery still running, has reserved. Answered by
         // whether that delivery applied the key.
         List<Held<T>> repeats;
         List<K> repeatKeys;
-        // Every payload taken below that this drain still has to answer, in buffer order.
+        // Every payload taken below, in buffer order. The ones not answered yet are still this drain's to answer.
         List<Held<T>> taken;
         Source<T> replayedBy;
         List<Held<T>> undecided;
@@ -2305,55 +2297,88 @@ public final class BlockingHandover<T, K> {
                 }
             }
         }
-        synchronized (lock) {
-            throwIfBufferOverflowedUnderLock();
-            replayedBy = this.source;
-            taken = new ArrayList<>(undecided.size());
-            toDeliver = new ArrayList<>(undecided.size());
-            keysToDeliver = new ArrayList<>(undecided.size());
-            alreadyReplayed = new ArrayList<>();
-            repeats = new ArrayList<>();
-            repeatKeys = new ArrayList<>();
-            for (int i = 0; i < keyed.size(); i++) {
-                Held<T> buffered = keyed.get(i);
-                // The copied payloads still in the buffer are at its front, in the same order. One that is not next
-                // was answered or given up on while the keys were read.
-                if (buffer.peek() != buffered) {
-                    continue;
-                }
-                buffer.remove();
-                K key = keys.get(i);
-                if (deliveredIds.contains(key)) {
-                    buffered.answer(Answer.APPLIED, null);
-                    continue;
-                }
-                taken.add(buffered);
-                if (replayedIds.contains(key)) {
-                    // Applied by the replay already, so delivering it again would apply it twice. Collected instead,
-                    // for the call the source is owed once this lock is released (ADR 137).
-                    alreadyReplayed.add(buffered);
-                    continue;
-                }
-                // Reserved here, before anything is delivered, but not recorded delivered here (#588): a delivery that
-                // throws must not poison a later legitimate redelivery of the same payload, so deliveredIds is only
-                // written once deliverOutsideLock knows the call actually succeeded.
-                if (inFlight.add(key)) {
-                    toDeliver.add(buffered);
-                    keysToDeliver.add(key);
-                } else {
-                    repeats.add(buffered);
-                    repeatKeys.add(key);
-                }
-            }
-            // Counted under the lock that took them, so a catch-up that starts once this drain ends waits for these
-            // calls rather than replaying while the previous replay's source is still being told about them.
-            replayCallbacksRunning += alreadyReplayed.size();
-            lock.notifyAll();
-        }
+        taken = new ArrayList<>(undecided.size());
+        toDeliver = new ArrayList<>(undecided.size());
+        reservations = new ArrayList<>(undecided.size());
+        alreadyReplayed = new ArrayList<>();
+        repeats = new ArrayList<>();
+        repeatKeys = new ArrayList<>();
+        // Whether deliverTaken was reached, which releases the keys reserved for toDeliver itself
+        boolean keysHandedOver = false;
+        // A key's hashCode or equals can throw anywhere below, so every step that follows a take is inside this try
         try {
-            if (deliverTaken(drain, replayedBy, toDeliver, keysToDeliver, alreadyReplayed, taken) < toDeliver.size()) {
+            synchronized (lock) {
+                throwIfBufferOverflowedUnderLock();
+                replayedBy = this.source;
+                for (int i = 0; i < keyed.size(); i++) {
+                    Held<T> buffered = keyed.get(i);
+                    // The copied payloads still in the buffer are at its front, in the same order. One that is not
+                    // next was answered or given up on while the keys were read.
+                    if (buffer.peek() != buffered) {
+                        continue;
+                    }
+                    buffer.remove();
+                    // Listed before the key is checked, so it is still answered if that check throws
+                    taken.add(buffered);
+                    K key = keys.get(i);
+                    if (deliveredIds.contains(key)) {
+                        buffered.answer(Answer.APPLIED, null);
+                        continue;
+                    }
+                    if (replayedIds.contains(key)) {
+                        // Applied by the replay already, so delivering it again would apply it twice. Collected
+                        // instead, for the call the source is owed once this lock is released (ADR 137).
+                        alreadyReplayed.add(buffered);
+                        continue;
+                    }
+                    // Reserved here, before anything is delivered, but not recorded delivered here (#588): a delivery
+                    // that throws must not poison a later legitimate redelivery of the same payload, so deliveredIds
+                    // is only written once deliverOutsideLock knows the call actually succeeded.
+                    Reservation reserved = reserve(key);
+                    if (reserved != null) {
+                        toDeliver.add(buffered);
+                        reservations.add(reserved);
+                    } else {
+                        repeats.add(buffered);
+                        repeatKeys.add(key);
+                    }
+                }
+                // Counted under the lock that took them, so a catch-up that starts once this drain ends waits for
+                // these calls rather than replaying while the previous replay's source is still being told about them.
+                replayCallbacksRunning += alreadyReplayed.size();
+                lock.notifyAll();
+            }
+            keysHandedOver = true;
+            if (deliverTaken(drain, replayedBy, toDeliver, reservations, alreadyReplayed, taken) < toDeliver.size()) {
                 // Stopped before a delivery, in the lock section that decided it.
                 return true;
+            }
+            synchronized (lock) {
+                List<Held<T>> undelivered = new ArrayList<>();
+                for (int i = 0; i < repeats.size(); i++) {
+                    Held<T> repeat = repeats.get(i);
+                    K key = repeatKeys.get(i);
+                    if (deliveredIds.contains(key)) {
+                        repeat.answer(Answer.APPLIED, null);
+                    } else if (repeat.awaited) {
+                        // Its caller throws on this and offers the payload again
+                        repeat.answer(Answer.STILL_DELIVERING, null);
+                    } else {
+                        Reservation holder = inFlight.get(new Reservation(key));
+                        if (holder == null) {
+                            // The attempt that held the key failed during this round, so the next round delivers it
+                            undelivered.add(repeat);
+                        } else if (holder.owed == null) {
+                            // Reported handled to a caller that offers nothing again, so the attempt still running
+                            // owes it
+                            holder.owed = repeat.payload;
+                        }
+                    }
+                }
+                if (!undelivered.isEmpty()) {
+                    putBackUnansweredUnderLock(undelivered);
+                }
+                lock.notifyAll();
             }
         } catch (Throwable e) {
             synchronized (lock) {
@@ -2369,37 +2394,16 @@ public final class BlockingHandover<T, K> {
                     putBackUnansweredUnderLock(taken);
                 } else {
                     // The catch-up records this failure once it reaches catchUp(..), and refuses every payload from
-                    // then on. A payload this drain took but did not apply is answered the same way now, since
-                    // nothing delivers it later.
-                    answerAll(toDeliver, Answer.REFUSED, e);
-                    answerAll(alreadyReplayed, Answer.REFUSED, e);
-                    answerAll(repeats, Answer.REFUSED, e);
+                    // then on. A payload this drain took and has not answered is answered the same way now, since
+                    // nothing delivers it later. One already answered keeps that answer.
+                    answerAll(taken, Answer.REFUSED, e);
+                }
+                if (!keysHandedOver) {
+                    // Released so a later drain does not skip a payload put back under one of these keys
+                    releaseReservations(reservations);
                 }
             }
             throw e;
-        }
-        synchronized (lock) {
-            List<Held<T>> undelivered = new ArrayList<>();
-            for (int i = 0; i < repeats.size(); i++) {
-                Held<T> repeat = repeats.get(i);
-                K key = repeatKeys.get(i);
-                if (deliveredIds.contains(key)) {
-                    repeat.answer(Answer.APPLIED, null);
-                } else if (repeat.awaited) {
-                    // Its caller throws on this and offers the payload again
-                    repeat.answer(Answer.STILL_DELIVERING, null);
-                } else if (inFlight.contains(key)) {
-                    // Reported handled to a caller that offers nothing again, so the attempt still running owes it
-                    owedByInFlight.putIfAbsent(key, repeat.payload);
-                } else {
-                    // The attempt that held the key failed during this round, so the next round delivers it
-                    undelivered.add(repeat);
-                }
-            }
-            if (!undelivered.isEmpty()) {
-                putBackUnansweredUnderLock(undelivered);
-            }
-            lock.notifyAll();
         }
         return false;
     }
@@ -2459,7 +2463,7 @@ public final class BlockingHandover<T, K> {
 
     // Answers how many of toDeliver it delivered before the drain's source stopped it, all of them when none did. A
     // stop ends the drain in the lock section that decides it.
-    private int deliverTaken(Drain<T> drain, Source<T> replayedBy, List<Held<T>> toDeliver, List<K> keysToDeliver, List<Held<T>> alreadyReplayed, List<Held<T>> taken) {
+    private int deliverTaken(Drain<T> drain, Source<T> replayedBy, List<Held<T>> toDeliver, List<Reservation> reservations, List<Held<T>> alreadyReplayed, List<Held<T>> taken) {
         int delivered = 0;
         // The first payload not handed to deliverOutsideLock(..), which releases the key of the one it was handed.
         int notHandedOver = 0;
@@ -2489,8 +2493,8 @@ public final class BlockingHandover<T, K> {
                         if (stopsDrainUnderLock(drain)) {
                             // Released here rather than in the finally below, so a drain that starts after this stop
                             // finds no key of a payload put back still reserved, and does not skip it.
-                            releaseReservations(keysToDeliver.subList(delivered, keysToDeliver.size()));
-                            notHandedOver = keysToDeliver.size();
+                            releaseReservations(reservations.subList(delivered, reservations.size()));
+                            notHandedOver = reservations.size();
                             stopDrainUnderLock(drain, taken);
                             return delivered;
                         }
@@ -2498,7 +2502,7 @@ public final class BlockingHandover<T, K> {
                 }
                 Held<T> buffered = toDeliver.get(delivered);
                 notHandedOver = delivered + 1;
-                deliverOutsideLock(buffered.payload, keysToDeliver.get(delivered));
+                deliverOutsideLock(buffered.payload, reservations.get(delivered));
                 // Answered as each one is applied rather than after the whole drain, so its caller stops waiting as
                 // soon as its own payload is applied.
                 answer(buffered, Answer.APPLIED);
@@ -2510,7 +2514,7 @@ public final class BlockingHandover<T, K> {
             // a redelivery of one of those payloads would be dropped without ever being handled. Releasing them
             // here is what keeps the failure recoverable: the catch-up records the failure, the caller sees it,
             // and the payloads are still eligible when the source offers them again.
-            releaseReservations(keysToDeliver.subList(notHandedOver, keysToDeliver.size()));
+            releaseReservations(reservations.subList(notHandedOver, reservations.size()));
         }
     }
 
@@ -2582,14 +2586,27 @@ public final class BlockingHandover<T, K> {
         lock.notifyAll();
     }
 
-    private void releaseReservations(List<K> keys) {
-        if (keys.isEmpty()) {
+    private void releaseReservations(List<Reservation> reservations) {
+        if (reservations.isEmpty()) {
             return;
         }
         synchronized (lock) {
-            inFlight.removeAll(keys);
-            lock.notifyAll();
+            reservations.forEach(this::release);
         }
+    }
+
+    // Assumes lock is held. Null when another attempt holds the key.
+    private @Nullable Reservation reserve(K key) {
+        Reservation reservation = new Reservation(key);
+        return inFlight.putIfAbsent(reservation, reservation) == null ? reservation : null;
+    }
+
+    // Assumes lock is held. Marked first, so the removal matches this reservation by reference and compares no key.
+    // Wakes the waiters here, so a release on the way out of a throw cannot leave a catch-up asleep.
+    private void release(Reservation reservation) {
+        reservation.released = true;
+        inFlight.remove(reservation);
+        lock.notifyAll();
     }
 
     private K dedupKey(T payload) {
@@ -2609,19 +2626,19 @@ public final class BlockingHandover<T, K> {
     }
 
     // Runs deliver outside the lock, then reports the outcome back under it: success moves the key from in-flight
-    // to delivered, failure only clears the in-flight marker, so a payload whose delivery threw is not recorded and
+    // to delivered, failure only releases the reservation, so a payload whose delivery threw is not recorded and
     // a later redelivery is free to try again. Only live deliveries reach here, so only they write deliveredIds. The
     // replay writes replayedIds instead.
     // A payload a drain left owed to this attempt is applied by its success. Its failure hands that payload to the
     // drain of the catch-up holding live off, or, on a live handover, delivers it here under the key this attempt still
     // holds, before this attempt's own failure is thrown.
-    private void deliverOutsideLock(T payload, K key) {
-        deliverOutsideLock(payload, key, false);
+    private void deliverOutsideLock(T payload, Reservation reserved) {
+        deliverOutsideLock(payload, reserved, false);
     }
 
     // An owed retry's failure is recorded in the lock section that releases its key and wakes the waiters, so no
     // offer reserves the key and no catch-up takes the replay turn before the handover is failed.
-    private void deliverOutsideLock(T payload, K key, boolean owedRetry) {
+    private void deliverOutsideLock(T payload, Reservation reserved, boolean owedRetry) {
         boolean succeeded = false;
         @Nullable Throwable failure = null;
         try {
@@ -2645,23 +2662,32 @@ public final class BlockingHandover<T, K> {
                 if (owedRetry && !succeeded) {
                     recordFailureOfDrainUnderLock(failure);
                 }
-                owed = owedByInFlight.remove(key);
+                owed = reserved.owed;
+                reserved.owed = null;
                 if (succeeded) {
-                    deliveredIds.add(key);
                     owed = null;
-                } else if (owed != null && !live) {
-                    // The drain of the catch-up holding live off takes it, or the next catch-up's drain after a stop.
-                    // A failed handover drains nothing, and what replaces it replays the payload from the store
-                    buffer.add(new Held<>(owed, false));
-                    owed = null;
-                }
-                if (owed == null) {
-                    inFlight.remove(key);
+                    try {
+                        deliveredIds.add(reserved.key);
+                    } finally {
+                        // Recording the key calls its methods, and one that throws must not leave it reserved
+                        release(reserved);
+                    }
+                } else {
+                    if (owed != null && !live) {
+                        // The drain of the catch-up holding live off takes it, or the next catch-up's drain after a
+                        // stop. A failed handover drains nothing, and what replaces it replays the payload from the
+                        // store
+                        buffer.add(new Held<>(owed, false));
+                        owed = null;
+                    }
+                    if (owed == null) {
+                        release(reserved);
+                    }
                 }
                 lock.notifyAll();
             }
             if (owed != null) {
-                deliverOwed(owed, key);
+                deliverOwed(owed, reserved);
             }
         }
     }
@@ -2669,12 +2695,44 @@ public final class BlockingHandover<T, K> {
     // Runs while the handover is live, on the thread whose own attempt at the key failed, which still holds the key in
     // inFlight. Nothing offers the payload again, so a failure here fails the handover the way a drain's failure
     // does, and what replaces it replays the payload from the store. The failure is recorded before the key is released.
-    private void deliverOwed(T owed, K key) {
+    private void deliverOwed(T owed, Reservation reserved) {
         try {
-            deliverOutsideLock(owed, key, true);
+            deliverOutsideLock(owed, reserved, true);
         } catch (Throwable e) {
             log.error("The {} failed to apply a payload it had already reported handled, after another delivery of "
                     + "the same payload failed. It refuses every later payload.", describe(), e);
+        }
+    }
+
+    // One attempt's hold on a dedup key. The hash is computed once, so releasing never asks the key for it again, and
+    // once released it equals only itself.
+    private final class Reservation {
+        private final K key;
+        private final int hash;
+        // Guarded by lock
+        private boolean released;
+        // Guarded by lock. A payload fed through acceptReportingDelivery(..) that a drain took while this attempt still
+        // held the key. Its caller was told it was handled and offers nothing again, so this attempt owes it. Success
+        // applies the event and drops the payload, and failure delivers it again (#1677).
+        private @Nullable T owed;
+
+        private Reservation(K key) {
+            this.key = key;
+            this.hash = key.hashCode();
+        }
+
+        @Override
+        public boolean equals(@Nullable Object other) {
+            if (this == other) {
+                return true;
+            }
+            return other instanceof BlockingHandover<?, ?>.Reservation reservation && !released && !reservation.released
+                    && (key == reservation.key || key.equals(reservation.key));
+        }
+
+        @Override
+        public int hashCode() {
+            return hash;
         }
     }
 
