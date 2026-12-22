@@ -3730,7 +3730,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         boolean noLive = delegatedStartAt == null;
         Function<Checkpoint, StartAt> goLiveFrom = position -> {
             // Not for a replay a resume at a given position left parked, since a takeover replays again and stores
-            if (!replay.leftOutOfAResumeAtAPosition && takesOverLostLiveStarts() && made != null && made.owner() == this && samePosition(position, liveStart)
+            if (!leftOutOfAResumeAtAPosition(subscriptionId, replay) && takesOverLostLiveStarts() && made != null && made.owner() == this && samePosition(position, liveStart)
                     && subscribed.get(subscriptionId) == made) {
                 handedOver.put(subscriptionId, new HandedOver(this, made, position, handoverStart.replayAgainFrom(position), replay, new AtomicBoolean(), new AtomicBoolean(), noLive,
                         handoverStart.startsAtTheBeginning()));
@@ -3743,7 +3743,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         return StartAt.dynamic(this.<Supplier<StartAt>, UseCheckpointInStorage>returnIfCheckpointStorageConfigIs(UseCheckpointInStorage.class,
                         cfg -> () -> {
                             // Not remembered as handed over either, since a takeover stores where it replays again from
-                            if (replay.leftOutOfAResumeAtAPosition) {
+                            if (leftOutOfAResumeAtAPosition(subscriptionId, replay)) {
                                 return StartAt.checkpoint(liveStart);
                             }
                             Checkpoint position = cfg.storage().read(subscriptionId);
@@ -3757,6 +3757,35 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                             return goLiveFrom.apply(position);
                         })
                 .orElse(() -> goLiveFrom.apply(liveStart)));
+    }
+
+    // Whether a resume at a given position left the replay parked over a position it stored. Where a read of that
+    // position threw, storage is read again first, and the mark is lifted once it holds no position, so the replay is
+    // taken over as before. A read that throws again keeps the mark, so the replay still stores nothing over it. Takes
+    // no lock, since the live delegate can ask on a thread of its own, and the position is unknown only once the resume
+    // that set the mark has ended
+    private boolean leftOutOfAResumeAtAPosition(String subscriptionId, ReplayState replay) {
+        if (replay.leftOutOfAResumeAtAPosition && replay.storedPositionUnknown) {
+            checkWhatIsStored(subscriptionId, replay);
+        }
+        return replay.leftOutOfAResumeAtAPosition;
+    }
+
+    // Lifts the mark of a replay a resume at a given position left parked when storage holds no position it could write
+    // over. A read that throws keeps the mark and leaves the stored position unknown, so the next handover reads again
+    private void checkWhatIsStored(String subscriptionId, ReplayState leftOut) {
+        boolean nothingStored;
+        try {
+            nothingStored = returnIfCheckpointStorageConfigIs(UseCheckpointInStorage.class, cfg -> cfg.storage().read(subscriptionId) == null).orElse(true);
+        } catch (RuntimeException e) {
+            log.warn("Couldn't read the stored position of catch-up subscription {} after it was resumed at a given position, so its parked catch-up replay stays kept from storing"
+                    + " and storage is read again before it hands over.", subscriptionId, e);
+            return;
+        }
+        if (nothingStored) {
+            leftOut.leftOutOfAResumeAtAPosition = false;
+        }
+        leftOut.storedPositionUnknown = false;
     }
 
     // The start the live delegate gets when the start resolved to firstStartAt and no replay runs. A wrapper startAt
@@ -4430,8 +4459,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         private volatile CompletableFuture<Void> storeUnderWay = CompletableFuture.completedFuture(null);
         // Set under the handover lock once a resume at a given position leaves this parked replay as it is, so it stores
         // no position over the given one, also when it runs again. Never set where no position is stored. Cleared when
-        // that resume fails
+        // that resume fails, and once storage is read and holds no position
         private volatile boolean leftOutOfAResumeAtAPosition = false;
+        // Set under the handover lock along with leftOutOfAResumeAtAPosition while a read of the stored position threw,
+        // so the replay stays kept from storing and its handover reads storage again before it skips the takeover
+        private volatile boolean storedPositionUnknown = false;
         // Whether a resume started it, so it resumes the subscription the live delegate holds instead of subscribing it
         private final boolean resuming;
         // Whether a takeover started it, so a start(true) of the live delegate can have resumed the subscription where
@@ -4480,6 +4512,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             this.hasRun = held.hasRun;
             this.startedOverAnotherCheckpoint = held.startedOverAnotherCheckpoint;
             this.leftOutOfAResumeAtAPosition = held.leftOutOfAResumeAtAPosition;
+            this.storedPositionUnknown = held.storedPositionUnknown;
         }
 
         // The replay a resume runs again once the live delegate lost the live start of this one and its handle failed
@@ -6676,8 +6709,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         // over as before when the live delegate loses the live start it goes live from.
         void end() {
             try (HandoverLock ignored = lockHandover(subscriptionId)) {
-                if (leftOut != null && nothingIsStored()) {
-                    leftOut.leftOutOfAResumeAtAPosition = false;
+                if (leftOut != null) {
+                    leftOut.storedPositionUnknown = true;
+                    checkWhatIsStored(subscriptionId, leftOut);
                 }
                 if (held != null && parkedReplays.remove(subscriptionId, held)) {
                     held.replay().cancelled = true;
@@ -6690,17 +6724,6 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             }
         }
 
-        // A read that throws keeps the mark, so the replay can't write over a position the resume stored
-        private boolean nothingIsStored() {
-            try {
-                return returnIfCheckpointStorageConfigIs(UseCheckpointInStorage.class, cfg -> cfg.storage().read(subscriptionId) == null).orElse(true);
-            } catch (RuntimeException e) {
-                log.warn("Couldn't read the stored position of catch-up subscription {} after it was resumed at a given position, so its parked catch-up replay stays kept from storing"
-                        + " and isn't taken over if the live delegate loses the live start it goes live from.", subscriptionId, e);
-                return false;
-            }
-        }
-
         // Runs a replay the resume held again, so it is as it was before, and returns whether it is. Its next attempt
         // waits on its own thread for the thread of the attempt the resume held to return. It stays held when this model
         // is stopped by then or the CatchupListener throws as it starts. A replay left out may store positions again.
@@ -6708,6 +6731,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             if (leftOut != null) {
                 try (HandoverLock ignored = lockHandover(subscriptionId)) {
                     leftOut.leftOutOfAResumeAtAPosition = false;
+                    leftOut.storedPositionUnknown = false;
                 }
             }
             if (!heldByTheResume) {

@@ -56,7 +56,9 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.stream.IntStream;
 
@@ -462,6 +464,32 @@ class StreamCatchupResumeAtAPositionWhileAReplayAsksWhetherToStoreTest {
         ));
     }
 
+    @Test
+    void replays_from_the_beginning_again_when_the_live_model_loses_the_live_start_the_parked_replay_handed_over_to_and_the_resume_could_not_read_the_stored_position() throws Exception {
+        // Given
+        List<Integer> delivered = new CopyOnWriteArrayList<>();
+        // The live model holds the subscription paused until the resume has resumed it, so the read that fails is the first one after that
+        FailsOneReadCheckpointStorage failsOneRead = new FailsOneReadCheckpointStorage(() -> inMemory.isRunning(ID));
+        HistoryLossReportingLiveModel live = new HistoryLossReportingLiveModel(inMemory, failsOneRead);
+        CatchupSubscriptionModelConfig storesNoReplayedPosition = new CatchupSubscriptionModelConfig(100, useCheckpointStorage(failsOneRead).andPersistCheckpointDuringCatchupPhaseWhen(event -> false));
+        aReplayThatStoresNoPositionAndThatAResumeAtAPositionLeftParked(live, storesNoReplayedPosition, event -> delivered.add(positionOf(event)));
+        assertThat(failsOneRead.failed).as("the read after the resume failed").isTrue();
+        assertThat(failsOneRead.read(ID)).as("stored position after the resume").isNull();
+        startUntilTheParkedReplayHasRunAgain();
+        delivered.clear();
+
+        // When
+        Throwable thrown = catchThrowable(() -> live.losesTheHistoryOfAndCannotRestartThere(ID, LIVE_START));
+
+        // Then
+        assertThat(thrown).as("thrown by the history loss").isNull();
+        await("the subscription is taken over and replays again").atMost(WAIT).untilAsserted(() -> assertAll(
+                () -> assertThat(delivered).as("positions of the events delivered after the history loss").containsExactlyElementsOf(IntStream.rangeClosed(1, EVENTS).boxed().toList()),
+                () -> assertThat(inMemory.isPaused(ID)).as("left paused").isFalse(),
+                () -> assertThat(inMemory.isRunning(ID)).as("running").isTrue()
+        ));
+    }
+
     // Held in the action, so it is held whether or not there is checkpoint storage
     private void aReplayThatStoresNoPositionAndThatAResumeAtAPositionLeftParked(RestartableLiveModel restartable, CatchupSubscriptionModelConfig config, Consumer<CloudEvent> action) throws Exception {
         inMemoryLive = restartable;
@@ -644,6 +672,24 @@ class StreamCatchupResumeAtAPositionWhileAReplayAsksWhetherToStoreTest {
 
     private static Checkpoint position(long position) {
         return new StringBasedCheckpoint(CatchupCheckpoints.format(position, 0, EVENTS, LIVE_START));
+    }
+
+    // Throws on the first read made once the condition holds, and reads as usual before and after that
+    private static final class FailsOneReadCheckpointStorage extends InMemoryCheckpointStorage {
+        private final BooleanSupplier once;
+        private final AtomicBoolean failed = new AtomicBoolean();
+
+        private FailsOneReadCheckpointStorage(BooleanSupplier once) {
+            this.once = once;
+        }
+
+        @Override
+        public @Nullable Checkpoint read(String subscriptionId) {
+            if (once.getAsBoolean() && failed.compareAndSet(false, true)) {
+                throw new IllegalStateException("the checkpoint storage is unavailable");
+            }
+            return super.read(subscriptionId);
+        }
     }
 
     // Restarts at any position, as a MongoDB model does at a resume token it can read. Asks for the start before it looks
