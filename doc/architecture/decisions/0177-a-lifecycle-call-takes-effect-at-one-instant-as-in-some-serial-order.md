@@ -109,8 +109,10 @@ seconds for that store before it stores the position it was given, and throws wh
 replay delivers no further event, and after a pause or a stop none until `start(true)` or `resumeSubscription(X)` runs it again. S2 holds either way, because the replay let the event through before the call took effect. A cancel made from inside
 X's action doesn't wait for that action, which can only return after the cancel does. In the blocking catch-up a
 `stop()` made there is handed to the lifecycle thread and takes effect once the action has returned, so it has no
-action of X to wait for. A cancel of X after a `stop()`
-parked its replay doesn't wait again, since the stop did. `shutdown()` doesn't wait. A `start(..)` whose wrapped model
+action of X to wait for. A cancel, a pause or a stop waits for the call to X's action whichever run of the replay
+let it through. So it waits also when an earlier `stop()` or `pauseSubscription(X)` parked the replay, which can
+still be waiting, and also when a `start(true)` or a `resumeSubscription(X)` ran the replay again since. `shutdown()`
+doesn't wait. A `start(..)` whose wrapped model
 throws before it started parks a replay a subscribe began while it ran, and doesn't wait either, since it takes back
 nothing a caller asked for. Like a stop, it tells the call to X's action that the event is no longer wanted, so an
 action that waits for a competing consumer's lease returns, and a later `start(true)` runs the replay again instead of
