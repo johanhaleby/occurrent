@@ -106,14 +106,22 @@ class RabbitMqDeliveryFailureActionTest {
         RabbitMqDestination parkingDestination = RabbitMqDestination.of("exchange", "routingKey");
         doThrow(new RabbitMqPublishException("publish failed"))
                 .when(parkingPublisher).publish("exchange", "routingKey", new BasicProperties(), new byte[0]);
+        Logger log = LoggerFactory.getLogger("RabbitMqDeliveryFailureActionTest.noCopyParked");
+        ListAppender<ILoggingEvent> logged = captureLogOf(log);
         RabbitMqDeliveryFailureAction action = new RabbitMqDeliveryFailureAction(consumeChannel, DeliveryFailurePolicy.PARK,
-                parkingPublisher, parkingDestination, LoggerFactory.getLogger(getClass()));
+                parkingPublisher, parkingDestination, log);
 
         RabbitMqHeldWindow.Outcome outcome = action.apply(42L, new BasicProperties(), new byte[0], () -> true);
 
         assertThat(outcome).isEqualTo(RabbitMqHeldWindow.Outcome.FAILED);
         verify(consumeChannel, never()).basicNack(anyLong(), anyBoolean(), anyBoolean());
         verify(consumeChannel, never()).basicAck(anyLong(), anyBoolean());
+        assertThat(logged.list).singleElement().satisfies(event -> assertAll(
+                () -> assertThat(event.getLevel()).isEqualTo(Level.WARN),
+                () -> assertThat(event.getFormattedMessage())
+                        .contains("Failed to park delivery tag 42", "no copy was parked",
+                                "The original was not acknowledged here")
+                        .doesNotContain("Holding", "try again", "next poll")));
     }
 
     /**

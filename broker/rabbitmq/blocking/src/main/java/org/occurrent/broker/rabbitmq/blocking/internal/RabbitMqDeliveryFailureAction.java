@@ -217,8 +217,8 @@ public final class RabbitMqDeliveryFailureAction implements AutoCloseable {
             requireNonNull(parkingPublisher).publish(destination.exchange(), destination.routingKey(), parkedProperties, body);
         } catch (RuntimeException e) {
             if (noCopyParked(e)) {
-                log.warn("Failed to park delivery tag {}, and no copy was parked. Holding it unacknowledged to try " +
-                        "again on the next poll.", deliveryTag, e);
+                log.warn("Failed to park delivery tag {}, and no copy was parked. The original was not acknowledged here.",
+                        deliveryTag, e);
                 return RabbitMqHeldWindow.Outcome.FAILED;
             }
             log.error("Parking delivery tag {} failed after the copy may have reached the broker, so it may or may not " +
