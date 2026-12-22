@@ -44,8 +44,13 @@ import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
 import reactor.core.scheduler.Schedulers;
 
+import java.lang.management.LockInfo;
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadInfo;
+import java.lang.reflect.Field;
 import java.net.URI;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -54,6 +59,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
@@ -78,6 +84,9 @@ class ReactorCatchupHandOverWokenByAStartTest {
     private static final String LOSING = "losing";
     private static final String PARKED = "parked";
     private static final String UNRELATED = "unrelated";
+    // A start decides the proposals in the order of a map of ids, which holds these two in this order
+    private static final String FIRST = "a";
+    private static final String SECOND = "b";
     private static final String LIVE_EVENT = "live-1";
     private static final String START_FAILED = "the wrapped model failed to start";
     private static final String HOOK = ReactorCatchupHandOverWokenByAStartTest.class.getName();
@@ -609,6 +618,108 @@ class ReactorCatchupHandOverWokenByAStartTest {
         );
     }
 
+    // A start(true) that throws clears no pause. It holds the pause asked for the proposed takeover of FIRST, the
+    // takeover is committed before the start releases that hold, and its handover reads the pauses while the start
+    // releases it. The proposal of SECOND, decided after that of FIRST, keeps the start from releasing until then.
+    @Test
+    void a_pause_of_a_proposed_takeover_holds_it_when_it_commits_before_a_throwing_start_releases_the_pause() throws Exception {
+        ScriptedReader reader = new ScriptedReader();
+        RunReportingModel wrapped = new RunReportingModel();
+        wrapped.refusesToPauseWhatItHoldsPaused = true;
+        ReactorStreamCatchupSubscriptionModel catchup = new ReactorStreamCatchupSubscriptionModel(wrapped, reader);
+        BlockingAction firstAction = new BlockingAction(cloudEvent -> false);
+        catchup.subscribe(FIRST, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), firstAction)
+                .waitUntilStarted().block(DEADLINE);
+        catchup.subscribe(SECOND, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), new BlockingAction(cloudEvent -> false))
+                .waitUntilStarted().block(DEADLINE);
+        awaitNoReplayInFlight(catchup);
+        HistoryLossHandling.TakeOver takeOver = report(wrapped, FIRST, wrapped.positionOf(FIRST), new Run());
+        report(wrapped, SECOND, wrapped.positionOf(SECOND), new Run());
+        wrapped.pauseSubscription(FIRST);
+        catchup.pauseSubscription(FIRST);
+        Sinks.Empty<Void> reads = reader.blockReads();
+
+        AtomicReference<@Nullable Throwable> startFailure = new AtomicReference<>();
+        Thread start = new Thread(() -> run(() -> catchup.start(true), startFailure), "start");
+        List<String> decided = new CopyOnWriteArrayList<>();
+        CountDownLatch decidingSecond = new CountDownLatch(1);
+        CountDownLatch decideSecond = new CountDownLatch(1);
+        wrapped.beforeTheNextStart = () -> {
+            wrapped.beforeLatestRun = id -> {
+                if (Thread.currentThread() == start) {
+                    decided.add(id);
+                    if (id.equals(SECOND)) {
+                        decidingSecond.countDown();
+                        awaitInside(decideSecond, "the decision of " + SECOND + " was never released");
+                    }
+                }
+            };
+            throw new IllegalStateException(START_FAILED);
+        };
+        AtomicReference<@Nullable Throwable> readFailure = new AtomicReference<>();
+        Thread readsOfFirst = new Thread(() -> run(reads::tryEmitEmpty, readFailure), "reads");
+        Object taking;
+        try {
+            start.start();
+            awaitLatch(decidingSecond, "the start never decided " + SECOND);
+            assertThat(decided).as("order the start decided the proposals in").containsExactly(FIRST, SECOND);
+            takeOver.afterPause().run();
+            Object support = fieldOfType(catchup, NamedCatchupSupport.class);
+            taking = requireNonNull(((Map<?, ?>) fieldNamed(support, "catchingUp")).get(FIRST), "takeover replay of " + FIRST);
+            Object pendingPause = fieldNamed(taking, "pendingPause");
+            synchronized (pendingPause) {
+                readsOfFirst.start();
+                await().atMost(DEADLINE).until(() -> isHandingOverBlockedOn(pendingPause));
+                decideSecond.countDown();
+                await().atMost(DEADLINE).until(() -> start.getState() == Thread.State.BLOCKED);
+            }
+            start.join(DEADLINE.toMillis());
+            readsOfFirst.join(DEADLINE.toMillis());
+            awaitNoReplayInFlight(catchup);
+            // A handover pauses the wrapped subscription under the monitor of its replay
+            synchronized (taking) {
+                assertThat(readFailure.get()).as("failure of the reads of " + FIRST).isNull();
+            }
+            wrapped.deliver(liveEvent(reader));
+
+            assertAll(
+                    () -> assertThat(start.isAlive()).as("start still running").isFalse(),
+                    () -> assertThat(startFailure.get()).as("failure of the start").hasMessage(START_FAILED),
+                    () -> assertThat(wrapped.isPaused(FIRST)).as(FIRST + " still paused by the wrapped model").isTrue(),
+                    () -> assertThat(firstAction.received).as("events given to " + FIRST).doesNotContain(LIVE_EVENT)
+            );
+        } finally {
+            decideSecond.countDown();
+            reads.tryEmitEmpty();
+            start.join(BLOCKED_DEADLINE.toMillis());
+            catchup.shutdown();
+        }
+    }
+
+    // Whether a handover waits for the monitor of pendingPause, which the calling thread holds
+    private static boolean isHandingOverBlockedOn(Object pendingPause) {
+        for (ThreadInfo thread : ManagementFactory.getThreadMXBean().dumpAllThreads(false, false)) {
+            LockInfo lock = thread.getLockInfo();
+            if (thread.getThreadState() == Thread.State.BLOCKED && lock != null && lock.getIdentityHashCode() == System.identityHashCode(pendingPause)) {
+                return Arrays.stream(thread.getStackTrace()).anyMatch(frame -> frame.getMethodName().equals("handOver"));
+            }
+        }
+        return false;
+    }
+
+    private static Object fieldNamed(Object owner, String name) throws ReflectiveOperationException {
+        Field field = owner.getClass().getDeclaredField(name);
+        field.setAccessible(true);
+        return requireNonNull(field.get(owner), name);
+    }
+
+    private static Object fieldOfType(Object owner, Class<?> type) throws ReflectiveOperationException {
+        Field field = Arrays.stream(owner.getClass().getDeclaredFields()).filter(candidate -> candidate.getType() == type).findFirst()
+                .orElseThrow(() -> new AssertionError("no field of type " + type.getSimpleName()));
+        field.setAccessible(true);
+        return requireNonNull(field.get(owner), field.getName());
+    }
+
     private static CloudEvent liveEvent(ScriptedReader reader) {
         return OccurrentCloudEventExtension.withPosition(
                 CloudEventBuilder.v1().withId(LIVE_EVENT).withSource(URI.create("urn:test")).withType("live").build(), reader.head + 1);
@@ -818,6 +929,9 @@ class ReactorCatchupHandOverWokenByAStartTest {
         volatile Runnable beforeTheNextStart = () -> {
         };
         final AtomicReference<@Nullable Throwable> liveFailure = new AtomicReference<>();
+        // Run on the thread of every latestRun(..) before it answers
+        volatile Consumer<String> beforeLatestRun = id -> {
+        };
         private final AtomicReference<@Nullable String> deliversTo = new AtomicReference<>();
         private volatile @Nullable CloudEvent delivered;
 
@@ -828,6 +942,7 @@ class ReactorCatchupHandOverWokenByAStartTest {
 
         @Override
         public @Nullable NativeRun latestRun(String subscriptionId) {
+            beforeLatestRun.accept(subscriptionId);
             return latestRuns.get(subscriptionId);
         }
 

@@ -21,7 +21,6 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
-import org.occurrent.subscription.reactor.durable.catchup.NamedCatchupSupport.PendingPause;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
 
