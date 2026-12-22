@@ -249,8 +249,21 @@ that other subscription's stored version on a standalone or replicated server to
 realistic caller produces starts with that prefix by accident, but 0.32.0 had no version key at all, so an id of
 that exact shape worked there like any other, and this is a behaviour change for one that already exists.
 
-If a read model uses such an id, rebuild it under an unused id outside the reserved prefix before upgrading.
-Follow the [recovery runbook](../runbooks/mongodb-subscription-refused-rewind.md) and leave the old key in place.
+If a read model uses such an id, rebuild it under an unused id outside the reserved prefix before upgrading, following
+the [recovery runbook](../runbooks/mongodb-subscription-refused-rewind.md). The runbook keeps existing checkpoints,
+but these keys are the exception. Before 0.33.0 or later writes to the Redis database, move or remove every key with the
+reserved prefix that 0.32.0 wrote as a checkpoint, whatever value it holds.
+
+The write version of a subscription lives at
+`occurrent:checkpoint-version:{<hash tag>}<SHA-256 of the subscription id in hex>`, so the storage reads whatever
+0.32.0 left at that key as the version. From 0.35.0, a call that reads the version there and finds something that isn't a version throws an
+`IllegalStateException` saying
+`Cannot read the write version of subscription "<id>", since what the key "<key>" holds isn't a version. Nothing was written.`
+The storage can't report a checkpoint made only of digits, since that looks exactly like a version, so this step has to
+cover such a key by hand.
+
+`DEL` is safe only before the subscription whose version lives at that key has been written by 0.33.0 or later. After
+that the key can hold that subscription's version, and `DEL` removes it.
 
 ## 5. Five subscription-capability interfaces are renamed
 
