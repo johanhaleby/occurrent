@@ -404,14 +404,7 @@ public class StreamCatchupSubscriptionModel extends AbstractCatchupSubscriptionM
             // that it's done. Gated on the same atomic decision above (not just checked ahead of it), so a superseded
             // attempt reaching this late cannot delete a later attempt's own temporary position.
             if (delegatedStartAt == null && !subscriptionsWasCancelledOrShutdown) {
-                returnIfCheckpointStorageConfigIs(UseCheckpointInStorage.class, cfg -> {
-                    try {
-                        cfg.storage().delete(subscriptionId);
-                    } finally {
-                        positionMayHaveMoved(subscriptionId);
-                    }
-                    return null;
-                });
+                deleteTheCatchupPosition(subscriptionId);
             }
 
             // Store the global position once catch-up is ready so a subscription that got no new events during
@@ -549,14 +542,7 @@ public class StreamCatchupSubscriptionModel extends AbstractCatchupSubscriptionM
             // Gated on the atomic decision above, not just checked ahead of it, for the same reason as the time-based
             // path: a superseded attempt reaching this late must not delete a later attempt's own temporary position.
             if (delegatedStartAt == null && !subscriptionsWasCancelledOrShutdown) {
-                returnIfCheckpointStorageConfigIs(UseCheckpointInStorage.class, cfg -> {
-                    try {
-                        cfg.storage().delete(subscriptionId);
-                    } finally {
-                        positionMayHaveMoved(subscriptionId);
-                    }
-                    return null;
-                });
+                deleteTheCatchupPosition(subscriptionId);
             }
 
             StartAt startAtToUse = startAtToUse(subscriptionId, startAt, delegatedStartAt, handoverStart);

@@ -28,15 +28,18 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
+import org.occurrent.subscription.CatchupCannotResumeException;
 import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.DuplicateSubscriptionIdException;
 import org.occurrent.subscription.GlobalCheckpoint;
+import org.occurrent.subscription.HistoryLossHandling;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StartAt.SubscriptionModelContext;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.UnknownSubscriptionException;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.HistoryLossReportingSubscriptions;
 import org.occurrent.subscription.api.blocking.RepositionableSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.blocking.durable.DurableSubscriptionModel;
@@ -45,6 +48,7 @@ import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
 import org.occurrent.subscription.internal.CatchupCheckpoints;
 
 import java.time.Duration;
+import java.time.OffsetDateTime;
 import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
@@ -90,6 +94,20 @@ class StreamCatchupResumeAtAPositionWhileAReplayAsksWhetherToStoreTest {
     private @Nullable StreamCatchupSubscriptionModel restarted;
 
     private enum LiveModel {IN_MEMORY, DURABLE}
+
+    private enum Replay {
+        POSITION(StartAt.checkpoint(GlobalCheckpoint.of(0)), "position:" + (ASKED_ABOUT - 1) + ";"),
+        // A position store replays a start at the beginning of time by position, so only a given time replays by time
+        TIME(StartAtTime.offsetDateTime(OffsetDateTime.parse("2000-01-01T00:00:00Z")), "position:time;");
+
+        private final StartAt origin;
+        private final String storedBeforeTheResume;
+
+        Replay(StartAt origin, String storedBeforeTheResume) {
+            this.origin = origin;
+            this.storedBeforeTheResume = storedBeforeTheResume;
+        }
+    }
 
     @BeforeEach
     void write_events() {
@@ -367,6 +385,40 @@ class StreamCatchupResumeAtAPositionWhileAReplayAsksWhetherToStoreTest {
         assertTheGivenPositionIsStoredAndARestartDeliversEveryEventAfterIt(given);
     }
 
+    @ParameterizedTest
+    @CsvSource({"POSITION, 2", "POSITION, 5", "TIME, 2", "TIME, 5"})
+    void keeps_the_given_position_stored_when_the_parked_replay_runs_again_and_hands_over_to_a_durable_live_model_its_start_tells_to_store_nothing(Replay replay, int given) throws Exception {
+        // Given
+        aReplayTheResumeLeftParkedOverADurableLiveModelItsStartTellsToStoreNothing(replay, given, new RestartableLiveModel(inMemory, storage));
+
+        // When
+        startUntilTheParkedReplayHasRunAgain();
+
+        // Then
+        assertThat(inMemory.isRunning(ID)).as("the replay handed over").isTrue();
+        assertTheGivenPositionIsStoredAndARestartDeliversEveryEventAfterIt(given);
+    }
+
+    // From the beginning, since only a replay that started there replays again when the live start it handed over is lost
+    @Test
+    void replays_nothing_again_when_the_live_model_loses_the_live_start_the_parked_replay_handed_over_to_a_durable_live_model_its_start_tells_to_store_nothing() throws Exception {
+        // Given
+        HistoryLossReportingLiveModel live = new HistoryLossReportingLiveModel(inMemory, storage);
+        aReplayTheResumeLeftParkedOverADurableLiveModelItsStartTellsToStoreNothing(Replay.POSITION, 2, live);
+        startUntilTheParkedReplayHasRunAgain();
+
+        // When
+        live.losesTheHistoryOf(ID, LIVE_START);
+
+        // Then
+        Throwable thrown = catchThrowable(() -> catchup.resumeSubscription(ID));
+        Checkpoint stored = storage.read(ID);
+        assertAll(
+                () -> assertThat(thrown).as("thrown by a resume, since no takeover replay runs").isInstanceOf(CatchupCannotResumeException.class),
+                () -> assertThat(stored == null ? null : stored.asString()).as("stored position").isEqualTo(position(2).asString())
+        );
+    }
+
     private void aSubscribeReplayInThePredicate() throws Exception {
         catchup = catchupOver(new RestartableLiveModel(inMemory, storage));
         subscribeUntilTheReplayIsInThePredicate();
@@ -377,8 +429,26 @@ class StreamCatchupResumeAtAPositionWhileAReplayAsksWhetherToStoreTest {
         subscribeUntilTheReplayIsInThePredicate();
     }
 
+    // A stop parked the replay after it stored a catch-up position and a resume at the given position left it parked. Its
+    // start is null for the durable live model, as a subscription asks that replays from its start on every restart
+    private void aReplayTheResumeLeftParkedOverADurableLiveModelItsStartTellsToStoreNothing(Replay replay, int given, RestartableLiveModel restartable) throws Exception {
+        aLiveModelThatHoldsAnEarlierRunPaused(LiveModel.DURABLE, restartable);
+        catchup.subscribe(ID, StartAt.dynamic(context -> DurableSubscriptionModel.class.isAssignableFrom(context.subscriptionModelType()) ? null : replay.origin), event -> {
+        });
+        awaitTheReplayInThePredicate(replay.storedBeforeTheResume);
+        catchup.stop();
+        catchup.start(false);
+        assertThat(resumeAtUntilItReturnsOrWaitsForTheReplay(given)).as("the resume").succeedsWithin(WAIT);
+        releaseThePredicateAndAwaitTheEndOfTheReplay();
+        inMemory.cancelSubscription(ID);
+    }
+
     private void aLiveModelThatHoldsAnEarlierRunPaused(LiveModel liveModel) {
-        inMemoryLive = new RestartableLiveModel(inMemory, storage);
+        aLiveModelThatHoldsAnEarlierRunPaused(liveModel, new RestartableLiveModel(inMemory, storage));
+    }
+
+    private void aLiveModelThatHoldsAnEarlierRunPaused(LiveModel liveModel, RestartableLiveModel restartable) {
+        inMemoryLive = restartable;
         CheckpointAwareSubscriptionModel live = liveModel == LiveModel.DURABLE ? new DurableSubscriptionModel(inMemoryLive, storage) : inMemoryLive;
         live.subscribe(ID, null, StartAt.now(), event -> {
         });
@@ -428,8 +498,12 @@ class StreamCatchupResumeAtAPositionWhileAReplayAsksWhetherToStoreTest {
     }
 
     private void awaitTheReplayInThePredicate() throws Exception {
+        awaitTheReplayInThePredicate(Replay.POSITION.storedBeforeTheResume);
+    }
+
+    private void awaitTheReplayInThePredicate(String storedBeforeTheResume) throws Exception {
         assertThat(inThePredicate.await(WAIT.toSeconds(), TimeUnit.SECONDS)).as("the replay asks whether to store position " + ASKED_ABOUT).isTrue();
-        assertThat(storage.read(ID).asString()).as("stored position before the resume").startsWith("position:" + (ASKED_ABOUT - 1) + ";");
+        assertThat(storage.read(ID).asString()).as("stored position before the resume").startsWith(storedBeforeTheResume);
     }
 
     private StreamCatchupSubscriptionModel catchupOver(CheckpointAwareSubscriptionModel live) {
@@ -473,7 +547,8 @@ class StreamCatchupResumeAtAPositionWhileAReplayAsksWhetherToStoreTest {
     }
 
     private void assertTheGivenPositionIsStoredAndARestartDeliversEveryEventAfterIt(int given) {
-        String stored = storage.read(ID).asString();
+        Checkpoint storedPosition = storage.read(ID);
+        String stored = storedPosition == null ? null : storedPosition.asString();
         List<Integer> deliveredByTheRestart = positionsDeliveredByARestart();
         assertAll(
                 () -> assertThat(stored).as("stored position").isEqualTo(position(given).asString()),
@@ -506,7 +581,7 @@ class StreamCatchupResumeAtAPositionWhileAReplayAsksWhetherToStoreTest {
 
     // Restarts at any position, as a MongoDB model does at a resume token it can read. Asks for the start before it looks
     // at the id, so a handover it refuses has already asked for the live start
-    private static final class RestartableLiveModel extends HookedSubscriptionModel implements RepositionableSubscriptions {
+    private static class RestartableLiveModel extends HookedSubscriptionModel implements RepositionableSubscriptions {
         private final InMemoryCheckpointStorage storage;
         private final AtomicReference<Thread> subscribingThread = new AtomicReference<>();
         private final AtomicReference<Checkpoint> storedAtTheHandover = new AtomicReference<>();
@@ -538,6 +613,38 @@ class StreamCatchupResumeAtAPositionWhileAReplayAsksWhetherToStoreTest {
         @Override
         public boolean restartsAt(Checkpoint checkpoint) {
             return true;
+        }
+    }
+
+    // Reports a lost history to its listeners, as a MongoDB model with restart-on-history-lost on does, so a catch-up can
+    // take the subscription over
+    private static final class HistoryLossReportingLiveModel extends RestartableLiveModel implements HistoryLossReportingSubscriptions {
+        private final List<HistoryLossListener> listeners = new CopyOnWriteArrayList<>();
+
+        private HistoryLossReportingLiveModel(InMemorySubscriptionModel delegate, InMemoryCheckpointStorage storage) {
+            super(delegate, storage);
+        }
+
+        @Override
+        public void addHistoryLossListener(HistoryLossListener listener) {
+            listeners.add(listener);
+        }
+
+        @Override
+        public void removeHistoryLossListener(HistoryLossListener listener) {
+            listeners.remove(listener);
+        }
+
+        // The first listener that takes the loss over gets the subscription paused, then runs what follows the pause
+        private void losesTheHistoryOf(String subscriptionId, Checkpoint lostFrom) {
+            for (HistoryLossListener listener : listeners) {
+                if (listener.handleHistoryLoss(subscriptionId, lostFrom) instanceof HistoryLossHandling.TakeOver takeOver) {
+                    pauseSubscription(subscriptionId);
+                    takeOver.afterPause().run();
+                    return;
+                }
+            }
+            throw new IllegalStateException("No listener took over the loss of " + lostFrom.asString());
         }
     }
 }

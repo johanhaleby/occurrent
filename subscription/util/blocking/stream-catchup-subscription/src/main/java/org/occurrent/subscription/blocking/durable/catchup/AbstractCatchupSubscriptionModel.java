@@ -3729,7 +3729,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         Subscribed made = subscribed.get(subscriptionId);
         boolean noLive = delegatedStartAt == null;
         Function<Checkpoint, StartAt> goLiveFrom = position -> {
-            if (takesOverLostLiveStarts() && made != null && made.owner() == this && samePosition(position, liveStart)
+            // Not for a replay a resume at a given position left parked, since a takeover replays again and stores
+            if (!replay.leftOutOfAResumeAtAPosition && takesOverLostLiveStarts() && made != null && made.owner() == this && samePosition(position, liveStart)
                     && subscribed.get(subscriptionId) == made) {
                 handedOver.put(subscriptionId, new HandedOver(this, made, position, handoverStart.replayAgainFrom(position), replay, new AtomicBoolean(), new AtomicBoolean(), noLive,
                         handoverStart.startsAtTheBeginning()));
@@ -5062,6 +5063,25 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         currentAttempt.remove(subscriptionId, attempt);
         runningCatchupSubscriptions.remove(subscriptionId);
         return attempt.handingOver;
+    }
+
+    /**
+     * Deletes the position the calling attempt's catch-up stored, for a handover to a live delegate that must not run,
+     * so nothing stored is left for it. Nothing is deleted when a resume at a given position left the replay parked,
+     * since what is stored is then the given position. Called with {@code subscriptionId}'s handover lock held, which
+     * the resume marks the replay under.
+     */
+    protected void deleteTheCatchupPosition(String subscriptionId) {
+        if (CURRENT_ATTEMPT.get().replay.leftOutOfAResumeAtAPosition) {
+            return;
+        }
+        doIfCheckpointStorageConfigIs(UseCheckpointInStorage.class, cfg -> {
+            try {
+                cfg.storage().delete(subscriptionId);
+            } finally {
+                positionMayHaveMoved(subscriptionId);
+            }
+        });
     }
 
     /**
