@@ -1060,11 +1060,10 @@ strategies, needs no change. The Spring Boot starter builds one.
   lease again by then. The `CompetingConsumerStrategy.hasLock` contract asks the same of every strategy.
 * A blocking catch-up replay that a subscribe started, and whose action withdrew an event, runs again once the
   subscription is resumed or `start(true)` is called.
-* A blocking catch-up replay that runs again starts from the checkpoint another node stored meanwhile, so it no longer
-  reads the history before that checkpoint again. When that node had already gone live, this node goes live from the
-  stored checkpoint without a replay. When no other node stored a later checkpoint, the replay starts from the last
-  position it stored itself. An event written while the history was read can still be delivered again once this node is
-  live, as after a restart.
+* A blocking catch-up replay that runs again starts from the checkpoint another node stored meanwhile, when it can use
+  it. When that node had already gone live, this node then goes live from the stored checkpoint without a replay.
+  Otherwise the replay starts from the last position this node stored. The cases where events are delivered again are
+  listed below.
 * `AttemptNotMade` moves from the nested `RetryExecution.AttemptNotMade` to `org.occurrent.retry.AttemptNotMade`.
 
 The event is delivered again from the stored checkpoint only on a stack with a `DurableSubscriptionModel`, directly or
@@ -1080,7 +1079,11 @@ Delivery stays at-least-once in these cases:
   second for it. See [#1513](https://github.com/johanhaleby/occurrent/issues/1513).
 * A catch-up replay that loses the lease while it reads history is held by the pause at once, and runs again once the
   node gets the lease back. It delivers again the events that the checkpoint it starts from doesn't cover, up to 999
-  with the Spring Boot starter, which stores a position every 1,000 events. In 0.34.0 the replay went on until the
+  with the Spring Boot starter, which stores a position every 1,000 events. As after a restart, it can deliver more
+  again when an event was written while the history was read, or when MongoDB no longer has the change stream history
+  from the checkpoint's live start, see
+  [ADR 144](../architecture/decisions/0144-a-catch-up-checkpoint-keeps-the-live-start-it-read-before-the-replay.md).
+  In 0.34.0 the replay went on until the
   handover, so the next event reached the action after the pause had returned. See
   [#1256](https://github.com/johanhaleby/occurrent/issues/1256) and
   [#1528](https://github.com/johanhaleby/occurrent/issues/1528).
