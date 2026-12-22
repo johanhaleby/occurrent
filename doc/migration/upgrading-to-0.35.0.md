@@ -6435,7 +6435,7 @@ The source retries a held delivery on each poll, once per second by default, wit
 
 When a park leaves no copy, or RabbitMQ refuses the copy with a nack, each retry only publishes to the parking destination again, and the model or the feed doesn't get the delivery. A projection that failed on a temporary error therefore doesn't run again while the source retries the park, even if the error clears, and the delivery and everything behind it wait. Once a park succeeds, the source acknowledges the original without applying it. Restoring the parking route can let the queue continue, but to apply that event you have to replay it from the parking destination, and Occurrent has no tool for that.
 
-A publish that was nacked may already have reached some of the bound queues. A parked copy may also have been applied through its original, by this source or by another consumer, so replay is safe only if applying an event twice is safe.
+A publish that was nacked may already have reached some of the bound queues. Deduplicating the parked copies is not enough, because the original can also have been applied, by this source or by another consumer, so a replay is safe only when applying an event twice is safe or when replay and normal delivery check one durable record of applied events.
 
 The source holds a delivery until `localRetryWindow(Duration)` on the builder has passed since it arrived, 15 minutes by default. Then it cancels its consumer, waits until the client reports the cancel, returns the held delivery and every delivery behind it with a negative acknowledgement and requeue, in the order they arrived, and registers a new consumer. That return counts once toward the delivery limit of every delivery it returns.
 
