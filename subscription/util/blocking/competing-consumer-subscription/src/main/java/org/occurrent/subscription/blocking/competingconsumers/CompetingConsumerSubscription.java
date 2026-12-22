@@ -89,8 +89,10 @@ public class CompetingConsumerSubscription implements Subscription {
         }
     }
 
-    // What the wrapped handle throws without waiting, or null when it throws no refusal
+    // What the wrapped handle throws without waiting, or null when it throws no refusal. The caller's interrupt is
+    // cleared while the handle is asked, since a handle may answer an interrupted caller before it reads its refusal
     private @Nullable UnsupportedStartAtException refusalOfTheWrappedHandle() {
+        boolean interrupted = Thread.interrupted();
         try {
             getSubscription().ifPresent(s -> s.waitUntilStarted(Duration.ZERO));
             return null;
@@ -98,6 +100,10 @@ public class CompetingConsumerSubscription implements Subscription {
             return refusal;
         } catch (RuntimeException notARefusal) {
             return null;
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 

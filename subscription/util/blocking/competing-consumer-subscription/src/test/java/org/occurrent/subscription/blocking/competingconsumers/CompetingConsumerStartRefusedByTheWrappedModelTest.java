@@ -45,7 +45,9 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -259,6 +261,36 @@ class CompetingConsumerStartRefusedByTheWrappedModelTest {
                 () -> assertThat(thrown).as("thrown by the handle").isInstanceOf(UnsupportedStartAtException.class),
                 () -> assertThat(requireNonNull(thrown).getCause()).as("cause of what the handle threw").isSameAs(refusalOfTheNextSubscribe),
                 () -> assertThat(waited).as("waited by the handle").isLessThan(RELEASED_BY_AN_ACTION)
+        );
+    }
+
+    @Test
+    void an_interrupted_caller_of_a_handle_of_a_forgotten_subscribe_gets_its_own_refusal_and_stays_interrupted() {
+        // Given a refused subscribe whose report is late, and a subscribe of the id after a cancel that the wrapped model
+        // refuses as well
+        strategy.grantOnRegister = true;
+        subscribe();
+        wrapped.dropAndThrowFromTheHandle(ID);
+        UnsupportedStartAtException refusalOfTheCancelledSubscribe = wrapped.recordedRefusalOf(ID);
+        model.cancelSubscription(ID);
+        wrapped.handlesThatThrow.remove(ID);
+        Subscription subscription = subscribe();
+        wrapped.dropAndThrowFromTheHandle(ID);
+        UnsupportedStartAtException refusalOfTheNextSubscribe = wrapped.recordedRefusalOf(ID);
+        wrapped.report(ID, refusalOfTheCancelledSubscribe);
+        await().atMost(EVENTUALLY).until(() -> !model.subscriptionIds().contains(ID));
+
+        // When the caller is interrupted before it asks the handle
+        Thread.currentThread().interrupt();
+        Throwable thrown = catchThrowable(() -> subscription.waitUntilStarted(Duration.ofSeconds(30)));
+        // Read and cleared at once, so that the interrupt reaches neither the assertions nor another test
+        boolean stillInterrupted = Thread.interrupted();
+
+        // Then
+        assertAll(
+                () -> assertThat(thrown).as("thrown by the handle").isInstanceOf(UnsupportedStartAtException.class),
+                () -> assertThat(requireNonNull(thrown).getCause()).as("cause of what the handle threw").isSameAs(refusalOfTheNextSubscribe),
+                () -> assertThat(stillInterrupted).as("interrupt flag of the caller after the call").isTrue()
         );
     }
 
@@ -1039,6 +1071,13 @@ class CompetingConsumerStartRefusedByTheWrappedModelTest {
 
             @Override
             public boolean waitUntilStarted(Duration timeout) {
+                // Waits interruptibly before it reads the refusal, as NativeMongoSubscription does
+                try {
+                    new CountDownLatch(0).await(0, TimeUnit.NANOSECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException(e);
+                }
                 if (handlesThatThrow.contains(id)) {
                     UnsupportedStartAtException refusal = copyOf(refusals.computeIfAbsent(id, WrappedModel::refusalOf));
                     thrownByAHandle.set(refusal);
