@@ -45,6 +45,7 @@ import io.cloudevents.core.provider.EventFormatProvider;
 import io.cloudevents.jackson.JsonFormat;
 import org.bson.BsonDocument;
 import org.bson.BsonMaximumSizeExceededException;
+import org.bson.BsonType;
 import org.bson.Document;
 import org.bson.RawBsonDocument;
 import org.bson.codecs.Codec;
@@ -108,6 +109,7 @@ import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 
+import static org.occurrent.dsl.saga.codec.SagaCodec.CREATED_AT;
 import static org.springframework.data.mongodb.core.query.Criteria.where;
 
 /**
@@ -1769,6 +1771,10 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
     /**
      * {@inheritDoc}
      * <p>
+     * The store reads the instance before its first delete. Each attempt matches the creation time from that read.
+     * Instances with the same saga id and stored creation time match alike, as do instances that omit the creation time.
+     * If the read finds no instance, the store still sends a majority write that matches nothing.
+     * <p>
      * For an instance with a quarantine id, the store logs a warning that names the instance, the quarantine id and the
      * number of records it deletes with it. Inside a MongoDB transaction of the caller's, it logs it before the caller
      * commits, so a rollback can leave a warning for a delete that was never kept. Outside such a transaction, it logs
@@ -1779,17 +1785,19 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
     public void delete(String sagaId) {
         joiningCallersTransaction(() -> {
             Objects.requireNonNull(sagaId, "sagaId cannot be null");
+            Bson byId = Filters.eq(ID, sagaId);
+            Document selected = findForDelete(byId);
+            Bson selectedInstance = selected == null
+                    ? Filters.and(byId, Filters.exists(ID, false))
+                    : Filters.and(byId, creationTimeOf(selected));
             // An instance without a quarantine id has no skipped inputs, so it goes in a write of its own, which needs no
             // replica set. A retry after a timed out attempt that deleted the document on the primary deletes nothing, and
             // MongoDB still waits for a majority to have everything the primary has before it returns, that deletion included
-            Bson withoutQuarantineId = Filters.and(Filters.eq(ID, sagaId), Filters.eq(FAILURE_QUARANTINE_ID, null));
+            Bson withoutQuarantineId = Filters.and(selectedInstance, Filters.eq(FAILURE_QUARANTINE_ID, null));
             if (retried(() -> writeDurably(collectionName, collection -> collection.deleteOne(withoutQuarantineId)).getDeletedCount()) > 0) {
                 return null;
             }
-            // Read at the local read concern, so an instance whose insert is on the primary alone is still deleted
-            Query exists = Query.query(where(ID).is(sagaId));
-            exists.fields().include(ID);
-            if (retried(() -> mongoOperations.findOne(primary(exists), Document.class, collectionName)) == null) {
+            if (selected == null || findForDelete(selectedInstance) == null) {
                 return null;
             }
             FindOneAndDeleteOptions quarantineIdOnly = new FindOneAndDeleteOptions().projection(Projections.include(FAILURE_QUARANTINE_ID));
@@ -1797,7 +1805,7 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
             AtomicReference<String> deletedQuarantineId = new AtomicReference<>();
             AtomicLong deletedRecords = new AtomicLong();
             inTransaction(database -> {
-                Document removed = instances(database).findOneAndDelete(Filters.eq(ID, sagaId), quarantineIdOnly);
+                Document removed = instances(database).findOneAndDelete(selectedInstance, quarantineIdOnly);
                 String quarantineId = removed == null ? null : removed.getString(FAILURE_QUARANTINE_ID);
                 deletedQuarantineId.set(quarantineId);
                 deletedRecords.set(quarantineId == null ? 0 : deleteRecords(database, quarantineFilter(sagaId, quarantineId)));
@@ -1811,6 +1819,21 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
             }
             return null;
         });
+    }
+
+    private @Nullable Document findForDelete(Bson filter) {
+        // Read at local concern so an insert that only the primary has can still be deleted.
+        return retried(() -> mongoOperations.execute(database -> instances(database)
+                .withReadPreference(ReadPreference.primary()).withReadConcern(ReadConcern.LOCAL)
+                .find(filter).projection(Projections.include(CREATED_AT)).first()));
+    }
+
+    private static Bson creationTimeOf(Document selected) {
+        if (!selected.containsKey(CREATED_AT)) {
+            return Filters.exists(CREATED_AT, false);
+        }
+        Object createdAt = selected.get(CREATED_AT);
+        return createdAt == null ? Filters.type(CREATED_AT, BsonType.NULL) : Filters.eq(CREATED_AT, createdAt);
     }
 
     private static Document toDocument(StoredSaga saga) {
