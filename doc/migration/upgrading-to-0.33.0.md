@@ -231,7 +231,7 @@ server has. Built that way, `save` accepts that shape too for `notOlderThan` and
 `evaluatesWriteConditionsFor` agrees, answering `true` for it. Do not build a Cluster deployment's storage with
 `forStandalone`. A conditional write for an id the standalone mode accepts but Cluster cannot align a slot for then
 fails with Redis's own `CROSSSLOT` error instead of the refusal above. `any()` never refuses one for slot alignment,
-in either mode, since it writes only the checkpoint key. `delete` never refuses one either. In Cluster-safe mode a
+in either mode, since it writes only the checkpoint key. `delete` doesn't refuse one for that reason either. In Cluster-safe mode a
 conditional write already refuses an id of this shape before touching Redis, so a version key this mode itself
 wrote for one never exists. One can still be there if the same Redis data was written earlier through
 `forStandalone`'s `notOlderThan`, the case of standalone Redis later migrated into Cluster (`ifAbsent` never
@@ -255,10 +255,17 @@ Disable the old id on every instance before the first instance on 0.33.0 or late
 save or delete from 0.32.0 or earlier could otherwise change another subscription's stored version. If you have
 already upgraded, disable the old id on every instance and do the same rebuild.
 
-From 0.35.0, a call that reads a subscription's stored version throws an `IllegalStateException` if the version key
-holds something that isn't a version. The message contains the subscription id and the key. In 0.33.0 and 0.34.0, a
-`notOlderThan` save can be retried forever instead. In both cases, leave the key in place and rebuild that
-subscription's read model under an unused id in the same way. The new id gets a version key of its own.
+From 0.35.0, `delete` and every call that reads a subscription's stored version throw an `IllegalStateException` if
+the version key holds something that isn't a version. The message contains the subscription id and the key, and
+`delete` removes neither the checkpoint nor the version key. In 0.33.0 and 0.34.0, a `notOlderThan` save can be retried
+forever instead, and `delete` removes both keys. If you get the exception, or see such a save being retried, leave the
+key in place and rebuild that subscription's read model under an unused id in the same way. The new id gets a version
+key of its own.
+
+An old checkpoint that is a whole number from 0 to 9223372036854775807 without leading zeros, `42` for example, reads
+as a version, so no exception tells you about it. While the key holds it, a `notOlderThan` save of the other
+subscription with a lower version can be refused. To avoid that, rebuild that subscription's read model under an
+unused id in the same way.
 
 ## 5. Five subscription-capability interfaces are renamed
 

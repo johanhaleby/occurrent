@@ -16,6 +16,8 @@
 
 package org.occurrent.subscription.redis.spring.blocking;
 
+import io.lettuce.core.RedisCommandExecutionException;
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayNameGeneration;
@@ -24,12 +26,15 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.CheckpointWriteCondition;
 import org.occurrent.subscription.CheckpointWriteConditionNotFulfilledException;
 import org.occurrent.subscription.StringBasedCheckpoint;
+import org.springframework.data.redis.RedisSystemException;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.redis.core.RedisOperations;
 import org.springframework.data.redis.core.RedisTemplate;
@@ -38,6 +43,7 @@ import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
+import java.util.Arrays;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.Callable;
@@ -47,10 +53,16 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiFunction;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.params.provider.Arguments.arguments;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.BDDMockito.then;
+import static org.mockito.BDDMockito.willThrow;
+import static org.mockito.Mockito.spy;
 
 /**
  * A version key that holds something other than a version, for example a checkpoint that Occurrent 0.32.0 stored for a
@@ -228,14 +240,103 @@ class SpringRedisCheckpointStorageLeftoverVersionKeyTest {
         assertStored("new", "ab");
     }
 
-    @Test
-    void delete_removes_the_checkpoint_and_an_unreadable_version() {
-        redis.opsForValue().set(versionKey, "ab");
+    enum DeletePath {
+        ONE_SERVER,
+        // Redis Cluster answers CROSSSLOT, so delete removes one key at a time
+        SEPARATE_DELETES
+    }
+
+    @ParameterizedTest
+    @MethodSource("deletePathsAndTextThatIsNotAVersion")
+    void a_delete_over_text_that_is_not_a_version_fails_without_retrying_and_removes_nothing(DeletePath deletePath, String leftover) {
+        use(deletePath);
+        redis.opsForValue().set(versionKey, leftover);
         redis.opsForValue().set(subscriptionId, "old");
 
-        storage.delete(subscriptionId);
+        Throwable failure = failureOf(this::delete);
 
+        assertAll(
+                () -> assertUnreadableVersion(failure),
+                () -> assertStored("old", leftover)
+        );
+    }
+
+    @ParameterizedTest
+    @EnumSource(DeletePath.class)
+    void a_delete_over_a_version_key_of_another_redis_type_fails_without_retrying_and_removes_nothing(DeletePath deletePath) {
+        use(deletePath);
+        redis.opsForList().rightPush(versionKey, "5");
+        redis.opsForValue().set(subscriptionId, "old");
+
+        Throwable failure = failureOf(this::delete);
+
+        assertAll(
+                () -> assertUnreadableVersion(failure),
+                () -> assertThat(redis.opsForValue().get(subscriptionId)).as("checkpoint key").isEqualTo("old"),
+                () -> assertThat(redis.opsForList().range(versionKey, 0, -1)).as("version key").containsExactly("5")
+        );
+    }
+
+    @ParameterizedTest
+    @MethodSource("deletePathsAndVersions")
+    void a_delete_removes_the_checkpoint_and_the_version_if_one_is_stored(DeletePath deletePath, @Nullable String version) {
+        RedisOperations<String, String> operations = use(deletePath);
+        if (version != null) {
+            redis.opsForValue().set(versionKey, version);
+        }
+        redis.opsForValue().set(subscriptionId, "old");
+
+        Throwable failure = failureOf(this::delete);
+
+        assertThat(failure).as("failure of delete").isNull();
         assertStored(null, null);
+        if (deletePath == DeletePath.SEPARATE_DELETES) {
+            // Shows that the fallback was reached
+            then(operations).should().delete(subscriptionId);
+        }
+    }
+
+    // The default RedisTemplate serializes with the JDK, while the version stays plain digits
+    @Test
+    void a_delete_through_a_jdk_value_serializer_removes_the_checkpoint_and_the_version() {
+        RedisOperations<String, String> jdkRedis = initialized(new RedisTemplate<>());
+        storage = new SpringRedisCheckpointStorage(jdkRedis);
+        storage.save(subscriptionId, checkpoint("old"), CheckpointWriteCondition.notOlderThan(7));
+        assertThat(jdkRedis.hasKey(versionKey)).as("version key before delete").isTrue();
+
+        Throwable failure = failureOf(this::delete);
+
+        assertThat(failure).as("failure of delete").isNull();
+        assertAll(
+                () -> assertThat(jdkRedis.hasKey(subscriptionId)).as("checkpoint key").isFalse(),
+                () -> assertThat(jdkRedis.hasKey(versionKey)).as("version key").isFalse()
+        );
+    }
+
+    private static Stream<Arguments> deletePathsAndTextThatIsNotAVersion() {
+        return Arrays.stream(DeletePath.values()).flatMap(path ->
+                Stream.of("ab", "", "-1", "007", "9223372036854775808").map(text -> arguments(path, text)));
+    }
+
+    private static Stream<Arguments> deletePathsAndVersions() {
+        return Arrays.stream(DeletePath.values()).flatMap(path ->
+                Stream.of(null, "0", Long.toString(Long.MAX_VALUE)).map(version -> arguments(path, version)));
+    }
+
+    // Replaces the storage under test, so that the cleanup shuts it down
+    private RedisOperations<String, String> use(DeletePath deletePath) {
+        RedisTemplate<String, String> template = spy(new StringRedisTemplate(lettuceConnectionFactory));
+        if (deletePath == DeletePath.SEPARATE_DELETES) {
+            willThrow(new RedisSystemException("Redis exception", new RedisCommandExecutionException("CROSSSLOT Keys in request don't hash to the same slot")))
+                    .given(template).delete(anyList());
+        }
+        storage = new SpringRedisCheckpointStorage(template);
+        return template;
+    }
+
+    private @Nullable Void delete() {
+        storage.delete(subscriptionId);
+        return null;
     }
 
     @Test

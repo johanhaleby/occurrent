@@ -25,6 +25,7 @@ import org.occurrent.subscription.CheckpointWriteCondition;
 import org.occurrent.subscription.CheckpointWriteConditionNotFulfilledException;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.api.blocking.CheckpointStorage;
+import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.RedisOperations;
 import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.data.redis.serializer.RedisSerializer;
@@ -40,6 +41,7 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 
 import static java.util.Objects.requireNonNull;
 import static org.occurrent.retry.internal.RetryExecution.executeWithRetry;
@@ -79,8 +81,9 @@ import static org.occurrent.retry.internal.RetryExecution.executeWithRetry;
  * <p>
  * A version key can hold something that isn't a version, for example a checkpoint that 0.32.0 or earlier stored for a
  * subscription id equal to that key. A call that reads the version then throws an {@link IllegalStateException}
- * naming the subscription id and the key, writes nothing and isn't retried. A checkpoint stored as a whole number
- * from 0 to 9223372036854775807 without leading zeros reads as a version, so it isn't reported.
+ * naming the subscription id and the key, writes nothing and isn't retried. {@link #delete(String)} checks the version
+ * key before it removes anything, so it throws the same way and removes neither key. A checkpoint stored as a whole
+ * number from 0 to 9223372036854775807 without leading zeros reads as a version, so it isn't reported.
  * <p>
  * <strong>Redis Cluster.</strong> The version key carries a hash tag built from whatever the checkpoint key itself
  * hashes on, so Cluster places both keys in the same slot and the scripts above are never refused for crossing
@@ -125,8 +128,8 @@ import static org.occurrent.retry.internal.RetryExecution.executeWithRetry;
  * {@link CheckpointWriteCondition#any()} never refuses an id for slot alignment in either mode, since it writes only
  * the checkpoint key and never touches the version key at all.
  * <p>
- * {@link #delete(String)} never refuses one, in either mode, though what the {@code CROSSSLOT} fallback finds
- * differs between them. Cluster-safe mode's own conditional writes already refuse a subscription id of this shape
+ * {@link #delete(String)} doesn't refuse an id for that shape, in either mode, though what the {@code CROSSSLOT}
+ * fallback finds differs between them. Cluster-safe mode's own conditional writes already refuse a subscription id of this shape
  * before touching Redis at all, so a version key this mode itself wrote for one never exists. One can still be
  * there if the same Redis data was written earlier through {@link #forStandalone(RedisOperations)}, which does
  * accept this shape, the case of standalone Redis later migrated into Cluster with the same subscription ids
@@ -168,6 +171,10 @@ import static org.occurrent.retry.internal.RetryExecution.executeWithRetry;
 public class SpringRedisCheckpointStorage implements CheckpointStorage {
 
     private static final String VERSION_KEY_PREFIX = "occurrent:checkpoint-version:";
+
+    // A non-negative long in plain decimal digits without leading zeros, once MAX_VERSION bounds it
+    private static final Pattern VERSION = Pattern.compile("0|[1-9][0-9]{0,18}");
+    private static final String MAX_VERSION = Long.toString(Long.MAX_VALUE);
 
     // Every script below answers with one of these status bytes first, and any stored value it hands back comes after
     // the status, so no stored value can be read as an answer
@@ -741,9 +748,13 @@ public class SpringRedisCheckpointStorage implements CheckpointStorage {
     // a success. Neither Lettuce nor Spring Data Redis gives this its own exception type, so this walks the cause
     // chain for the stable error-code word Redis itself puts at the start of the reply.
     private static boolean isClusterSlotMismatch(Throwable e) {
+        return hasErrorCode(e, "CROSSSLOT");
+    }
+
+    private static boolean hasErrorCode(Throwable e, String errorCode) {
         for (Throwable cause = e; cause != null; cause = cause.getCause()) {
             String message = cause.getMessage();
-            if (message != null && message.startsWith("CROSSSLOT")) {
+            if (message != null && message.startsWith(errorCode)) {
                 return true;
             }
         }
@@ -798,18 +809,24 @@ public class SpringRedisCheckpointStorage implements CheckpointStorage {
     /**
      * {@inheritDoc}
      * <p>
-     * Unlike {@link #save(String, Checkpoint, CheckpointWriteCondition)}, this never throws for a subscription id
-     * shape Redis Cluster cannot align a slot for, see the class javadoc for why deleting one is always safe.
+     * Unlike {@link #save(String, Checkpoint, CheckpointWriteCondition)}, this doesn't refuse a subscription id
+     * for having a shape Redis Cluster cannot align a slot for, see the class javadoc.
+     * <p>
+     * It reads the version key before it removes anything, with a plain {@code GET} and no script. The read and the
+     * delete are separate commands, so a value written to the version key between them is removed.
      *
      * @throws IllegalArgumentException if {@code subscriptionId} starts with the prefix this storage reserves for
      *                                  its own version keys, see the class javadoc. Specific to this
      *                                  implementation, not part of the {@link CheckpointStorage} contract.
+     * @throws IllegalStateException    if the version key holds something that isn't a version. Neither key is
+     *                                  removed and the call isn't retried.
      */
     @Override
     public void delete(String subscriptionId) {
         requireNonNull(subscriptionId, "Subscription id cannot be null");
         requireOutsideVersionKeyNamespace(subscriptionId);
         Supplier<Long> deleteBoth = () -> {
+            requireVersionOrNothing(subscriptionId);
             try {
                 return redis.delete(List.of(subscriptionId, versionKey(subscriptionId)));
             } catch (RuntimeException e) {
@@ -831,7 +848,32 @@ public class SpringRedisCheckpointStorage implements CheckpointStorage {
                 return 0L;
             }
         };
-        executeWithRetry(deleteBoth, __ -> !shutdown, retryStrategy).get();
+        executeWithRetry(deleteBoth, e -> !shutdown && !(e instanceof UnreadableVersionException), retryStrategy).get();
+    }
+
+    // What isVersion and readVersion check in the scripts, without running one, so that a Redis user who may not run
+    // scripts can still delete. The bytes are read as they are, past the template's value serializer
+    @SuppressWarnings("unchecked")
+    private void requireVersionOrNothing(String subscriptionId) {
+        String versionKey = versionKey(subscriptionId);
+        byte[] stored;
+        try {
+            stored = redis.execute((RedisCallback<byte[]>) connection -> connection.stringCommands()
+                    .get(requireNonNull(((RedisSerializer<String>) redis.getKeySerializer()).serialize(versionKey))));
+        } catch (RuntimeException e) {
+            // A key of another Redis type
+            if (hasErrorCode(e, "WRONGTYPE")) {
+                throw new UnreadableVersionException(subscriptionId, versionKey);
+            }
+            throw e;
+        }
+        if (stored != null && !isVersion(new String(stored, StandardCharsets.US_ASCII))) {
+            throw new UnreadableVersionException(subscriptionId, versionKey);
+        }
+    }
+
+    private static boolean isVersion(String value) {
+        return VERSION.matcher(value).matches() && (value.length() < MAX_VERSION.length() || value.compareTo(MAX_VERSION) <= 0);
     }
 
     /**
