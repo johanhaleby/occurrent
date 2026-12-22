@@ -208,6 +208,12 @@ import static java.util.Objects.requireNonNull;
  * arrived goes back to the broker together with everything behind it, so no delivery tag outlives the broker's
  * {@code consumer_timeout}, and the broker delivers them again in order.
  * <p>
+ * With {@link DeliveryFailurePolicy#PARK}, a delivery whose park failed with no copy parked, or was refused with a
+ * nack, is held too, but each retry only publishes to the parking destination and doesn't offer the delivery to the
+ * feed. Later deliveries wait until a park succeeds. The source then acknowledges the original without applying it,
+ * so applying it takes a replay from the parking destination. A delivery that goes back to the broker before that is
+ * delivered again and offered to the feed.
+ * <p>
  * <strong>Stop before the delivery limit.</strong> A quorum queue counts each return of a delivery in its
  * {@code x-delivery-count} header and deletes or dead-letters it once the count passes the queue's delivery limit. When
  * a delivery this source holds, or holds behind another, has a count of {@link Builder#stopAtDeliveryCount(int)} or
@@ -1335,10 +1341,12 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
         }
 
         /**
-         * How long this source offers a held delivery to the projection again itself, counted from when the delivery
-         * arrived, before it returns that delivery to the broker together with every delivery held behind it.
-         * Fifteen minutes by default. A delivery is held when it fails under {@link DeliveryFailurePolicy#REDELIVER},
-         * when its park fails, and while the feed defers it during a catch-up. RabbitMQ can close the channel of a
+         * How long this source retries a held delivery itself, counted from when the delivery arrived, before it
+         * returns that delivery to the broker together with every delivery held behind it. Fifteen minutes by default.
+         * A delivery is held when it fails under {@link DeliveryFailurePolicy#REDELIVER}, when its park fails, and while
+         * the feed defers it during a catch-up. The retry of a failed park only publishes to the parking destination.
+         * It doesn't offer the delivery to the projection, and a park that succeeds acknowledges the original without
+         * applying it, so applying it takes a replay from the parking destination. RabbitMQ can close the channel of a
          * delivery left unacknowledged longer than its {@code consumer_timeout}, 30 minutes by default, and this source
          * stops for good when it does. Keep this window, plus the longest handler call and one
          * {@link #pollInterval(Duration)}, below the timeout your broker is configured with. Each return counts once
