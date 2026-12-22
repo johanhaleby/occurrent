@@ -194,15 +194,17 @@ import static java.util.Objects.requireNonNull;
  * on the channel without an acknowledgement, and the source offers it to the model again on each poll, while later
  * deliveries wait behind it. A delivery still held when {@link Builder#localRetryWindow(Duration)} has passed since it
  * arrived goes back to the broker together with everything behind it, so no delivery tag outlives the broker's
- * {@code consumer_timeout}, and the broker delivers them again in order.
+ * {@code consumer_timeout}, and the broker delivers them again in order, unless the queue's delivery limit, described
+ * below, prevents it.
  * <p>
  * With {@link DeliveryFailurePolicy#PARK}, a delivery whose park failed with no copy parked, or was refused with a
  * nack, is held too, but each retry only publishes to the parking destination and doesn't offer the delivery to the
  * model. Later deliveries wait behind it. Once a park succeeds, the source acknowledges the original without applying
  * it, so applying it takes a replay from the parking destination. A publish that was nacked may already have reached
- * some of the queues bound there, so deduplicate when you replay, or make sure that applying an event twice is safe.
- * A delivery that goes back to the broker before a park succeeds can be delivered again and offered to the model. The
- * next paragraph says what the delivery limit does to it.
+ * some of the queues bound there. If the delivery then goes back to the broker before a park succeeds, it can be
+ * delivered again, offered to the model and applied, and replaying the parked copy applies the event a second time.
+ * Deduplicating the parked copies doesn't prevent that, since there may be only one of them, so make sure that applying
+ * an event twice is safe. The next paragraph says what the delivery limit does to a delivery that goes back.
  * <p>
  * <strong>Stop before the delivery limit.</strong> A quorum queue counts each return of a delivery in its
  * {@code x-delivery-count} header and deletes or dead-letters it once the count passes the queue's delivery limit. When
@@ -1327,12 +1329,19 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
          * the model answers {@link RoutingOutcome#DEFERRED} or {@link RoutingOutcome#UNAVAILABLE}. The retry of a
          * failed park only publishes to the parking destination. It doesn't offer the delivery to the model, and a park
          * that succeeds acknowledges the original without applying it, so applying it takes a replay from the parking
-         * destination. That replay can meet more than one copy of a delivery, so deduplicate, or make sure that
-         * applying an event twice is safe. RabbitMQ can close the channel of a delivery left unacknowledged longer than
-         * its {@code consumer_timeout}, 30 minutes by default, and this source stops for good when it does. Keep this
-         * window, plus the longest handler call and one {@link #pollInterval(Duration)}, below the timeout your broker
-         * is configured with. Each return counts once against a quorum queue's delivery limit for every delivery in it,
-         * and the broker delivers them again in order with a new window.
+         * destination. A park that RabbitMQ refuses with a nack can still leave a copy there while this source returns
+         * the original, which can then be delivered again and applied. Replaying that copy applies the event a second
+         * time. Deduplicating the parked copies doesn't prevent that, so make sure that applying an event twice is safe.
+         * <p>
+         * RabbitMQ can close the channel of a delivery left unacknowledged longer than its {@code consumer_timeout},
+         * 30 minutes by default, and this source stops for good when it does. Keep this window, plus the longest handler
+         * call and one {@link #pollInterval(Duration)}, below the timeout your broker is configured with.
+         * <p>
+         * Each return counts once against a quorum queue's delivery limit for every delivery in it. A delivery the
+         * broker sends again is offered to the model again, and gets a new window if it is held again. If its count has
+         * reached {@link #stopAtDeliveryCount(int)} and it is held, or waits behind a held one, this source stops
+         * instead. Once the count passes the queue's delivery limit, the broker deletes or dead-letters the delivery and
+         * doesn't send it again.
          * <p>
          * {@link Duration#ZERO} switches the window off, so this source never returns a held delivery and nothing
          * counts against the delivery limit. Raise the consumer timeout of the queue to match, with the
