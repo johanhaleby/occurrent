@@ -27,6 +27,7 @@ import org.junit.jupiter.api.Timeout;
 import org.occurrent.retry.RetryStrategy;
 import org.occurrent.subscription.CatchupCannotResumeException;
 import org.occurrent.subscription.Checkpoint;
+import org.occurrent.subscription.DuplicateSubscriptionIdException;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.SubscriptionAlreadyRunningException;
 import org.occurrent.subscription.SubscriptionFilter;
@@ -763,8 +764,8 @@ class CompetingConsumerReportsItsStatusTest {
     }
 
     @Test
-    void reports_a_refused_start_as_given_up_from_the_moment_its_id_is_free_until_the_lease_is_given_back() throws Exception {
-        // Given a refused start whose forget waits for the lease strategy to take its registration back, which it asks for once the id is free
+    void reports_a_refused_start_as_failing_with_the_refusal_and_not_given_up_until_its_lease_is_given_back() throws Exception {
+        // Given a refused start whose forget waits for the lease strategy to take its registration back
         strategy.grantOnRegister = true;
         subscribe();
         CountDownLatch inside = new CountDownLatch(1);
@@ -775,46 +776,105 @@ class CompetingConsumerReportsItsStatusTest {
         try {
             assertThat(inside.await(10, SECONDS)).as("the forget is waiting for the lease strategy").isTrue();
 
-            // Then the id is free and the subscription is already reported as given up
-            assertThat(model.subscriptionIds()).as("subscription ids, the id is free").doesNotContain(ID);
-            assertThat(model.competingConsumerStatus(ID)).as("status").map(CompetingConsumerStatus::state).contains(State.GIVEN_UP);
+            // Then it is reported with the status it had, the refusal as its failure, and not as given up since the id is not free
+            CompetingConsumerStatus givingBack = status();
+            assertThat(givingBack.state()).as("state while the lease is given back").isEqualTo(State.LEASE_HELD);
+            assertThat(givingBack.failure().cause()).isInstanceOf(UnsupportedStartAtException.class).hasMessageContaining("Refused the start of " + ID);
+            assertThat(model.competingConsumerStatuses()).as("statuses").containsExactly(givingBack);
         } finally {
             release.countDown();
             forget.join(10_000);
         }
+        assertThat(forget.isAlive()).as("the forget is alive").isFalse();
         assertThat(status().state()).isEqualTo(State.GIVEN_UP);
     }
 
     @Test
-    void does_not_report_a_refused_start_as_given_up_when_the_id_is_subscribed_again_while_the_forget_has_not_returned() throws Exception {
-        // Given a refused start whose forget waits for the lease strategy after it freed the id
+    void throws_DuplicateSubscriptionIdException_for_a_subscribe_of_a_refused_id_while_its_lease_is_still_being_given_back() throws Exception {
+        // Given a refused start whose forget waits for a lease strategy that stalls on the unregister
         strategy.grantOnRegister = true;
         subscribe();
         CountDownLatch inside = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
         strategy.unregisterGate = new Gate(inside, release);
+        AtomicReference<@Nullable Throwable> subscribeFailure = new AtomicReference<>();
         Thread forget = new Thread(() -> wrapped.refuse(ID));
-        Thread resubscribe = new Thread(this::subscribe);
+        Thread resubscribe = new Thread(() -> {
+            try {
+                subscribe();
+            } catch (Throwable t) {
+                subscribeFailure.set(t);
+            }
+        });
         forget.start();
         try {
             assertThat(inside.await(10, SECONDS)).as("the forget is waiting for the lease strategy").isTrue();
 
-            // When the id is subscribed again meanwhile, which reserves it at once and then waits for the lock the forget holds
+            // When the id is subscribed again meanwhile
             resubscribe.start();
-            await().atMost(EVENTUALLY).untilAsserted(() -> assertThat(model.competingConsumerStatus(ID)).as("status of the id once subscribed again").map(CompetingConsumerStatus::state).isPresent().isNotEqualTo(Optional.of(State.GIVEN_UP)));
+            resubscribe.join(5_000);
+
+            // Then the subscribe has thrown without waiting for the lease strategy, and the id is not reported as given up
+            assertThat(resubscribe.isAlive()).as("the subscribe still waits for the lease strategy").isFalse();
+            assertThat(subscribeFailure.get()).as("what the subscribe threw").isInstanceOf(DuplicateSubscriptionIdException.class);
+            CompetingConsumerStatus givingBack = status();
+            assertThat(givingBack.state()).as("state while the lease is given back").isNotEqualTo(State.GIVEN_UP);
+            assertThat(givingBack.failure().cause()).isInstanceOf(UnsupportedStartAtException.class).hasMessageContaining("Refused the start of " + ID);
         } finally {
-            // And the forget finishes
             release.countDown();
             forget.join(10_000);
             resubscribe.join(10_000);
         }
 
-        // Then the subscription that was made last is the one reported
+        // And once the lease is given back the id is given up, and free to subscribe
         assertThat(forget.isAlive()).as("the forget is alive").isFalse();
-        assertThat(resubscribe.isAlive()).as("the subscribe is alive").isFalse();
-        assertThat(status().state()).as("state").isEqualTo(State.LEASE_HELD);
+        assertThat(status().state()).isEqualTo(State.GIVEN_UP);
+        subscribe();
+        assertThat(status().state()).isEqualTo(State.LEASE_HELD);
         assertThat(status().isFailing()).as("failing").isFalse();
         assertThat(model.subscriptionIds()).as("subscription ids").contains(ID);
+    }
+
+    @Test
+    void keeps_the_lease_of_a_new_subscribe_when_the_unregister_that_failed_for_the_refused_one_is_tried_again() throws Exception {
+        // Given a lease strategy whose unregister throws once, and a try to unregister again that waits until it is let go
+        strategy.grantOnRegister = true;
+        subscribe();
+        CountDownLatch letTheTryGo = new CountDownLatch(1);
+        AtomicReference<@Nullable Thread> retry = new AtomicReference<>();
+        model.runBeforeATryWaitsForItsBackoff(() -> {
+            retry.set(Thread.currentThread());
+            try {
+                letTheTryGo.await(30, SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        strategy.unregisterFailsOnce.set(true);
+
+        try {
+            // When the start is refused, and the id is subscribed again before the try has run
+            wrapped.refuse(ID);
+            await().atMost(EVENTUALLY).untilAsserted(() -> assertThat(model.competingConsumerStatus(ID)).map(CompetingConsumerStatus::state).contains(State.GIVEN_UP));
+            await().atMost(EVENTUALLY).untilAsserted(() -> assertThat(retry.get()).as("the try to unregister again").isNotNull());
+            subscribe();
+            int unregisterCallsBeforeTheTry = strategy.unregisterCalls.get();
+
+            // And the try runs
+            letTheTryGo.countDown();
+            Thread tryThread = retry.get();
+            assertThat(tryThread).isNotNull();
+            tryThread.join(10_000);
+
+            // Then the new subscription keeps its lease and registration
+            assertThat(tryThread.isAlive()).as("the try is alive").isFalse();
+            assertThat(strategy.unregisterCalls.get()).as("unregister calls made by the try").isEqualTo(unregisterCallsBeforeTheTry);
+            assertThat(strategy.holders).as("lease holders").contains(ID);
+            assertThat(status().state()).isEqualTo(State.LEASE_HELD);
+            assertThat(status().isFailing()).as("failing").isFalse();
+        } finally {
+            letTheTryGo.countDown();
+        }
     }
 
     @Test
@@ -887,7 +947,7 @@ class CompetingConsumerReportsItsStatusTest {
         // Then the status is the new subscription's
         assertThat(forget.isAlive()).as("the forget is alive").isFalse();
         assertThat(subscribeAgain.isAlive()).as("the subscribe is alive").isFalse();
-        assertThat(reservedInTheGap).as("the subscribe reserved the id while the forget was between freeing it and giving the lease back").isTrue();
+        assertThat(reservedInTheGap).as("the subscribe reserved the id while the forget had given the lease back and freed the id, and had not finished").isTrue();
         assertThat(subscribeFailure.get()).as("the subscribe failed").isNull();
         assertThat(status().state()).isEqualTo(State.LEASE_HELD);
         assertThat(status().isFailing()).as("failing").isFalse();
@@ -1162,6 +1222,8 @@ class CompetingConsumerReportsItsStatusTest {
         private volatile boolean releasesFail;
         private volatile @Nullable Gate unregisterGate;
         private volatile @Nullable Gate registerGate;
+        private final AtomicBoolean unregisterFailsOnce = new AtomicBoolean();
+        private final AtomicInteger unregisterCalls = new AtomicInteger();
 
         @Override
         public boolean registerCompetingConsumer(String subscriptionId, String subscriberId) {
@@ -1178,6 +1240,10 @@ class CompetingConsumerReportsItsStatusTest {
 
         @Override
         public void unregisterCompetingConsumer(String subscriptionId, String subscriberId) {
+            unregisterCalls.incrementAndGet();
+            if (unregisterFailsOnce.compareAndSet(true, false)) {
+                throw new IllegalStateException("The lease strategy's unregister fails");
+            }
             @Nullable Gate gate = unregisterGate;
             if (gate != null) {
                 gate.pass();

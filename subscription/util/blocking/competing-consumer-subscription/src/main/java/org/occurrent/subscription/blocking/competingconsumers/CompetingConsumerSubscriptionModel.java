@@ -119,7 +119,8 @@ import static java.util.Objects.requireNonNull;
  * on no node and its lease stays free. It runs again once {@code subscribe} is called with the same id, on any node,
  * with a start position the wrapped model accepts. On the node that was refused, a {@code subscribe} right after the
  * handle threw the refusal can still throw {@code DuplicateSubscriptionIdException} while another call, such as a
- * resume, is still working on that subscription. Calling {@code subscribe} again once that call has returned works.
+ * resume, is still working on that subscription, or while the lease strategy is still giving the lease back. Calling
+ * {@code subscribe} again once that call has returned and the lease strategy has answered works.
  * They refuse a start at the present the same way when MongoDB gives
  * neither an operation time nor a change stream position to start from, and this model handles that refusal as above.
  * They also refuse a subscription whose change stream history is lost while
@@ -565,6 +566,10 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
     // Per subscription id forgotten after the wrapped model refused its start, until the id is subscribed again or
     // cancelled, or this model is shut down
     private final ConcurrentMap<String, CompetingConsumerStatus> givenUp = new ConcurrentHashMap<>();
+    // Per subscription id forgotten after the wrapped model refused its start, the status it had when it was forgotten,
+    // until giving its lease back has returned or thrown. Read and written under the monitor only. The id stays in use
+    // until then, so a subscribe of it can't register a lease that the unregister under way would remove.
+    private final Map<String, StatusRead> leasesGivenBackAfterARefusal = new HashMap<>();
     private final StartRefusalListener startRefusalListener = new StartRefusalListener() {
         @Override
         public void handleStartRefusal(String subscriptionId, UnsupportedStartAtException refusal) {
@@ -881,7 +886,7 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
         if (shutDown) {
             throw new IllegalStateException("Subscription " + key.subscriptionId() + " was not made, since " + CompetingConsumerSubscriptionModel.class.getSimpleName() + " is shut down");
         }
-        if (isSubscriptionIdInUse(key.subscriptionId()) || subscriptionsBeingMade.containsKey(key.subscriptionId())) {
+        if (isSubscriptionIdInUse(key.subscriptionId()) || subscriptionsBeingMade.containsKey(key.subscriptionId()) || leasesGivenBackAfterARefusal.containsKey(key.subscriptionId())) {
             throw new DuplicateSubscriptionIdException(key.subscriptionId());
         }
         BeingMade beingMade = new BeingMade(key);
@@ -2117,10 +2122,11 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
      * <li>{@link CompetingConsumerStatus.State#STOPPED} while this model is stopped, unless the user resumed the
      * subscription since {@link #stop()}.</li>
      * <li>{@link CompetingConsumerStatus.State#GIVEN_UP} once the wrapped model has refused to start the subscription
-     * after {@code subscribe} returned. This node then forgets the subscription and frees its id, so
-     * {@link #subscriptionIds()} no longer lists it, but this method reports it until the id is subscribed again or
+     * after {@code subscribe} returned. This node then forgets the subscription, gives its lease back and frees its id,
+     * so {@link #subscriptionIds()} no longer lists it, but this method reports it until the id is subscribed again or
      * cancelled. The status is {@code GIVEN_UP} exactly while the id is free for a new subscribe. Before this node
-     * frees it, the refusal is the failure of the state the subscription is in.</li>
+     * frees it, the refusal is the failure of the state the subscription is in, also while the lease strategy is still
+     * giving the lease back.</li>
      * </ul>
      * A call to the lease strategy or the wrapped model that throws, and that this model tries again, makes the
      * subscription failing, with that failure, until a try succeeds. A subscription that is
@@ -2143,11 +2149,16 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
             if (given != null) {
                 return Optional.of(given);
             }
+            // The status it had when it was forgotten, with the refusal as the failure, until its lease is given back
+            @Nullable StatusRead givingTheLeaseBack = shutDown ? null : leasesGivenBackAfterARefusal.get(subscriptionId);
             @Nullable SubscriptionIdAndSubscriberId key = competingConsumerWithId(subscriptionId);
-            if (key == null) {
+            if (givingTheLeaseBack != null) {
+                read = givingTheLeaseBack;
+            } else if (key != null) {
+                read = readStatusOf(key);
+            } else {
                 return Optional.empty();
             }
-            read = readStatusOf(key);
         }
         return Optional.of(read.status());
     }
@@ -2176,6 +2187,7 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
                 return List.of();
             }
             ids.addAll(givenUp.keySet());
+            ids.addAll(leasesGivenBackAfterARefusal.keySet());
             ids.addAll(subscriptionsBeingMade.keySet());
             competingConsumers.keySet().forEach(key -> ids.add(key.subscriptionId()));
         }
@@ -5719,21 +5731,29 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
         }
     }
 
-    // One step under the monitor that a subscribe reserves the id under and a status is read under. The given-up status
-    // shows exactly while the id is free, the refusal is the failure until then, and a subscribe that finds the id free
-    // also finds the given-up status and removes it. A cancel waits for the subscription's lock, which the forget holds.
+    // One step under the monitor that a subscribe reserves the id under and a status is read under. The id stays in use,
+    // with the status the consumer had and the refusal as its failure, until its lease is given back.
+    private synchronized void forgetKeepingTheIdUntilTheLeaseIsGivenBack(SubscriptionIdAndSubscriberId key, StartRefusal startRefusal, UnsupportedStartAtException refused) {
+        leasesGivenBackAfterARefusal.put(key.subscriptionId(), readStatusOf(key));
+        startRefusals.remove(key, startRefusal);
+        startRefusal.reported.compareAndSet(refused, null);
+        failing.remove(key);
+        heldAfterARefusal.remove(key);
+        competingConsumers.remove(key);
+    }
+
+    // One step under the monitor that a subscribe reserves the id under and a status is read under, once giving the
+    // lease back has returned or thrown. The given-up status shows exactly while the id is free, and a subscribe that
+    // finds the id free also finds the given-up status and removes it. A cancel waits for the subscription's lock, which
+    // the forget holds.
     private synchronized void freeTheIdAsGivenUp(SubscriptionIdAndSubscriberId key, StartRefusal startRefusal, UnsupportedStartAtException refused) {
+        leasesGivenBackAfterARefusal.remove(key.subscriptionId());
         if (!shutDown) {
             @Nullable Instant reportedAt = startRefusal.reportedAt;
             givenUp.put(key.subscriptionId(), new CompetingConsumerStatus(key.subscriptionId(), key.subscriberId(), CompetingConsumerStatus.State.GIVEN_UP,
                     new CompetingConsumerStatus.Failure(refused, reportedAt == null ? Instant.now() : reportedAt)));
         }
         onceAGivenUpStatusIsRecorded.run();
-        startRefusals.remove(key, startRefusal);
-        startRefusal.reported.compareAndSet(refused, null);
-        failing.remove(key);
-        heldAfterARefusal.remove(key);
-        competingConsumers.remove(key);
     }
 
     /**
@@ -5743,6 +5763,10 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
      * registered again, so a node competes for a refused subscription only until its own start is refused. The handles
      * made for the consumer throw the refusal once the lease is given back, or once giving it back failed and was left to
      * a try. Called under the subscription's lock.
+     * <p>
+     * The id stays in use until giving the lease back has returned or thrown, so a subscribe of it meanwhile throws
+     * {@link DuplicateSubscriptionIdException} at once rather than waiting for the lock this call holds, and the
+     * unregister can't remove the lease such a subscribe would register.
      */
     private void forgetTheRefusedStart(SubscriptionIdAndSubscriberId key, StartRefusal startRefusal, UnsupportedStartAtException refused) {
         String subscriptionId = key.subscriptionId();
@@ -5750,8 +5774,7 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
         pausedByAStopOfTheWrappedModel.remove(key);
         mayRunWhileStopped.remove(key);
         forgetTheDeliveriesOf(subscriptionId);
-        freeTheIdAsGivenUp(key, startRefusal, refused);
-        onceARefusedStartHasFreedTheId.run();
+        forgetKeepingTheIdUntilTheLeaseIsGivenBack(key, startRefusal, refused);
         boolean unregistered = true;
         try {
             unregisterOrAtLeastGiveUpTheLease(key);
@@ -5760,6 +5783,8 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
             unregistered = false;
             addSuppressed(refused, unregisterFailure);
         }
+        freeTheIdAsGivenUp(key, startRefusal, refused);
+        onceARefusedStartHasFreedTheId.run();
         startRefusal.refused(refused);
         log.error("The wrapped subscription model refused a subscription this node started, so the subscription id is free and {}. It said \"{}\". No node runs the subscription from a position the wrapped model refuses. Subscribe it again with the same id once the refusal is dealt with, at a start position the wrapped model accepts. A loss of the change stream's history is refused again at the same checkpoint (subscriberId={}, subscriptionId={})",
                 unregistered ? "this node no longer competes for its lease" : "a later try unregisters this node from its lease", refused.getMessage(), key.subscriberId(), subscriptionId, refused);
