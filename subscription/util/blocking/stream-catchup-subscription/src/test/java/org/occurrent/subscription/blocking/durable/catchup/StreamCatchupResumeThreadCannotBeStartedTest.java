@@ -16,13 +16,20 @@
 
 package org.occurrent.subscription.blocking.durable.catchup;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.classic.spi.ThrowableProxy;
+import ch.qos.logback.core.read.ListAppender;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.slf4j.LoggerFactory;
 
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -47,10 +54,21 @@ class StreamCatchupResumeThreadCannotBeStartedTest {
     private final CountDownLatch callEnded = new CountDownLatch(1);
     private final AtomicReference<@Nullable Throwable> callThrew = new AtomicReference<>();
 
+    private final OutOfMemoryError threadStartFailure = new OutOfMemoryError("unable to create native thread");
+    private final Logger catchupLog = (Logger) LoggerFactory.getLogger(AbstractCatchupSubscriptionModel.class);
+    private final ListAppender<ILoggingEvent> logged = new ListAppender<>();
+
+    @BeforeEach
+    void capture_the_log() {
+        logged.start();
+        catchupLog.addAppender(logged);
+    }
+
     @AfterEach
     void release_the_held_resume() throws InterruptedException {
         firstResumeMayReturn.countDown();
         callEnded.await(5, TimeUnit.SECONDS);
+        catchupLog.detachAppender(logged);
     }
 
     @Test
@@ -68,18 +86,10 @@ class StreamCatchupResumeThreadCannotBeStartedTest {
                 },
                 secondRuns::incrementAndGet,
                 thirdRuns::incrementAndGet);
-        ThreadFactory threads = secondThreadCannotBeStarted();
+        ThreadFactory threads = threadCannotBeStarted(2, new AtomicInteger());
 
         // When
-        Thread.ofPlatform().daemon().name("resume-caller").start(() -> {
-            try {
-                AbstractCatchupSubscriptionModel.runResumesAtOnce(resumeCalls, threads);
-            } catch (Throwable e) {
-                callThrew.set(e);
-            } finally {
-                callEnded.countDown();
-            }
-        });
+        runResumesAtOnceOnACallerThread(resumeCalls, threads);
         boolean firstEntered = firstResumeEntered.await(5, TimeUnit.SECONDS);
         // The bounded wait gives a call that does not wait for the held resume the time to end
         boolean endedWhileHeld = callEnded.await(500, TimeUnit.MILLISECONDS);
@@ -101,20 +111,71 @@ class StreamCatchupResumeThreadCannotBeStartedTest {
                 () -> assertThat(callThrew.get()).as("thrown by the call").isNull(),
                 () -> assertThat(firstRuns).as("runs of the first resume").hasValue(1),
                 () -> assertThat(secondRuns).as("runs of the second resume").hasValue(1),
+                () -> assertThat(thirdRuns).as("runs of the third resume").hasValue(1),
+                () -> assertThat(logged.list)
+                        .filteredOn(event -> event.getLevel() == Level.WARN)
+                        .extracting(event -> ((ThrowableProxy) event.getThrowableProxy()).getThrowable())
+                        .as("throwables logged at WARN")
+                        .containsExactly(threadStartFailure)
+        );
+    }
+
+    @Test
+    @Timeout(30)
+    void a_resume_without_a_thread_runs_after_a_thread_was_tried_for_every_resume_and_its_failure_reaches_the_caller() throws InterruptedException {
+        // Given
+        AtomicInteger threadsAskedFor = new AtomicInteger();
+        AtomicInteger threadsAskedForWhenFirstRan = new AtomicInteger();
+        AtomicReference<@Nullable Thread> firstRanOn = new AtomicReference<>();
+        AtomicInteger secondRuns = new AtomicInteger();
+        AtomicInteger thirdRuns = new AtomicInteger();
+        IllegalStateException firstFailure = new IllegalStateException("first resume failed");
+        List<Runnable> resumeCalls = List.of(
+                () -> {
+                    threadsAskedForWhenFirstRan.set(threadsAskedFor.get());
+                    firstRanOn.set(Thread.currentThread());
+                    throw firstFailure;
+                },
+                secondRuns::incrementAndGet,
+                thirdRuns::incrementAndGet);
+        ThreadFactory threads = threadCannotBeStarted(1, threadsAskedFor);
+
+        // When
+        Thread caller = runResumesAtOnceOnACallerThread(resumeCalls, threads);
+        boolean ended = callEnded.await(5, TimeUnit.SECONDS);
+
+        // Then
+        assertAll(
+                () -> assertThat(ended).as("call ended").isTrue(),
+                () -> assertThat(firstRanOn.get()).as("thread the first resume ran on").isSameAs(caller),
+                () -> assertThat(threadsAskedForWhenFirstRan).as("threads asked for when the first resume ran").hasValue(3),
+                () -> assertThat(callThrew.get()).as("thrown by the call").isSameAs(firstFailure),
+                () -> assertThat(secondRuns).as("runs of the second resume").hasValue(1),
                 () -> assertThat(thirdRuns).as("runs of the third resume").hasValue(1)
         );
     }
 
-    private static ThreadFactory secondThreadCannotBeStarted() {
-        AtomicInteger made = new AtomicInteger();
+    private Thread runResumesAtOnceOnACallerThread(List<Runnable> resumeCalls, ThreadFactory threads) {
+        return Thread.ofPlatform().daemon().name("resume-caller").start(() -> {
+            try {
+                AbstractCatchupSubscriptionModel.runResumesAtOnce(resumeCalls, threads);
+            } catch (Throwable e) {
+                callThrew.set(e);
+            } finally {
+                callEnded.countDown();
+            }
+        });
+    }
+
+    private ThreadFactory threadCannotBeStarted(int failing, AtomicInteger made) {
         return task -> {
-            if (made.incrementAndGet() != 2) {
+            if (made.incrementAndGet() != failing) {
                 return Thread.ofPlatform().daemon().unstarted(task);
             }
             return new Thread(task) {
                 @Override
                 public void start() {
-                    throw new OutOfMemoryError("unable to create native thread");
+                    throw threadStartFailure;
                 }
             };
         };

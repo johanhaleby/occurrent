@@ -2151,7 +2151,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * Runs each resume on its own thread so each subscription can resume while another waits for its checkpoint.
      * A resume whose thread can't be started runs on the calling thread after a thread has been tried for every
      * resume, so two such resumes run one after the other. Waits for every resume and reports failures of the resumes
-     * in list order as {@link #runEach} does. A failure to start a thread isn't thrown.
+     * in list order as {@link #runEach} does. A failure to start a thread is logged at WARN and isn't
+     * thrown.
      */
     private static void runResumesAtOnce(List<Runnable> resumeCalls) {
         runResumesAtOnce(resumeCalls, START_RESUME_THREADS);
@@ -2176,6 +2177,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             } catch (Throwable e) {
                 // Such as an OutOfMemoryError for a native thread. The resume still runs, below
                 withoutThread.add(run);
+                try {
+                    log.warn("Couldn't start a thread for a catch-up resume, so it runs on the calling thread", e);
+                } catch (Throwable ignored) {
+                    // Logging can fail too when memory is out, and the other resumes must still run
+                }
             }
             resumes.add(resumed);
         }
