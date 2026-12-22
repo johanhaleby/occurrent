@@ -150,8 +150,9 @@ class KafkaDeliveryFailureActionTest {
             action.apply(aRecord());
         }
 
-        assertSingleWarn(logged, "\"source-topic\"", "Asking the source to redeliver it")
-                .doesNotContain("Redelivering", "Redelivered");
+        assertSingleWarn(logged, "\"source-topic\"", "failed or was refused", "Asking the source to redeliver it")
+                .doesNotContain("Redelivering", "Redelivered")
+                .doesNotContainIgnoringCase("nothing consumed");
     }
 
     @Test
@@ -162,12 +163,14 @@ class KafkaDeliveryFailureActionTest {
         KafkaDeliveryFailureAction.Outcome outcome = parkWith(CompletableFuture.completedFuture(null), log);
 
         assertThat(outcome).isEqualTo(KafkaDeliveryFailureAction.Outcome.RESOLVED);
-        assertSingleWarn(logged, "\"parking-topic\"", "Asking the source to commit past the original")
-                .doesNotContain("staged", "committed");
+        assertSingleWarn(logged, "\"parking-topic\"", "whose delivery failed or was refused",
+                "Asking the source to commit past the original")
+                .doesNotContain("staged", "committed")
+                .doesNotContainIgnoringCase("nothing consumed");
     }
 
     @Test
-    void a_failed_park_is_logged_with_a_redelivery_asked_for_from_the_source_and_not_as_done() {
+    void a_failed_park_confirm_is_logged_as_unconfirmed_with_a_redelivery_asked_for_from_the_source() {
         Logger log = LoggerFactory.getLogger("KafkaDeliveryFailureActionTest.failedPark");
         ListAppender<ILoggingEvent> logged = captureLogOf(log);
 
@@ -175,12 +178,23 @@ class KafkaDeliveryFailureActionTest {
                 CompletableFuture.failedFuture(new IllegalStateException("refused")), log);
 
         assertThat(outcome).isEqualTo(KafkaDeliveryFailureAction.Outcome.REDELIVER);
-        assertSingleWarn(logged, "Failed to park", "Asking the source to redeliver it")
-                .doesNotContain("Redelivering", "Redelivered", "Parked");
+        assertUnconfirmedParkWarn(logged);
+    }
+
+    // Waits out the five second park acknowledgement timeout
+    @Test
+    void a_park_confirm_that_times_out_is_logged_as_unconfirmed_with_a_redelivery_asked_for_from_the_source() {
+        Logger log = LoggerFactory.getLogger("KafkaDeliveryFailureActionTest.timedOutPark");
+        ListAppender<ILoggingEvent> logged = captureLogOf(log);
+
+        KafkaDeliveryFailureAction.Outcome outcome = parkWith(new CompletableFuture<>(), log);
+
+        assertThat(outcome).isEqualTo(KafkaDeliveryFailureAction.Outcome.REDELIVER);
+        assertUnconfirmedParkWarn(logged);
     }
 
     @Test
-    void an_interrupted_park_is_logged_with_a_redelivery_asked_for_from_the_source_and_not_as_done() throws Exception {
+    void an_interrupted_park_is_logged_as_unconfirmed_with_a_redelivery_asked_for_from_the_source() throws Exception {
         Logger log = LoggerFactory.getLogger("KafkaDeliveryFailureActionTest.interruptedPark");
         ListAppender<ILoggingEvent> logged = captureLogOf(log);
         Future<?> interrupted = mock(Future.class);
@@ -197,8 +211,10 @@ class KafkaDeliveryFailureActionTest {
 
         assertThat(interruptFlagRestored).isTrue();
         assertThat(outcome).isEqualTo(KafkaDeliveryFailureAction.Outcome.REDELIVER);
-        assertSingleWarn(logged, "Interrupted while parking", "Asking the source to redeliver it")
-                .doesNotContain("Redelivering", "Redelivered", "Parked");
+        assertSingleWarn(logged, "Interrupted while parking", "whose delivery failed or was refused",
+                "may or may not be in the parking topic", "Asking the source to redeliver it")
+                .doesNotContain("Redelivering", "Redelivered", "Parked")
+                .doesNotContainIgnoringCase("nothing consumed");
     }
 
     @SuppressWarnings({"rawtypes", "unchecked"})
@@ -220,6 +236,13 @@ class KafkaDeliveryFailureActionTest {
         logged.start();
         ((ch.qos.logback.classic.Logger) log).addAppender(logged);
         return logged;
+    }
+
+    private static void assertUnconfirmedParkWarn(ListAppender<ILoggingEvent> logged) {
+        assertSingleWarn(logged, "Could not confirm the parking", "whose delivery failed or was refused",
+                "may or may not be in the parking topic", "Asking the source to redeliver it")
+                .doesNotContain("Redelivering", "Redelivered", "Parked", "Failed to park")
+                .doesNotContainIgnoringCase("nothing consumed");
     }
 
     private static AbstractStringAssert<?> assertSingleWarn(ListAppender<ILoggingEvent> logged, String... expected) {

@@ -101,7 +101,7 @@ public final class RabbitMqDeliveryFailureAction implements AutoCloseable {
      *
      * @param consumeChannel   The channel the failing delivery arrived on. Acknowledgement and negative
      *                         acknowledgement must happen on this exact channel.
-     * @param policy           What to do with a delivery nothing consumed.
+     * @param policy           What to do with a delivery that failed or was refused.
      * @param parkingPublisher Publishes to the parking destination. Required when {@code policy} is
      *                         {@link DeliveryFailurePolicy#PARK}, otherwise ignored.
      * @param parkingDestination The exchange and routing key {@code parkingPublisher} publishes to. Required
@@ -115,7 +115,7 @@ public final class RabbitMqDeliveryFailureAction implements AutoCloseable {
     /**
      * @param consumeChannel   The channel the failing delivery arrived on. Acknowledgement and negative
      *                         acknowledgement must happen on this exact channel.
-     * @param policy           What to do with a delivery nothing consumed.
+     * @param policy           What to do with a delivery that failed or was refused.
      * @param parkingPublisher Publishes to the parking destination. Required when {@code policy} is
      *                         {@link DeliveryFailurePolicy#PARK}, otherwise ignored.
      * @param parkingDestination The exchange and routing key {@code parkingPublisher} publishes to. Required

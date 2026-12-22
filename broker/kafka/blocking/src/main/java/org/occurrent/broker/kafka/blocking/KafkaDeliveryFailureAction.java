@@ -192,7 +192,7 @@ public final class KafkaDeliveryFailureAction implements AutoCloseable {
         if (policy == DeliveryFailurePolicy.REDELIVER) {
             // The one warn line this failure needs: a source routing a genuine failure here must not also log the
             // same event itself, the same way a caller relying on park's own log line below already does not.
-            log.warn("Nothing consumed a record from topic \"{}\" partition {} offset {}. Asking the source to redeliver it.",
+            log.warn("Delivery of a record from topic \"{}\" partition {} offset {} failed or was refused. Asking the source to redeliver it.",
                     record.topic(), record.partition(), record.offset());
             return Outcome.REDELIVER;
         }
@@ -225,14 +225,16 @@ public final class KafkaDeliveryFailureAction implements AutoCloseable {
             }
             future.get(remainingForAcknowledgement.toMillis(), TimeUnit.MILLISECONDS);
         } catch (ExecutionException | TimeoutException | RuntimeException e) {
-            log.warn("Failed to park a record nothing consumed. Asking the source to redeliver it instead of losing it.", e);
+            log.warn("Could not confirm the parking of a record whose delivery failed or was refused, so a copy may or may not " +
+                    "be in the parking topic. Asking the source to redeliver it instead of losing it.", e);
             return Outcome.REDELIVER;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            log.warn("Interrupted while parking a record nothing consumed. Asking the source to redeliver it instead of losing it.", e);
+            log.warn("Interrupted while parking a record whose delivery failed or was refused, so a copy may or may not be in " +
+                    "the parking topic. Asking the source to redeliver it instead of losing it.", e);
             return Outcome.REDELIVER;
         }
-        log.warn("Parked a record nothing consumed to topic \"{}\". Asking the source to commit past the original.",
+        log.warn("Parked to topic \"{}\" a record whose delivery failed or was refused. Asking the source to commit past the original.",
                 parkRecord.topic());
         return Outcome.RESOLVED;
     }
