@@ -2202,8 +2202,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
 
     // Running while a resume replays for it, also while that replay hands over and isn't catching up any more, since
     // isPaused ignores the live delegate's pause until then, and while a resume at a given position runs for it. Also
-    // while a replay a subscribe started hands over. The live delegate is asked last, since it has the subscription by
-    // the time isSubscribingLive answers false
+    // while a replay a subscribe started hands over, unless the live delegate already has it paused. Whether it
+    // runs there is asked last, after isSubscribingLive, so a resume or the end of the handover between the two reads
+    // can't make this false
     @Override
     public boolean isRunning(String subscriptionId) {
         return runningCatchupSubscriptions.containsKey(subscriptionId) || isReplayingToResume(subscriptionId)
@@ -2211,10 +2212,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 || isSubscribingLive(subscriptionId) || getWrappedSubscriptionModel().isRunning(subscriptionId);
     }
 
-    // Not once a shutdown has begun, which doesn't wait for the handover
+    // Not once a shutdown has begun, which doesn't wait for the handover, and not while the live delegate has the
+    // subscription paused, as a stopped one can before its subscribe(..) has returned
     private boolean isSubscribingLive(String subscriptionId) {
         CatchupAttempt attempt = subscribingLive.get(subscriptionId);
-        return attempt != null && !attempt.owner.shuttingDown;
+        return attempt != null && !attempt.owner.shuttingDown && !getWrappedSubscriptionModel().isPaused(subscriptionId);
     }
 
     // A replay a pause held reads as running until the action it was in then has returned, as it read while the pause

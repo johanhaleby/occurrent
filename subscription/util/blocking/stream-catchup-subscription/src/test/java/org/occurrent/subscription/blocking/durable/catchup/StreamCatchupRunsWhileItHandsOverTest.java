@@ -55,6 +55,8 @@ class StreamCatchupRunsWhileItHandsOverTest {
 
     private final CountDownLatch entered = new CountDownLatch(1);
     private final CountDownLatch mayReturn = new CountDownLatch(1);
+    private final CountDownLatch registeredAsPaused = new CountDownLatch(1);
+    private final CountDownLatch registeredMayReturn = new CountDownLatch(1);
     // Set before mayReturn is released, the held wrapped subscribe then throws it
     private volatile @Nullable RuntimeException thrownByTheWrappedSubscribe;
     private InMemorySubscriptionModel inMemory;
@@ -82,6 +84,8 @@ class StreamCatchupRunsWhileItHandsOverTest {
     @AfterEach
     void shut_down() throws Exception {
         mayReturn.countDown();
+        registeredMayReturn.countDown();
+        registeredAsPaused.countDown();
         CompletableFuture.runAsync(() -> {
             model.shutdown();
             inMemory.shutdown();
@@ -185,6 +189,37 @@ class StreamCatchupRunsWhileItHandsOverTest {
 
         mayReturn.countDown();
         shutdown.get(30, TimeUnit.SECONDS);
+    }
+
+    @Test
+    void a_subscription_the_wrapped_model_has_registered_as_paused_is_not_running_while_its_subscribe_is_still_held() throws Exception {
+        // Given a wrapped subscribe that registers x, sees it paused and then does not return
+        live.beforeSubscribe = id -> {
+        };
+        live.afterSubscribe = id -> {
+            if (X.equals(id)) {
+                inMemory.pauseSubscription(X);
+                registeredAsPaused.countDown();
+                HookedSubscriptionModel.awaitLatch(registeredMayReturn);
+            }
+        };
+        Subscription subscription = model.subscribe(X, null, StartAtTime.beginningOfTime(), IGNORE);
+        assertThat(registeredAsPaused.await(WAIT.toMillis(), TimeUnit.MILLISECONDS)).as("whether the wrapped model registered x as paused").isTrue();
+
+        // Then it reads as paused and not running
+        assertThat(model.isPaused(X)).as("isPaused(x) while registered as paused and the subscribe is held").isTrue();
+        assertThat(model.isRunning(X)).as("isRunning(x) while registered as paused and the subscribe is held").isFalse();
+
+        // And as running once the wrapped model has resumed it, still held
+        inMemory.resumeSubscription(X);
+        assertThat(model.isRunning(X)).as("isRunning(x) once resumed and the subscribe is held").isTrue();
+        assertThat(model.isPaused(X)).as("isPaused(x) once resumed and the subscribe is held").isFalse();
+
+        // And after the handover
+        registeredMayReturn.countDown();
+        assertThat(subscription.waitUntilStarted(WAIT)).as("whether x started once the wrapped subscribe was released").isTrue();
+        assertThat(model.isRunning(X)).as("isRunning(x) after the handover").isTrue();
+        assertThat(model.isPaused(X)).as("isPaused(x) after the handover").isFalse();
     }
 
     private void awaitTheHandover() throws InterruptedException {
