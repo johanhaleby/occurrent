@@ -28,11 +28,13 @@ import org.mockito.InOrder;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventMapper;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFailureAction;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryWorker;
 import org.occurrent.dsl.projection.blocking.DomainEventFeed;
 import org.occurrent.subscription.RoutingOutcome;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.net.URI;
 import java.time.Duration;
@@ -127,6 +129,8 @@ class RabbitMqDomainEventSourceLocalRetryTest {
         verify(channel).basicCancel(TAG);
         verify(channel, times(1)).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
 
+        // The next poll registers nothing until the worker has run the cancelled consumer's end
+        await().atMost(5, TimeUnit.SECONDS).until(worker()::isIdle);
         poll();
 
         verify(channel, times(2)).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
@@ -198,6 +202,12 @@ class RabbitMqDomainEventSourceLocalRetryTest {
         var event = CloudEventBuilder.v1().withId(id).withType("test").withSource(URI.create("urn:test")).build();
         BasicProperties properties = RabbitMqCloudEventMapper.toBasicProperties(event, java.util.Map.of());
         consumer.handleDelivery(TAG, new Envelope(tag, false, "", ""), properties, RabbitMqCloudEventMapper.toBody(event));
+    }
+
+    private RabbitMqDeliveryWorker worker() throws ReflectiveOperationException {
+        Field field = source.getClass().getDeclaredField("worker");
+        field.setAccessible(true);
+        return (RabbitMqDeliveryWorker) field.get(source);
     }
 
     private void poll() throws ReflectiveOperationException {
