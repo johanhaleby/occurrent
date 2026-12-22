@@ -214,8 +214,7 @@ import static java.util.Objects.requireNonNull;
  * feed. Later deliveries wait behind it. Once a park succeeds, the source acknowledges the original without applying
  * it, so applying it takes a replay from the parking destination. A publish that was nacked may already have reached
  * some of the queues bound there. Deduplicating the parked copies is not enough, because the original can also have
- * been applied, by this source or by another consumer, so a replay is safe only when applying an event twice is safe
- * or when replay and normal delivery check one durable record of applied events.
+ * been applied, by this source or by another consumer, so a replay is safe only when applying an event twice is safe.
  * <p>
  * <strong>Stop before the delivery limit.</strong> A quorum queue counts each return of a delivery in its
  * {@code x-delivery-count} header and deletes or dead-letters it once the count passes the queue's delivery limit. When
@@ -1352,7 +1351,7 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
          * applying it, so applying it takes a replay from the parking destination. A park that RabbitMQ refuses with a
          * nack can still leave a copy there. Deduplicating the parked copies is not enough, because the original can
          * also have been applied, by this source or by another consumer, so a replay is safe only when applying an
-         * event twice is safe or when replay and normal delivery check one durable record of applied events.
+         * event twice is safe.
          * <p>
          * RabbitMQ can close the channel of a delivery left unacknowledged longer than its {@code consumer_timeout},
          * 30 minutes by default, and this source stops for good when it does. Keep this window, plus the longest handler
