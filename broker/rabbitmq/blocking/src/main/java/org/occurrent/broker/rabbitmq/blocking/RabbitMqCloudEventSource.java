@@ -696,11 +696,21 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
     // An interrupt is passed on to the thread. Not rethrown, since rethrowing would only end the worker thread. Each
     // of these leaves the delivery's acknowledgement unknown, so nothing behind it is handled.
     private Outcome handleDeliveryOrStop(ReceivedDelivery received) {
+        return orStop(received, () -> handleDelivery(received));
+    }
+
+    // A park that left no copy is tried again on its own, since the handler already ran for this delivery
+    private Outcome retryParkOrStop(ReceivedDelivery received) {
+        Delivery delivery = received.delivery();
+        return orStop(received, () -> park(received, received.tag(), delivery.getProperties(), delivery.getBody()));
+    }
+
+    private Outcome orStop(ReceivedDelivery received, Supplier<Outcome> handling) {
         long deliveryTag = received.tag();
         // Before the acknowledgement, and after the delivery arrived, see awaitConnectionDrop
         long dropsBeforeAcknowledging = connectionDrops.get();
         try {
-            return handleDelivery(received);
+            return handling.get();
         } catch (Throwable e) {
             reportHandlingFailure(e, deliveryTag, dropsBeforeAcknowledging);
             return Outcome.UNCERTAIN;
@@ -866,6 +876,10 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
             }
             return Outcome.FAILED;
         }
+        return park(received, deliveryTag, properties, body);
+    }
+
+    private Outcome park(@Nullable ReceivedDelivery received, long deliveryTag, BasicProperties properties, byte[] body) {
         Outcome parked;
         consumeLock.lock();
         try {
@@ -885,6 +899,8 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
             log.error("Stopping the source on queue \"{}\", since delivery tag {} may or may not be parked. Closing the "
                     + "channel puts it back on the queue with everything behind it, in order.", queue, deliveryTag);
             stopPermanently();
+        } else if (parked == Outcome.FAILED && received != null) {
+            heldWindow.retryWith(received, this::retryParkOrStop);
         }
         return parked;
     }

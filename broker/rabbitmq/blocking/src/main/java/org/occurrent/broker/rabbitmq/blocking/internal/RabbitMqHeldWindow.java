@@ -44,7 +44,8 @@ import static java.util.Objects.requireNonNull;
  * of its acknowledgement or park is unknown. It stops being held once it is acknowledged.
  * <p>
  * The held delivery is the head of a window, and every later delivery waits behind it as it arrived, before it is
- * mapped. Each poll offers the head to the handler again. When the head is acknowledged, the window is handled in
+ * mapped. Each poll offers the head to the handler again, or to what the handler named through {@link #retryWith},
+ * such as the park of a delivery whose handler already ran. When the head is acknowledged, the window is handled in
  * order on the same worker task, and a delivery that is held there becomes the new head with the rest still behind it.
  * <p>
  * The window goes back to the broker only once no consumer of the source is registered, so nothing returned can reach
@@ -149,12 +150,18 @@ public final class RabbitMqHeldWindow {
     private static final class Head {
         final ReceivedDelivery delivery;
         Outcome outcome;
+        // What the poll runs to offer it again, the handler unless the handler named something else through retryWith
+        Handler retry;
         boolean submitted;
 
-        private Head(ReceivedDelivery delivery, Outcome outcome) {
+        private Head(ReceivedDelivery delivery, Outcome outcome, Handler retry) {
             this.delivery = delivery;
             this.outcome = outcome;
+            this.retry = retry;
         }
+    }
+
+    private record OwedRetry(ReceivedDelivery delivery, Handler retry) {
     }
 
     // CANCELLED may be an old channel's cancel, so it ends only once a cancel shows the client has no such consumer.
@@ -174,6 +181,7 @@ public final class RabbitMqHeldWindow {
     private final DeliveryLimit deliveryLimit;
 
     private @Nullable Head head;
+    private @Nullable OwedRetry owedRetry;
     private final ArrayDeque<ReceivedDelivery> behindHead = new ArrayDeque<>();
     private final ArrayDeque<Return> returning = new ArrayDeque<>();
     // Every callback keeps this true. A consumer that can still deliver on the current channel is LIVE, CANCELLED or
@@ -383,16 +391,35 @@ public final class RabbitMqHeldWindow {
     private boolean settle(ReceivedDelivery delivery, Outcome outcome) {
         boolean limitReached;
         synchronized (this) {
+            Handler owed = takeOwedRetry(delivery);
             if (outcome == Outcome.TERMINAL || channelHasClosed(delivery)) {
                 return false;
             }
-            head = new Head(delivery, outcome);
+            head = new Head(delivery, outcome, owed != null ? owed : handler);
             limitReached = outcome != Outcome.UNCERTAIN && delivery.deliveryCount() >= stopAtDeliveryCount;
         }
         if (limitReached) {
             deliveryLimit.reached(delivery, delivery.deliveryCount());
         }
         return true;
+    }
+
+    /**
+     * Called by the handler on the worker thread, before it returns {@link Outcome#FAILED} for {@code delivery}, when
+     * what is owed is not the whole handling again, such as a park that left no copy after the subscription's handler
+     * already ran. Every later retry of that delivery then runs {@code retry} instead of the handler, so the handler
+     * runs once per delivery the broker sends.
+     */
+    public synchronized void retryWith(ReceivedDelivery delivery, Handler retry) {
+        owedRetry = new OwedRetry(requireNonNull(delivery, "delivery cannot be null"),
+                requireNonNull(retry, "retry cannot be null"));
+    }
+
+    // Under the monitor, right after the handling that may have called retryWith, on the same worker thread
+    private @Nullable Handler takeOwedRetry(ReceivedDelivery delivery) {
+        OwedRetry owed = owedRetry;
+        owedRetry = null;
+        return owed != null && owed.delivery() == delivery ? owed.retry() : null;
     }
 
     private synchronized @Nullable ReceivedDelivery nextBehindHead() {
@@ -427,13 +454,17 @@ public final class RabbitMqHeldWindow {
                 return;
             }
         }
-        Outcome outcome = handler.handle(retried.delivery);
+        Outcome outcome = retried.retry.handle(retried.delivery);
         synchronized (this) {
+            Handler owed = takeOwedRetry(retried.delivery);
             if (head != retried) {
                 return;
             }
             if (outcome != Outcome.TERMINAL && !channelHasClosed(retried.delivery)) {
                 retried.outcome = outcome;
+                if (owed != null) {
+                    retried.retry = owed;
+                }
                 retried.submitted = false;
                 return;
             }
