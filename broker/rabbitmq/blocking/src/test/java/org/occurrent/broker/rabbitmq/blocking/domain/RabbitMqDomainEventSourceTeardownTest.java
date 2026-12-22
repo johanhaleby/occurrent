@@ -45,6 +45,7 @@ import org.occurrent.broker.rabbitmq.blocking.RabbitMqSourceException;
 import org.occurrent.dsl.projection.blocking.DomainEventFeed;
 import org.occurrent.retry.RetryStrategy;
 import org.occurrent.subscription.RoutingOutcome;
+import org.occurrent.broker.rabbitmq.blocking.ThreadSafeListAppender;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
@@ -476,7 +477,7 @@ class RabbitMqDomainEventSourceTeardownTest {
     @Test
     void close_logs_that_it_stopped_waiting_for_the_channel_when_the_broker_never_answers_the_channel_close() throws Exception {
         ch.qos.logback.classic.Logger sourceLog = (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(RabbitMqDomainEventSource.class);
-        ListAppender<ILoggingEvent> logged = new ListAppender<>();
+        ListAppender<ILoggingEvent> logged = new ThreadSafeListAppender();
         logged.start();
         sourceLog.addAppender(logged);
         CountDownLatch brokerAnswers = new CountDownLatch(1);
@@ -500,7 +501,7 @@ class RabbitMqDomainEventSourceTeardownTest {
     @Test
     void close_returns_within_the_bound_and_logs_that_it_stopped_waiting_for_the_parking_sink_when_closing_it_never_returns() throws Exception {
         ch.qos.logback.classic.Logger sourceLog = (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(RabbitMqDomainEventSource.class);
-        ListAppender<ILoggingEvent> logged = new ListAppender<>();
+        ListAppender<ILoggingEvent> logged = new ThreadSafeListAppender();
         logged.start();
         sourceLog.addAppender(logged);
         CountDownLatch sinkCloses = new CountDownLatch(1);
@@ -580,7 +581,7 @@ class RabbitMqDomainEventSourceTeardownTest {
     @Test
     void close_waits_for_the_channel_and_the_parking_sink_against_one_shared_wait_end_and_logs_that_it_stopped_waiting_for_both() throws Exception {
         ch.qos.logback.classic.Logger sourceLog = (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(RabbitMqDomainEventSource.class);
-        ListAppender<ILoggingEvent> logged = new ListAppender<>();
+        ListAppender<ILoggingEvent> logged = new ThreadSafeListAppender();
         logged.start();
         sourceLog.addAppender(logged);
         CountDownLatch release = new CountDownLatch(1);
@@ -621,7 +622,7 @@ class RabbitMqDomainEventSourceTeardownTest {
     @Test
     void a_failure_closing_the_channel_after_close_stopped_waiting_is_logged_with_its_exception() throws Exception {
         ch.qos.logback.classic.Logger sourceLog = (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(RabbitMqDomainEventSource.class);
-        ListAppender<ILoggingEvent> logged = new ListAppender<>();
+        ListAppender<ILoggingEvent> logged = new ThreadSafeListAppender();
         logged.start();
         sourceLog.addAppender(logged);
         CountDownLatch brokerAnswers = new CountDownLatch(1);

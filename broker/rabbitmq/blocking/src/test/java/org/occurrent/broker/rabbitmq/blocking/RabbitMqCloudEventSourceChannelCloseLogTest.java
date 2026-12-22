@@ -59,7 +59,7 @@ class RabbitMqCloudEventSourceChannelCloseLogTest {
     private static final String QUEUE = "queue-of-the-channel-close-log-test";
 
     private final ch.qos.logback.classic.Logger sourceLog = (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(RabbitMqCloudEventSource.class);
-    private final ListAppender<ILoggingEvent> logged = new ListAppender<>();
+    private final ListAppender<ILoggingEvent> logged = new ThreadSafeListAppender();
     private final Channel channel = mock(Channel.class, withSettings().extraInterfaces(Recoverable.class));
     private final RabbitMqCloudEventSource source = sourceOn(channel);
 

@@ -34,6 +34,7 @@ import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventMapper;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqHeldWindow.ReceivedDelivery;
 import org.occurrent.dsl.projection.blocking.DomainEventFeed;
 import org.occurrent.subscription.RoutingOutcome;
+import org.occurrent.broker.rabbitmq.blocking.ThreadSafeListAppender;
 import org.slf4j.LoggerFactory;
 
 import java.lang.reflect.Method;
@@ -64,7 +65,7 @@ class RabbitMqDomainEventSourceStoppedSourceDeliveryFailureTest {
     private final Channel channel = mock(Channel.class);
     private final AtomicReference<Throwable> handlerFailure = new AtomicReference<>();
     private final ch.qos.logback.classic.Logger sourceLog = (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(RabbitMqDomainEventSource.class);
-    private final ListAppender<ILoggingEvent> logged = new ListAppender<>();
+    private final ListAppender<ILoggingEvent> logged = new ThreadSafeListAppender();
     private RabbitMqDomainEventSource<Object> source;
 
     @BeforeEach

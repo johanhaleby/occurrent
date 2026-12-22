@@ -71,7 +71,7 @@ class RabbitMqDeliveryFailureActionRefusedParkTest extends RabbitMqTestSupport {
         GetResponse delivery = awaitMessage(consumeChannel, sourceQueue, false);
 
         ch.qos.logback.classic.Logger log = (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(getClass());
-        ListAppender<ILoggingEvent> logged = new ListAppender<>();
+        ListAppender<ILoggingEvent> logged = new ThreadSafeListAppender();
         logged.start();
         log.addAppender(logged);
 

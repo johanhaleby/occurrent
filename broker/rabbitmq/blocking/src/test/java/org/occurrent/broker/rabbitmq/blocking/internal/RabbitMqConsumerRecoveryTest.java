@@ -36,6 +36,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.occurrent.broker.rabbitmq.blocking.ThreadSafeListAppender;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
@@ -83,7 +84,7 @@ class RabbitMqConsumerRecoveryTest {
     private final AutorecoveringConnection connection = mock(AutorecoveringConnection.class);
     private final Channel channel = mock(Channel.class);
     private final ch.qos.logback.classic.Logger log = (ch.qos.logback.classic.Logger) LoggerFactory.getLogger("consumer-recovery-test");
-    private final ListAppender<ILoggingEvent> logged = new ListAppender<>();
+    private final ListAppender<ILoggingEvent> logged = new ThreadSafeListAppender();
     private final RabbitMqConsumerRecovery recovery = new RabbitMqConsumerRecovery(consumerTag, QUEUE, log);
 
     @BeforeEach

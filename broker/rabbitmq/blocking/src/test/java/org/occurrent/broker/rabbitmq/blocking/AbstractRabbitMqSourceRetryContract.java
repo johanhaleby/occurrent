@@ -1089,7 +1089,7 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
             }
         });
         ch.qos.logback.classic.Logger logger = (ch.qos.logback.classic.Logger) LoggerFactory.getLogger("org.occurrent.broker.rabbitmq.blocking");
-        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        ListAppender<ILoggingEvent> appender = new ThreadSafeListAppender();
         appender.start();
         logger.addAppender(appender);
         try {

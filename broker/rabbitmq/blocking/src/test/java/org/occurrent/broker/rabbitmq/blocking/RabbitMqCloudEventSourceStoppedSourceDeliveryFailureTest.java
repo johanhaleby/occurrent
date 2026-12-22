@@ -62,7 +62,7 @@ class RabbitMqCloudEventSourceStoppedSourceDeliveryFailureTest {
     private final Channel channel = mock(Channel.class);
     private final AtomicReference<Throwable> handlerFailure = new AtomicReference<>();
     private final ch.qos.logback.classic.Logger sourceLog = (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(RabbitMqCloudEventSource.class);
-    private final ListAppender<ILoggingEvent> logged = new ListAppender<>();
+    private final ListAppender<ILoggingEvent> logged = new ThreadSafeListAppender();
     private RabbitMqCloudEventSource source;
 
     @BeforeEach
