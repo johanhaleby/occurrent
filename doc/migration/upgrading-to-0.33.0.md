@@ -251,19 +251,26 @@ that exact shape worked there like any other, and this is a behaviour change for
 
 If a read model uses such an id, rebuild it under an unused id outside the reserved prefix before upgrading, following
 the [recovery runbook](../runbooks/mongodb-subscription-refused-rewind.md). The runbook keeps existing checkpoints,
-but these keys are the exception. Before 0.33.0 or later writes to the Redis database, move or remove every key with the
-reserved prefix that 0.32.0 wrote as a checkpoint, whatever value it holds.
+but these keys are the exception, and what to do with them depends on which releases have written to the Redis database:
+
+- If only 0.32.0 has written to it, stop every application that writes checkpoints to it. Before 0.33.0 or later writes
+  to it, move or remove every key that 0.32.0 wrote as a checkpoint under an id with the reserved prefix, whatever value
+  it holds.
+- If 0.33.0 or later has already written to it, leave these keys in place. A key can now hold a version that a
+  subscription needs, and nothing in Redis tells that version apart from an old checkpoint with the same bytes. If you
+  move or remove a version, a later `notOlderThan` save can store an older checkpoint. If a subscription's version key
+  may hold an old checkpoint, rebuild that subscription's read model under an unused id, which gets a version key of its
+  own.
+- The one exception to leaving them is a value that 0.35.0 reports with the `IllegalStateException` below. It isn't a
+  version, so you can move or remove that key while the applications are stopped.
 
 The write version of a subscription lives at
 `occurrent:checkpoint-version:{<hash tag>}<SHA-256 of the subscription id in hex>`, so the storage reads whatever
-0.32.0 left at that key as the version. From 0.35.0, a call that reads the version there and finds something that isn't a version throws an
-`IllegalStateException` saying
+0.32.0 left at that key as the version. From 0.35.0, a call that reads the version there and finds something that isn't
+a version throws an `IllegalStateException` saying
 `Cannot read the write version of subscription "<id>", since what the key "<key>" holds isn't a version. Nothing was written.`
-The storage can't report a checkpoint made only of digits, since that looks exactly like a version, so this step has to
-cover such a key by hand.
-
-`DEL` is safe only before the subscription whose version lives at that key has been written by 0.33.0 or later. After
-that the key can hold that subscription's version, and `DEL` removes it.
+The storage can't report a checkpoint that Redis holds as a whole number from 0 to 9223372036854775807 without leading
+zeros, since a version looks exactly like that.
 
 ## 5. Five subscription-capability interfaces are renamed
 

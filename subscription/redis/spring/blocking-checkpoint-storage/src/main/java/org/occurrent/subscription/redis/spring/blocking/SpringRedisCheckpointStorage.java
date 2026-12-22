@@ -79,8 +79,8 @@ import static org.occurrent.retry.internal.RetryExecution.executeWithRetry;
  * <p>
  * A version key can hold something that isn't a version, for example a checkpoint that 0.32.0 stored for a
  * subscription id equal to that key. A call that reads the version then throws an {@link IllegalStateException}
- * naming the subscription id and the key, writes nothing and isn't retried. A checkpoint of only digits reads as a
- * version, so it isn't reported.
+ * naming the subscription id and the key, writes nothing and isn't retried. A checkpoint stored as a whole number
+ * from 0 to 9223372036854775807 without leading zeros reads as a version, so it isn't reported.
  * <p>
  * <strong>Redis Cluster.</strong> The version key carries a hash tag built from whatever the checkpoint key itself
  * hashes on, so Cluster places both keys in the same slot and the scripts above are never refused for crossing
