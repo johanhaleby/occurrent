@@ -68,11 +68,11 @@ import static java.util.Objects.requireNonNull;
  * from a decoded event.
  * <p>
  * A failed parking publish (the parking exchange unavailable, its own confirm timing out, a {@code basic.return}
- * because nothing is bound to the parking routing key, ...) negatively acknowledges the original with requeue
- * instead, the same as {@code REDELIVER}, so the original is redelivered rather than lost. Logged at {@code warn}
- * either way, since a park that silently falls back to redelivery is a configuration problem an operator needs to
- * see, and RabbitMQ's own dead-lettering is never used for this, per ADR 133 decision 7: it can discard the message
- * outright with no matching dead-letter exchange, and even with one it republishes without publisher confirms.
+ * because nothing is bound to the parking routing key, ...) leaves the original unacknowledged, so it is not lost.
+ * {@link #apply(long, BasicProperties, byte[], BooleanSupplier)} tells the source whether to hold it and park again.
+ * The failure is logged, since an operator needs to see it. RabbitMQ's own dead-lettering is never used for this, per
+ * ADR 133 decision 7: it can discard the message outright with no matching dead-letter exchange, and even with one it
+ * republishes without publisher confirms.
  * <p>
  * {@link AutoCloseable} so a source can own exactly one of these and close it, rather than separately tracking and
  * closing the parking publisher it may have built.
@@ -194,8 +194,10 @@ public final class RabbitMqDeliveryFailureAction implements AutoCloseable {
      * {@link DeliveryFailurePolicy#REDELIVER} puts the delivery back on the queue.
      *
      * @return {@link RabbitMqHeldWindow.Outcome#TERMINAL} when the delivery was parked and acknowledged, or put back on
-     * the queue. {@link RabbitMqHeldWindow.Outcome#FAILED} when the broker refused the park, so no copy was parked.
-     * {@link RabbitMqHeldWindow.Outcome#UNCERTAIN} when a copy may or may not have been parked.
+     * the queue. {@link RabbitMqHeldWindow.Outcome#FAILED} when the park is to be tried again, because no copy was
+     * parked or RabbitMQ refused the copy with a negative acknowledgement (nack). After a nack, queues with room can
+     * still have got a copy.
+     * {@link RabbitMqHeldWindow.Outcome#UNCERTAIN} when the publish may or may not have reached the broker.
      */
     public RabbitMqHeldWindow.Outcome apply(long deliveryTag, BasicProperties properties, byte[] body,
                                             BooleanSupplier acknowledgementSent) {
@@ -216,6 +218,11 @@ public final class RabbitMqDeliveryFailureAction implements AutoCloseable {
         try {
             requireNonNull(parkingPublisher).publish(destination.exchange(), destination.routingKey(), parkedProperties, body);
         } catch (RuntimeException e) {
+            if (e instanceof RabbitMqConfirmPublisher.NackedException) {
+                log.warn("Failed to park delivery tag {}. RabbitMQ refused the copy, and queues with room can still have got one. " +
+                        "The original was not acknowledged here.", deliveryTag, e);
+                return RabbitMqHeldWindow.Outcome.FAILED;
+            }
             if (noCopyParked(e)) {
                 log.warn("Failed to park delivery tag {}, and no copy was parked. The original was not acknowledged here.",
                         deliveryTag, e);
@@ -235,10 +242,13 @@ public final class RabbitMqDeliveryFailureAction implements AutoCloseable {
         return RabbitMqHeldWindow.Outcome.TERMINAL;
     }
 
-    // A park whose copy the broker returned as unroutable or refused with a nack, or that failed before anything was
-    // sent: the publisher was closed, or the message didn't encode, which the publisher rethrows unwrapped. A timeout,
-    // a shutdown, an interrupt or an IOException may come after the copy was written.
+    // A park whose copy the broker returned as unroutable, or that failed before anything was sent because the publisher
+    // was closed or the message didn't encode, which the publisher rethrows unwrapped. A nack, a timeout, a shutdown, an
+    // interrupt or an IOException may come after a queue got the copy.
     static boolean noCopyParked(RuntimeException failure) {
+        if (failure instanceof RabbitMqConfirmPublisher.NackedException) {
+            return false;
+        }
         if (failure instanceof RabbitMqUnroutableEventException) {
             return true;
         }

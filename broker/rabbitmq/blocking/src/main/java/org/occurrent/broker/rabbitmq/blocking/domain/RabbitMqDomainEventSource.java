@@ -195,7 +195,8 @@ import static java.util.Objects.requireNonNull;
  * <strong>Order.</strong> While this source holds a delivery unacknowledged, it hands no later delivery from the same
  * queue to the feed, at any {@link Builder#prefetchCount(int)}. The later ones wait unmapped behind the held one, and
  * the feed gets them in the order the broker sent them once the held one is acknowledged. A held delivery is one that
- * failed under {@link DeliveryFailurePolicy#REDELIVER}, one whose park failed with no copy parked, and one the feed
+ * failed under {@link DeliveryFailurePolicy#REDELIVER}, one whose park failed with no copy parked or was refused by
+ * RabbitMQ with a negative acknowledgement (nack), and one the feed
  * answered {@link RoutingOutcome#DEFERRED} or {@link RoutingOutcome#UNAVAILABLE} for. When the held delivery and
  * everything behind it go back to the
  * broker, the source first cancels its consumer, waits until the client reports the cancel, then negatively
@@ -1264,6 +1265,9 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
          * {@link RabbitMqDeliveryFailureAction#create(Connection, Channel, DeliveryFailurePolicy, RabbitMqDestination, Logger)}
          * makes and documents, so switching {@link #onDeliveryFailure} back to {@code REDELIVER} in application
          * config never has to strip this call out along with it.
+         * <p>
+         * When the parking exchange routes to several queues, a park that RabbitMQ refuses with a negative
+         * acknowledgement (nack) can still put a copy in some of them, and each new attempt can add one more.
          */
         public Builder<E> parkingDestination(RabbitMqDestination parkingDestination) {
             this.parkingDestination = requireNonNull(parkingDestination, "parkingDestination cannot be null");

@@ -12,11 +12,13 @@ RabbitMQ also limits how long a delivery can stay unacknowledged, `consumer_time
 
 ## Decision
 
-With `REDELIVER`, both sources keep a failed delivery without acknowledging it and submit it to their delivery worker again on each poll. The same holds for a park that failed with no copy parked, and for `DEFERRED` and `UNAVAILABLE`.
+With `REDELIVER`, both sources keep a failed delivery without acknowledging it and submit it to their delivery worker again on each poll. The same holds for a park that failed with no copy parked, for a park RabbitMQ refused with a negative acknowledgement (nack), and for `DEFERRED` and `UNAVAILABLE`.
 
 While a delivery is held, the source hands no later delivery from the queue to the model or the feed, at any prefetch count. Later deliveries wait unmapped behind the held one in the order they arrived, and the worker handles them in that order once the held one is acknowledged. Without this, a source at a prefetch count above 1 applied later events past a failing one. The cost is that one failing event stops the queue's progress until it succeeds, the window passes or the source stops.
 
 A park whose outcome is unknown, a publish that timed out say, stops the source, since retrying it could park a second copy.
+
+A nack doesn't stop the source, although a parking exchange that routes to several queues can have put the copy in some of them. The copy may also be missing from every queue, so the source parks it again, and each attempt can add one more copy to a queue with room.
 
 Record a broker cancellation under the recovery lock. A cancellation can arrive before the registration call returns, so check for it when deciding whether to keep the returned tag. The poll cancels retired tags and skips tags the client records on another channel.
 
