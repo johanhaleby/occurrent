@@ -242,14 +242,7 @@ class DcbCatchupSubscriptionModel extends AbstractCatchupSubscriptionModel {
             // Gated on the atomic decision above, not just checked ahead of it: a superseded attempt reaching this
             // late must not delete a later attempt's own temporary position.
             if (delegatedStartAt == null && !subscriptionsWasCancelledOrShutdown) {
-                returnIfCheckpointStorageConfigIs(UseCheckpointInStorage.class, cfg -> {
-                    try {
-                        cfg.storage().delete(subscriptionId);
-                    } finally {
-                        positionMayHaveMoved(subscriptionId);
-                    }
-                    return null;
-                });
+                deleteTheCatchupPosition(subscriptionId);
             }
 
             StartAt startAtToUse = startAtToUse(subscriptionId, startAt, delegatedStartAt, handoverStart);
