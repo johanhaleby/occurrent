@@ -40,6 +40,7 @@ import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CompletableFuture;
@@ -485,6 +486,97 @@ class CompetingConsumerStartRefusedByTheWrappedModelTest {
     }
 
     @Test
+    void a_handle_returned_by_a_resume_refused_after_a_stale_report_was_acted_on_throws_only_once_the_id_is_free() throws Exception {
+        // Given a consumer holding the lease whose stale report was acted on while the wrapped model ran it, and which was
+        // then paused and resumed, after which the wrapped model refuses the resume
+        strategy.grantOnRegister = true;
+        subscribe();
+        wrapped.report(ID);
+        await().atMost(EVENTUALLY).untilAsserted(() -> assertThat(model.competingConsumerStatus(ID).orElseThrow().failure())
+                .as("stale report still waiting to be acted on").isNull());
+        assertThat(strategy.holders).as("holding the lease after the stale report").containsExactly(ID);
+        model.pauseSubscription(ID);
+        Subscription resumed = model.resumeSubscription(ID);
+        wrapped.dropAndThrowFromTheHandle(ID);
+        AtomicReference<@Nullable Throwable> thrown = new AtomicReference<>();
+        AtomicReference<@Nullable Snapshot> atTheThrow = new AtomicReference<>();
+        Thread caller = startThread(() -> {
+            try {
+                resumed.waitUntilStarted(Duration.ofSeconds(30));
+            } catch (Throwable e) {
+                thrown.set(e);
+                atTheThrow.set(snapshot());
+            }
+        });
+
+        // When the report of this refusal is delivered from another thread after the handle has started waiting
+        awaitWaitingOrDone(caller);
+        wrapped.report(ID);
+
+        // Then
+        caller.join(RELEASED_BY_AN_ACTION);
+        assertThat(thrown.get()).as("thrown by the resume handle").isInstanceOf(UnsupportedStartAtException.class);
+        Snapshot snapshot = requireNonNull(atTheThrow.get());
+        assertAll(
+                () -> assertThat(snapshot.subscriptionIds()).as("subscription ids when the resume handle threw").doesNotContain(ID),
+                () -> assertThat(snapshot.registrations()).as("registered with the strategy when the resume handle threw").isEmpty(),
+                () -> assertThat(snapshot.holders()).as("holding the lease when the resume handle threw").isEmpty(),
+                () -> assertThat(snapshot.subscribeAgain()).as("subscribing the same id right after the throw").isNull()
+        );
+    }
+
+    @Test
+    void acting_on_a_later_report_also_ends_the_wait_of_a_handle_of_an_earlier_refusal_not_yet_acted_on() throws Exception {
+        // Given a resume holds the subscription's lock, so no report can be acted on, while two runs of the wrapped model
+        // are refused, each thrown by a handle and reported
+        strategy.grantOnRegister = true;
+        Subscription subscription = subscribe();
+        CompletableFuture<Void> lockIsHeld = new CompletableFuture<>();
+        CompletableFuture<Void> letGoOfTheLock = new CompletableFuture<>();
+        wrapped.whileAskedIfRunning.set(() -> {
+            lockIsHeld.complete(null);
+            letGoOfTheLock.join();
+        });
+        Thread holder = startThread(() -> catchThrowable(() -> model.resumeSubscription(ID)));
+        AtomicReference<@Nullable Throwable> thrownForTheEarlier = new AtomicReference<>();
+        AtomicReference<@Nullable Throwable> thrownForTheLater = new AtomicReference<>();
+        Thread earlier = new Thread(() -> thrownForTheEarlier.set(catchThrowable(() -> subscription.waitUntilStarted(Duration.ofSeconds(30)))));
+        Thread later = new Thread(() -> thrownForTheLater.set(catchThrowable(() -> subscription.waitUntilStarted(Duration.ofSeconds(30)))));
+        try {
+            await().atMost(EVENTUALLY).until(lockIsHeld::isDone);
+            wrapped.dropAndThrowFromTheHandle(ID);
+            earlier.start();
+            awaitWaitingOrDone(earlier);
+            wrapped.report(ID);
+            wrapped.runAgain(ID);
+            wrapped.dropAndThrowFromTheHandle(ID);
+            later.start();
+            awaitWaitingOrDone(later);
+            wrapped.report(ID);
+            wrapped.runAgain(ID);
+            assertThat(earlier.isAlive() && later.isAlive()).as("both handles waiting while no report can be acted on").isTrue();
+
+            // When the lock is let go, after which the model acts on the reports while the wrapped model runs the consumer
+            letGoOfTheLock.complete(null);
+
+            // Then
+            earlier.join(RELEASED_BY_AN_ACTION);
+            later.join(RELEASED_BY_AN_ACTION);
+            assertAll(
+                    () -> assertThat(earlier.isAlive()).as("handle of the earlier refusal still waiting").isFalse(),
+                    () -> assertThat(later.isAlive()).as("handle of the later refusal still waiting").isFalse(),
+                    () -> assertThat(thrownForTheEarlier.get()).as("thrown for the earlier refusal").isInstanceOf(UnsupportedStartAtException.class),
+                    () -> assertThat(thrownForTheLater.get()).as("thrown for the later refusal").isInstanceOf(UnsupportedStartAtException.class),
+                    () -> assertThat(model.subscriptionIds()).as("subscription ids").contains(ID),
+                    () -> assertThat(strategy.holders).as("holding the lease").containsExactly(ID)
+            );
+        } finally {
+            letGoOfTheLock.complete(null);
+            holder.join(EVENTUALLY);
+        }
+    }
+
+    @Test
     void an_interrupt_of_a_handle_waiting_for_the_model_to_act_on_a_refusal_ends_the_wait_and_reaches_the_caller() throws Exception {
         // Given the wrapped handle has thrown, no report is delivered and the handle waits for the refusal to be acted on
         strategy.grantOnRegister = true;
@@ -736,6 +828,9 @@ class CompetingConsumerStartRefusedByTheWrappedModelTest {
         private final List<StartRefusalListener> listeners = new CopyOnWriteArrayList<>();
         private final Set<String> handlesThatThrow = ConcurrentHashMap.newKeySet();
         private final AtomicReference<@Nullable UnsupportedStartAtException> thrownByAHandle = new AtomicReference<>();
+        // The refusal of each run the model dropped, until the next run starts. The handle and the listeners get copies
+        // with it as their cause
+        private final Map<String, UnsupportedStartAtException> refusals = new ConcurrentHashMap<>();
         // Run once, by the next subscribe before it returns
         private final AtomicReference<@Nullable Consumer<String>> whileSubscribing = new AtomicReference<>();
         // Run once, by the next isRunning of a subscription, after it has read the answer it returns
@@ -743,6 +838,7 @@ class CompetingConsumerStartRefusedByTheWrappedModelTest {
 
         @Override
         public Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
+            refusals.remove(subscriptionId);
             runningIds.add(subscriptionId);
             @Nullable Consumer<String> during = whileSubscribing.getAndSet(null);
             if (during != null) {
@@ -763,13 +859,33 @@ class CompetingConsumerStartRefusedByTheWrappedModelTest {
             drop(subscriptionId);
         }
 
+        // What the wrapped model does when it makes a subscription again by itself
+        private void runAgain(String subscriptionId) {
+            refusals.remove(subscriptionId);
+            runningIds.add(subscriptionId);
+        }
+
         private void drop(String subscriptionId) {
+            refusals.computeIfAbsent(subscriptionId, WrappedModel::refusalOf);
             runningIds.remove(subscriptionId);
             pausedIds.remove(subscriptionId);
         }
 
+        // A report while the current run was not refused is of an earlier one, so it gets a refusal of its own
         private void report(String subscriptionId) {
-            listeners.forEach(listener -> listener.handleStartRefusal(subscriptionId, new UnsupportedStartAtException(StartAt.subscriptionModelDefault(), "Refused the start of " + subscriptionId)));
+            UnsupportedStartAtException ofThisRun = refusals.get(subscriptionId);
+            UnsupportedStartAtException recorded = ofThisRun == null ? refusalOf(subscriptionId) : ofThisRun;
+            listeners.forEach(listener -> listener.handleStartRefusal(subscriptionId, copyOf(recorded)));
+        }
+
+        private static UnsupportedStartAtException refusalOf(String subscriptionId) {
+            return new UnsupportedStartAtException(StartAt.subscriptionModelDefault(), "Refused the start of " + subscriptionId);
+        }
+
+        private static UnsupportedStartAtException copyOf(UnsupportedStartAtException refusal) {
+            UnsupportedStartAtException copy = new UnsupportedStartAtException(refusal.startAt(), requireNonNull(refusal.getMessage()));
+            copy.initCause(refusal);
+            return copy;
         }
 
         @Override
@@ -787,6 +903,7 @@ class CompetingConsumerStartRefusedByTheWrappedModelTest {
             if (!pausedIds.remove(subscriptionId)) {
                 throw new IllegalStateException("Subscription " + subscriptionId + " is not paused");
             }
+            refusals.remove(subscriptionId);
             runningIds.add(subscriptionId);
             return new WrappedSubscription(subscriptionId);
         }
@@ -846,7 +963,7 @@ class CompetingConsumerStartRefusedByTheWrappedModelTest {
             @Override
             public boolean waitUntilStarted(Duration timeout) {
                 if (handlesThatThrow.contains(id)) {
-                    UnsupportedStartAtException refusal = new UnsupportedStartAtException(StartAt.subscriptionModelDefault(), "Refused the start of " + id);
+                    UnsupportedStartAtException refusal = copyOf(refusals.computeIfAbsent(id, WrappedModel::refusalOf));
                     thrownByAHandle.set(refusal);
                     throw refusal;
                 }

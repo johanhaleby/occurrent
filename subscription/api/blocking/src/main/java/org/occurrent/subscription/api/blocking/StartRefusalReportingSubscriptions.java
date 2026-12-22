@@ -139,6 +139,11 @@ public interface StartRefusalReportingSubscriptions extends SubscriptionModelCap
          * subscription model calls this also for a subscription whose change stream history is lost while restarts
          * after that are off, which can come long after the subscription started.
          * <p>
+         * {@code refusal} is a copy of the refusal the model recorded for the refused run, with that refusal as its
+         * cause, and so is every exception a handle throws for it. A listener tells which run a report is for by that
+         * cause, as {@code CompetingConsumerSubscriptionModel} does, so a model that implements this interface gives
+         * every copy of one refusal the same cause.
+         * <p>
          * Called on the thread that would have read the subscription, without any lock of the model. The model calls
          * each listener in the order they were added. A listener that throws a {@link RuntimeException} is logged, and
          * the model goes on to the next listener. What the model did about the refusal stays as it is either way.
@@ -158,6 +163,8 @@ public interface StartRefusalReportingSubscriptions extends SubscriptionModelCap
          * the subscription a {@code subscribe} with the same id may have made a new one. A listener that acts on the
          * hold later than the call can ask
          * {@link StartRefusalReportingSubscriptions#isHeldPausedFor(String, UnsupportedStartAtException)} first.
+         * While the hold lasts, {@code refusal} has the same cause as every exception a handle throws for it, as for
+         * {@link #handleStartRefusal}.
          * <p>
          * Called the same way as {@link #handleStartRefusal}, on the thread that would have read the subscription,
          * without any lock of the model, in the order the listeners were added, and a listener that throws a
