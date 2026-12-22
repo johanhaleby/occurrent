@@ -4744,8 +4744,9 @@ the subscriber's action that is under way.
 ### What changes
 
 * `cancelSubscription(id)` waits up to a second for a call to the action that the replay of `id` already started,
-  before it cancels the subscription in the live delegate and deletes the stored position. When a `stop()` has
-  already parked that replay, the cancel doesn't wait again.
+  before it cancels the subscription in the live delegate and deletes the stored position. It waits also when a
+  `stop()` or a pause has parked the replay since, or a `start(true)` or a `resumeSubscription(id)` has run it
+  again.
 * With `PersistCheckpointDuringCatchupPhase` configured, `cancelSubscription(id)` also waits for a position store the
   replay began before the cancel took effect, so that store has returned before the cancel deletes the stored
   position. That wait has no time limit, and interrupting the thread that cancels doesn't end it. The store goes to
@@ -4758,7 +4759,8 @@ the subscriber's action that is under way.
   up to 10 seconds for it and then throws `IllegalStateException`. A `stop()` waits the same way and throws once it
   has stopped the model. A pause or a stop doesn't wait for the store. A `resumeSubscription(id, startAt)` that comes after the stop waits up to 10 seconds for that
   store before it stores the position it was given, and throws `IllegalStateException` when the store takes longer.
-* `stop()` waits up to a second in all for the replays it parks, before the live delegate stops.
+* `stop()` waits up to a second in all, before the live delegate stops, for the replays it parks and for the ones a
+  pause or an earlier `stop()` parked.
 * The public `cancelRunningCatchup(id)` and `stopReplay()` of `StreamCatchupSubscriptionModel` wait the same way.
 * Past the second, the call returns all the same and logs a `WARN` naming the subscription. After a cancel the replay
   hands the action no further event. After a stop it hands it none until `start(true)` or `resumeSubscription(id)`
