@@ -1,62 +1,50 @@
 # MongoDB subscription recovery after a refused rewind
 
-On `NativeMongoSubscriptionModel` and `SpringMongoSubscriptionModel`, a plain resume that retries a rewind can
-fail with `UnsupportedStartAtException` from `waitUntilStarted(..)`. If the checkpoint has neither operation time
-nor a resume token, the rewind ends and the subscription stays paused.
+On `NativeMongoSubscriptionModel` and `SpringMongoSubscriptionModel`, a plain resume can retry a pending rewind.
+If the checkpoint has neither operation time nor a resume token, `waitUntilStarted(..)` throws
+`UnsupportedStartAtException`, the rewind ends, and the subscription stays paused.
 
 ## Recovery prerequisites
 
-An `InMemoryEventStore` loses its events when its process exits. When it holds the only copy, keep the process
-and store running and rebuild there.
+1. Keep the replay history alive. Before stopping a process, verify that a durable event store outside it holds
+   the full history through the last drained write.
+2. Use a fresh catch-up model and a fresh live feed. For push, verify that every producer path reaches the new
+   feed before replay. Blocking push feeds reject `liveFeedReady()` once replay starts.
+3. Keep existing checkpoints and markers. An edit requires all writers to be stopped and drained and the exact
+   record saved with its write version. Verify you can restore it. Read back any edit or restore before restarting writers.
+4. Verify replay and live delivery on every rebuilt read model before switching readers.
 
-Before a process exits or restarts, read the replay history from a durable store outside it and verify that it
-contains every event you need. When copying from memory, pause appends and wait for pending writes before
-comparing the copy with the original. Keep appends paused through shutdown.
-
-Disable the old registration on every instance and prevent it from starting again. Verify that its handlers
-and any work they handed off have finished or can no longer run. Check queues, scheduled retries and requests
-in flight. A pause can return while the handler still runs.
+If you can't meet these rules, keep the current process and store running and do not rebuild.
+An `InMemoryEventStore` loses its history at process exit. A store built with `oldFeed::accept` keeps sending
+appends to the old feed.
 
 ## Fresh state under a new subscription id
 
-Complete the [recovery prerequisites](#recovery-prerequisites). Keep the old state and records. Rebuild into
-empty storage from a store you verified holds the full history.
-
-* Rebuild a shared read model once under one unused id.
-* Rebuild each per-instance read model under its own unused id.
-
-## Replay start checks
-
-For an annotated MongoDB change-stream subscription, set `startAt = BEGINNING` (`BEGINNING_OF_TIME` on
-`@StreamSubscription`) and clear explicit positions and times. Verify that any `SubscriptionResumePoints` bean
-returns `null` for each rebuild id throughout the replay.
-
-For push subscriptions, enable catch-up and build every source before replay. Give each broker rebuild a new
-RabbitMQ queue or Kafka consumer group. Verify queue bindings and set `auto.offset.reset=earliest` for new Kafka groups.
-
-Check that each new id has no checkpoint or marker and starts replay at the beginning. Continue only if the
-handler can safely repeat its effects outside the read model.
-
-## Replay verification
-
-Record the CloudEvent `source` and `id` as each model applies an event. Verify that replay starts with the first
-matching event in the store, includes every matching event through the switch point and continues with live delivery.
-Switch readers after verifying every rebuilt model.
+1. Pause appends and drain pending writes. Check the replay history, then disable every old registration without
+   cancelling it. Verify its handlers, deferred work and checkpoint writes have finished. Keep the old read model available.
+2. Use empty read-model storage and one unused id per read model. Check that the id has no checkpoint or marker.
+   The handler must write only to the new read model and be safe to run twice for an event.
+3. Configure replay from the beginning with no fallback to the present. For Spring annotations use `BEGINNING`
+   (`BEGINNING_OF_TIME` for `@StreamSubscription`), clear explicit start positions and times, and check that
+   `SubscriptionResumePoints` returns `null` for the rebuild ids. For push, enable catch-up and build every source
+   first. Use a dedicated RabbitMQ queue with verified bindings or a dedicated Kafka group with
+   `auto.offset.reset=earliest`. Check that the broker retains events through the rebuild, then start replay.
+4. Compare applied CloudEvent `source` and `id` pairs with every matching event in the store. After replay, allow a
+   matching append through each producer path and verify its event was applied. Switch readers, then resume normal appends.
+   If a check fails, leave readers on the old model and keep its records.
 
 ## Outcomes when the checkpoint has expired
 
 If no listener takes over and none throws, `restartSubscriptionsOnChangeStreamHistoryLost` decides what happens.
 
-* With restarts on, the model tries to restart at the present. If it opens there, it skips the events between the
-  last handled checkpoint and the new start position.
-* With restarts off, the model frees the id. `waitUntilStarted(..)` on the original handle and the resume handle
-  throws `UnsupportedStartAtException` with the lost checkpoint.
+* With restarts on, the model tries the present. If it opens there, it skips events between the last handled checkpoint
+  and the new start.
+* With restarts off, the model frees the id. `waitUntilStarted(..)` on the original and resume handles throws
+  `UnsupportedStartAtException` with the lost checkpoint.
 
 ## Listener retries that give up
 
 If a listener throws before taking over, look for `a listener failed when asked what to do about it`.
 When retries give up, look for `Gave up restarting subscription` for the same id. A
 `CheckpointWriteConditionNotFulfilledException` can stop the worker with only the listener warning.
-
-The model keeps the id and can report it running without delivering events. It records no history-loss refusal
-for `waitUntilStarted(..)` to throw.
+The model can report the id running without delivering events or throwing a refusal from `waitUntilStarted(..)`.
