@@ -672,6 +672,10 @@ public final class CatchupProjectionFeed<E> {
      * replaying after a {@link #goLive()} delivers what it held while the replay ran and goes on delivering, since
      * those events were accepted by a feed that was already live.
      * <p>
+     * A {@link #catchUp()} on a live feed waits for the events the view is still applying before it replays. A stop ends
+     * that wait. The {@link #catchUp()} returns without replaying, and the feed delivers what it held and goes on
+     * delivering, also while the view is still applying an event from before the {@link #catchUp()}.
+     * <p>
      * A feed with no catch-up running that has not gone live stops the same way, so an event fed before a catch-up
      * that a shutting-down application never starts does not wait for it.
      * <p>

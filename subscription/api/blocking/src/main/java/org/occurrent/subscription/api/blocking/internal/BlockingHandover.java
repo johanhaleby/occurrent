@@ -101,6 +101,11 @@ public final class BlockingHandover<T, K> {
          * Record that the catch-up completed. Called after the replay has been consumed and the live buffer has been
          * drained, so an implementation that reads "the current head" reads it <em>after</em> the replay, not before.
          * Called only when {@link #keepReplaying()} answered {@code true} right before the handover went live.
+         * <p>
+         * The handover is live while this runs, also when another catch-up waits to replay next. A payload
+         * this method feeds is delivered before {@code accept(..)} returns, whether it feeds it on its own thread or on
+         * another thread it waits for. A live payload fed after this method returns, while another catch-up still
+         * waits, is buffered and delivered after that catch-up's replay.
          */
         void markCaughtUp();
 
@@ -108,9 +113,11 @@ public final class BlockingHandover<T, K> {
          * Whether the catch-up should keep going. The replay asks it once per payload before it is folded, and once
          * more after the last one. The drain after it asks it before each buffered payload it delivers, and once more
          * right before the handover goes live and {@link #markCaughtUp()} would run. A catch-up with nothing to replay
-         * asks it in its drain the same way. Return {@code false} to stop one already in flight, because the model was
-         * stopped or is shutting down, or because whatever identifies this attempt (a subscription id, say) has since
-         * been reassigned to a different one.
+         * asks it in its drain the same way. A catch-up that has to wait for live deliveries before its replay asks it
+         * when the wait starts and again after each {@link BlockingHandover#stopIfNotCatchingUp()}. A call that throws
+         * there doesn't end the wait, and the replay asks again. Return {@code false} to stop one already in flight,
+         * because the model was stopped or is shutting down, or because whatever identifies this attempt (a
+         * subscription id, say) has since been reassigned to a different one.
          * <p>
          * A live payload that buffers, or a {@link BlockingHandover#stopIfNotCatchingUp()} that is called, after the
          * last of those calls and before the handover goes live makes the drain ask again. It must not block and must
@@ -344,6 +351,20 @@ public final class BlockingHandover<T, K> {
     // handover (a replay running, a replay waiting for its turn, a catch-up with nothing to replay part way through
     // going live) is a count above one, and asking the count cannot miss one of them the way a flag per state did.
     private int catchUpsInProgress = 0;
+    // Catch-ups waiting for live deliveries to end before their replay. While one waits, nothing opens live delivery,
+    // so no delivery starts that it would have to wait for too, and live traffic cannot keep it from replaying.
+    private int catchUpsAwaitingLiveDeliveries = 0;
+    // Whether the handover goes live once the catch-ups waiting for live deliveries are done with it. Set by a drain
+    // or an activation that would have gone live during that wait, and by a waiting catch-up that found it live.
+    // Taken by the waiting catch-up that replays or drains next, and the last one to give up without either opens it.
+    private boolean liveOwedToAwaiting = false;
+    // Set by the drain a replay's marker runs after, which goes live even while a catch-up waits for live deliveries
+    // to end, and cleared once the marker returns. A delivery the marker makes, or makes on another thread and waits
+    // for, is delivered then the way it was before the wait kept live closed, rather than refused or left in a buffer
+    // that only the waiting catch-up drains, after the marker it waits for. A catch-up that starts to wait meanwhile
+    // keeps live open too. When the marker returns, live closes for the waiting catch-ups, which replay before what
+    // is fed after that.
+    private boolean liveHeldOpenForMarker = false;
     // Source.alreadyDeliveredByReplay(..) calls running outside the lock, waited for before a replay starts.
     private int replayCallbacksRunning = 0;
     private @Nullable Throwable catchUpFailure = null;
@@ -811,8 +832,12 @@ public final class BlockingHandover<T, K> {
      * buffered, until the next {@link #catchUp(Source)}. Without this, a caller that fed a payload before any catch-up
      * started would wait for one that a shutting-down application never runs.
      * <p>
-     * Does nothing to a live handover or to one with a catch-up running. A running replay is stopped through
+     * Does not stop a live handover or one with a catch-up running. A running replay is stopped through
      * {@link Source#keepReplaying()} instead, and it answers the waiting callers itself.
+     * <p>
+     * A catch-up that still waits for live deliveries to end asks {@link Source#keepReplaying()} again after this call.
+     * On {@code false} it returns without replaying, and a handover that was live delivers what it buffered and goes
+     * live again while those deliveries still run.
      */
     public void stopIfNotCatchingUp() {
         synchronized (lock) {
@@ -941,9 +966,10 @@ public final class BlockingHandover<T, K> {
      * is running, once the catch-up has been asked for. For a catch-up with nothing to replay called from inside
      * another handover's code while a drain runs here, {@code true} without waiting for that drain to go live.
      * {@code false} when
-     * {@link Source#keepReplaying()} stopped it partway, in the replay or while the buffer was delivered, and then no
-     * marker is written. A handover that was not live before stops with the payloads not yet delivered kept in the
-     * buffer, and one that was live delivers them and stays live. {@code false} too when the calling thread was
+     * {@link Source#keepReplaying()} stopped it, while it waited for the deliveries, in the replay or while the buffer
+     * was delivered, and then no marker is written. A handover that was not live before stops with the payloads not yet
+     * delivered kept in the buffer, and one that was live delivers them and stays live. {@code false} too when the
+     * calling thread was
      * interrupted while waiting for
      * the deliveries or the replay already running to end. The interrupt stays on the thread, even when a fold this
      * call ran after the wait cleared it, and {@link #catchUpReportingOutcome(Source)} tells this {@code false} apart
@@ -1097,6 +1123,8 @@ public final class BlockingHandover<T, K> {
         // Set when this call refuses because another catch-up failed, so the catch block below does not record that
         // refusal as a failure of its own.
         boolean refusedForAnotherFailure = false;
+        // Set while this call counts in catchUpsAwaitingLiveDeliveries, so the finally below takes back only its own.
+        boolean awaitsLiveDeliveries = false;
         try {
             enterOwnCall();
             enteredOwnCall = true;
@@ -1197,87 +1225,134 @@ public final class BlockingHandover<T, K> {
                 return CatchUpOutcome.CAUGHT_UP;
             }
             boolean stoppedMidReplay = false;
-            boolean interrupted = false;
-            boolean drainAfterInterrupt = false;
+            boolean drainAfterGivingUp = false;
             boolean everyAskRefused = false;
             Source<T> askedSources = null;
             Throwable alreadyFailed = null;
+            // Read before the wait, so the check after it asks whether a catch-up failed while this call waited
+            // rather than whether the handover had already failed when the caller asked for this one.
+            Throwable failureBeforeWaiting;
             synchronized (lock) {
-                // Read before the wait, so the check after it asks whether a catch-up failed while this call waited
-                // rather than whether the handover had already failed when the caller asked for this one.
-                Throwable failureBeforeWaiting = catchUpFailure;
-                boolean wasLive = live;
-                // Stops a further live delivery from starting, which is what the wait below waits out.
-                live = false;
-                if (!awaitLiveDeliveriesUnderLock()) {
-                    // The wait was interrupted, so this call gives up rather than replaying next to a delivery it
-                    // never waited out. Live is read again for the same reason it is below: a catch-up that went live
-                    // during the wait did so for its own caller, and writing the value read before the wait would
-                    // take that back.
-                    interrupted = true;
-                    if (asked != null) {
-                        asked.gaveUp = true;
-                    }
-                    if (wasLive || live) {
-                        if (replayRunning || draining) {
-                            // The replay or drain running now takes what buffered live when it ends, even if it is
-                            // stopped, and a second drain next to it would deliver out of order.
-                            liveWhenReplayStops = true;
-                        } else {
-                            // Claimed under this lock, so the drain below runs the way a catch-up with nothing to
-                            // replay drains, with a replay waiting rather than starting next to it.
-                            draining = true;
-                            drainAfterInterrupt = true;
-                        }
-                    } else if (catchUpsInProgress == 1) {
-                        // Only when no other catch-up is running. Stopping is this call's answer for its own caller,
-                        // and while another one is going live or waiting for its turn the handover is that call's,
-                        // with the payloads after this belonging in its buffer rather than dropped.
-                        stopUnderLock();
-                    }
-                } else if (asked == null && catchUpFailure != null && catchUpFailure != failureBeforeWaiting) {
-                    // The catch-up this call waited for failed, which leaves the handover refusing everything and its
-                    // caller told to replace it. So this replay does not start and fold a history into a view its
-                    // caller was told to stop using. A caller that asks for a catch-up on a handover that had already
-                    // failed still gets one, which is what it asked for.
-                    alreadyFailed = catchUpFailure;
-                } else if (asked != null && (askedSources = takeAsksUnderLock(asked)) == null) {
-                    // Refused without a report, the same as before this call started.
-                    everyAskRefused = true;
-                    answerAwaitedInBuffer(Answer.REFUSED, catchUpFailure);
-                } else {
-                    if (askedSources != null) {
-                        source = askedSources;
-                    }
-                    // Written after the wait rather than before it, because wait() releases this lock, and a
-                    // catch-up going live in that window sets live back to true, which would put the replay next to
-                    // a live handover. Reading live again here is what makes the two one step.
-                    liveWhenReplayStops = wasLive || live;
+                failureBeforeWaiting = catchUpFailure;
+                // Stops a further live delivery from starting, which is what the wait below waits out. Nothing opens
+                // it again while this call waits, so the deliveries it waits for only end. That it was live is kept
+                // for whichever waiting catch-up replays or gives up first. A marker running after its drain keeps
+                // live open until it returns, and the waiting catch-up cannot replay before that anyway.
+                if (!liveHeldOpenForMarker) {
+                    liveOwedToAwaiting |= live;
                     live = false;
-                    replayRunning = true;
-                    replayTurnHeld = true;
-                    replayTurnsTaken++;
-                    holdsReplayTurn = true;
-                    // Cleared again here, not only when this call was entered, because the catch-up it waited for can
-                    // have stopped in between. The payloads arriving during this replay belong in its buffer, and a
-                    // handover left stopped would drop them.
-                    stopped = false;
                 }
+                catchUpsAwaitingLiveDeliveries++;
+                awaitsLiveDeliveries = true;
             }
+            LiveDeliveriesWait waited;
+            boolean stoppedWhileWaiting = false;
+            // No stop count, so a call that has to wait asks its source once first. The stop can have come before this.
+            long stopsAsked = -1;
+            int asksAsked = 0;
+            do {
+                Source<T> sourceToAsk = source;
+                synchronized (lock) {
+                    if (stoppedWhileWaiting && asked != null && asked.asks.size() != asksAsked) {
+                        // An ask that came while the sources were asked can be newer than the stop.
+                        stoppedWhileWaiting = false;
+                        stopsAsked = -1;
+                    }
+                    // An interrupted thread waits again, which answers INTERRUPTED while a delivery is left. The catch-ups
+                    // asked for on it then go to a thread of their own, and a stop would run them here.
+                    waited = stoppedWhileWaiting && !isInterruption()
+                            ? LiveDeliveriesWait.STOPPED : awaitLiveDeliveriesUnderLock(stopsAsked);
+                    if (waited == LiveDeliveriesWait.ASK_SOURCE) {
+                        stopsAsked = stopsRequested;
+                        if (asked != null) {
+                            asksAsked = asked.asks.size();
+                            sourceToAsk = sourceOf(asked.asks);
+                        }
+                    } else if (asked == null && waited != LiveDeliveriesWait.INTERRUPTED
+                            && catchUpFailure != null && catchUpFailure != failureBeforeWaiting) {
+                        // The catch-up this call waited for failed, which leaves the handover refusing everything and its
+                        // caller told to replace it. So this replay does not start and fold a history into a view its
+                        // caller was told to stop using. A caller that asks for a catch-up on a handover that had already
+                        // failed still gets one, which is what it asked for.
+                        alreadyFailed = catchUpFailure;
+                    } else if (waited != LiveDeliveriesWait.ENDED) {
+                        // The wait was interrupted or stopped, so this call gives up rather than replaying next to a
+                        // delivery it never waited out. A catch-up that would have gone live during the wait did so for
+                        // its own caller, so that is read from liveOwedToAwaiting, not only what this call read before
+                        // it. While another catch-up still waits, the going live stays owed to it, since its replay
+                        // comes before what buffered live.
+                        if (asked != null) {
+                            if (waited == LiveDeliveriesWait.STOPPED) {
+                                // Every ask was stopped, so none is left for a later call the way an interrupt leaves
+                                // them.
+                                asked.answered = asksAsked;
+                            } else {
+                                asked.gaveUp = true;
+                            }
+                        }
+                        if (live || liveOwedToAwaiting && catchUpsAwaitingLiveDeliveries == 1) {
+                            drainAfterGivingUp = takeLiveOwedUnderLock();
+                        } else if (!liveOwedToAwaiting && catchUpsInProgress == 1) {
+                            // Only when no other catch-up is running. Stopping is this call's answer for its own caller,
+                            // and while another one is going live or waiting for its turn the handover is that call's,
+                            // with the payloads after this belonging in its buffer rather than dropped.
+                            stopUnderLock();
+                        }
+                    } else if (asked != null && (askedSources = takeAsksUnderLock(asked)) == null) {
+                        // Refused without a report, the same as before this call started, so a handover that was live
+                        // goes live again with what buffered during the wait, or leaves that to a catch-up still
+                        // waiting.
+                        everyAskRefused = true;
+                        if (!liveOwedToAwaiting) {
+                            answerAwaitedInBuffer(Answer.REFUSED, catchUpFailure);
+                        } else if (catchUpsAwaitingLiveDeliveries == 1) {
+                            drainAfterGivingUp = takeLiveOwedUnderLock();
+                        }
+                    } else {
+                        if (askedSources != null) {
+                            source = askedSources;
+                        }
+                        // Taken here rather than read before the wait, because a catch-up that would have gone live
+                        // while this call waited left that owed instead. This replay's drain goes live for it, or
+                        // leaves it owed again for a catch-up that still waits.
+                        liveWhenReplayStops = liveOwedToAwaiting || live;
+                        liveOwedToAwaiting = false;
+                        live = false;
+                        replayRunning = true;
+                        replayTurnHeld = true;
+                        replayTurnsTaken++;
+                        holdsReplayTurn = true;
+                        // Cleared again here, not only when this call was entered, because the catch-up it waited for can
+                        // have stopped in between. The payloads arriving during this replay belong in its buffer, and a
+                        // handover left stopped would drop them.
+                        stopped = false;
+                    }
+                    if (waited != LiveDeliveriesWait.ASK_SOURCE) {
+                        awaitsLiveDeliveries = false;
+                        stopAwaitingLiveDeliveriesUnderLock();
+                    }
+                }
+                if (waited == LiveDeliveriesWait.ASK_SOURCE) {
+                    stoppedWhileWaiting = isStopped(sourceToAsk);
+                }
+            } while (waited == LiveDeliveriesWait.ASK_SOURCE);
             if (everyAskRefused) {
+                if (drainAfterGivingUp) {
+                    deliverBufferAndGoLive();
+                }
                 return CatchUpOutcome.STOPPED;
             }
             if (alreadyFailed != null) {
                 refusedForAnotherFailure = true;
                 throw new PreDispatchRefusalException(this, HandoverMessages.catchUpFailed(noun), alreadyFailed);
             }
-            if (interrupted) {
-                if (drainAfterInterrupt) {
+            if (waited != LiveDeliveriesWait.ENDED) {
+                if (drainAfterGivingUp) {
                     // Payloads taken into the buffer while live was false were reported handled or are waited on, so
                     // they are delivered here rather than being left behind a handover that is live again.
                     deliverBufferAndGoLive();
                 }
-                return CatchUpOutcome.INTERRUPTED;
+                return waited == LiveDeliveriesWait.STOPPED ? CatchUpOutcome.STOPPED : CatchUpOutcome.INTERRUPTED;
             }
             // Read again under the turn, since the catch-up that held the turn while this call waited can have written
             // the marker
@@ -1359,11 +1434,17 @@ public final class BlockingHandover<T, K> {
                 replayRunning = false;
                 draining = true;
             }
-            if (!deliverBufferAndGoLive(source)) {
-                // Stopped after the history was read. No marker, so the next catch-up replays the history again.
-                return CatchUpOutcome.STOPPED;
+            try {
+                if (!deliverBufferAndGoLive(source, null, false, true)) {
+                    // Stopped after the history was read. No marker, so the next catch-up replays the history again.
+                    return CatchUpOutcome.STOPPED;
+                }
+                runUser(source::markCaughtUp);
+            } finally {
+                synchronized (lock) {
+                    endLiveHeldOpenForMarkerUnderLock();
+                }
             }
-            runUser(source::markCaughtUp);
             return CatchUpOutcome.CAUGHT_UP;
         } catch (Throwable e) {
             // Record the failure so a live payload fed after a failed catch-up fails fast instead of buffering until
@@ -1463,6 +1544,9 @@ public final class BlockingHandover<T, K> {
                     if (holdsReplayTurn) {
                         replayTurnHeld = false;
                     }
+                    if (awaitsLiveDeliveries) {
+                        stopAwaitingLiveDeliveriesUnderLock();
+                    }
                     catchUpsInProgress--;
                     // The last catch-up to return stops a handover that is neither live nor failed, so no waiting
                     // payload goes unanswered. An interrupted catch-up that is not the last to return does not stop it.
@@ -1497,18 +1581,70 @@ public final class BlockingHandover<T, K> {
     // is false. A catch-up that is replaying is waited for like the rest, through its drain and its marker: one that
     // finishes takes the handover live, and a second replay running past that point would have live payloads folded
     // next to it and thrown away if it stops.
-    // Answers false when the wait was interrupted, so a caller shutting this down is not held by a fold that never
-    // returns. The interrupt stays on the thread for whoever asked for it.
-    private boolean awaitLiveDeliveriesUnderLock() {
+    // Answers INTERRUPTED when the wait was interrupted, so a caller shutting this down is not held by a fold that never
+    // returns. The interrupt stays on the thread for whoever asked for it. Answers ASK_SOURCE while only live deliveries
+    // are left to wait for and stopsRequested has moved past stopsAsked, since the source that says whether the stop is
+    // for this catch-up can only be asked without the lock. The caller asks it and waits again.
+    private LiveDeliveriesWait awaitLiveDeliveriesUnderLock(long stopsAsked) {
         while (!inFlight.isEmpty() || replayCallbacksRunning > 0 || draining || replayTurnHeld) {
+            if (stopsRequested != stopsAsked && !draining && !replayTurnHeld) {
+                return LiveDeliveriesWait.ASK_SOURCE;
+            }
             try {
                 awaitNotification(lock);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                return false;
+                return LiveDeliveriesWait.INTERRUPTED;
             }
         }
+        return LiveDeliveriesWait.ENDED;
+    }
+
+    private enum LiveDeliveriesWait {ENDED, INTERRUPTED, ASK_SOURCE, STOPPED}
+
+    // Assumes lock is held. Takes the going live owed to the waiting catch-ups. The replay or drain running now goes
+    // live with what buffered when it ends, even if it is stopped, since a second drain next to it would deliver out
+    // of order. Otherwise the drain is claimed here, and true tells the caller to run it, the way a catch-up with
+    // nothing to replay drains, with a replay waiting rather than starting next to it.
+    private boolean takeLiveOwedUnderLock() {
+        liveOwedToAwaiting = false;
+        if (replayRunning || draining) {
+            liveWhenReplayStops = true;
+            return false;
+        }
+        draining = true;
         return true;
+    }
+
+    // Assumes lock is held. Ends live held open for a marker. A catch-up still waiting for live deliveries to end takes
+    // going live from here, after what the marker delivered, so live traffic cannot keep it from replaying.
+    private void endLiveHeldOpenForMarkerUnderLock() {
+        if (!liveHeldOpenForMarker) {
+            return;
+        }
+        liveHeldOpenForMarker = false;
+        if (live && catchUpsAwaitingLiveDeliveries > 0) {
+            live = false;
+            liveOwedToAwaiting = true;
+        }
+    }
+
+    // Assumes lock is held. A going live still owed when the last waiting catch-up leaves without taking it is dropped.
+    // Only a failure of another catch-up or a throw leaves it so, and the handover refuses or stops then.
+    private void stopAwaitingLiveDeliveriesUnderLock() {
+        if (--catchUpsAwaitingLiveDeliveries == 0) {
+            liveOwedToAwaiting = false;
+        }
+    }
+
+    // Asked during the wait, so not while the thread holds the lock. A source that throws has not stopped the catch-up.
+    // The replay asks it again, and a failure there delivers what a live handover buffered before it is recorded.
+    private boolean isStopped(Source<T> source) {
+        try {
+            return !callUser(source::keepReplaying);
+        } catch (Throwable e) {
+            return false;
+        }
     }
 
     // Assumes lock is held. Object.wait() returns normally with the interrupt flag still set when a notify moves the
@@ -1699,8 +1835,12 @@ public final class BlockingHandover<T, K> {
         if (asked.asks.isEmpty()) {
             return null;
         }
-        List<Source<T>> sources = new ArrayList<>(asked.asks.size());
-        for (Ask<T> ask : asked.asks) {
+        return sourceOf(asked.asks);
+    }
+
+    private static <T> Source<T> sourceOf(List<Ask<T>> asks) {
+        List<Source<T>> sources = new ArrayList<>(asks.size());
+        for (Ask<T> ask : asks) {
             sources.add(ask.source());
         }
         return sources.size() == 1 ? sources.get(0) : new AskedSources<>(sources);
@@ -1832,10 +1972,15 @@ public final class BlockingHandover<T, K> {
 
     private boolean deliverBufferAndGoLive(@Nullable Source<T> source, @Nullable Throwable failure,
                                            boolean stopOnCancellation) {
+        return deliverBufferAndGoLive(source, failure, stopOnCancellation, false);
+    }
+
+    private boolean deliverBufferAndGoLive(@Nullable Source<T> source, @Nullable Throwable failure,
+                                           boolean stopOnCancellation, boolean marksCaughtUpAfter) {
         Drain<T> drain = null;
         Throwable thrown = null;
         try {
-            drain = new Drain<>(source, failure, stopOnCancellation);
+            drain = new Drain<>(source, failure, stopOnCancellation, marksCaughtUpAfter);
             if (source != null) {
                 // Every drain with a source runs through here, including the one for a source that was already
                 // caught up and ran no replay at all, which is why the signal sits here rather than beside
@@ -1918,11 +2063,15 @@ public final class BlockingHandover<T, K> {
         private final @Nullable Throwable failure;
 
         private final boolean stopOnCancellation;
+        // The drain of a replay whose marker runs after it, which holds live open for the marker.
+        private final boolean marksCaughtUpAfter;
 
-        private Drain(@Nullable Source<T> checked, @Nullable Throwable failure, boolean stopOnCancellation) {
+        private Drain(@Nullable Source<T> checked, @Nullable Throwable failure, boolean stopOnCancellation,
+                      boolean marksCaughtUpAfter) {
             this.checked = checked;
             this.failure = failure;
             this.stopOnCancellation = stopOnCancellation;
+            this.marksCaughtUpAfter = marksCaughtUpAfter;
         }
     }
 
@@ -2096,8 +2245,18 @@ public final class BlockingHandover<T, K> {
                 return false;
             }
             // Released in the lock section that goes live, so draining never stands next to a live handover
-            // whose drain is over. A catch-up interrupted after this finds no drain to leave going live to.
-            live = true;
+            // whose drain is over. A catch-up interrupted after this finds no drain to leave going live to. While a
+            // catch-up waits for live deliveries to end, going live is left to it, since a delivery started now would
+            // be one more to wait for. Not from inside this handover's own code, a fold the waiting catch-up waits
+            // for, which goes live so that what it feeds next is delivered rather than refused. Nor before a marker,
+            // which holds live open until it returns, so that what it delivers is delivered rather than refused.
+            Integer depth = callDepth.get();
+            if (catchUpsAwaitingLiveDeliveries > 0 && (depth == null || depth <= 1) && !drain.marksCaughtUpAfter) {
+                liveOwedToAwaiting = true;
+            } else {
+                live = true;
+                liveHeldOpenForMarker |= drain.marksCaughtUpAfter;
+            }
             endDrainUnderLock(drain, drain.failure);
             return true;
         }
@@ -2471,7 +2630,9 @@ public final class BlockingHandover<T, K> {
     // What a drain of an empty buffer does for a source with the default callbacks, in one lock section.
     private boolean goLiveAtOnce() {
         synchronized (lock) {
-            if (replayTurnHeld || replayRunning || draining || !buffer.isEmpty() || bufferOverflow != null) {
+            // Queued behind a catch-up waiting for live deliveries to end too, whose drain then leaves going live to it
+            if (replayTurnHeld || replayRunning || draining || catchUpsAwaitingLiveDeliveries > 0 || !buffer.isEmpty()
+                    || bufferOverflow != null) {
                 return false;
             }
             stopped = false;
