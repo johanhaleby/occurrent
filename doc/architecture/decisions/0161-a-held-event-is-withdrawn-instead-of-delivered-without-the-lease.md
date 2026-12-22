@@ -6,9 +6,10 @@ Date: 2026-11-14
 
 Accepted. Resolves [#1195](https://github.com/johanhaleby/occurrent/issues/1195). Amends
 [ADR 156](0156-a-refresh-round-tells-the-listeners-what-they-have-not-heard.md) in one place, since `hasLock` on the
-MongoDB lease strategies now answers no while a prohibition is owed, and that no isn't counted as a lapse. One case of
-[ADR 117](0117-a-resumed-competing-consumer-continues-from-the-checkpoint.md) stays open as
-[#1514](https://github.com/johanhaleby/occurrent/issues/1514).
+MongoDB lease strategies now answers no while a prohibition is owed, and that no isn't counted as a lapse. Extends
+[ADR 117](0117-a-resumed-competing-consumer-continues-from-the-checkpoint.md) to a catch-up replay that runs again,
+which resolves [#1514](https://github.com/johanhaleby/occurrent/issues/1514) and
+[#1528](https://github.com/johanhaleby/occurrent/issues/1528).
 
 ## Context
 
@@ -82,7 +83,25 @@ called, also when nothing paused or stopped it. It doesn't run again by itself a
 declares `RedeliveringSubscriptions` delivers a withdrawn event again only on a resume or a start. The withdrawal is
 logged at DEBUG.
 
-I rejected four other designs.
+**A blocking catch-up replay that runs again starts from the checkpoint another node stored meanwhile.** It reads the
+stored checkpoint before it delivers anything. When another node stored a later position in the history, the replay
+starts there. When another node finished the history and went live, this node goes live from the stored change stream
+position without a replay. Both `StreamCatchupSubscriptionModel` and `DcbCatchupSubscriptionModel` decide it with the
+code that a subscribe decides its start with.
+
+A subscribe can go live from the present, or fail, where a replay that runs again must not skip an event. So the replay
+starts from this node's own last stored position, or from where it first started when it stored none, in these cases:
+
+- nothing is stored, for example because the subscription was cancelled on another node
+- this node has already stored the same position or a later one
+- MongoDB no longer has the change stream history from the stored checkpoint
+- the stored checkpoint can't be read, or is a catch-up position without a live start
+- a checkpoint was already stored when the replay first ran, and the replay didn't start from it. That happens with an
+  explicit start position. Another node can have gone live from that older checkpoint without reading the history this
+  replay reads.
+- the application keeps the checkpoint with its own state, or tells the model to store none
+
+I rejected three other designs.
 
 - **Checking the fencing token on the held event.** The event would wait for a prohibition once the token changed while
   it waited. A plain grant changes the token too, and for a consumer whose listeners were last told it wasn't granted
@@ -91,7 +110,6 @@ I rejected four other designs.
 - **Restarting `ChangeStreamSubscriptions.runUntilStopped` when the action throws `AttemptNotMade`.** That changes what
   every user of the MongoDB models gets, and a bare change stream would deliver the event again on the node without the
   lease.
-- **Reading the stored checkpoint when a catch-up replay runs again.** Left to #1514.
 - **Waiting for a running action before giving up the lease.** Left to
   [#1513](https://github.com/johanhaleby/occurrent/issues/1513).
 
@@ -107,15 +125,19 @@ I rejected four other designs.
   ([#1256](https://github.com/johanhaleby/occurrent/issues/1256)), so the replay hands no further event to the action
   once the pause has returned. An action that already waits for the lease for an event the replay let through is told
   that the event is no longer wanted, as a stop tells it, and withdraws it. When this node gets the lease back, the
-  replay runs again from the last position it stored, so it delivers again the events after that position, also those
-  another node delivered meanwhile. Until #1256 the replay went on until the handover and handed the next event to the
-  action after the pause had returned ([#1528](https://github.com/johanhaleby/occurrent/issues/1528)).
-- **A catch-up replay that runs again starts from this node's own last stored position, not the stored checkpoint.**
-  After a failover it delivers again what another node delivered meanwhile. Nothing is lost. That is #1514. Without a
-  failover, this node also delivers again the events it replayed since it last stored a position, up to 999 with the
-  Spring Boot starter, which stores one every 1,000 events. A replay built with `dontUseCheckpointStorage()` has stored
-  no position, so it starts again from where the subscription asked to start, and this node delivers again the events
-  it replayed before the withdrawn one.
+  replay runs again. Until #1256 the replay went on until the handover and handed the next event to the action after the
+  pause had returned (#1528).
+- **A catch-up replay that runs again delivers again what the checkpoint it starts from doesn't cover.** That is up
+  to 999 events with the Spring Boot starter, which stores a position every 1,000 events. It can deliver
+  more again when an event was written while the history was read, or when MongoDB no longer has the change stream
+  history from the checkpoint's live start. Both are as after a restart, see
+  [ADR 144](0144-a-catch-up-checkpoint-keeps-the-live-start-it-read-before-the-replay.md). In the cases above where the
+  replay starts from this node's own position, it also delivers again what another node delivered meanwhile. A replay
+  built with `dontUseCheckpointStorage()` has stored no position, so it starts again from where the subscription asked
+  to start, and this node delivers again the events it replayed before the withdrawn one.
+- **A catch-up replay that runs again waits for the checkpoint storage before it delivers.** `start(true)` and `stop()`
+  don't wait for that read. When the read throws, the model logs a WARN and the replay starts from this node's own
+  position.
 - **Some cases stay at-least-once.** A node that stalls after `hasLock` answered yes, for example in a long GC pause,
   runs the action once it wakes up, also when its lease expired meanwhile. A MongoDB clock that runs ahead of the node's
   can make `hasLock` answer yes after another node took the lease, as the `hasLock` javadoc of

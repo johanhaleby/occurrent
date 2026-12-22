@@ -1061,8 +1061,12 @@ strategies, needs no change. The Spring Boot starter builds one.
 * `hasLock` on `SpringMongoLeaseCompetingConsumerStrategy` and `NativeMongoLeaseCompetingConsumerStrategy` answers
   `false` while the strategy still owes its listeners a prohibition for that consumer, also when the node holds the
   lease again by then. The `CompetingConsumerStrategy.hasLock` contract asks the same of every strategy.
-* A blocking catch-up replay that a subscribe started, and whose action withdrew an event, runs again from the last
-  position it stored once the subscription is resumed or `start(true)` is called.
+* A blocking catch-up replay that a subscribe started, and whose action withdrew an event, runs again once the
+  subscription is resumed or `start(true)` is called.
+* A blocking catch-up replay that runs again starts from the checkpoint another node stored meanwhile, when it can use
+  it. When that node had already gone live, this node then goes live from the stored checkpoint without a replay.
+  Otherwise the replay starts from the last position this node stored. The cases where events are delivered again are
+  listed below.
 * `AttemptNotMade` moves from the nested `RetryExecution.AttemptNotMade` to `org.occurrent.retry.AttemptNotMade`.
 
 The event is delivered again from the stored checkpoint only on a stack with a `DurableSubscriptionModel`, directly or
@@ -1076,16 +1080,22 @@ Delivery stays at-least-once in these cases:
   the `CompetingConsumerStrategy.hasLock` javadoc describes.
 * An action still running when the lease is given up runs on, since the pause of a MongoDB subscription waits at most a
   second for it. See [#1513](https://github.com/johanhaleby/occurrent/issues/1513).
-* A catch-up replay that loses the lease while it reads history is held by the pause at once, and runs again from the
-  last position it stored once the node gets the lease back. It delivers again the events after that position, also
-  those another node delivered meanwhile. In 0.34.0 the replay went on until the handover, so the next event reached the
-  action after the pause had returned. See [#1256](https://github.com/johanhaleby/occurrent/issues/1256) and
+* A catch-up replay that loses the lease while it reads history is held by the pause at once, and runs again once the
+  node gets the lease back. It delivers again the events that the checkpoint it starts from doesn't cover, up to 999
+  with the Spring Boot starter, which stores a position every 1,000 events. As after a restart, it can deliver more
+  again when an event was written while the history was read, or when MongoDB no longer has the change stream history
+  from the checkpoint's live start, see
+  [ADR 144](../architecture/decisions/0144-a-catch-up-checkpoint-keeps-the-live-start-it-read-before-the-replay.md).
+  In 0.34.0 the replay went on until the
+  handover, so the next event reached the action after the pause had returned. See
+  [#1256](https://github.com/johanhaleby/occurrent/issues/1256) and
   [#1528](https://github.com/johanhaleby/occurrent/issues/1528).
-* A catch-up replay that runs again starts from this node's own last stored position, not the stored checkpoint, so
-  after a failover it delivers again what another node delivered meanwhile. See
-  [#1514](https://github.com/johanhaleby/occurrent/issues/1514). Without a failover, the node also delivers again the
-  events it replayed since it last stored a position, up to 999 with the Spring Boot starter, which stores one every
-  1,000 events.
+* A catch-up replay that runs again starts from this node's own last stored position when it can't rely on the stored
+  checkpoint, and then delivers again what another node delivered meanwhile. That happens when the checkpoint is gone or
+  can't be read, when MongoDB no longer has the change stream history from it, and when you subscribed with an explicit
+  start position while an older checkpoint was stored for the id.
+  [ADR 161](../architecture/decisions/0161-a-held-event-is-withdrawn-instead-of-delivered-without-the-lease.md) lists
+  every case. See [#1514](https://github.com/johanhaleby/occurrent/issues/1514).
 * A catch-up replay built with `dontUseCheckpointStorage()` has stored no position, so when it runs again after a
   withdrawn event it starts from where the subscription asked to start, and this node delivers again the events it
   replayed before the withdrawn one.

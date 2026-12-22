@@ -38,6 +38,7 @@ import org.occurrent.eventstore.mongodb.spring.blocking.SpringMongoEventStore;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.CheckpointAwareCloudEvent;
+import org.occurrent.subscription.CheckpointWriteCondition;
 import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
@@ -66,6 +67,7 @@ import org.testcontainers.mongodb.MongoDBContainer;
 
 import java.lang.reflect.Field;
 import java.net.URI;
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
@@ -821,6 +823,137 @@ class CompetingConsumerLeaseRegainResumesFromCheckpointTest {
             assertThat(nodeA.isPaused(subscriptionId)).as("A is no longer paused").isFalse();
         } finally {
             releaseA.countDown();
+        }
+    }
+
+    @Test
+    @Timeout(120)
+    void a_replay_that_loses_its_lease_ends_without_waiting_for_the_lease_and_hands_over_nothing_after_the_pause() throws Exception {
+        LeaseMovesDuringReplay nodes = new LeaseMovesDuringReplay();
+        try {
+            // Given A holds the lease and its replay is in the action blocked on h1
+            nodes.givenAIsStalledOnTheFirstEventOfItsReplayWhileBWaits();
+
+            // When the lease moves from A to B, and A's action returns
+            nodes.moveLease("A", "B");
+            assertThat(nodes.catchupA.isPaused(nodes.subscriptionId)).as("paused in the model A wraps").isTrue();
+            nodes.releaseA.countDown();
+
+            // Then A's replay ends while B holds the lease
+            assertThat(nodes.replayThread.get().join(Duration.ofSeconds(10))).as("A's replay ended without waiting for the lease with another event").isTrue();
+            // And B delivers the rest of the history, which A does not
+            await("B delivers the rest of the history").atMost(15, SECONDS)
+                    .untilAsserted(() -> assertThat(ids(nodes.eventsB)).contains("h2", "h3"));
+            assertThat(ids(nodes.eventsA)).as("what A delivered").containsExactly("h1");
+            assertThat(strategy.hasLock(nodes.subscriptionId, "B")).as("B holds the lease").isTrue();
+        } finally {
+            nodes.releaseA.countDown();
+        }
+    }
+
+    @Test
+    @Timeout(120)
+    void a_node_that_regains_the_lease_after_another_node_ran_the_rest_of_the_history_does_not_deliver_that_history() throws Exception {
+        LeaseMovesDuringReplay nodes = new LeaseMovesDuringReplay();
+        try {
+            // Given the lease moved from A to B while A's replay was in the action blocked on h1
+            nodes.givenAIsStalledOnTheFirstEventOfItsReplayWhileBWaits();
+            nodes.moveLease("A", "B");
+            assertThat(nodes.catchupA.isPaused(nodes.subscriptionId)).as("paused in the model A wraps").isTrue();
+            nodes.releaseA.countDown();
+            assertThat(nodes.replayThread.get().join(Duration.ofSeconds(10))).as("A's replay ended").isTrue();
+            // And B ran the rest of the history, went live and stored its position
+            await("B delivers the rest of the history").atMost(15, SECONDS)
+                    .untilAsserted(() -> assertThat(ids(nodes.eventsB)).contains("h2", "h3"));
+            await("B's catch-up is done and its live model is running").atMost(10, SECONDS)
+                    .until(() -> !nodes.catchupB.isCatchingUp(nodes.subscriptionId) && nodes.durableB.isRunning(nodes.subscriptionId));
+            await("a live position is stored").atMost(10, SECONDS)
+                    .untilAsserted(() -> assertThat(requireNonNull(nodes.checkpointStorage.read(nodes.subscriptionId)).asString()).contains("operationTime"));
+            String storedBeforeRegain = nodes.checkpointStorage.read(nodes.subscriptionId).asString();
+
+            // When the lease moves back to A, and an event is written
+            nodes.checkpointStorage.saved.clear();
+            nodes.moveLease("B", "A");
+            nodes.positionedEventStore.write(streamId, serialize(new NameWasChanged("sentinel", LocalDateTime.of(2026, 1, 1, 0, 0, 3), "name", "sentinel")));
+            await("A delivers the sentinel after it regained the lease").atMost(15, SECONDS)
+                    .untilAsserted(() -> assertThat(ids(nodes.eventsA)).contains("sentinel"));
+
+            // Then A does not deliver what ran on B only, and stores no position of the history, which is before what B stored
+            String storedAfterRegain = nodes.checkpointStorage.read(nodes.subscriptionId).asString();
+            assertSoftly(softly -> {
+                softly.assertThat(nodes.checkpointStorage.saved)
+                        .as("stored after A regained the lease, stored before %s, stored now %s", storedBeforeRegain, storedAfterRegain)
+                        .noneMatch(CatchupCheckpoints::isPosition);
+                softly.assertThat(ids(nodes.eventsA))
+                        .as("what A delivered %s, stored before A regained the lease %s", ids(nodes.eventsA), storedBeforeRegain)
+                        .doesNotContain("h2", "h3");
+            });
+        } finally {
+            nodes.releaseA.countDown();
+        }
+    }
+
+    /**
+     * A and B subscribe from the start of a history of h1, h2 and h3. A holds the lease and its replay stalls in the
+     * action on h1. B waits for the lease.
+     */
+    private final class LeaseMovesDuringReplay {
+        final String subscriptionId = UUID.randomUUID().toString();
+        final CopyOnWriteArrayList<CloudEvent> eventsA = new CopyOnWriteArrayList<>();
+        final CopyOnWriteArrayList<CloudEvent> eventsB = new CopyOnWriteArrayList<>();
+        final CountDownLatch releaseA = new CountDownLatch(1);
+        final AtomicReference<Thread> replayThread = new AtomicReference<>();
+        final SpringMongoEventStore positionedEventStore;
+        final RecordingCheckpointStorage checkpointStorage;
+        final CatchupSubscriptionModel catchupA;
+        final DurableSubscriptionModel durableB;
+        final CatchupSubscriptionModel catchupB;
+
+        LeaseMovesDuringReplay() {
+            String eventCollection = "positioned-events-" + UUID.randomUUID();
+            positionedEventStore = positionedEventStore(eventCollection);
+            checkpointStorage = new RecordingCheckpointStorage(mongoTemplate, checkpointCollection);
+            CatchupSubscriptionModelConfig catchupConfig = new CatchupSubscriptionModelConfig(100, useCheckpointStorage(checkpointStorage).andPersistCheckpointDuringCatchupPhaseForEveryNEvents(1));
+            catchupA =new CatchupSubscriptionModel(new DurableSubscriptionModel(springModel(eventCollection), checkpointStorage), positionedEventStore, catchupConfig);
+            durableB = new DurableSubscriptionModel(springModel(eventCollection), checkpointStorage);
+            catchupB = new CatchupSubscriptionModel(durableB, positionedEventStore, catchupConfig);
+            nodeA = new CompetingConsumerSubscriptionModel(catchupA, strategy);
+            nodeB = new CompetingConsumerSubscriptionModel(catchupB, strategy);
+        }
+
+        void givenAIsStalledOnTheFirstEventOfItsReplayWhileBWaits() throws InterruptedException {
+            CountDownLatch aIsStalled = new CountDownLatch(1);
+            positionedEventStore.write(streamId, serialize(new NameDefined("h1", LocalDateTime.of(2026, 1, 1, 0, 0), "name", "h1")));
+            positionedEventStore.write(streamId, serialize(new NameWasChanged("h2", LocalDateTime.of(2026, 1, 1, 0, 0, 1), "name", "h2")));
+            positionedEventStore.write(streamId, serialize(new NameWasChanged("h3", LocalDateTime.of(2026, 1, 1, 0, 0, 2), "name", "h3")));
+            Consumer<CloudEvent> stalling = stallingAt("h1", eventsA, aIsStalled, releaseA);
+            nodeA.subscribe("A", subscriptionId, null, StartAt.checkpoint(GlobalCheckpoint.of(0)), event -> {
+                if (event.getId().equals("h1")) {
+                    replayThread.compareAndSet(null, Thread.currentThread());
+                }
+                stalling.accept(event);
+            });
+            nodeB.subscribe("B", subscriptionId, null, StartAt.checkpoint(GlobalCheckpoint.of(0)), eventsB::add);
+            assertThat(aIsStalled.await(10, SECONDS)).as("A's replay reaches h1").isTrue();
+        }
+
+        void moveLease(String from, String to) throws Exception {
+            CompletableFuture.runAsync(() -> strategy.transferLease(subscriptionId, from, to)).get(15, SECONDS);
+        }
+    }
+
+    private static final class RecordingCheckpointStorage extends SpringMongoCheckpointStorage {
+        final CopyOnWriteArrayList<Checkpoint> saved = new CopyOnWriteArrayList<>();
+
+        RecordingCheckpointStorage(MongoTemplate mongoTemplate, String collection) {
+            super(mongoTemplate, collection);
+        }
+
+        @Override
+        public Checkpoint save(String subscriptionId, Checkpoint checkpoint, CheckpointWriteCondition condition) {
+            Checkpoint stored = super.save(subscriptionId, checkpoint, condition);
+            saved.add(checkpoint);
+            return stored;
         }
     }
 

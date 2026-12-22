@@ -6,9 +6,9 @@ Date: 2026-08-09
 
 Accepted. Fixes #668. Found and deliberately left out of [ADR 116](0116-a-checkpoint-write-from-a-lease-that-has-moved-on-is-refused.md) (#665), which named the same node's own regain as a different defect and filed it separately.
 
-[ADR 161](0161-a-held-event-is-withdrawn-instead-of-delivered-without-the-lease.md) names one resume this doesn't reach.
-A blocking catch-up replay that runs again after its action withdrew an event starts from this node's own last stored
-position, not the stored checkpoint, see [#1514](https://github.com/johanhaleby/occurrent/issues/1514).
+[ADR 161](0161-a-held-event-is-withdrawn-instead-of-delivered-without-the-lease.md) extends this to a blocking catch-up
+replay that runs again once the node has the lease back, see
+[#1514](https://github.com/johanhaleby/occurrent/issues/1514).
 
 ## Context
 

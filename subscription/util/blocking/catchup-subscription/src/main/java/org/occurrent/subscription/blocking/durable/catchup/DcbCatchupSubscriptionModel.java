@@ -139,10 +139,7 @@ class DcbCatchupSubscriptionModel extends AbstractCatchupSubscriptionModel {
             return heldPaused;
         }
 
-        // A replay that stop() cut short runs again from the last position it stored, as a restart would, so the
-        // stored position does not move back
-        Future<Subscription> subscriptionCompletableFuture = startCatchupAsync(subscriptionId,
-                lastStored -> startDcbCatchupSubscription(subscriptionId, filter, startAt, action, lastStored == null ? firstStartAt : StartAt.checkpoint(lastStored)), holdPaused, made);
+        Future<Subscription> subscriptionCompletableFuture = startCatchupAsync(subscriptionId, replayFrom(subscriptionId, filter, startAt, action, firstStartAt), holdPaused, made);
         return new CatchupSubscription(subscriptionId, subscriptionCompletableFuture, forgotten(subscriptionId, made));
     }
 
@@ -152,7 +149,24 @@ class DcbCatchupSubscriptionModel extends AbstractCatchupSubscriptionModel {
         if (!isDcbCatchupPosition(subscriptionId, storedStartAt)) {
             return null;
         }
-        return lastStored -> startDcbCatchupSubscription(subscriptionId, filter, startAt, action, lastStored == null ? storedStartAt : StartAt.checkpoint(lastStored));
+        return replayFrom(subscriptionId, filter, startAt, action, storedStartAt);
+    }
+
+    // The replay of the history from firstStartAt. A replay that stop() cut short runs again from the last position it
+    // stored, as a restart would, so the stored position does not move back. When another node stored a later checkpoint
+    // meanwhile, the start is decided again from that one.
+    private CatchupReplay replayFrom(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action, StartAt firstStartAt) {
+        return lastStored -> {
+            Checkpoint stored = storedByAnotherNode(subscriptionId, startAt, firstStartAt, lastStored);
+            // A time is what a catch-up that replays by time stored, which this model can neither replay from nor go live from
+            if (stored == null || (isCatchupCheckpoint(stored) && !replaysFrom(stored))) {
+                return startDcbCatchupSubscription(subscriptionId, filter, startAt, action, lastStored == null ? firstStartAt : StartAt.checkpoint(lastStored));
+            }
+            StartAt storedStartAt = StartAt.checkpoint(stored);
+            return isDcbCatchupPosition(subscriptionId, storedStartAt)
+                    ? startDcbCatchupSubscription(subscriptionId, filter, startAt, action, storedStartAt)
+                    : goLiveWithoutReplaying(subscriptionId, () -> handOver(subscriptionId, filter, goingLiveFrom(startAt, storedStartAt), dcbLiveConsumer(action, null)));
+        };
     }
 
     /**
