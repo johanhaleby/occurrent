@@ -78,9 +78,9 @@ handle reports as not started.
 * A fresh registration can deliver while an old handler is still running because cancel frees the id without
   waiting for it. Before recovering, stop every application instance that ran the old registration and verify
   that no old handler or work it handed off can still run.
-  For a rebuild, check the effective start before deleting anything. Spring can start from a `SubscriptionResumePoints`
-  answer even after the saved checkpoint is gone. Verify the first event applied before switching readers.
-  [Recovery runbook](../../runbooks/mongodb-subscription-refused-rewind.md)
+  Rebuild a shared read model once under one unused id. Use a separate unused id for each per-instance model.
+  Verify each replay starts with the first matching event before switching readers.
+  [Recovery runbook](../../runbooks/mongodb-subscription-refused-rewind.md#fresh-state-under-a-new-subscription-id)
 * A caller that waits on a kept handle, such as a readiness check that calls `waitUntilStarted(Duration.ZERO)`, gets an
   `UnsupportedStartAtException` when the model refuses or holds the subscription as described above. It has to
   catch it and decide what to do, as it already had to for a refused start.
