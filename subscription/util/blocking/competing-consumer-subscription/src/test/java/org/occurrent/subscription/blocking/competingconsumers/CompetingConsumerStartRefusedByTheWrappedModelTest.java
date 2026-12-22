@@ -195,6 +195,74 @@ class CompetingConsumerStartRefusedByTheWrappedModelTest {
     }
 
     @Test
+    void a_late_report_of_a_cancelled_subscribe_makes_a_waiting_handle_of_the_next_subscribe_throw_its_own_refusal() throws Exception {
+        // Given a refused subscribe whose report is late, and a subscribe of the id after a cancel that the wrapped model
+        // refuses as well
+        strategy.grantOnRegister = true;
+        subscribe();
+        wrapped.dropAndThrowFromTheHandle(ID);
+        UnsupportedStartAtException refusalOfTheCancelledSubscribe = wrapped.recordedRefusalOf(ID);
+        model.cancelSubscription(ID);
+        wrapped.handlesThatThrow.remove(ID);
+        Subscription subscription = subscribe();
+        wrapped.dropAndThrowFromTheHandle(ID);
+        UnsupportedStartAtException refusalOfTheNextSubscribe = wrapped.recordedRefusalOf(ID);
+        AtomicReference<@Nullable Throwable> thrown = new AtomicReference<>();
+        AtomicReference<@Nullable Snapshot> atTheThrow = new AtomicReference<>();
+        Thread caller = startThread(() -> {
+            try {
+                subscription.waitUntilStarted(Duration.ofSeconds(30));
+            } catch (Throwable e) {
+                thrown.set(e);
+                atTheThrow.set(snapshot());
+            }
+        });
+
+        // When the late report of the cancelled subscribe is delivered after the handle has started waiting
+        awaitWaitingOrDone(caller);
+        wrapped.report(ID, refusalOfTheCancelledSubscribe);
+
+        // Then
+        caller.join(RELEASED_BY_AN_ACTION);
+        assertThat(thrown.get()).as("thrown by the handle").isInstanceOf(UnsupportedStartAtException.class);
+        Snapshot snapshot = requireNonNull(atTheThrow.get());
+        assertAll(
+                () -> assertThat(requireNonNull(thrown.get()).getCause()).as("cause of what the handle threw").isSameAs(refusalOfTheNextSubscribe),
+                () -> assertThat(snapshot.subscriptionIds()).as("subscription ids when the handle threw").doesNotContain(ID),
+                () -> assertThat(snapshot.holders()).as("holding the lease when the handle threw").isEmpty()
+        );
+    }
+
+    @Test
+    void a_handle_of_a_subscribe_forgotten_on_a_late_report_of_a_cancelled_subscribe_throws_its_own_refusal_without_waiting() {
+        // Given a refused subscribe whose report is late, and a subscribe of the id after a cancel that the wrapped model
+        // refuses as well
+        strategy.grantOnRegister = true;
+        subscribe();
+        wrapped.dropAndThrowFromTheHandle(ID);
+        UnsupportedStartAtException refusalOfTheCancelledSubscribe = wrapped.recordedRefusalOf(ID);
+        model.cancelSubscription(ID);
+        wrapped.handlesThatThrow.remove(ID);
+        Subscription subscription = subscribe();
+        wrapped.dropAndThrowFromTheHandle(ID);
+        UnsupportedStartAtException refusalOfTheNextSubscribe = wrapped.recordedRefusalOf(ID);
+        wrapped.report(ID, refusalOfTheCancelledSubscribe);
+        await().atMost(EVENTUALLY).until(() -> !model.subscriptionIds().contains(ID));
+
+        // When
+        long started = System.nanoTime();
+        Throwable thrown = catchThrowable(() -> subscription.waitUntilStarted(Duration.ofSeconds(30)));
+        Duration waited = Duration.ofNanos(System.nanoTime() - started);
+
+        // Then
+        assertAll(
+                () -> assertThat(thrown).as("thrown by the handle").isInstanceOf(UnsupportedStartAtException.class),
+                () -> assertThat(requireNonNull(thrown).getCause()).as("cause of what the handle threw").isSameAs(refusalOfTheNextSubscribe),
+                () -> assertThat(waited).as("waited by the handle").isLessThan(RELEASED_BY_AN_ACTION)
+        );
+    }
+
+    @Test
     void shutdown_removes_the_listener_from_the_wrapped_model() {
         // Given
         assertThat(wrapped.listeners).as("listeners added by the competing consumer model").hasSize(1);
@@ -874,8 +942,17 @@ class CompetingConsumerStartRefusedByTheWrappedModelTest {
         // A report while the current run was not refused is of an earlier one, so it gets a refusal of its own
         private void report(String subscriptionId) {
             UnsupportedStartAtException ofThisRun = refusals.get(subscriptionId);
-            UnsupportedStartAtException recorded = ofThisRun == null ? refusalOf(subscriptionId) : ofThisRun;
+            report(subscriptionId, ofThisRun == null ? refusalOf(subscriptionId) : ofThisRun);
+        }
+
+        // A late report of a run, delivered after the model has made the subscription again
+        private void report(String subscriptionId, UnsupportedStartAtException recorded) {
             listeners.forEach(listener -> listener.handleStartRefusal(subscriptionId, copyOf(recorded)));
+        }
+
+        // The refusal of the run the model dropped last, the cause of every copy of it
+        private UnsupportedStartAtException recordedRefusalOf(String subscriptionId) {
+            return requireNonNull(refusals.get(subscriptionId));
         }
 
         private static UnsupportedStartAtException refusalOf(String subscriptionId) {

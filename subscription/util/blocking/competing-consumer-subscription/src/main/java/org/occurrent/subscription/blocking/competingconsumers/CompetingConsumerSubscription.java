@@ -71,7 +71,10 @@ public class CompetingConsumerSubscription implements Subscription {
 
     @Override
     public boolean waitUntilStarted(Duration timeout) {
-        startRefusal.throwIfRefused();
+        if (startRefusal.isRefused()) {
+            // The id is free, so nothing is waited for. The wrapped handle is only asked what it refused with
+            startRefusal.throwIfRefused(refusalOfTheWrappedHandle());
+        }
         long started = System.nanoTime();
         try {
             return getSubscription().map(s -> s.waitUntilStarted(timeout)).orElse(true);
@@ -81,8 +84,20 @@ public class CompetingConsumerSubscription implements Subscription {
             // ends once the model here has acted on the report of this refusal, by freeing the id, by finding that the
             // wrapped model runs or holds the subscription again, or for a hold by holding it paused too
             startRefusal.awaitActedOn(refusedInTheWrappedModel, timeout, started);
-            startRefusal.throwIfRefused();
+            startRefusal.throwIfRefused(refusedInTheWrappedModel);
             throw refusedInTheWrappedModel;
+        }
+    }
+
+    // What the wrapped handle throws without waiting, or null when it throws no refusal
+    private @Nullable UnsupportedStartAtException refusalOfTheWrappedHandle() {
+        try {
+            getSubscription().ifPresent(s -> s.waitUntilStarted(Duration.ZERO));
+            return null;
+        } catch (UnsupportedStartAtException refusal) {
+            return refusal;
+        } catch (RuntimeException notARefusal) {
+            return null;
         }
     }
 
@@ -196,14 +211,25 @@ public class CompetingConsumerSubscription implements Subscription {
             return cause == null ? refusal : cause;
         }
 
-        // A copy for every handle that throws it, so a caller adding to what it caught changes nothing another caller gets
-        private void throwIfRefused() {
+        private boolean isRefused() {
+            return refused != null;
+        }
+
+        // A copy for every handle that throws it, so a caller adding to what it caught changes nothing another caller gets.
+        // The model forgets the consumer on whichever report it reads once the wrapped model no longer has it, which can
+        // be a late one of a cancelled subscribe of the id or of an earlier run, so a handle that caught a refusal with
+        // another cause throws what it caught
+        private void throwIfRefused(@Nullable UnsupportedStartAtException caught) {
             UnsupportedStartAtException refusal = refused;
-            if (refusal != null) {
-                UnsupportedStartAtException copy = new UnsupportedStartAtException(refusal.startAt(), requireNonNull(refusal.getMessage()));
-                copy.initCause(refusal);
-                throw copy;
+            if (refusal == null) {
+                return;
             }
+            if (caught != null && heldBy(caught) != heldBy(refusal)) {
+                throw caught;
+            }
+            UnsupportedStartAtException copy = new UnsupportedStartAtException(refusal.startAt(), requireNonNull(refusal.getMessage()));
+            copy.initCause(refusal);
+            throw copy;
         }
     }
 }
