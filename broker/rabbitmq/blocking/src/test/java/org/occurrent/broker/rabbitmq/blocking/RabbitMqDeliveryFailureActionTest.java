@@ -45,6 +45,7 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -102,10 +103,11 @@ class RabbitMqDeliveryFailureActionTest {
     @Test
     void apply_returns_FAILED_without_nacking_when_the_parking_publish_fails_with_no_copy_parked() throws Exception {
         Channel consumeChannel = mock(Channel.class);
-        RabbitMqConfirmPublisher parkingPublisher = mock(RabbitMqConfirmPublisher.class);
+        Connection connection = mock(Connection.class);
+        when(connection.openChannel()).thenReturn(Optional.of(mock(Channel.class)));
+        RabbitMqConfirmPublisher parkingPublisher = new RabbitMqConfirmPublisher(connection, Duration.ofSeconds(5));
+        parkingPublisher.close();
         RabbitMqDestination parkingDestination = RabbitMqDestination.of("exchange", "routingKey");
-        doThrow(new RabbitMqPublishException("publish failed"))
-                .when(parkingPublisher).publish("exchange", "routingKey", new BasicProperties(), new byte[0]);
         Logger log = LoggerFactory.getLogger("RabbitMqDeliveryFailureActionTest.noCopyParked");
         ListAppender<ILoggingEvent> logged = captureLogOf(log);
         RabbitMqDeliveryFailureAction action = new RabbitMqDeliveryFailureAction(consumeChannel, DeliveryFailurePolicy.PARK,
@@ -134,7 +136,7 @@ class RabbitMqDeliveryFailureActionTest {
         RabbitMqConfirmPublisher parkingPublisher = mock(RabbitMqConfirmPublisher.class);
         RabbitMqDestination parkingDestination = RabbitMqDestination.of("exchange", "routingKey");
         doThrow(new ShutdownSignalException(false, false, null, null))
-                .when(parkingPublisher).publish("exchange", "routingKey", new BasicProperties(), new byte[0]);
+                .when(parkingPublisher).publishForParking("exchange", "routingKey", new BasicProperties(), new byte[0]);
         RabbitMqDeliveryFailureAction action = new RabbitMqDeliveryFailureAction(consumeChannel, DeliveryFailurePolicy.PARK,
                 parkingPublisher, parkingDestination, LoggerFactory.getLogger(getClass()));
 
@@ -257,7 +259,7 @@ class RabbitMqDeliveryFailureActionTest {
 
         action.apply(42L, originalProperties, originalBody, () -> true);
 
-        verify(parkingPublisher).publish("exchange", "routingKey", originalProperties, originalBody);
+        verify(parkingPublisher).publishForParking("exchange", "routingKey", originalProperties, originalBody);
     }
 
     /**
@@ -281,7 +283,7 @@ class RabbitMqDeliveryFailureActionTest {
         action.apply(42L, originalProperties, originalBody, () -> true);
 
         ArgumentCaptor<BasicProperties> parkedPropertiesCaptor = ArgumentCaptor.forClass(BasicProperties.class);
-        verify(parkingPublisher).publish(eq("exchange"), eq("routingKey"), parkedPropertiesCaptor.capture(), eq(originalBody));
+        verify(parkingPublisher).publishForParking(eq("exchange"), eq("routingKey"), parkedPropertiesCaptor.capture(), eq(originalBody));
         BasicProperties parkedProperties = parkedPropertiesCaptor.getValue();
         assertThat(parkedProperties.getCorrelationId()).isEqualTo("caller-correlation-id");
         assertThat(parkedProperties.getHeaders())
@@ -310,7 +312,7 @@ class RabbitMqDeliveryFailureActionTest {
         action.apply(42L, originalProperties, originalBody, () -> true);
 
         ArgumentCaptor<BasicProperties> parkedPropertiesCaptor = ArgumentCaptor.forClass(BasicProperties.class);
-        verify(parkingPublisher).publish(eq("exchange"), eq("routingKey"), parkedPropertiesCaptor.capture(), eq(originalBody));
+        verify(parkingPublisher).publishForParking(eq("exchange"), eq("routingKey"), parkedPropertiesCaptor.capture(), eq(originalBody));
         assertThat(parkedPropertiesCaptor.getValue().getHeaders())
                 .containsEntry("parked-reason", "destination-value");
     }

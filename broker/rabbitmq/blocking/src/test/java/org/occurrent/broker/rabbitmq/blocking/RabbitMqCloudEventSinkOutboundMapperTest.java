@@ -18,19 +18,24 @@ package org.occurrent.broker.rabbitmq.blocking;
 
 import com.rabbitmq.client.AMQP.BasicProperties;
 import com.rabbitmq.client.GetResponse;
+import com.rabbitmq.client.LongString;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.occurrent.application.converter.typemapper.ReflectionCloudEventTypeMapper;
 import org.occurrent.retry.RetryStrategy;
 
+import java.io.ByteArrayInputStream;
+import java.io.DataInputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -41,6 +46,8 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Named.named;
 import static org.junit.jupiter.params.provider.Arguments.arguments;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 class RabbitMqCloudEventSinkOutboundMapperTest extends RabbitMqTestSupport {
 
@@ -182,18 +189,15 @@ class RabbitMqCloudEventSinkOutboundMapperTest extends RabbitMqTestSupport {
         }
     }
 
-    /**
-     * The AMQP client throws from basicPublish for a message it cannot encode, after it has counted the publish as
-     * awaiting a confirm the broker never sends. Without retiring the channel, the next valid publish waited out the
-     * whole acknowledgement timeout and failed although its message was delivered. The timeout is long here so that a
-     * publish that waits on it fails the test instead of passing slowly.
-     */
     @ParameterizedTest
     @MethodSource("messagesTheClientCannotEncode")
+    @Timeout(20)
     void a_message_the_client_cannot_encode_fails_that_publish_with_the_clients_exception_and_the_next_valid_publish_succeeds(BasicProperties badProperties, Class<? extends RuntimeException> expectedFailure) throws Exception {
         String queue = declareAndBindQueue();
+        AtomicInteger invalidAttempts = new AtomicInteger();
         RabbitMqOutboundMapper mapper = (cloudEvent, destination) -> {
             if ("id-bad".equals(cloudEvent.getId())) {
+                invalidAttempts.incrementAndGet();
                 return new RabbitMqMessage(badProperties, new byte[]{1});
             }
             return RabbitMqOutboundMapper.cloudEventHeaders().toMessage(cloudEvent, destination);
@@ -201,6 +205,7 @@ class RabbitMqCloudEventSinkOutboundMapperTest extends RabbitMqTestSupport {
 
         try (RabbitMqCloudEventSink sink = sinkWithAcknowledgementTimeout(mapper, Duration.ofSeconds(10))) {
             assertThatThrownBy(() -> sink.publish(event("id-bad"))).isExactlyInstanceOf(expectedFailure);
+            assertThat(invalidAttempts).hasValue(1);
 
             assertThatCode(() -> sink.publish(event("id-good"))).doesNotThrowAnyException();
 
@@ -208,6 +213,27 @@ class RabbitMqCloudEventSinkOutboundMapperTest extends RabbitMqTestSupport {
             assertThat(response).as("the valid message should be on the queue").isNotNull();
             assertThat(response.getProps().getHeaders().get("cloudEvents_id")).hasToString("id-good");
             assertThat(adminChannel.basicGet(queue, true)).as("the message that could not be encoded was not published").isNull();
+        }
+    }
+
+    @Test
+    void a_nested_long_string_with_a_one_shot_stream_reaches_the_broker_unchanged() throws Exception {
+        String queue = declareAndBindQueue();
+        byte[] bytes = "header text".getBytes(StandardCharsets.UTF_8);
+        LongString header = mock(LongString.class);
+        when(header.length()).thenReturn((long) bytes.length);
+        when(header.getStream()).thenReturn(new DataInputStream(new ByteArrayInputStream(bytes)));
+        var properties = new BasicProperties.Builder().headers(Map.of("nested", Map.of("list", List.of(header)))).build();
+        RabbitMqOutboundMapper mapper = (cloudEvent, destination) -> new RabbitMqMessage(properties, new byte[]{1});
+
+        try (RabbitMqCloudEventSink sink = sink(mapper)) {
+            sink.publish(event("id-1"));
+
+            var received = adminChannel.basicGet(queue, true);
+            assertThat(received).isNotNull();
+            var nested = (Map<?, ?>) received.getProps().getHeaders().get("nested");
+            var list = (List<?>) nested.get("list");
+            assertThat(((LongString) list.getFirst()).getBytes()).containsExactly(bytes);
         }
     }
 

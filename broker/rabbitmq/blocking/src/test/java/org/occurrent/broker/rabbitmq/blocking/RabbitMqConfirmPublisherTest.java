@@ -23,7 +23,11 @@ import com.rabbitmq.client.AlreadyClosedException;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.ShutdownSignalException;
+import org.assertj.core.api.InstanceOfAssertFactories;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.mockito.ArgumentCaptor;
 
 import java.io.IOException;
@@ -34,11 +38,18 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Stream;
 
+import static org.assertj.core.api.Assertions.as;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.params.provider.Arguments.arguments;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
@@ -91,6 +102,83 @@ class RabbitMqConfirmPublisherTest {
         publisher.publish("exchange", "routingKey", properties, body);
 
         verify(channel).basicPublish(eq("exchange"), eq("routingKey"), eq(true), any(BasicProperties.class), eq(body));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("failingReplacements")
+    void publishForParking_returns_a_retryable_failure_and_sends_nothing_when_the_closed_channel_cannot_be_replaced(
+            String name, ChannelReplacement replacement, String expectedMessage) throws Exception {
+        Connection connection = mock(Connection.class);
+        Channel closedChannel = mock(Channel.class);
+        Channel replacementChannel = mock(Channel.class);
+        when(connection.openChannel()).thenReturn(Optional.of(closedChannel));
+        var publisher = new RabbitMqConfirmPublisher(connection, Duration.ofSeconds(5));
+        replacement.arrange(connection, replacementChannel);
+        var result = new AtomicReference<Object>();
+
+        Throwable thrown = catchThrowable(() ->
+                result.set(publisher.publishForParking("exchange", "routingKey", new BasicProperties(), new byte[0])));
+
+        assertAll(
+                () -> assertThat(thrown).as("thrown, which a source takes as an unknown outcome").isNull(),
+                () -> assertThat(result.get()).as("retryable failure").isNotNull()
+                        .extracting("cause", as(InstanceOfAssertFactories.THROWABLE))
+                        .isInstanceOf(RabbitMqPublishException.class)
+                        .hasMessage(expectedMessage),
+                () -> verify(closedChannel, never()).basicPublish(any(), any(), anyBoolean(), any(), any(byte[].class)),
+                () -> verify(replacementChannel, never()).basicPublish(any(), any(), anyBoolean(), any(), any(byte[].class)));
+    }
+
+    private static Stream<Arguments> failingReplacements() {
+        String failed = "Failed to create a confirm-mode RabbitMQ channel";
+        return Stream.of(
+                arguments("no channel number",
+                        (ChannelReplacement) (connection, channel) -> when(connection.openChannel()).thenReturn(Optional.empty()),
+                        "No RabbitMQ channel number was available to create a confirm-mode channel on"),
+                arguments("openChannel throws an IOException",
+                        (ChannelReplacement) (connection, channel) -> when(connection.openChannel()).thenThrow(new IOException("open failed")),
+                        failed),
+                arguments("confirmSelect throws an IOException",
+                        (ChannelReplacement) (connection, channel) -> {
+                            when(connection.openChannel()).thenReturn(Optional.of(channel));
+                            doThrow(new IOException("confirmSelect failed")).when(channel).confirmSelect();
+                        },
+                        failed),
+                arguments("the connection is shut down",
+                        (ChannelReplacement) (connection, channel) -> when(connection.openChannel())
+                                .thenThrow(new ShutdownSignalException(true, false, null, connection)),
+                        failed + " because the connection is shut down"));
+    }
+
+    private interface ChannelReplacement {
+        void arrange(Connection connection, Channel replacement) throws IOException;
+    }
+
+    @ParameterizedTest
+    @MethodSource("invalidPublishDestinations")
+    void an_unencodable_publish_destination_fails_before_basicPublish_without_retiring_the_channel(
+            String exchange, String routingKey, Class<? extends RuntimeException> expectedFailure) throws Exception {
+        Connection connection = mock(Connection.class);
+        Channel channel = mock(Channel.class);
+        when(connection.openChannel()).thenReturn(Optional.of(channel));
+        when(channel.isOpen()).thenReturn(true);
+        var publisher = new RabbitMqConfirmPublisher(connection, Duration.ofSeconds(5));
+
+        assertThatThrownBy(() -> publisher.publish(exchange, routingKey, new BasicProperties(), new byte[0]))
+                .isExactlyInstanceOf(expectedFailure);
+
+        verify(channel, never()).basicPublish(any(), any(), anyBoolean(), any(), any(byte[].class));
+        verify(channel, never()).close();
+        verify(connection).openChannel();
+    }
+
+    private static Stream<Arguments> invalidPublishDestinations() {
+        String tooLong = "é".repeat(128);
+        return Stream.of(
+                arguments(tooLong, "routingKey", IllegalArgumentException.class),
+                arguments("exchange", tooLong, IllegalArgumentException.class),
+                arguments(null, "routingKey", IllegalStateException.class),
+                arguments("exchange", null, IllegalStateException.class));
     }
 
     /**

@@ -56,10 +56,9 @@ import static java.util.Objects.requireNonNull;
  * left outstanding on the
  * broker's side of that channel (or the channel itself is simply gone), so this sink retires the channel and opens
  * a fresh one underneath it, and a later publish is never kept waiting on an abandoned one, blamed for its eventual
- * nack, or stuck permanently on a channel the broker already closed. A message the client fails to encode retires
- * the channel too, since the client counts the publish as waiting for a confirm before it encodes the message. That
- * recovery reaches a channel-level
- * shutdown. After a connection-level one there is no connection to reopen a channel on until the caller's own
+ * nack, or stuck permanently on a channel the broker already closed. A message the client can't encode fails before
+ * it is sent, and the channel stays in use. The recovery reaches a channel-level shutdown. After a connection-level
+ * one there is no connection to reopen a channel on until the caller's own
  * {@link Connection} reconnects, which RabbitMQ's client offers as automatic connection recovery. A publish made
  * during that outage fails. Every publish checks that its channel is open before using it and opens a new one when it
  * is not, so the first publish after the reconnect works without another failed publish to repair the channel first.
