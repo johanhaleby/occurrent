@@ -225,9 +225,9 @@ public final class CatchupProjectionFeed<E> {
      * {@link #catchUp()} or {@link #goLive()}. It waits until another thread runs the catch-up, takes the feed live,
      * calls {@link #stopCatchUp()} or interrupts it.
      * <p>
-     * The projection or a view of this feed, and the projection, view or handler of another blocking catch-up feed or
-     * subscription, can't feed this feed an event with this method while this feed isn't live, since the call is
-     * refused as described below. Code that lets the refusal escape while it applies a replayed event, or one its
+     * The projection, a view or the event ID extractor of this feed, and the projection, view, event ID extractor or
+     * handler of another blocking catch-up feed or subscription, can't feed this feed an event with this method while
+     * this feed isn't live, since the call is refused as described below. Code that lets the refusal escape while it applies a replayed event, or one its
      * catch-up held, can fail that catch-up for good, and its feed or subscription then refuses every later event.
      * Feeding the event from another thread instead can lose it, since nothing feeds it again when that call throws.
      * <a href="https://occurrent.org/docs/layer-0/push-subscription/#writing-a-refused-event-to-the-event-store">Writing
@@ -243,11 +243,11 @@ public final class CatchupProjectionFeed<E> {
      *                               {@link RoutingOutcome.Disposition#HOLD} describes. Also thrown when this is called
      *                               while the feed is not live from inside the feed's own folds or callbacks, the
      *                               projection's or a view's included, since the wait could only end once that same
-     *                               thread moved on. It is thrown too for a call from inside the projection, view or
-     *                               handler of another blocking catch-up feed or subscription, since a catch-up of
-     *                               that one can be waiting for the calling thread, and two of them feeding each
-     *                               other would wait for each other. The feed is not live yet while it folds the
-     *                               events it held during the replay.
+     *                               thread moved on. It is thrown too for a call from inside the projection, view,
+     *                               event ID extractor or handler of another blocking catch-up feed or subscription,
+     *                               since a catch-up of that one can be waiting for the calling thread, and two of
+     *                               them feeding each other would wait for each other. The feed is not live yet while
+     *                               it folds the events it held during the replay.
      */
     public void acceptAndWait(E event) {
         Objects.requireNonNull(event, "event cannot be null");
@@ -623,10 +623,6 @@ public final class CatchupProjectionFeed<E> {
      */
     public void goLive() {
         goLive(this);
-    }
-
-    void activatedThrough(Object target) {
-        handover.activatedThrough(target);
     }
 
     void goLive(Object target) {

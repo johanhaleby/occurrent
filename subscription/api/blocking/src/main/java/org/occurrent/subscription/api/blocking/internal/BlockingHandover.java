@@ -217,8 +217,8 @@ public final class BlockingHandover<T, K> {
      * delivery. Also
      * thrown to a caller waiting for the drain to apply its payload when the catch-up fails, when the caller is
      * interrupted, or when {@link Source#alreadyDeliveredByReplay(Object)} threw for a payload the replay applied, to
-     * one that fed the payload from inside the own deliveries or callbacks of this or any other blocking handover
-     * while this handover was not live, and by {@link #accept(Object)}
+     * one that fed the payload from inside the own code of this or any other blocking handover while this handover
+     * was not live, and by {@link #accept(Object)}
      * for every payload {@link #acceptReportingDelivery(Object)} would report {@code false} for. None of those
      * payloads was reported handled, so the caller offers it again.
      * Distinct from any other {@link IllegalStateException} either method can throw, in particular one a delivered
@@ -363,7 +363,6 @@ public final class BlockingHandover<T, K> {
     // takes the replay turn, so asking again before then, from any thread, adds an ask to it rather than a second
     // replay.
     private @Nullable AskedCatchUp<T> askedByOwnCode = null;
-    private volatile @Nullable Object activationTarget = null;
     // Starts the thread handOffCatchUpsAskedByOwnCode() hands the asked catch-ups to. Thread::start outside tests.
     private final Consumer<Thread> startAskedCatchUpThread;
     // Runs on the thread of a failed catch-up once the drain after its replay has ended. Does nothing outside tests.
@@ -446,8 +445,9 @@ public final class BlockingHandover<T, K> {
      * to end and then folds the payload on the calling thread.
      * <p>
      * A call made while the handover is not live from inside the own code of any blocking handover, this handover
-     * or another, throws instead of waiting. That code is a replayed or live fold, a fold the drain runs, or a
-     * {@link Source} callback, and a catch-up of the handover running it can be waiting for it. So two handovers
+     * or another, throws instead of waiting. That code is a replayed or live fold, a fold the drain runs, the
+     * {@code dedupId} function or a {@link Source} callback, and a catch-up of the handover running it can be waiting
+     * for it. So two handovers
      * whose code feeds each other while both catch up would otherwise wait for each other forever. Once the handover
      * is live, such a call folds the payload on the calling thread like any other.
      * <p>
@@ -457,10 +457,6 @@ public final class BlockingHandover<T, K> {
      * (ADR 104), and for a broker listener it means not acknowledging and having the broker deliver the payload
      * again, as {@link org.occurrent.subscription.RoutingOutcome.Disposition#HOLD} describes. A
      * payload fed after a failed catch-up is refused the same way, and stays refused.
-     * <p>
-     * A call made while the handover is not live, from a callback that has queued this handover's catch-up or go-live,
-     * throws too when no catch-up runs. The queued request runs only after the callback returns, so the call would
-     * never return.
      * <p>
      * A long replay can keep this call waiting for minutes. A Kafka consumer waiting past its
      * {@code max.poll.interval.ms}, five minutes by default, is taken out of its group and the record is delivered
@@ -537,7 +533,7 @@ public final class BlockingHandover<T, K> {
             // live however fast payloads come, and this payload is then decided as if it had just come. Not from
             // inside any handover's own code, since a drain or a replay can be waiting for that code, and nothing
             // waits for a thread outside it.
-            boolean waitsForDrain = callsIntoAnyHandover.get() == null;
+            boolean waitsForDrain = !insideAnyHandover();
             while (waitsForDrain && draining && !live && !stopped && catchUpFailure == null) {
                 try {
                     lock.wait();
@@ -600,13 +596,11 @@ public final class BlockingHandover<T, K> {
                 return Answer.BUFFERED;
             } else if (callDepth.get() != null) {
                 throw new PreDispatchRefusalException(this, HandoverMessages.acceptedFromOwnDelivery(noun));
-            } else if (callsIntoAnyHandover.get() != null) {
+            } else if (insideAnyHandover()) {
                 // From inside another handover's code. That handover's catch-up can be waiting for this thread, and
                 // this handover's drain or replay can be waiting for that catch-up, so the payload is refused rather
                 // than waited for.
                 throw new PreDispatchRefusalException(this, HandoverMessages.acceptedFromAnotherHandover(noun));
-            } else if (onlyThisThreadCanActivate()) {
-                throw new PreDispatchRefusalException(this, HandoverMessages.acceptedBeforeOwnActivationRan(noun));
             } else {
                 Held<T> held = new Held<>(payload, true);
                 buffer.add(held);
@@ -620,20 +614,10 @@ public final class BlockingHandover<T, K> {
         return Answer.APPLIED;
     }
 
-    // Assumes lock is held. A catch-up or go-live queued from a callback this thread is still in runs only after that
-    // callback returns, so with no catch-up running here a wait would never end. One that is running drains the
-    // buffer, so it can be waited for.
-    private boolean onlyThisThreadCanActivate() {
-        Callback callback = activeCallback.get();
-        return callback != null && catchUpsInProgress == 0 && callback.queuedActivationOf(this);
-    }
-
-    /**
-     * Name the object whose queued activations activate this handover, for activations queued with
-     * {@link #deferActivation(Object, Runnable)}, which names no handover.
-     */
-    public void activatedThrough(Object target) {
-        activationTarget = Objects.requireNonNull(target, "target cannot be null");
+    // Whether this thread is in the code of any handover, an event ID extractor included, which runs as a callback
+    // without counting as a call into the handover
+    private static boolean insideAnyHandover() {
+        return callsIntoAnyHandover.get() != null || activeCallback.get() != null;
     }
 
     // Assumes lock is held. Releases it while it waits, since the drain, a stop and a failure all answer under it.
@@ -1569,7 +1553,7 @@ public final class BlockingHandover<T, K> {
     // a thread of their own, in the same record and order, and that thread runs them the way
     // runCatchUpsAskedByOwnCode(..) does. An ask another thread runs is left to it.
     private void handOffCatchUpsAskedByOwnCode() {
-        if (callsIntoAnyHandover.get() != null || activeCallback.get() != null) {
+        if (insideAnyHandover()) {
             return;
         }
         Thread runner = null;
@@ -1612,7 +1596,7 @@ public final class BlockingHandover<T, K> {
     // when throwFailure is set, since the code that asked was told true and a live payload's caller has its payload
     // applied.
     private void runCatchUpsAskedByOwnCode(boolean throwFailure) {
-        if (callsIntoAnyHandover.get() != null || activeCallback.get() != null) {
+        if (insideAnyHandover()) {
             return;
         }
         while (true) {
@@ -2367,7 +2351,6 @@ public final class BlockingHandover<T, K> {
             return false;
         }
         callback.enqueue(target, activation, false);
-        callback.activating.add(this);
         return true;
     }
 
@@ -2386,7 +2369,6 @@ public final class BlockingHandover<T, K> {
             return true;
         }
         callback.enqueue(target, goLive, true);
-        callback.activating.add(this);
         return true;
     }
 
@@ -2468,16 +2450,9 @@ public final class BlockingHandover<T, K> {
         private int foreignDepth;
         private int lockedDepth;
         private @Nullable Map<Object, Deque<Activation>> requests;
-        // The handovers that queued requests will activate
-        private final Set<BlockingHandover<?, ?>> activating = new HashSet<>();
 
         private Callback(BlockingHandover<?, ?> owner) {
             this.owner = owner;
-        }
-
-        private boolean queuedActivationOf(BlockingHandover<?, ?> handover) {
-            Object target = handover.activationTarget;
-            return activating.contains(handover) || (target != null && hasQueued(target));
         }
 
         private boolean hasQueued(Object target) {

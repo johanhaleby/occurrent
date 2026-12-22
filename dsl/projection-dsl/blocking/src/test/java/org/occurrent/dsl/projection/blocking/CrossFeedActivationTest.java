@@ -531,7 +531,7 @@ class CrossFeedActivationTest {
             b.acceptAndWait(new Event("to-b"));
         });
 
-        assertRefusedBeforeOwnActivationRan(liveA);
+        assertRefusedFromAnotherHandover(liveA);
         assertThat(buffered).succeedsWithin(WAIT);
         await().atMost(WAIT).until(b::isReadyForLiveDelivery);
         assertThat(appliedB).containsExactly("held");
@@ -547,7 +547,7 @@ class CrossFeedActivationTest {
             b.acceptAndWait(new Event("to-b"));
         });
 
-        assertRefusedBeforeOwnActivationRan(liveA);
+        assertRefusedFromAnotherHandover(liveA);
         await().atMost(WAIT).untilAsserted(() -> {
             assertThat(b.isReadyForLiveDelivery()).isTrue();
             assertThat(appliedB).containsExactly("history-b");
@@ -576,7 +576,7 @@ class CrossFeedActivationTest {
             b.acceptAndWait(new Event("to-b"));
         });
 
-        assertRefusedBeforeOwnActivationRan(liveA);
+        assertRefusedFromAnotherHandover(liveA);
         assertThat(queued).isTrue();
         // Delivered only once the queued activation has run
         await().atMost(WAIT).until(() -> b.acceptOrDefer(new Event("after")) == RoutingOutcome.DELIVERED);
@@ -584,40 +584,73 @@ class CrossFeedActivationTest {
                 ? List.of("after") : List.of("history-b", "after"));
     }
 
+    // B goes live only after a replay that needs A's monitor, which A's extractor holds
     @Test
-    void an_extractor_waits_for_a_catch_up_running_on_another_thread_even_with_its_own_queued() {
+    void an_extractor_is_refused_when_it_waits_on_a_feed_whose_replay_feeds_the_extractors_feed() {
         CountDownLatch replaying = new CountDownLatch(1);
-        CountDownLatch finishReplay = new CountDownLatch(1);
+        CountDownLatch extracting = new CountDownLatch(1);
+        List<String> appliedA = new CopyOnWriteArrayList<>();
         List<String> appliedB = new CopyOnWriteArrayList<>();
+        AtomicReference<CatchupProjectionFeed<Event>> feedB = new AtomicReference<>();
+        CatchupProjectionFeed<Event> a = feed("a", "history-a", event -> appliedA.add(event.id()), new Marker(), event -> {
+            if (event.id().equals("to-a")) {
+                extracting.countDown();
+                feedB.get().acceptAndWait(new Event("to-b"));
+            }
+            return event.id();
+        });
+        a.goLive();
         CatchupProjectionFeed<Event> b = feed("b", "history-b", event -> {
             if (event.id().equals("history-b")) {
                 replaying.countDown();
-                heldUntil(finishReplay);
+                heldUntil(extracting);
+                a.acceptAndWait(new Event("from-b-replay"));
             }
             appliedB.add(event.id());
         }, new Marker(), Event::id);
+        feedB.set(b);
+
         Future<?> replay = executor.submit(() -> b.catchUp());
-        AtomicReference<Thread> waiter = new AtomicReference<>();
-        Future<?> liveA;
+        reached(replaying, "b replaying");
+        Future<?> liveA = executor.submit(() -> a.acceptAndWait(new Event("to-a")));
+
+        assertRefusedFromAnotherHandover(liveA);
+        assertThat(replay).succeedsWithin(WAIT);
+        assertThat(b.isReadyForLiveDelivery()).isTrue();
+        assertThat(appliedA).containsExactly("from-b-replay");
+        assertThat(executor.submit(() -> b.acceptAndWait(new Event("to-b")))).succeedsWithin(WAIT);
+        assertThat(appliedB).containsExactly("history-b", "to-b");
+    }
+
+    @Test
+    void an_extractor_is_refused_when_it_waits_on_a_draining_feed() throws Exception {
+        CountDownLatch draining = new CountDownLatch(1);
+        CountDownLatch finishDrain = new CountDownLatch(1);
+        List<String> appliedB = new CopyOnWriteArrayList<>();
+        CatchupProjectionFeed<Event> b = feed("b", "history-b", event -> {
+            if (event.id().equals("held")) {
+                draining.countDown();
+                heldUntil(finishDrain);
+            }
+            appliedB.add(event.id());
+        }, new Marker(), Event::id);
+        Future<?> buffered = bufferedBehindTheDrain(b, new Event("held"));
+        Future<?> goLive = executor.submit(() -> b.goLive());
         try {
-            reached(replaying, "b replaying");
-            liveA = deliveryWhoseExtractorRuns(() -> {
-                b.catchUp();
-                waiter.set(Thread.currentThread());
-                b.acceptAndWait(new Event("to-b"));
-            });
-            await().atMost(WAIT).until(() -> {
-                Thread thread = waiter.get();
-                return liveA.isDone() || thread != null && thread.getState() == Thread.State.WAITING;
-            });
-            assertThat(liveA).isNotDone();
+            reached(draining, "b draining");
+
+            Future<?> liveA = deliveryWhoseExtractorRuns(() -> b.acceptAndWait(new Event("to-b")));
+
+            assertRefusedFromAnotherHandover(liveA);
+            assertThat(goLive).isNotDone();
         } finally {
-            finishReplay.countDown();
+            finishDrain.countDown();
         }
 
-        assertThat(replay).succeedsWithin(WAIT);
-        assertThat(liveA).succeedsWithin(WAIT);
-        assertThat(appliedB).containsExactly("history-b", "to-b");
+        assertThat(goLive).succeedsWithin(WAIT);
+        assertThat(buffered).succeedsWithin(WAIT);
+        assertThat(executor.submit(() -> b.acceptAndWait(new Event("to-b")))).succeedsWithin(WAIT);
+        assertThat(appliedB).containsExactly("held", "to-b");
     }
 
     @Test
@@ -648,12 +681,12 @@ class CrossFeedActivationTest {
         return executor.submit(() -> a.acceptAndWait(new Event("to-a")));
     }
 
-    private static void assertRefusedBeforeOwnActivationRan(Future<?> delivery) {
+    private static void assertRefusedFromAnotherHandover(Future<?> delivery) {
         assertThat(delivery).failsWithin(WAIT)
                 .withThrowableOfType(ExecutionException.class)
                 .havingCause()
                 .isInstanceOf(BlockingHandover.PreDispatchRefusalException.class)
-                .withMessage(HandoverMessages.acceptedBeforeOwnActivationRan("projection feed"));
+                .withMessage(HandoverMessages.acceptedFromAnotherHandover("projection feed"));
     }
 
     // Holds the event in the buffer of a feed that is not live, since acceptAndWait keeps it there until the feed goes
