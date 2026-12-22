@@ -190,7 +190,8 @@ public class SpringRedisCheckpointStorage implements CheckpointStorage {
     // A version is what this storage writes and nothing else, up to the largest long. Every script checks the stored
     // one before it compares or writes, so a key that holds something else is left as it is. A key of another Redis
     // type answers GET with WRONGTYPE, which counts as something else. readVersion hands every other error back for
-    // the script to return, so that it is retried
+    // the script to return, so that it is retried. Only the leading error code is matched, since the rest of a message
+    // can quote a name that contains WRONGTYPE
     private static final String VERSION_FUNCTIONS = """
             local function versionIsGreater(a, b)
                 if #a ~= #b then
@@ -215,7 +216,7 @@ public class SpringRedisCheckpointStorage implements CheckpointStorage {
             end
             local function readVersion(key)
                 local v = redis.pcall('GET', key)
-                if type(v) == 'table' and not string.find(v.err, 'WRONGTYPE', 1, true) then
+                if type(v) == 'table' and not string.find(v.err, '^%-?WRONGTYPE') then
                     return false, v
                 end
                 return v
