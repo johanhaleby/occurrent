@@ -32,7 +32,10 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.slf4j.LoggerFactory;
 
+import java.util.AbstractList;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
@@ -214,6 +217,48 @@ class StreamCatchupResumeThreadCannotBeStartedTest {
         assertAll(
                 () -> assertThat(ended).as("call ended once the log call was released").isTrue(),
                 () -> assertThat(callThrew.get()).as("thrown by the call").isNull(),
+                () -> assertThat(firstRuns).as("runs of the first resume").hasValue(1),
+                () -> assertThat(secondRuns).as("runs of the second resume").hasValue(1),
+                () -> assertThat(thirdRuns).as("runs of the third resume").hasValue(1)
+        );
+    }
+
+    @Test
+    @Timeout(30)
+    void the_whole_resume_list_is_read_before_the_first_thread_is_asked_for() throws InterruptedException {
+        // Given
+        AtomicInteger firstRuns = new AtomicInteger();
+        AtomicInteger secondRuns = new AtomicInteger();
+        AtomicInteger thirdRuns = new AtomicInteger();
+        List<Runnable> resumes = List.of(firstRuns::incrementAndGet, secondRuns::incrementAndGet, thirdRuns::incrementAndGet);
+        Set<Integer> indexesRead = ConcurrentHashMap.newKeySet();
+        List<Runnable> resumeCalls = new AbstractList<>() {
+            @Override
+            public Runnable get(int index) {
+                indexesRead.add(index);
+                return resumes.get(index);
+            }
+
+            @Override
+            public int size() {
+                return resumes.size();
+            }
+        };
+        AtomicInteger readWhenFirstThreadWasAskedFor = new AtomicInteger(-1);
+        ThreadFactory threads = task -> {
+            readWhenFirstThreadWasAskedFor.compareAndSet(-1, indexesRead.size());
+            return Thread.ofPlatform().daemon().unstarted(task);
+        };
+
+        // When
+        runResumesAtOnceOnACallerThread(resumeCalls, threads);
+        boolean ended = callEnded.await(5, TimeUnit.SECONDS);
+
+        // Then
+        assertAll(
+                () -> assertThat(ended).as("call ended").isTrue(),
+                () -> assertThat(callThrew.get()).as("thrown by the call").isNull(),
+                () -> assertThat(readWhenFirstThreadWasAskedFor).as("resumes read when the first thread was asked for").hasValue(resumes.size()),
                 () -> assertThat(firstRuns).as("runs of the first resume").hasValue(1),
                 () -> assertThat(secondRuns).as("runs of the second resume").hasValue(1),
                 () -> assertThat(thirdRuns).as("runs of the third resume").hasValue(1)

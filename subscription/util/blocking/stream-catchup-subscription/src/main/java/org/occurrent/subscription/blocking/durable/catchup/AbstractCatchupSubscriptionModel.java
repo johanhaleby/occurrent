@@ -2159,12 +2159,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     }
 
     static void runResumesAtOnce(List<Runnable> resumeCalls, ThreadFactory threads) {
-        List<CompletableFuture<@Nullable Throwable>> resumes = new ArrayList<>();
-        List<Runnable> withoutThread = new ArrayList<>();
-        List<Throwable> threadStartFailures = new ArrayList<>();
+        List<CompletableFuture<@Nullable Throwable>> resumes = new ArrayList<>(resumeCalls.size());
+        Runnable[] runs = new Runnable[resumeCalls.size()];
         for (Runnable resume : resumeCalls) {
             CompletableFuture<@Nullable Throwable> resumed = new CompletableFuture<>();
-            Runnable run = () -> {
+            runs[resumes.size()] = () -> {
                 try {
                     resume.run();
                     resumed.complete(null);
@@ -2173,19 +2172,31 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                     resumed.complete(e);
                 }
             };
-            try {
-                threads.newThread(run).start();
-            } catch (Throwable e) {
-                // Such as an OutOfMemoryError for a native thread. The resume still runs, below
-                withoutThread.add(run);
-                threadStartFailures.add(e);
-            }
             resumes.add(resumed);
         }
-        withoutThread.forEach(Runnable::run);
+        @Nullable Throwable[] threadStartFailures = new Throwable[runs.length];
+        // From the first thread until every resume has been started or run, nothing outside a try may allocate, so
+        // that an OutOfMemoryError can't keep a resume from running
+        for (int i = 0; i < runs.length; i++) {
+            try {
+                threads.newThread(runs[i]).start();
+            } catch (Throwable e) {
+                // Such as an OutOfMemoryError for a native thread. The resume still runs, below
+                threadStartFailures[i] = e;
+            }
+        }
+        for (int i = 0; i < runs.length; i++) {
+            if (threadStartFailures[i] != null) {
+                runs[i].run();
+            }
+        }
         // After every resume has been started or run, so that a log call that doesn't return holds up none of them
         try {
-            threadStartFailures.forEach(e -> log.warn("Couldn't start a thread for a catch-up resume, so it ran on the calling thread", e));
+            for (Throwable failure : threadStartFailures) {
+                if (failure != null) {
+                    log.warn("Couldn't start a thread for a catch-up resume, so it ran on the calling thread", failure);
+                }
+            }
         } catch (Throwable ignored) {
             // Logging can fail too when memory is out, and the resumes' own failures must still reach the caller
         }
