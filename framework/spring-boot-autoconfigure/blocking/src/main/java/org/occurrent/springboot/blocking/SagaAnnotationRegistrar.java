@@ -71,8 +71,8 @@ import java.util.function.BooleanSupplier;
  * Registers {@code @Saga} factory methods: subscribes the saga to its events, materializes per-instance state, dispatches
  * issued commands, and polls the store to fire timeouts. Invoked from the coordinator's
  * {@code afterSingletonsInstantiated}, after snapshots. Each created
- * {@link SagaSubscription} owns a timer poller, and a push saga that catches up owns a replay thread, both of which
- * {@link #close()} stops when the context is destroyed. Blocking-stack only.
+ * {@link SagaSubscription} owns a timer poller. The registrar stops pollers when this context closes and stops push
+ * catch-up replays when Spring destroys the beans.
  */
 class SagaAnnotationRegistrar {
 
@@ -86,19 +86,17 @@ class SagaAnnotationRegistrar {
     // (ADR 116). Separate from resolveSagaCompetingConsumerStrategy below, which gates the saga timer poller and is
     // an unrelated, already-eager use of the same strategy type.
     private final CompetingConsumerCheckpointWriteVersionSource writeVersionSource;
-    // Registered sagas own a timer poller each, stop them when the context is destroyed so no poller thread leaks.
-    // Concurrent because a push saga withheld by manual mode is added when the application starts it, on whichever
-    // thread that is, while close() may be reading the queue.
+    // Manual starts and late beans can add pollers while the context drains this queue.
     private final Queue<SagaSubscription> sagaSubscriptions = new ConcurrentLinkedQueue<>();
     // Push catch-up models created here, kept so the context can stop their replay threads on the way down.
     // Concurrent for the same reason sagaSubscriptions is. This used to say a plain list was enough because these
     // are created on the refresh thread, and a saga on a bean Spring Boot builds after startup falsified that. It
     // registers from postProcessAfterInitialization, on whatever thread asked for the bean.
     private final Queue<CatchupThenPushSubscriptionModel> pushModels = new ConcurrentLinkedQueue<>();
-    // Set by close() before it drains either queue above. A registration that adds after that drain can then see
-    // that its own entry will never be taken, and stop it itself. Without this the registrar cannot tell a
-    // registration that shutdown has begun even in principle.
+    // A registration added after the timer queue is drained stops its own poller.
     private volatile boolean closing = false;
+    // Keep event subscriptions running until bean destruction so they can deliver events during shutdown.
+    private volatile boolean destroying = false;
 
     SagaAnnotationRegistrar(ApplicationContext applicationContext, StartPositionSupport startPositionSupport, StartupSubscribes startupSubscribes) {
         this.startupSubscribes = startupSubscribes;
@@ -193,11 +191,7 @@ class SagaAnnotationRegistrar {
                 boolean waits = waitUntilStarted && BackgroundStartup.waitsForCatchUp("@Saga", id, subscribable);
                 SagaSubscription deferred = runner.run(id, saga, stateStore, commandDispatcher, startAt, config, timersEnabledFor(subscribable, id), waits);
                 sagaSubscriptions.add(deferred);
-                // Runs on whichever thread called ManualStartPushSources.start, long after startup and possibly while
-                // the context is closing. Checked after run(), because that is what subscribes, and abandoned on the
-                // flag rather than on whether this stopped anything, since close() may have stopped it already.
-                if (closing) {
-                    stopOwnRegistration(deferred, subscribable);
+                if (stopOwnRegistrationIfClosing(deferred, subscribable)) {
                     return false;
                 }
                 registerSagaSubscriptionSingleton(id, deferred);
@@ -214,10 +208,7 @@ class SagaAnnotationRegistrar {
             boolean waits = waitUntilStarted && BackgroundStartup.waitsForCatchUp("@Saga", id, subscribable);
             SagaSubscription sagaSubscription = runner.run(id, saga, stateStore, commandDispatcher, startAt, config, timersEnabledFor(subscribable, id), waits);
             sagaSubscriptions.add(sagaSubscription);
-            // Reached on the refresh thread at startup, and from postProcessAfterInitialization for a saga on a bean
-            // Spring Boot builds later, which is the path that can overlap close().
-            if (closing) {
-                stopOwnRegistration(sagaSubscription, subscribable);
+            if (stopOwnRegistrationIfClosing(sagaSubscription, subscribable)) {
                 return;
             }
             registerSagaSubscriptionSingleton(id, sagaSubscription);
@@ -488,21 +479,18 @@ class SagaAnnotationRegistrar {
         return applicationContext.getBean(OccurrentProperties.class);
     }
 
-    void close() {
-        // Set before either drain below, which is what lets a registration racing close() see that its own entry
-        // will never be taken. A registration that adds before this either goes into a queue this still drains, or
-        // reads the flag afterwards and stops its own entry. Never neither.
+    void stopTimerPollers() {
         closing = true;
-        // Stop each saga's timer poller so no poller thread survives context shutdown. Before the models, because
-        // shutting one down waits for a replay still in flight, and a timer that fires during that wait dispatches a
-        // command into a context that is already going down.
         SagaSubscription sagaSubscription;
         // Poll until empty, never iterate then clear, since an entry added between those two is dropped.
         while ((sagaSubscription = sagaSubscriptions.poll()) != null) {
-            sagaSubscription.close();
+            closeTimerPoller(sagaSubscription);
         }
-        // Then the catch-up replays, which the timer pollers are not: a replay runs on a thread of its own and only the
-        // model that owns it can stop it.
+    }
+
+    void close() {
+        destroying = true;
+        stopTimerPollers();
         CatchupThenPushSubscriptionModel pushModel;
         // Poll until empty, never iterate then clear, since an entry added between those two is dropped.
         while ((pushModel = pushModels.poll()) != null) {
@@ -510,29 +498,32 @@ class SagaAnnotationRegistrar {
         }
     }
 
-    // Take one entry out of a queue close() drains and stop it. Stopping happens whether or not the removal found
-    // it, because close() may have taken and stopped it before this registration activated anything, and an
-    // activation after that shutdown starts a replay nothing is left to stop. Every stop here is safe to call twice.
-    //
-    // Named rather than inlined because https://github.com/johanhaleby/occurrent/issues/987 needs this same undo of
-    // a single activation if it compensates rather than validating everything up front.
-    private static <T> void removeThenStop(Queue<T> entries, T entry, Consumer<T> stop) {
-        entries.remove(entry);
-        stop.accept(entry);
+    private static void closeTimerPoller(SagaSubscription subscription) {
+        try {
+            subscription.close();
+        } catch (Throwable failure) {
+            log.warn("Failed to stop a saga timer poller", failure);
+        }
     }
 
-    // Stop everything one registration created, once close() has begun. The push model as well as the subscription,
-    // because closing a subscription stops only its timer poller, while the replay thread belongs to the model.
-    private void stopOwnRegistration(SagaSubscription subscription, Subscribable subscribable) {
-        removeThenStop(sagaSubscriptions, subscription, SagaSubscription::close);
+    private boolean stopOwnRegistrationIfClosing(SagaSubscription subscription, Subscribable subscribable) {
+        if (closing && sagaSubscriptions.remove(subscription)) {
+            closeTimerPoller(subscription);
+        }
+        if (!destroying) {
+            return false;
+        }
         if (subscribable instanceof CatchupThenPushSubscriptionModel model) {
-            removeThenStop(pushModels, model, CatchupThenPushSubscriptionModel::shutdown);
+            // Close even if destruction took the model from the queue before this registration activated it.
+            pushModels.remove(model);
+            model.shutdown();
         } else if (subscribable instanceof CancellableSubscriptions cancellable) {
             // close() releases the lease and stops the timer poller, and leaves the event subscription alone. On a
             // feed the application supplied and may keep running past the context, that subscription goes on issuing
             // commands, so it is cancelled here.
             cancellable.cancelSubscription(subscription.id());
         }
+        return true;
     }
 
 

@@ -16,6 +16,8 @@
 
 package org.occurrent.springboot.mongo.blocking;
 
+import com.mongodb.client.MongoCollection;
+import org.bson.Document;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
@@ -31,6 +33,7 @@ import org.occurrent.application.converter.typemapper.ReflectionCloudEventTypeMa
 import org.occurrent.application.service.blocking.ApplicationService;
 import org.occurrent.command.CommandDispatcher;
 import org.occurrent.dsl.saga.SagaEffect;
+import org.occurrent.testsupport.mongodb.MongoTestDatabase;
 import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
@@ -55,6 +58,9 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 
+import static com.mongodb.client.model.Filters.and;
+import static com.mongodb.client.model.Filters.eq;
+import static com.mongodb.client.model.Filters.exists;
 import static java.time.Duration.ofMillis;
 import static java.time.Duration.ofSeconds;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -69,7 +75,7 @@ import static org.awaitility.Awaitility.await;
  * slow to build makes the startup scan run long enough after the saga registers that a poller started with the saga
  * would fire inside it.
  */
-@DisplayName("Saga timers at startup")
+@DisplayName("Saga timers at startup and shutdown")
 @DisplayNameGeneration(ReplaceUnderscores.class)
 @Testcontainers
 @Timeout(180)
@@ -96,6 +102,19 @@ class SagaTimerStartsAfterDiscoveryMongoTest {
         }
     }
 
+    @Test
+    void closing_the_context_releases_the_saga_timer_lease() {
+        String database = "timer-lease-at-shutdown";
+        MongoCollection<Document> locks = MongoTestDatabase.of(mongoDBContainer, database).getCollection("competing-consumer-locks");
+        var heldTimerLease = and(eq("_id", "saga-timer:orderSaga"), exists("subscriberId"));
+
+        try (ConfigurableApplicationContext context = boot(TimerApplication.class, database)) {
+            assertThat(locks.countDocuments(heldTimerLease)).as("timer leases held before close").isOne();
+        }
+
+        assertThat(locks.countDocuments(heldTimerLease)).as("timer leases held after close").isZero();
+    }
+
     private static void storeATimerThatFallsDueWhileTheApplicationIsStopped(String database) {
         Instant due;
         try (ConfigurableApplicationContext context = boot(TimerApplication.class, database)) {
@@ -118,8 +137,6 @@ class SagaTimerStartsAfterDiscoveryMongoTest {
                 "--spring.main.web-application-type=none",
                 "--occurrent.event-store.capabilities=stream",
                 "--occurrent.saga.timer-poll-interval=50ms",
-                // The first boot cannot release the poller lease while it closes, and a second boot would wait for it to expire
-                "--occurrent.saga.competing-consumer.enabled=false",
                 "--occurrent.cloud-event-converter.cloud-event-source=" + SOURCE);
     }
 

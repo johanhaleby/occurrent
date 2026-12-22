@@ -29,28 +29,40 @@ import org.occurrent.cloudevents.OccurrentCloudEventExtension;
 import org.occurrent.command.CommandDispatcher;
 import org.occurrent.dsl.saga.SagaEffect;
 import org.occurrent.dsl.saga.SagaStateStore;
+import org.occurrent.dsl.saga.blocking.SagaSubscription;
 import org.occurrent.dsl.saga.internal.SagaInstancesRegistryImpl;
 import org.occurrent.eventstore.api.PositionRange;
 import org.occurrent.eventstore.api.blocking.PositionOrderedReader;
 import org.occurrent.filter.Filter;
 import org.occurrent.springboot.common.OccurrentProperties;
 import org.occurrent.subscription.api.blocking.CheckpointStorage;
+import org.occurrent.subscription.api.blocking.CompetingConsumerStrategy;
 import org.occurrent.subscription.push.blocking.PushSubscriptionModel;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.context.event.ContextClosedEvent;
+import org.springframework.context.support.GenericApplicationContext;
 
 import java.net.URI;
+import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 /**
  * {@code @Saga(source = PUSH, startupMode = BACKGROUND)}: the catch-up replay stops when the context does.
@@ -66,11 +78,51 @@ import static org.mockito.Mockito.mock;
 @DisplayNameGeneration(ReplaceUnderscores.class)
 class SagaAnnotationPushShutdownTest {
 
+    private static final String SAGA_ID = "push-background-saga";
+    private static final String TIMER_LEASE = "saga-timer:" + SAGA_ID;
+
     // Held by the reader bean, since the Spring context is what builds it. The replay parks on the second event, so a
     // test can observe a replay that is genuinely under way and still has history left to fold.
     private static final CountDownLatch[] REPLAY_PARKED = {new CountDownLatch(1)};
     private static final CountDownLatch[] RELEASE_REPLAY = {new CountDownLatch(1)};
     private static final CopyOnWriteArrayList<OrderCommand> ISSUED = new CopyOnWriteArrayList<>();
+
+    @Test
+    void only_the_owning_context_stops_the_timer_and_the_push_model_stays_running_during_the_event() {
+        new ApplicationContextRunner()
+                .withPropertyValues("occurrent.saga.timer-poll-interval=10ms")
+                .withBean(OccurrentBlockingAnnotationBeanPostProcessor.class, OccurrentBlockingAnnotationBeanPostProcessor::new)
+                .withUserConfiguration(TimerCloseConfiguration.class)
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    var parent = context.getSourceApplicationContext();
+                    var strategy = parent.getBean(CompetingConsumerStrategy.class);
+                    var pushModel = parent.getBean(PushSubscriptionModel.class);
+                    var saga = parent.getBean(SagaAnnotationRegistrar.sagaSubscriptionBeanName(SAGA_ID), SagaSubscription.class);
+                    assertThat(saga.waitUntilStarted(Duration.ofSeconds(5))).isTrue();
+                    assertThat(pushModel.isRunning(SAGA_ID)).isTrue();
+
+                    AtomicInteger timerTicks = new AtomicInteger();
+                    when(strategy.hasLock(eq(TIMER_LEASE), anyString())).thenAnswer(invocation -> {
+                        timerTicks.incrementAndGet();
+                        return false;
+                    });
+                    try (var child = new GenericApplicationContext(parent)) {
+                        child.refresh();
+                    }
+                    verify(strategy, never()).unregisterCompetingConsumer(eq(TIMER_LEASE), anyString());
+                    int ticksAfterChildClose = timerTicks.get();
+                    await().untilAsserted(() -> assertThat(timerTicks.get()).isGreaterThan(ticksAfterChildClose));
+
+                    parent.publishEvent(new ContextClosedEvent(parent));
+                    verify(strategy).unregisterCompetingConsumer(eq(TIMER_LEASE), anyString());
+                    assertThat(pushModel.isRunning(SAGA_ID)).isTrue();
+
+                    parent.close();
+                    verify(strategy).unregisterCompetingConsumer(eq(TIMER_LEASE), anyString());
+                    assertThat(pushModel.isRunning(SAGA_ID)).isFalse();
+                });
+    }
 
     @Test
     void closing_the_context_stops_a_background_replay_before_it_folds_the_rest_of_the_history() throws Exception {
@@ -251,7 +303,7 @@ class SagaAnnotationPushShutdownTest {
     }
 
     static class BackgroundPushSaga {
-        @Saga(id = "push-background-saga", source = Source.PUSH, startupMode = StartupMode.BACKGROUND)
+        @Saga(id = SAGA_ID, source = Source.PUSH, startupMode = StartupMode.BACKGROUND)
         org.occurrent.dsl.saga.Saga<OrderEvent, OrderState, OrderCommand> saga() {
             return org.occurrent.dsl.saga.Saga.<OrderEvent, OrderState, OrderCommand>builder(null)
                     .correlateAll(OrderEvent::orderId)
@@ -259,6 +311,44 @@ class SagaAnnotationPushShutdownTest {
                     .evolve(OrderPlaced.class, (state, event) -> new OrderState(event.orderId()))
                     .react(OrderPlaced.class, (state, event) -> List.of(SagaEffect.issue(new ShipOrder(event.orderId()))))
                     .build();
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class TimerCloseConfiguration extends BackgroundPushSagaConfiguration {
+        @Bean
+        CompetingConsumerStrategy timerLeases() {
+            return mock(CompetingConsumerStrategy.class);
+        }
+
+        @Bean
+        @Override
+        CheckpointStorage checkpointStorage() {
+            CheckpointStorage storage = mock(CheckpointStorage.class);
+            when(storage.evaluatesWriteConditions()).thenReturn(true);
+            when(storage.evaluatesWriteConditionsFor(SAGA_ID)).thenReturn(true);
+            return storage;
+        }
+
+        @Bean
+        @Override
+        PositionOrderedReader reader() {
+            return new PositionOrderedReader() {
+                @Override
+                public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
+                    return Stream.empty();
+                }
+
+                @Override
+                public long currentPosition() {
+                    return 0;
+                }
+
+                @Override
+                public boolean writesPosition() {
+                    return true;
+                }
+            };
         }
     }
 }
