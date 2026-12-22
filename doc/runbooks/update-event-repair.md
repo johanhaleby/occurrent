@@ -101,7 +101,7 @@ Or from the command line, where `report` is the default:
 
 ```bash
 java -jar occurrent-eventstore-mongodb-update-event-repair-<version>-cli.jar \
-  "mongodb://localhost:27017" my-database events report
+  "mongodb://localhost:27017/?w=majority" my-database events report
 ```
 
 `eventsWithLostPosition` is the number worth pausing on. Those events cannot get their position back, and step 5
@@ -121,21 +121,20 @@ For events the run can restore, keep the CloudEvent ID and source and the pre-re
 and missing values. The tool reports a range, so compare this record with the positions verified in step 6 to
 identify individual events for step 7.
 
-Set `w=majority` in the connection string for the repair. The tool uses the connection's write concern, and a
-failover can roll back a repair written at `w: 1`.
+Use majority write concern for the repair. A failover can roll back a repair written at `w: 1`.
 
 ```java
 UpdateEventRepairOptions options = UpdateEventRepairOptions.defaults()
         .withBatchSize(1000)
         .withThrottleMillis(200);
-UpdateEventRepairResult result = new UpdateEventRepair(database, "events", options).run();
+UpdateEventRepairResult result = new UpdateEventRepair(database.withWriteConcern(WriteConcern.MAJORITY), "events", options).run();
 ```
 
-Or:
+From the command line, use `repair`.
 
 ```bash
 java -jar occurrent-eventstore-mongodb-update-event-repair-<version>-cli.jar \
-  "mongodb://localhost:27017" my-database events repair
+  "mongodb://localhost:27017/?w=majority" my-database events repair
 ```
 
 Run one instance of the repair at a time. Two concurrent runs share a checkpoint, so the first to finish can

@@ -179,7 +179,7 @@ try (MongoClient mongoClient = MongoClients.create("mongodb://localhost:27017"))
             .withBatchSize(1000)
             .withThrottleMillis(200);
 
-    UpdateEventRepair repair = new UpdateEventRepair(database, "events", options);
+    UpdateEventRepair repair = new UpdateEventRepair(database.withWriteConcern(WriteConcern.MAJORITY), "events", options);
     UpdateEventRepairResult result = repair.run();
 }
 ```
@@ -198,12 +198,12 @@ command defaults to `report`, which changes nothing.
 
 ```bash
 java -jar eventstore/migration/update-event-repair/target/occurrent-eventstore-mongodb-update-event-repair-<version>-cli.jar \
-  "mongodb://localhost:27017" my-database events report
+  "mongodb://localhost:27017/?w=majority" my-database events report
 ```
 
 After reading the report, stop every writer and consumer of the affected store and wait for in-flight work to finish
-and checkpoints to be saved. Then pass `repair`. Keep them stopped through position verification and consumer recovery,
-including any retries or manual fixes.
+and checkpoints to be saved. Run the same command with `repair` in place of `report`. Keep them stopped through
+position verification and consumer recovery, including any retries or manual fixes.
 
 The command exits with status `2` if it reports an event it couldn't repair or a DCB event still missing its position.
 

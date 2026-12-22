@@ -1047,7 +1047,7 @@ recovery.
 [Repair runbook](../runbooks/update-event-repair.md) and [module options](../../eventstore/migration/update-event-repair/README.md).
 
 ```java
-MongoDatabase database = mongoClient.getDatabase("my-database");
+MongoDatabase database = mongoClient.getDatabase("my-database").withWriteConcern(WriteConcern.MAJORITY);
 UpdateEventRepair repair = new UpdateEventRepair(database, "events", UpdateEventRepairOptions.defaults());
 UpdateEventRepairReport report = repair.report();   // counts the damage, writes nothing
 UpdateEventRepairResult result = repair.run();      // repairs it

@@ -118,7 +118,8 @@ import static org.occurrent.cloudevents.OccurrentCloudEventExtension.POSITION;
  *
  * <pre>{@code
  * MongoDatabase database = mongoClient.getDatabase("my-database");
- * UpdateEventRepair repair = new UpdateEventRepair(database, "events", UpdateEventRepairOptions.defaults());
+ * UpdateEventRepair repair = new UpdateEventRepair(
+ *         database.withWriteConcern(WriteConcern.MAJORITY), "events", UpdateEventRepairOptions.defaults());
  * UpdateEventRepairReport report = repair.report();
  * if (report.eventsNeedingRepair() > 0) {
  *     UpdateEventRepairResult result = repair.run();
