@@ -127,6 +127,8 @@ import static org.springframework.data.mongodb.core.query.Criteria.where;
  * the document only when its stored {@code version} still equals the expected one, in a single {@code updateOne} that
  * replaces every field but {@code instanceId}. An insert writes {@code instanceId}, an {@code ObjectId} that every later
  * write keeps, so a {@link #delete} can tell the instance it read from one inserted under the same saga id after it.
+ * A replacement that fits in 16 MiB only without an {@code instanceId}, as {@link #fits} answers for a document written
+ * before 0.35.0, also requires the stored document to have none, so it never writes to an instance that holds one.
  * {@link #compareAndSaveWithoutState} is an {@code updateOne} that sets or removes the fields of
  * {@link SagaCodec#fieldsExceptState()} and does not touch the state, so an instance whose state no longer decodes can
  * still be quarantined and still has that state afterwards. {@link #findWithoutState} is a projection that excludes the
@@ -658,7 +660,8 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
             }
             // A lost compare-and-set matches nothing rather than throwing, so the retry never sees it
             List<Bson> replacement = replacing(document);
-            return retried(() -> writeDurably(collectionName, collection -> collection.updateOne(versionIs(saga.sagaId(), expectedVersion), replacement)).getMatchedCount() > 0);
+            Bson filter = replacementFilter(document, expectedVersion);
+            return retried(() -> writeDurably(collectionName, collection -> collection.updateOne(filter, replacement)).getMatchedCount() > 0);
         });
     }
 
@@ -1278,7 +1281,9 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
         return joiningCallersTransaction(() -> {
             Objects.requireNonNull(saga, "saga cannot be null");
             Objects.requireNonNull(replayed, "replayed cannot be null");
-            List<Bson> replacement = replacing(toDocument(saga));
+            Document document = toDocument(saga);
+            List<Bson> replacement = replacing(document);
+            Bson instanceFilter = replacementFilter(document, expectedVersion);
             Document filter = skippedInputFilter(saga.sagaId(), quarantineId, replayed.key()).append(SKIPPED_SEQ, replayed.seq());
             // A record already gone was applied by another release, so applying it again here would apply it twice. A
             // release that deletes it meanwhile writes the instance too, so the replacement then conflicts and the
@@ -1286,7 +1291,7 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
             // under it is deleted
             boolean completes = SagaStatus.COMPLETED.name().equals(saga.index().storedStatus());
             return transition(database -> skippedInputs(database).find(filter).first() != null
-                                          && instances(database).updateOne(versionIs(saga.sagaId(), expectedVersion), replacement).getMatchedCount() > 0,
+                                          && instances(database).updateOne(instanceFilter, replacement).getMatchedCount() > 0,
                     database -> completes
                             ? deleteRecords(database, quarantineFilter(saga.sagaId(), quarantineId))
                             : deleteRecords(database, filter, skippedInputFilter(saga.sagaId(), quarantineId, replayed.key())));
@@ -1336,16 +1341,32 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
      * replacement keeps it without one, so a candidate that fits only without those 24 bytes fits when the stored
      * document has none. Only for such a candidate does the check read the database, on the primary.
      * <p>
-     * The stored document can change between that read and the write. When it was deleted since and an instance
-     * inserted under the same saga id has reached the version the write expects, MongoDB refuses the write as too large.
-     * A later check of the same candidate reads that instance's {@code instanceId} and answers {@code false}.
+     * The stored document can change between that read and the write. A write of such a candidate matches only a
+     * document without an {@code instanceId}, so when the document was deleted since and an instance inserted under the
+     * same saga id has reached the version the write expects, the write is a compare-and-set conflict.
      */
     @Override
     public boolean fits(StoredSaga candidate) {
         Objects.requireNonNull(candidate, "candidate cannot be null");
         Document document = toDocument(candidate);
-        return fitsDocument(new Document(document).append(INSTANCE_ID, new ObjectId()))
-               || fitsDocument(document) && joiningCallersTransaction(() -> storedWithoutInstanceId(candidate.sagaId()));
+        return fitsWithInstanceId(document)
+               || fitsDocument(document, true) && joiningCallersTransaction(() -> storedWithoutInstanceId(candidate.sagaId()));
+    }
+
+    private boolean fitsWithInstanceId(Document document) {
+        return fitsDocument(new Document(document).append(INSTANCE_ID, new ObjectId()), false);
+    }
+
+    // The compare-and-set filter of a replacement. One that fits only without an instance id matches only a document
+    // without one, as fits measured it, so an instance inserted under the same saga id since is a lost compare-and-set.
+    // One that fits neither way matches by version alone, so the server refuses it as too large
+    private Bson replacementFilter(Document document, long expectedVersion) {
+        Bson filter = versionIs(document.getString(ID), expectedVersion);
+        return fitsWithInstanceId(document) || !fitsDocument(document, true) ? filter : withoutInstanceId(filter);
+    }
+
+    private static Bson withoutInstanceId(Bson filter) {
+        return Filters.and(filter, Filters.exists(INSTANCE_ID, false));
     }
 
     // A document from before 0.35.0, which a replacement keeps without an instance id
@@ -1354,16 +1375,23 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
     }
 
     private boolean fitsDocument(Document candidate) {
+        return fitsDocument(candidate, false);
+    }
+
+    // A replacement without an instance id is sent with the filter that requires none
+    private boolean fitsDocument(Document candidate, boolean replacedWithoutInstanceId) {
         CodecRegistry codecs = instances(databaseFactory.getMongoDatabase()).getCodecRegistry();
         RawBsonDocument document = new RawBsonDocument(candidate, codecs.get(Document.class));
         // The write compares the stored version, a long like the candidate's, so the filter encodes to the same size
-        BsonDocument filter = versionIs(candidate.getString(ID), ((Number) candidate.get(VERSION)).longValue()).toBsonDocument(BsonDocument.class, codecs);
+        Bson versionFilter = versionIs(candidate.getString(ID), ((Number) candidate.get(VERSION)).longValue());
+        BsonDocument filter = versionFilter.toBsonDocument(BsonDocument.class, codecs);
+        BsonDocument replacementFilter = replacedWithoutInstanceId ? withoutInstanceId(versionFilter).toBsonDocument(BsonDocument.class, codecs) : filter;
         Document written = new Document(candidate);
         written.remove(INSTANCE_ID);
         BsonArray replacement = new BsonArray(replacing(written).stream().<BsonValue>map(stage -> stage.toBsonDocument(BsonDocument.class, codecs)).toList());
         BsonDocument update = withoutState(candidate).toBsonDocument(BsonDocument.class, codecs);
         return document.getByteBuffer().remaining() <= MAX_DOCUMENT_SIZE
-               && encodedSize(statement(filter, replacement), codecs) <= MAX_STATEMENT_SIZE
+               && encodedSize(statement(replacementFilter, replacement), codecs) <= MAX_STATEMENT_SIZE
                && encodedSize(statement(filter, update), codecs) <= MAX_STATEMENT_SIZE;
     }
 

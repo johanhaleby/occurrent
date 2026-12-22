@@ -250,9 +250,9 @@ public interface SagaStateStoreSkippedInputs {
      * with no limit answers {@code true} to every instance, as {@link InMemorySagaStateStore} does. A store with a limit
      * that answers {@code true} anyway makes a live input or a release dispatch the commands of an input whose write the
      * store then refuses, on every attempt. A release calls this outside a transaction, so an answer that depends on a
-     * read of the database can be out of date when the write runs. A store that reads has to answer {@code false} to
-     * every later call once the write would go over its limit, so an out of date answer dispatches the commands of a
-     * write the store refuses once, not on every attempt.
+     * read of the database can be out of date when the write runs. A store that reads has to make the write a lost
+     * compare-and-set when the stored instance no longer holds what the answer read, so an out of date answer never
+     * dispatches the commands of a write the store then refuses as too large.
      */
     boolean fits(StoredSaga candidate);
 

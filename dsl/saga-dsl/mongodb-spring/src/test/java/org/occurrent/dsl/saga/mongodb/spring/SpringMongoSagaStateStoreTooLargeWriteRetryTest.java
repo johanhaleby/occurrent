@@ -252,7 +252,33 @@ class SpringMongoSagaStateStoreTooLargeWriteRetryTest {
     }
 
     @Test
-    void a_replacement_of_a_document_with_an_instance_id_that_takes_more_than_16_MiB_only_with_it_does_not_fit_and_is_refused() {
+    void a_replacement_that_fits_only_without_an_instance_id_is_a_conflict_when_the_0_34_0_document_was_replaced_by_a_new_instance() {
+        // Given
+        SpringMongoSagaStateStore<String> store = store(counting(0));
+        SagaEnvelopes<String> envelopes = SagaEnvelopes.of(store, null);
+        SagaEnvelope<String> candidate = replacementOfSizeForADocumentFrom0_34(store, "recreated", MAX_DOCUMENT_SIZE - INSTANCE_ID_FIELD_SIZE + 1);
+        boolean fits = envelopes.fits(store, candidate);
+        client.getDatabase(database).getCollection(COLLECTION).deleteOne(Filters.eq("_id", "recreated"));
+        assertThat(envelopes.compareAndSave("recreated", instance("recreated", "new", 1), 0)).isTrue();
+        Document recreated = client.getDatabase(database).getCollection(COLLECTION).find(Filters.eq("_id", "recreated")).first();
+        AtomicBoolean saved = new AtomicBoolean();
+
+        // When
+        Throwable thrown = catchThrowable(() -> saved.set(envelopes.compareAndSave("recreated", candidate, 1)));
+
+        // Then
+        assertAll(
+                () -> assertThat(fits).as("fits, asked before the document was replaced").isTrue(),
+                () -> assertThat(thrown).as("the write").isNull(),
+                () -> assertThat(saved).as("saved").isFalse(),
+                () -> assertThat(hasAnInstanceId("recreated")).as("the recreated instance has an instance id").isTrue(),
+                () -> assertThat(client.getDatabase(database).getCollection(COLLECTION).find(Filters.eq("_id", "recreated")).first())
+                        .as("the recreated instance is as it was").isEqualTo(recreated)
+        );
+    }
+
+    @Test
+    void a_replacement_of_a_document_with_an_instance_id_that_takes_more_than_16_MiB_only_with_it_does_not_fit_and_is_a_lost_compare_and_set() {
         // Given
         SpringMongoSagaStateStore<String> store = store(counting(0));
         SagaEnvelopes<String> envelopes = SagaEnvelopes.of(store, null);
@@ -260,17 +286,17 @@ class SpringMongoSagaStateStoreTooLargeWriteRetryTest {
         int before = storedSize("current-over");
         // One byte over with the instance id, and so within 16 MiB without it
         SagaEnvelope<String> candidate = instance("current-over", "x".repeat(MAX_DOCUMENT_SIZE + 1 - before), 2);
+        AtomicBoolean saved = new AtomicBoolean();
 
         // When
         boolean fits = envelopes.fits(store, candidate);
-        Throwable thrown = catchThrowable(() -> envelopes.compareAndSave("current-over", candidate, 1));
+        Throwable thrown = catchThrowable(() -> saved.set(envelopes.compareAndSave("current-over", candidate, 1)));
 
         // Then
         assertAll(
-                () -> assertThat(thrown == null).as("the write is stored exactly when fits says so, fits=%s", fits).isEqualTo(fits),
-                () -> assertThat(fits).isFalse(),
-                () -> assertThat(serverFailure(thrown)).as("the server refused it").isNotNull()
-                        .extracting(MongoServerException::getCode).isIn(UPDATE_RESULT_TOO_LARGE, BSON_OBJECT_TOO_LARGE),
+                () -> assertThat(fits).as("fits").isFalse(),
+                () -> assertThat(thrown).as("the write").isNull(),
+                () -> assertThat(saved).as("saved").isFalse(),
                 () -> assertThat(storedSize("current-over")).as("the stored document is as it was").isEqualTo(before),
                 () -> assertThat(hasAnInstanceId("current-over")).as("the stored document has an instance id").isTrue()
         );
