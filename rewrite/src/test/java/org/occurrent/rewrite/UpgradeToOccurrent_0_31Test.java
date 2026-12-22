@@ -18,7 +18,6 @@ package org.occurrent.rewrite;
 import org.junit.jupiter.api.Test;
 import org.openrewrite.config.Environment;
 import org.openrewrite.test.RecipeSpec;
-import org.openrewrite.test.RewriteTest;
 import org.openrewrite.test.TypeValidation;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -31,7 +30,7 @@ import static org.openrewrite.maven.Assertions.pomXml;
  * covered exhaustively in {@link AnnotationEnumRenameTest}, {@link AnnotationEnumKotlinRenameTest}, and
  * {@link CoordinateRename_0_31Test}; here one rename per sub-recipe is enough to show the umbrella recipe runs them.
  */
-class UpgradeToOccurrent_0_31Test implements RewriteTest {
+class UpgradeToOccurrent_0_31Test implements OfflineMavenRewriteTest {
 
     @Override
     public void defaults(RecipeSpec spec) {
