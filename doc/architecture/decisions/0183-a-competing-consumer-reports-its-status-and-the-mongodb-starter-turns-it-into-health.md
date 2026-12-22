@@ -36,8 +36,8 @@ A call to the lease strategy or the wrapped model that throws, and that the mode
 failure stays, with the time of the first one, until a try brings the subscription to the state it should be in.
 `competingConsumerStatuses()` lists the status of every id that `competingConsumerStatus` answers for both when the call
 gathers the ids and when it reads that id's status, one a subscribe is still making included. It gathers the ids under
-the monitor the status is read under, and a give-up records the given-up status and forgets the subscription in one step
-under it, so a subscription given up during the call is always in the list. One that is cancelled, shut down, or
+the monitor the status is read under, and a give-up keeps the id listed under it from the moment it forgets the
+subscription until it records the given-up status, so a subscription given up during the call is always in the list. One that is cancelled, shut down, or
 replaced by a subscription that doesn't compete during the call can be missing from it. Reading every status under the
 monitor would keep such an id, and would report a subscription cancelled during the call as `LEASE_HELD` or `STANDBY`,
 which is worse for a health endpoint than a missing id.
@@ -52,6 +52,15 @@ finds the given-up status, and removes it. A cancel waits for the subscription's
 that step, a refusal the wrapped model has reported is the failure of the state the subscription is in, so the
 component is down from the report on. When the wrapped model made the subscription again after the refusal, the model
 keeps it once it acts on the report, and the refusal stops being the failure.
+
+The model frees the id only once the lease strategy's unregister has returned or thrown. Until then the status is the
+one the subscription had when the model forgot it, with the refusal as the failure, and a subscribe of the id throws
+`DuplicateSubscriptionIdException` at once. The model stores that status whole when it forgets the subscription, and
+one that ran is `STANDBY`, so reading it doesn't call `hasLock`. A lease strategy that answers `hasLock` only once the
+unregister has answered therefore can't hold up a status read or the health response. With the id free during the
+unregister, a subscribe of the id would reserve it and then wait for the subscription's lock, which the model holds while it
+forgets the subscription, for as long as the lease store takes to answer. Giving the lease back without that lock
+instead would let a subscribe register a lease under the same subscriber id that the old unregister then removes.
 
 A status is what the model saw while the read ran. The read calls `hasLock` after it releases the monitor, so a give-up
 that frees the id meanwhile, or a subscribe that takes the id again, can make the read answer `LEASE_HELD` or
