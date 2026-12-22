@@ -16,30 +16,47 @@
 
 package org.occurrent.broker.kafka.blocking;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerInterceptor;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
+import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerConfig;
+import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.TopicPartition;
+import org.assertj.core.api.AbstractStringAssert;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedConstruction;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
+import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.when;
 
 /**
  * Unit tests for {@link KafkaDeliveryFailureAction#create(Map, DeliveryFailurePolicy, KafkaDestination, org.slf4j.Logger)}
  * against a real, but never network-connecting, {@code KafkaProducer} construction, for behaviour a real broker
  * has no way to force on demand and Kafka's client itself already validates synchronously at construction. One
  * exception below points the parking producer at an address nothing answers, deliberately forcing the one publish
- * path a real broker cannot force on demand either, a failed park.
+ * path a real broker cannot force on demand either, a failed park. The tests of the log lines mock the producer's
+ * construction instead, to choose how the park's confirm ends.
  */
 class KafkaDeliveryFailureActionTest {
 
@@ -121,6 +138,116 @@ class KafkaDeliveryFailureActionTest {
         assertThatCode(() -> KafkaDeliveryFailureAction.create(consumerConfig, DeliveryFailurePolicy.PARK,
                 parkingDestination, LoggerFactory.getLogger(getClass())).close())
                 .doesNotThrowAnyException();
+    }
+
+    @Test
+    void a_redelivery_is_logged_as_asked_for_from_the_source_and_not_as_done() {
+        Logger log = LoggerFactory.getLogger("KafkaDeliveryFailureActionTest.redeliver");
+        ListAppender<ILoggingEvent> logged = captureLogOf(log);
+
+        try (KafkaDeliveryFailureAction action = KafkaDeliveryFailureAction.create(Map.of(),
+                DeliveryFailurePolicy.REDELIVER, null, log)) {
+            action.apply(aRecord());
+        }
+
+        assertSingleWarn(logged, "\"source-topic\"", "failed or was refused", "Asking the source to redeliver it")
+                .doesNotContain("Redelivering", "Redelivered")
+                .doesNotContainIgnoringCase("nothing consumed");
+    }
+
+    @Test
+    void a_confirmed_park_is_logged_with_a_commit_asked_for_from_the_source_and_not_as_done() {
+        Logger log = LoggerFactory.getLogger("KafkaDeliveryFailureActionTest.parked");
+        ListAppender<ILoggingEvent> logged = captureLogOf(log);
+
+        KafkaDeliveryFailureAction.Outcome outcome = parkWith(CompletableFuture.completedFuture(null), log);
+
+        assertThat(outcome).isEqualTo(KafkaDeliveryFailureAction.Outcome.RESOLVED);
+        assertSingleWarn(logged, "\"parking-topic\"", "whose delivery failed or was refused",
+                "Asking the source to commit past the original")
+                .doesNotContain("staged", "committed")
+                .doesNotContainIgnoringCase("nothing consumed");
+    }
+
+    @Test
+    void a_failed_park_confirm_is_logged_as_unconfirmed_with_a_redelivery_asked_for_from_the_source() {
+        Logger log = LoggerFactory.getLogger("KafkaDeliveryFailureActionTest.failedPark");
+        ListAppender<ILoggingEvent> logged = captureLogOf(log);
+
+        KafkaDeliveryFailureAction.Outcome outcome = parkWith(
+                CompletableFuture.failedFuture(new IllegalStateException("refused")), log);
+
+        assertThat(outcome).isEqualTo(KafkaDeliveryFailureAction.Outcome.REDELIVER);
+        assertUnconfirmedParkWarn(logged);
+    }
+
+    // Waits out the five second park acknowledgement timeout
+    @Test
+    void a_park_confirm_that_times_out_is_logged_as_unconfirmed_with_a_redelivery_asked_for_from_the_source() {
+        Logger log = LoggerFactory.getLogger("KafkaDeliveryFailureActionTest.timedOutPark");
+        ListAppender<ILoggingEvent> logged = captureLogOf(log);
+
+        KafkaDeliveryFailureAction.Outcome outcome = parkWith(new CompletableFuture<>(), log);
+
+        assertThat(outcome).isEqualTo(KafkaDeliveryFailureAction.Outcome.REDELIVER);
+        assertUnconfirmedParkWarn(logged);
+    }
+
+    @Test
+    void an_interrupted_park_is_logged_as_unconfirmed_with_a_redelivery_asked_for_from_the_source() throws Exception {
+        Logger log = LoggerFactory.getLogger("KafkaDeliveryFailureActionTest.interruptedPark");
+        ListAppender<ILoggingEvent> logged = captureLogOf(log);
+        Future<?> interrupted = mock(Future.class);
+        when(interrupted.get(anyLong(), any(TimeUnit.class))).thenThrow(new InterruptedException());
+
+        KafkaDeliveryFailureAction.Outcome outcome;
+        boolean interruptFlagRestored;
+        try {
+            outcome = parkWith(interrupted, log);
+        } finally {
+            // Also clears the flag, so it cannot leak into the next test
+            interruptFlagRestored = Thread.interrupted();
+        }
+
+        assertThat(interruptFlagRestored).isTrue();
+        assertThat(outcome).isEqualTo(KafkaDeliveryFailureAction.Outcome.REDELIVER);
+        assertSingleWarn(logged, "Interrupted while parking", "whose delivery failed or was refused",
+                "may or may not be in the parking topic", "Asking the source to redeliver it")
+                .doesNotContain("Redelivering", "Redelivered", "Parked")
+                .doesNotContainIgnoringCase("nothing consumed");
+    }
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private static KafkaDeliveryFailureAction.Outcome parkWith(Future<?> confirm, Logger log) {
+        try (MockedConstruction<KafkaProducer> ignored = mockConstruction(KafkaProducer.class,
+                (producer, context) -> when(producer.send(any(ProducerRecord.class))).thenReturn(confirm));
+             KafkaDeliveryFailureAction action = KafkaDeliveryFailureAction.create(Map.of(), DeliveryFailurePolicy.PARK,
+                     KafkaDestination.of("parking-topic"), log)) {
+            return action.apply(aRecord());
+        }
+    }
+
+    private static ConsumerRecord<String, byte[]> aRecord() {
+        return new ConsumerRecord<>("source-topic", 0, 0L, "key", "value".getBytes());
+    }
+
+    private static ListAppender<ILoggingEvent> captureLogOf(Logger log) {
+        ListAppender<ILoggingEvent> logged = new ListAppender<>();
+        logged.start();
+        ((ch.qos.logback.classic.Logger) log).addAppender(logged);
+        return logged;
+    }
+
+    private static void assertUnconfirmedParkWarn(ListAppender<ILoggingEvent> logged) {
+        assertSingleWarn(logged, "Could not confirm the parking", "whose delivery failed or was refused",
+                "may or may not be in the parking topic", "Asking the source to redeliver it")
+                .doesNotContain("Redelivering", "Redelivered", "Parked", "Failed to park")
+                .doesNotContainIgnoringCase("nothing consumed");
+    }
+
+    private static AbstractStringAssert<?> assertSingleWarn(ListAppender<ILoggingEvent> logged, String... expected) {
+        assertThat(logged.list).singleElement().extracting(ILoggingEvent::getLevel).isEqualTo(Level.WARN);
+        return assertThat(logged.list.getFirst().getFormattedMessage()).contains(expected);
     }
 
     public static final class NoOpConsumerInterceptor implements ConsumerInterceptor<String, byte[]> {

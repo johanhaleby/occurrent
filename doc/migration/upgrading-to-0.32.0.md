@@ -547,16 +547,11 @@ and live.
 **After a failure the subscription keeps its registration and refuses every event fed to the live feed.** It used to
 release the registration instead, which freed the subscription id but meant your listener acknowledged every later
 event into a projection that received nothing, and your broker then discarded them. Now the acknowledgement fails, so
-the source holds the backlog. Fix the cause, call `cancelSubscription(..)` to release the id, and subscribe again. The
-fresh `subscribe(...)` replays the whole history when nothing is recorded as caught up for the id. With more than one
-instance running the subscription, stop every instance instead, delete its catch-up marker, start one instance again
-with the same start, and start the others once it has stored the marker, as
-[Changing a checkpoint or marker that several instances share](upgrading-to-0.35.0.md#changing-a-checkpoint-or-marker-that-several-instances-share)
-describes.
+the source holds the backlog. Fix the cause, then follow the
+[recovery runbook](../runbooks/mongodb-subscription-refused-rewind.md).
 
-Two things follow. The subscription id stays taken until you cancel it, so a second `subscribe(...)` under the same id
-is refused rather than quietly replacing the failed one. And `isRunning(id)` now answers `true` for a subscription
-whose catch-up failed, because it is registered and refusing, where it used to answer `false`.
+The failed registration keeps its id, so a second `subscribe(...)` under that id is refused. `isRunning(id)` now
+answers `true` after a catch-up fails because the registration is still there, where it used to answer `false`.
 
 **A stop is reversible, and a failure is not.** If you stop the model while a replay is running, `start(true)` replays
 that history again from the beginning, and `start(false)` leaves it for `resumeSubscription(..)`. A replay that

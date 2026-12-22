@@ -796,7 +796,7 @@ class ReactiveHandoverTest {
         List<String> delivered = Collections.synchronizedList(new ArrayList<>());
         ReactiveHandover<String, String> handover = handover(delivered);
 
-        StepVerifier.create(handover.acceptIfLive("L1")).expectNext(false).verifyComplete();
+        StepVerifier.create(handover.acceptIfLive("L1")).expectNext(false).expectComplete().verify(Duration.ofSeconds(5));
         assertThat(delivered).as("refused outright, never buffered").isEmpty();
 
         // Proof it was truly refused rather than silently buffered. A catch-up that reaches live delivers only the

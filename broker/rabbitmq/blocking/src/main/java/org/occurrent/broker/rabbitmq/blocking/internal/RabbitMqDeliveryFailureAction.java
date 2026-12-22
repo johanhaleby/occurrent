@@ -101,7 +101,7 @@ public final class RabbitMqDeliveryFailureAction implements AutoCloseable {
      *
      * @param consumeChannel   The channel the failing delivery arrived on. Acknowledgement and negative
      *                         acknowledgement must happen on this exact channel.
-     * @param policy           What to do with a delivery nothing consumed.
+     * @param policy           What to do with a delivery that failed or was refused.
      * @param parkingPublisher Publishes to the parking destination. Required when {@code policy} is
      *                         {@link DeliveryFailurePolicy#PARK}, otherwise ignored.
      * @param parkingDestination The exchange and routing key {@code parkingPublisher} publishes to. Required
@@ -115,7 +115,7 @@ public final class RabbitMqDeliveryFailureAction implements AutoCloseable {
     /**
      * @param consumeChannel   The channel the failing delivery arrived on. Acknowledgement and negative
      *                         acknowledgement must happen on this exact channel.
-     * @param policy           What to do with a delivery nothing consumed.
+     * @param policy           What to do with a delivery that failed or was refused.
      * @param parkingPublisher Publishes to the parking destination. Required when {@code policy} is
      *                         {@link DeliveryFailurePolicy#PARK}, otherwise ignored.
      * @param parkingDestination The exchange and routing key {@code parkingPublisher} publishes to. Required
@@ -217,8 +217,8 @@ public final class RabbitMqDeliveryFailureAction implements AutoCloseable {
             requireNonNull(parkingPublisher).publish(destination.exchange(), destination.routingKey(), parkedProperties, body);
         } catch (RuntimeException e) {
             if (noCopyParked(e)) {
-                log.warn("Failed to park delivery tag {}, and no copy was parked. Holding it unacknowledged to try " +
-                        "again on the next poll.", deliveryTag, e);
+                log.warn("Failed to park delivery tag {}, and no copy was parked. The original was not acknowledged here.",
+                        deliveryTag, e);
                 return RabbitMqHeldWindow.Outcome.FAILED;
             }
             log.error("Parking delivery tag {} failed after the copy may have reached the broker, so it may or may not " +
@@ -226,8 +226,9 @@ public final class RabbitMqDeliveryFailureAction implements AutoCloseable {
             return RabbitMqHeldWindow.Outcome.UNCERTAIN;
         }
         ack(deliveryTag);
-        log.warn("Parked a copy of delivery tag {} to exchange \"{}\" routing key \"{}\" and sent the acknowledgement " +
-                "for the original.", deliveryTag, destination.exchange(), destination.routingKey());
+        log.warn("Parked a copy of delivery tag {} to exchange \"{}\" routing key \"{}\" and handed the acknowledgement " +
+                "for the original to the client, which drops it if a connection recovery replaced the delivery's channel.",
+                deliveryTag, destination.exchange(), destination.routingKey());
         if (acknowledgementSent.getAsBoolean()) {
             listener.parked();
         }
@@ -378,7 +379,8 @@ public final class RabbitMqDeliveryFailureAction implements AutoCloseable {
      */
     public void redeliverFailure(long deliveryTag) {
         redeliver(deliveryTag);
-        log.warn("Sent a negative acknowledgement with requeue for delivery tag {} after it failed.", deliveryTag);
+        log.warn("Handed a negative acknowledgement with requeue for delivery tag {} to the client after it failed. " +
+                "The client drops it if a connection recovery replaced the delivery's channel.", deliveryTag);
         listener.redelivered();
     }
 
