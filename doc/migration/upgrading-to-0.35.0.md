@@ -291,6 +291,9 @@ other sections compile fine and behave differently, so read them first.
   before that, and a write to the in-memory event store and a `goLive()` wait meanwhile. An `acceptAndWait(..)` from
   the handler or event ID extractor of another blocking catch-up throws while the feed isn't live. Compiles
   unchanged.
+- [A blocking feed can call its event ID extractor from several threads at once](#a-blocking-feed-can-call-its-event-id-extractor-from-several-threads-at-once).
+  The `eventId` function of a `CatchupProjectionFeed` or `DomainEventFeed` must be thread-safe if several threads
+  deliver to the feed, where 0.34.0 called it for one live event at a time. Compiles unchanged.
 - [A full live buffer fails a blocking catch-up push subscription](#a-full-live-buffer-fails-a-blocking-catch-up-push-subscription).
   An event written once the buffer is full fails the catch-up, where 0.34.0 refused the event and went live without
   it. Compiles unchanged.
@@ -5973,9 +5976,19 @@ This applies to `CatchupProjectionFeed.catchUp()` and `goLive()`, and to `Domain
 
 A `goLive()` or `goLive(id)` on a target that has no request queued, no replay or delivery of held events running and no events held goes live before the call returns, so the callback can deliver to the target right after it. A `goLive()` made while the last request queued for the target is a `goLive()` adds nothing to the queue. A call that finds 1000 requests already queued for its target throws an `IllegalStateException` and queues nothing, which fails the event the callback was applying.
 
-An `acceptAndWait(..)` from a handler, a callback or an event ID extractor of a blocking catch-up feed or subscription into a feed that isn't live throws an `IllegalStateException`. An extractor can run while its own feed is locked, and the replay it would wait for can need that lock. The call is refused even when the target would have gone live by itself, for example while its catch-up runs on another thread. The event isn't buffered, so it can be fed again once the target is live. A call into a live feed still applies the event, and a call that doesn't wait still buffers it.
+An `acceptAndWait(..)` from a handler, a callback or an event ID extractor of a blocking catch-up feed or subscription into a feed that isn't live throws an `IllegalStateException`. Without that, two feeds that are both catching up could each wait for the other to go live, and neither would. The call is refused even when the target would have gone live by itself, for example while its catch-up runs on another thread. The event isn't buffered, so it can be fed again once the target is live. A call into a live feed still applies the event, and a call that doesn't wait still buffers it.
 
 See [#1605](https://github.com/johanhaleby/occurrent/issues/1605) and [#1686](https://github.com/johanhaleby/occurrent/issues/1686).
+
+## A blocking feed can call its event ID extractor from several threads at once
+
+The event ID extractor is the `eventId` function you pass to `CatchupProjectionFeed` or `DomainEventFeed`. In 0.34.0 a feed called it for live events and for events held during the replay while it had the feed locked, so those calls came one at a time. When the extractors of two feeds each delivered an event to the other feed, both threads could wait forever.
+
+The feed is no longer locked while the extractor runs. When several threads deliver to a live feed, the extractor can run on all of them at the same time.
+
+An extractor that only reads the id from the event needs no change. If yours uses shared state that isn't thread-safe, such as a `HashMap` cache or a `MessageDigest`, make that state thread-safe or create it per call.
+
+See [#1861](https://github.com/johanhaleby/occurrent/issues/1861).
 
 ## A catch-up subscription on an in-memory event store reads the store itself
 
