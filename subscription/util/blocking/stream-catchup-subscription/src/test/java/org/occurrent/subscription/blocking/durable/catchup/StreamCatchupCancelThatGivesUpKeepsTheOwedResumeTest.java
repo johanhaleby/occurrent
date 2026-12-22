@@ -33,6 +33,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
+import static org.occurrent.subscription.blocking.durable.catchup.AbstractCatchupSubscriptionModel.LIFECYCLE_WAIT;
 import static org.occurrent.subscription.blocking.durable.catchup.OwedResumeStreamFixture.BOUND_SECONDS;
 import static org.occurrent.subscription.blocking.durable.catchup.OwedResumeStreamFixture.X;
 import static org.occurrent.subscription.blocking.durable.catchup.OwedResumeStreamFixture.daemonExecutor;
@@ -50,11 +51,14 @@ class StreamCatchupCancelThatGivesUpKeepsTheOwedResumeTest {
     private final OwedResumeStreamFixture fixture = new OwedResumeStreamFixture();
     private final CountDownLatch pauseHoldsTheClaim = new CountDownLatch(1);
     private final CountDownLatch pauseMayFail = new CountDownLatch(1);
+    private final CountDownLatch cancelEntered = new CountDownLatch(1);
+    private final CountDownLatch cancelMayFail = new CountDownLatch(1);
     private final AtomicBoolean heldOnce = new AtomicBoolean();
 
     @AfterEach
     void release_everything_and_shut_down() throws Exception {
         pauseMayFail.countDown();
+        cancelMayFail.countDown();
         fixture.releaseTheReadAndShutDown();
     }
 
@@ -82,6 +86,78 @@ class StreamCatchupCancelThatGivesUpKeepsTheOwedResumeTest {
         String eventId = fixture.write();
         await().atMost(BOUND_SECONDS, TimeUnit.SECONDS).untilAsserted(() -> assertThat(fixture.idsDeliveredToX).as("the events delivered to x").containsExactly(eventId));
         await().during(Duration.ofSeconds(2)).atMost(BOUND_SECONDS, TimeUnit.SECONDS).untilAsserted(() -> assertThat(fixture.idsDeliveredToX).as("the events delivered to x, which is resumed once").containsExactly(eventId));
+    }
+
+    @Test
+    void start_true_resumes_a_subscription_when_its_cancel_throws_after_the_start_queued_its_resume() throws Exception {
+        fixture.givenAPausedX(StartAt.dynamic(() -> null));
+        assertThat(fixture.inMemory.isPaused(X)).isTrue();
+        IllegalStateException failure = new IllegalStateException("the live delegate failed the cancel of x on purpose");
+        fixture.wrapped.beforeCancel = id -> {
+            cancelEntered.countDown();
+            HookedSubscriptionModel.awaitLatch(cancelMayFail);
+            throw failure;
+        };
+
+        CompletableFuture<Void> cancel = CompletableFuture.runAsync(() -> fixture.model.cancelSubscription(X), daemonExecutor("cancel-of-x"));
+        assertThat(cancelEntered.await(BOUND_SECONDS, TimeUnit.SECONDS)).as("whether cancel reached the live delegate").isTrue();
+        CompletableFuture<Void> start = fixture.aStartThatOwesTheResumeOfX();
+
+        cancelMayFail.countDown();
+        assertThat(cancel).failsWithin(BOUND_SECONDS, TimeUnit.SECONDS)
+                .withThrowableOfType(ExecutionException.class).havingCause().isSameAs(failure);
+        assertThat(fixture.inMemory.isPaused(X)).isTrue();
+
+        // The failed cancel kept x, so the start still owes x the resume once the read returns.
+        fixture.storage.release.countDown();
+        assertThat(start).succeedsWithin(BOUND_SECONDS, TimeUnit.SECONDS);
+        assertThat(fixture.model.isRunning()).isTrue();
+        assertThat(fixture.inMemory.isPaused(X)).as("whether x is still paused after start(true) and its owed resume finished").isFalse();
+        assertThat(fixture.model.isRunning(X)).isTrue();
+        String eventId = fixture.write();
+        await().atMost(BOUND_SECONDS, TimeUnit.SECONDS)
+                .untilAsserted(() -> assertThat(fixture.idsDeliveredToX).containsExactly(eventId));
+    }
+
+    @Test
+    void start_true_resumes_a_subscription_read_in_time_when_its_cancel_fails_after_the_claim_wait() throws Exception {
+        String y = "y";
+        fixture.givenAPausedX(StartAt.dynamic(() -> null));
+        fixture.model.subscribe(y, null, StartAt.now(), event -> {
+        }).waitUntilStarted(Duration.ofSeconds(BOUND_SECONDS));
+        fixture.model.pauseSubscription(y);
+
+        IllegalStateException failure = new IllegalStateException("the live delegate failed the cancel of x on purpose");
+        fixture.wrapped.beforeCancel = id -> {
+            cancelEntered.countDown();
+            HookedSubscriptionModel.awaitLatch(cancelMayFail);
+            throw failure;
+        };
+        CompletableFuture<Void> cancel = CompletableFuture.runAsync(() -> fixture.model.cancelSubscription(X), daemonExecutor("cancel-of-x"));
+        assertThat(cancelEntered.await(BOUND_SECONDS, TimeUnit.SECONDS)).isTrue();
+        assertThat(fixture.inMemory.isPaused(X)).isTrue();
+
+        CountDownLatch liveStartEntered = new CountDownLatch(1);
+        CountDownLatch resumedAnotherId = new CountDownLatch(1);
+        fixture.wrapped.beforeStart = liveStartEntered::countDown;
+        fixture.wrapped.beforeResume = resumedAnotherId::countDown;
+        CompletableFuture<Void> start = CompletableFuture.runAsync(() -> fixture.model.start(true), daemonExecutor("start-of-the-model"));
+        assertThat(liveStartEntered.await(BOUND_SECONDS, TimeUnit.SECONDS)).isTrue();
+        boolean resumedBeforeClaimWaitLimit = resumedAnotherId.await(LIFECYCLE_WAIT.toMillis() / 2, TimeUnit.MILLISECONDS);
+        await().during(LIFECYCLE_WAIT.plusSeconds(1)).atMost(BOUND_SECONDS, TimeUnit.SECONDS).until(() -> !cancel.isDone());
+
+        cancelMayFail.countDown();
+        assertThat(cancel).failsWithin(BOUND_SECONDS, TimeUnit.SECONDS)
+                .withThrowableOfType(ExecutionException.class).havingCause().isSameAs(failure);
+        Throwable startFailure = start.handle((ignored, thrown) -> thrown).get(BOUND_SECONDS, TimeUnit.SECONDS);
+
+        assertThat(fixture.inMemory.isPaused(X)).as("whether x is still paused after start(true) and the failed cancel").isFalse();
+        assertThat(startFailure).isNull();
+        assertThat(resumedBeforeClaimWaitLimit).as("whether y resumed while x's cancel still held the claim").isTrue();
+        assertThat(fixture.model.isRunning(y)).isTrue();
+        String eventId = fixture.write();
+        await().atMost(BOUND_SECONDS, TimeUnit.SECONDS)
+                .untilAsserted(() -> assertThat(fixture.idsDeliveredToX).containsExactly(eventId));
     }
 
     @Test

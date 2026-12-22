@@ -5053,6 +5053,30 @@ against all three. A `start(..)`, `stop()` or `resumeSubscription(id)` called fr
 live call of the same model returns at once and takes effect on another thread once the action has returned. See
 [ADR 177](../architecture/decisions/0177-a-lifecycle-call-takes-effect-at-one-instant-as-in-some-serial-order.md).
 
+If `cancelSubscription(id)` is in progress, `start(true)` can resume the other subscriptions while it waits for that
+cancel. The resume stays pending even if the cancel takes longer than 10 seconds. If the cancel throws and the wrapped
+model keeps that subscription paused, the start resumes it. A successful cancel removes the subscription, and a
+shutdown drops any resume that still waits for the cancel.
+
+`start(true)` skips the checkpoint read for a parked replay. If a replay parks while the start waits for a checkpoint
+outside the model lock, the start stops waiting even after the 10-second preparation deadline. It runs the parked
+replay from the position it already holds if the resume is still due.
+
+The start can return while a deferred checkpoint read is still blocked if a pause, a successful cancel, another
+resume, a stop or a shutdown takes off the queued resume. A successful cancel can do this before the start
+finishes its turn.
+
+When code running inside a start calls `start(true)` again, a subscription whose checkpoint read has returned can
+resume while another read is still blocked. A pending resume continues after the outer start releases the model
+lock. A pause, a successful cancel or a park can reach that subscription while the read is still blocked.
+
+If another call holds the subscription's claim, the relaunch waits for it outside the model lock. If the replay is
+gone and the wrapped model still holds the same subscription paused, the normal resume reads the checkpoint outside
+the lock.
+
+An explicit `resumeSubscription(id)` of an unknown or successfully cancelled id throws
+`UnknownSubscriptionException` even while a concurrent `start(true)` finishes.
+
 ### Who is affected
 
 Code that stops, starts or resumes a blocking catch-up model's subscriptions from the action of one of its
@@ -5090,7 +5114,11 @@ the catch-up is not affected.
   seconds for, such as one whose checkpoint storage doesn't answer, is withdrawn and changes nothing, unless it has
   entered its turn under the model's lock or taken the subscription's claim by then. Either way the calls handed over
   after it go on, and that is logged at `ERROR` too. One that isn't withdrawn takes effect once it finishes, after
-  those calls. A resume that a handed `start(true)` left until after its turn is never withdrawn, and a `stop()`, or a pause or a cancel of that subscription that returns, or a new subscribe of it, made after the start's turn keeps it from changing anything. A `resumeSubscription(id)` of that subscription made while that resume is still to run throws `SubscriptionAlreadyRunningException` and changes nothing, unless a `stop()` came after the start's turn. Made before the action hands a call over, these calls run at once as in 0.34.0.
+  those calls. Made before the action hands a call over, these calls run at once as in 0.34.0.
+* A resume queued by a handed `start(true)` is never withdrawn. A later `stop()`, a successful pause or cancel, or
+  a new registration for the id prevents that resume from changing the subscription. While the start still owes a
+  resume for a registered subscription, an explicit `resumeSubscription(id)` throws
+  `SubscriptionAlreadyRunningException` unless a `stop()` has intervened.
 * After a `stop()` from a replay's action, that replay delivers no further event once the action has returned, also
   when the lifecycle thread hasn't run the `stop()` yet. Other replays can go on to their next event until the
   lifecycle thread runs it. After a `stop()` from a live call's action, the wrapped model can go on delivering live

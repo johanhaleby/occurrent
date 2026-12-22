@@ -47,15 +47,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
 /**
- * A {@code start(true)} nested inside another start runs on a thread that holds the model lock, either from the live
- * delegate's own {@code start(..)} or from a {@code StartAt.dynamic} function the outer start asks, which stops the model
- * and starts it again. It resumes the subscriptions the live delegate holds paused itself, one after another, since a
- * thread of its own would wait for the lock its caller holds. The nested start must return, then the outer one, and each
- * subscription must run and get the events written afterwards.
- * <p>
- * Each test asserts with a bounded wait on a start run off the test thread, so a start that never returns fails on its
- * assertion rather than on a timeout. The model is shut down from a daemon thread with a bounded wait, since a model
- * whose start holds its lock for good would hold a shutdown up too.
+ * A {@code start(true)} nested in a live start or in a {@code StartAt.dynamic} function resumes paused
+ * subscriptions. Both starts return, and each subscription receives events written afterwards.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 class StreamCatchupNestedStartResumesPausedSubscriptionsTest {
