@@ -76,8 +76,9 @@ handle reports as not started.
 ## Consequences
 
 * A fresh registration can deliver while an old handler is still running because cancel frees the id without
-  waiting for it. Before recovering, stop every application instance that ran the old registration and verify
-  that no old handler or work it handed off can still run.
+  waiting for it. Before recovering, verify that no old handler or work it handed off can still run.
+  Follow the [recovery prerequisites](../../runbooks/mongodb-subscription-refused-rewind.md#recovery-prerequisites)
+  before any process exits.
   A checkpoint ahead of the retained state can skip events. Follow the
   [checkpoint edit procedure](../../migration/upgrading-to-0.35.0.md#changing-a-checkpoint-or-marker-that-several-instances-share)
   when keeping that state. For a rebuild, use the
