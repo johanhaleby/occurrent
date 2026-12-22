@@ -51,10 +51,10 @@ import java.util.stream.Stream;
  * {@code T} is the payload type, one for both phases. The caller decides what a payload carries, so where a replayed
  * payload has metadata a live one may not, that difference lives in the payload rather than in this engine's signature.
  * <p>
- * The supplied {@code deliver} is always invoked outside this engine's monitor: for the replay fold, for the buffer
- * drain, and for a live {@link #accept(Object)}. Only the dedup-key reservation that decides whether a given payload
- * is delivered at all happens under the lock. This means a caller that feeds this engine from more than one thread
- * once it is live (a listener container with concurrency &gt; 1, say) gets genuinely concurrent {@code deliver} calls
+ * The supplied {@code deliver} and {@code dedupId} and every {@link Source} callback are always invoked outside this
+ * engine's monitor, so none of them can hold up another thread that needs it. Only the reservation of the key
+ * {@code dedupId} returned, which decides whether a given payload is delivered at all, happens under the lock.
+ * This means a caller that feeds this engine from more than one thread once it is live (a listener container with concurrency &gt; 1, say) gets genuinely concurrent {@code deliver} calls
  * rather than calls queued behind one global lock, so {@code deliver} must tolerate concurrent invocation and cannot
  * rely on this engine to serialize it (<a href="https://github.com/johanhaleby/occurrent/issues/588">#588</a>).
  * <p>
@@ -112,8 +112,9 @@ public final class BlockingHandover<T, K> {
          * stopped or is shutting down, or because whatever identifies this attempt (a subscription id, say) has since
          * been reassigned to a different one.
          * <p>
-         * The last of those calls is made while this engine holds its monitor, so no live payload can buffer between
-         * the answer and going live. It must not block and must not call into this handover.
+         * A live payload that buffers, or a {@link BlockingHandover#stopIfNotCatchingUp()} that is called, after the
+         * last of those calls and before the handover goes live makes the drain ask again. It must not block and must
+         * not call into this handover.
          * <p>
          * A stop is not a failure. {@link #markCaughtUp()} is not called and no failure is recorded, so the next
          * catch-up replays the whole history and the handover stays usable, and {@link BlockingHandover#catchUp}
@@ -311,6 +312,9 @@ public final class BlockingHandover<T, K> {
     // throws. The handover is not live meanwhile, so every payload fed during the drain waits in the buffer behind
     // the payloads the drain already took, and no second drain takes a round next to it.
     private boolean draining = false;
+    // How many times stopIfNotCatchingUp() was called, so a drain that asked keepReplaying() before such a call asks
+    // again rather than going live on the old answer.
+    private long stopsRequested = 0;
     // Held by the catch-up whose replay is running, from the moment the replay starts until that catch-up returns or
     // throws, so its drain, its marker and its failure handling all finish before another replay starts. Separate from
     // replayRunning, which ends when the drain starts, since the drain, the marker and the catch block read and write
@@ -408,7 +412,8 @@ public final class BlockingHandover<T, K> {
      * @param deliver Folds a payload, replayed or live. Always called outside this engine's monitor (see the class
      *                javadoc), so it must tolerate concurrent invocation once the handover is live.
      * @param dedupId Extracts the replay-to-live de-dup key from a payload. Two payloads count as one only when their
-     *                keys are equal, so the key has to hold everything that identifies a payload.
+     *                keys are equal, so the key has to hold everything that identifies a payload. Called outside this
+     *                engine's monitor like {@code deliver}, so it must tolerate concurrent invocation too.
      * @param options De-dup cache size and live-buffer cap. The cache size sizes each of the two de-dup caches, one
      *                for what the replay delivered and one for what a live delivery did (ADR 137).
      * @param noun    The caller's noun for {@link HandoverMessages#catchUpFailed(String)}, e.g.
@@ -524,10 +529,17 @@ public final class BlockingHandover<T, K> {
     }
 
     private Answer offer(T payload, boolean waitUntilApplied) {
+        return offer(payload, waitUntilApplied, null);
+    }
+
+    // The key is null until a live handover needs it. Reading it runs caller code, so it is read outside the lock and
+    // the payload is then offered again with it, since the handover can have changed state meanwhile.
+    private Answer offer(T payload, boolean waitUntilApplied, @Nullable K key) {
         Objects.requireNonNull(payload, "payload cannot be null");
         K deliverKey = null;
         Source<T> replayedBy = null;
         Answer notHandled = null;
+        boolean needsKey = false;
         synchronized (lock) {
             // Waits for a running drain rather than buffering behind it, so the drain finds the buffer empty and goes
             // live however fast payloads come, and this payload is then decided as if it had just come. Not from
@@ -550,8 +562,9 @@ public final class BlockingHandover<T, K> {
                 throw new PreDispatchRefusalException(this, HandoverMessages.catchUpFailed(noun), catchUpFailure);
             }
             if (live) {
-                K key = dedupKey(payload);
-                if (deliveredIds.contains(key)) {
+                if (key == null) {
+                    needsKey = true;
+                } else if (deliveredIds.contains(key)) {
                     // An earlier attempt already delivered this key, so this call reports it delivered without
                     // redelivering.
                 } else if (replayedIds.contains(key)) {
@@ -607,6 +620,9 @@ public final class BlockingHandover<T, K> {
                 return awaitAnswerUnderLock(held);
             }
         }
+        if (needsKey) {
+            return offer(payload, waitUntilApplied, dedupKeyToDecideWith(payload));
+        }
         if (notHandled != null) {
             return notHandled;
         }
@@ -630,7 +646,7 @@ public final class BlockingHandover<T, K> {
                 if (held.answer == Answer.PENDING) {
                     // Taken out of the buffer so a caller that gives up does not leave its place taken. One the drain
                     // already took may still be applied, and the redelivery that follows is de-duplicated.
-                    buffer.remove(held);
+                    held.answered = buffer.remove(held);
                     throw new PreDispatchRefusalException(this, HandoverMessages.interruptedBeforeApplied(noun), e);
                 }
             }
@@ -667,9 +683,15 @@ public final class BlockingHandover<T, K> {
      *         {@code false} forever for a caller to retry a catch-up that is never coming back.
      */
     public boolean acceptIfLive(T payload) {
+        return acceptIfLive(payload, null);
+    }
+
+    // The key is null until a live handover needs it, the same as in offer(..)
+    private boolean acceptIfLive(T payload, @Nullable K key) {
         Objects.requireNonNull(payload, "payload cannot be null");
         K deliverKey = null;
         Source<T> replayedBy = null;
+        boolean needsKey = false;
         boolean landed;
         synchronized (lock) {
             if (catchUpFailure != null) {
@@ -682,8 +704,10 @@ public final class BlockingHandover<T, K> {
                 // asking again later.
                 landed = false;
             } else {
-                K key = dedupKey(payload);
-                if (deliveredIds.contains(key)) {
+                if (key == null) {
+                    needsKey = true;
+                    landed = false;
+                } else if (deliveredIds.contains(key)) {
                     landed = true;
                 } else if (replayedIds.contains(key)) {
                     replayedBy = source;
@@ -698,6 +722,9 @@ public final class BlockingHandover<T, K> {
                     landed = true;
                 }
             }
+        }
+        if (needsKey) {
+            return acceptIfLive(payload, dedupKeyToDecideWith(payload));
         }
         try {
             if (deliverKey != null) {
@@ -789,6 +816,7 @@ public final class BlockingHandover<T, K> {
      */
     public void stopIfNotCatchingUp() {
         synchronized (lock) {
+            stopsRequested++;
             if (!live && catchUpsInProgress == 0) {
                 stopUnderLock();
             }
@@ -1788,7 +1816,7 @@ public final class BlockingHandover<T, K> {
     // handover's own code waits for the drain to end rather than buffering. One fed from inside it without waiting
     // buffers behind the ones the drain already took, and one fed from there to wait for its answer is refused.
     //
-    // With a source it asks keepReplaying() before each delivery and once more under the lock right before going live.
+    // With a source it asks keepReplaying() before each delivery and once more right before going live.
     // On false a handover that was not live before stops where it is and goes back to the phase it had, with the
     // payloads not delivered back at the front of the buffer. One that was live before delivers the rest and goes live.
     // Either way the answer is false, and the caller writes no marker.
@@ -1827,7 +1855,7 @@ public final class BlockingHandover<T, K> {
         } finally {
             synchronized (lock) {
                 // A drain that ended in a round released draining there, and another drain can hold it by now. One
-                // that threw outside a round, from historyDone() or on a full buffer, ends here.
+                // that threw outside a round, from historyDone(), dedupId or a full buffer say, ends here.
                 if (drain == null || !drain.ended) {
                     draining = false;
                     recordFailureOfDrainUnderLock(failureOfDrain(failure, thrown));
@@ -1918,30 +1946,54 @@ public final class BlockingHandover<T, K> {
         // Every payload taken below that this drain still has to answer, in buffer order.
         List<Held<T>> taken;
         Source<T> replayedBy;
+        List<Held<T>> undecided;
+        long stopsRequestedBefore;
         synchronized (lock) {
             throwIfBufferOverflowedUnderLock();
-            if (buffer.isEmpty()) {
-                // Asked under the lock, so no payload can buffer between this answer and going live.
-                Source<T> checked = drain.checked;
-                if (checked != null && !callUser(checked::keepReplaying) && stopsDrainUnderLock(drain)) {
-                    stopDrainUnderLock(drain, List.of());
-                    return true;
-                }
-                // Released in the lock section that goes live, so draining never stands next to a live handover
-                // whose drain is over. A catch-up interrupted after this finds no drain to leave going live to.
-                live = true;
-                endDrainUnderLock(drain, drain.failure);
-                return true;
+            // Copied rather than taken, so a failure, an overflow or a caller that gives up while the keys are read
+            // finds the payloads in the buffer.
+            undecided = new ArrayList<>(buffer);
+            stopsRequestedBefore = stopsRequested;
+        }
+        if (undecided.isEmpty()) {
+            return goLiveOrStop(drain, stopsRequestedBefore);
+        }
+        List<Held<T>> keyed = new ArrayList<>(undecided.size());
+        List<K> keys = new ArrayList<>(undecided.size());
+        for (Held<T> buffered : undecided) {
+            if (hasLeftBuffer(buffered)) {
+                continue;
             }
+            try {
+                keys.add(dedupKeyToDecideWith(buffered.payload));
+                keyed.add(buffered);
+            } catch (VirtualMachineError | LinkageError fatal) {
+                throw fatal;
+            } catch (Throwable e) {
+                // A payload that left the buffer while its key was read must not fail the drain for the others
+                if (!hasLeftBuffer(buffered)) {
+                    throw e;
+                }
+            }
+        }
+        synchronized (lock) {
+            throwIfBufferOverflowedUnderLock();
             replayedBy = this.source;
-            taken = new ArrayList<>(buffer.size());
-            toDeliver = new ArrayList<>(buffer.size());
-            keysToDeliver = new ArrayList<>(buffer.size());
+            taken = new ArrayList<>(undecided.size());
+            toDeliver = new ArrayList<>(undecided.size());
+            keysToDeliver = new ArrayList<>(undecided.size());
             alreadyReplayed = new ArrayList<>();
             repeats = new ArrayList<>();
             repeatKeys = new ArrayList<>();
-            for (Held<T> buffered : buffer) {
-                K key = dedupKey(buffered.payload);
+            for (int i = 0; i < keyed.size(); i++) {
+                Held<T> buffered = keyed.get(i);
+                // The copied payloads still in the buffer are at its front, in the same order. One that is not next
+                // was answered or given up on while the keys were read.
+                if (buffer.peek() != buffered) {
+                    continue;
+                }
+                buffer.remove();
+                K key = keys.get(i);
                 if (deliveredIds.contains(key)) {
                     buffered.answer(Answer.APPLIED, null);
                     continue;
@@ -1967,7 +2019,6 @@ public final class BlockingHandover<T, K> {
             // Counted under the lock that took them, so a catch-up that starts once this drain ends waits for these
             // calls rather than replaying while the previous replay's source is still being told about them.
             replayCallbacksRunning += alreadyReplayed.size();
-            buffer.clear();
             lock.notifyAll();
         }
         try {
@@ -2022,6 +2073,34 @@ public final class BlockingHandover<T, K> {
             lock.notifyAll();
         }
         return false;
+    }
+
+    private boolean hasLeftBuffer(Held<T> undecided) {
+        synchronized (lock) {
+            return undecided.answered;
+        }
+    }
+
+    // Ends the drain once the buffer was found empty. The source is asked outside the lock, so the buffer is read again
+    // under it. Answers false, for one more round, when a payload buffered or a stop was requested meanwhile.
+    private boolean goLiveOrStop(Drain<T> drain, long stopsRequestedBefore) {
+        Source<T> checked = drain.checked;
+        boolean keepsGoing = checked == null || callUserToDecideWith(checked::keepReplaying);
+        synchronized (lock) {
+            throwIfBufferOverflowedUnderLock();
+            if (!keepsGoing && stopsDrainUnderLock(drain)) {
+                stopDrainUnderLock(drain, List.of());
+                return true;
+            }
+            if (!buffer.isEmpty() || stopsRequested != stopsRequestedBefore) {
+                return false;
+            }
+            // Released in the lock section that goes live, so draining never stands next to a live handover
+            // whose drain is over. A catch-up interrupted after this finds no drain to leave going live to.
+            live = true;
+            endDrainUnderLock(drain, drain.failure);
+            return true;
+        }
     }
 
     // Assumes lock is held. The payloads of the round not answered yet go back to the front of the buffer, in their
@@ -2174,9 +2253,16 @@ public final class BlockingHandover<T, K> {
         }
     }
 
-    @SuppressWarnings("ConstantValue") // The function is declared non-null, but it is caller-supplied and unenforced.
     private K dedupKey(T payload) {
-        K key = callUser(() -> dedupId.apply(payload));
+        return requireDedupKey(callUser(() -> dedupId.apply(payload)));
+    }
+
+    private K dedupKeyToDecideWith(T payload) {
+        return requireDedupKey(callUserToDecideWith(() -> dedupId.apply(payload)));
+    }
+
+    // The function is declared non-null, but it is caller-supplied and unenforced.
+    private K requireDedupKey(@Nullable K key) {
         if (key == null) {
             throw new PreDispatchRefusalException(this, HandoverMessages.dedupKeyRequired());
         }
@@ -2342,7 +2428,9 @@ public final class BlockingHandover<T, K> {
     }
 
     /**
-     * Queue activation from a callback of another handover, or from a callback running under a handover monitor.
+     * Queue activation from a callback of another handover, or from one of this handover's own whose answer decides what
+     * happens to a live payload or whether to go live. Those are the {@code dedupId} call for a live or held payload
+     * and the last {@link Source#keepReplaying()} call before going live.
      * The target key lets callers of the same feed share a queue even when they use different entry points.
      */
     public boolean deferForeignActivation(Object target, Runnable activation) {
@@ -2374,7 +2462,7 @@ public final class BlockingHandover<T, K> {
 
     private @Nullable Callback deferringCallback() {
         Callback callback = activeCallback.get();
-        if (callback == null || (callback.owner == this && callback.foreignDepth == 0 && callback.lockedDepth == 0)) {
+        if (callback == null || (callback.owner == this && callback.foreignDepth == 0 && callback.decidingDepth == 0)) {
             return null;
         }
         return callback;
@@ -2413,7 +2501,18 @@ public final class BlockingHandover<T, K> {
         });
     }
 
+    // Never called with the lock held, since the code it runs can wait for another thread that needs the lock.
     private <R extends @Nullable Object> R callUser(Supplier<R> action) {
+        return callUser(action, false);
+    }
+
+    // For a call whose answer an offer or a drain is about to decide with. An activation of this handover made from it
+    // is queued rather than run before that decision.
+    private <R extends @Nullable Object> R callUserToDecideWith(Supplier<R> action) {
+        return callUser(action, true);
+    }
+
+    private <R extends @Nullable Object> R callUser(Supplier<R> action, boolean deciding) {
         Callback callback = activeCallback.get();
         boolean outermost = callback == null;
         if (callback == null) {
@@ -2421,12 +2520,11 @@ public final class BlockingHandover<T, K> {
             activeCallback.set(callback);
         }
         boolean foreign = callback.owner != this;
-        boolean locked = Thread.holdsLock(lock);
         if (foreign) {
             callback.foreignDepth++;
         }
-        if (locked) {
-            callback.lockedDepth++;
+        if (deciding) {
+            callback.decidingDepth++;
         }
         try {
             return action.get();
@@ -2435,8 +2533,8 @@ public final class BlockingHandover<T, K> {
                 activeCallback.remove();
                 callback.dispatch();
             } else {
-                if (locked) {
-                    callback.lockedDepth--;
+                if (deciding) {
+                    callback.decidingDepth--;
                 }
                 if (foreign) {
                     callback.foreignDepth--;
@@ -2448,7 +2546,7 @@ public final class BlockingHandover<T, K> {
     private static final class Callback {
         private final BlockingHandover<?, ?> owner;
         private int foreignDepth;
-        private int lockedDepth;
+        private int decidingDepth;
         private @Nullable Map<Object, Deque<Activation>> requests;
 
         private Callback(BlockingHandover<?, ?> owner) {
@@ -2596,6 +2694,7 @@ public final class BlockingHandover<T, K> {
         private @Nullable Throwable failure;
         // Guarded by lock. Whether a drain has answered this payload, which is also set for one nobody waits on, so a
         // drain an interrupt cut short puts back exactly the payloads it did not get to.
+        // Also set when a stop, a failure or a caller that gives up takes the payload out of the buffer.
         private boolean answered;
 
         private Held(T payload, boolean awaited) {

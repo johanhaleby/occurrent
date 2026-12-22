@@ -136,7 +136,8 @@ public final class CatchupProjectionFeed<E> {
      * @param repository      The read-model store.
      * @param reader          Reads the projection's history in position order for the catch-up replay.
      * @param converter       Decodes replayed CloudEvents to domain events (replay only, never the live path).
-     * @param eventId         Extracts a stable id from a domain event, the replay-to-live de-dup key.
+     * @param eventId         Extracts a stable id from a domain event, the replay-to-live de-dup key. Must be
+     *                        thread-safe if several threads deliver to the feed.
      * @param catchupMarker Records that the catch-up finished so a restart skips it, or {@code null} to always
      *                        catch up. Any checkpoint stored under the feed's id counts as the marker, so do not share
      *                        an id with a durable subscription that uses this storage.

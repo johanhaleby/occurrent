@@ -270,7 +270,7 @@ class CrossFeedActivationTest {
     }
 
     @Test
-    void a_nested_fold_can_request_catch_up_while_the_target_holds_its_monitor() {
+    void a_nested_fold_can_request_catch_up_while_the_targets_extractor_is_running() {
         CountDownLatch outerFolding = new CountDownLatch(1);
         CountDownLatch readingKey = new CountDownLatch(1);
         CountDownLatch releaseKey = new CountDownLatch(1);
@@ -282,7 +282,7 @@ class CrossFeedActivationTest {
         CatchupProjectionFeed<Event> outer = feed("outer", "history", event -> {
             if (event.id().equals("outer-live")) {
                 outerFolding.countDown();
-                reached(readingKey, "target deduplication function holding its monitor");
+                reached(readingKey, "target deduplication function running");
                 inner.acceptAndWait(event);
                 innerFoldReturned.countDown();
                 heldUntil(finishOuterFold);
@@ -299,10 +299,10 @@ class CrossFeedActivationTest {
         outer.goLive();
 
         Future<?> outerDelivery = executor.submit(() -> outer.acceptAndWait(new Event("outer-live")));
-        reached(outerFolding, "outer fold started before the other delivery holds its monitor");
+        reached(outerFolding, "outer fold started before the other delivery reads its key");
         Future<?> targetDelivery = executor.submit(() -> outer.acceptAndWait(new Event("held-key")));
         try {
-            reached(innerFoldReturned, "inner fold returned while the target held its monitor");
+            reached(innerFoldReturned, "inner fold returned while the target's extractor was running");
             releaseKey.countDown();
             assertThat(targetDelivery).succeedsWithin(WAIT);
             assertThat(marker.lookups).hasValue(0);
@@ -584,7 +584,7 @@ class CrossFeedActivationTest {
                 ? List.of("after") : List.of("history-b", "after"));
     }
 
-    // B goes live only after a replay that needs A's monitor, which A's extractor holds
+    // B goes live only after its replay, which feeds A while A's extractor waits on B
     @Test
     void an_extractor_is_refused_when_it_waits_on_a_feed_whose_replay_feeds_the_extractors_feed() {
         CountDownLatch replaying = new CountDownLatch(1);
@@ -654,6 +654,90 @@ class CrossFeedActivationTest {
     }
 
     @Test
+    void a_live_offer_and_a_drain_whose_extractors_wait_on_each_others_feed_do_not_hang() {
+        CountDownLatch extractingA = new CountDownLatch(1);
+        CountDownLatch extractingB = new CountDownLatch(1);
+        CountDownLatch aDoneWithB = new CountDownLatch(1);
+        List<String> appliedA = new CopyOnWriteArrayList<>();
+        List<String> appliedB = new CopyOnWriteArrayList<>();
+        AtomicReference<CatchupProjectionFeed<Event>> feedA = new AtomicReference<>();
+        AtomicReference<CatchupProjectionFeed<Event>> feedB = new AtomicReference<>();
+        CatchupProjectionFeed<Event> a = feed("a", "history-a", event -> appliedA.add(event.id()), new Marker(), event -> {
+            if (event.id().equals("to-a")) {
+                extractingA.countDown();
+                reached(extractingB, "b's extractor running");
+                try {
+                    feedB.get().acceptAndWait(new Event("to-b"));
+                } finally {
+                    aDoneWithB.countDown();
+                }
+            }
+            return event.id();
+        });
+        CatchupProjectionFeed<Event> b = feed("b", "history-b", event -> appliedB.add(event.id()), new Marker(), event -> {
+            if (event.id().equals("held")) {
+                extractingB.countDown();
+                reached(extractingA, "a's extractor running");
+                feedA.get().acceptAndWait(new Event("from-b"));
+                // Keeps b draining until a's call into it has ended
+                reached(aDoneWithB, "a's call into b ended");
+            }
+            return event.id();
+        });
+        feedA.set(a);
+        feedB.set(b);
+        a.goLive();
+        Future<?> buffered = bufferedBehindTheDrain(b, new Event("held"));
+
+        Future<?> goLive = executor.submit(() -> b.goLive());
+        Future<?> liveA = executor.submit(() -> a.acceptAndWait(new Event("to-a")));
+
+        assertRefusedFromAnotherHandover(liveA);
+        assertThat(goLive).succeedsWithin(WAIT);
+        assertThat(buffered).succeedsWithin(WAIT);
+        assertThat(appliedA).containsExactly("from-b");
+        assertThat(appliedB).containsExactly("held");
+    }
+
+    @Test
+    void two_live_offers_whose_extractors_wait_on_each_others_feed_do_not_hang() {
+        CountDownLatch extractingA = new CountDownLatch(1);
+        CountDownLatch extractingB = new CountDownLatch(1);
+        List<String> appliedA = new CopyOnWriteArrayList<>();
+        List<String> appliedB = new CopyOnWriteArrayList<>();
+        AtomicReference<CatchupProjectionFeed<Event>> feedA = new AtomicReference<>();
+        AtomicReference<CatchupProjectionFeed<Event>> feedB = new AtomicReference<>();
+        CatchupProjectionFeed<Event> a = feed("a", "history-a", event -> appliedA.add(event.id()), new Marker(), event -> {
+            if (event.id().equals("to-a")) {
+                extractingA.countDown();
+                reached(extractingB, "b's extractor running");
+                feedB.get().acceptAndWait(new Event("from-a"));
+            }
+            return event.id();
+        });
+        CatchupProjectionFeed<Event> b = feed("b", "history-b", event -> appliedB.add(event.id()), new Marker(), event -> {
+            if (event.id().equals("to-b")) {
+                extractingB.countDown();
+                reached(extractingA, "a's extractor running");
+                feedA.get().acceptAndWait(new Event("from-b"));
+            }
+            return event.id();
+        });
+        feedA.set(a);
+        feedB.set(b);
+        a.goLive();
+        b.goLive();
+
+        Future<?> liveA = executor.submit(() -> a.acceptAndWait(new Event("to-a")));
+        Future<?> liveB = executor.submit(() -> b.acceptAndWait(new Event("to-b")));
+
+        assertThat(liveA).succeedsWithin(WAIT);
+        assertThat(liveB).succeedsWithin(WAIT);
+        assertThat(appliedA).containsExactlyInAnyOrder("to-a", "from-b");
+        assertThat(appliedB).containsExactlyInAnyOrder("to-b", "from-a");
+    }
+
+    @Test
     void an_extractor_can_wait_on_a_live_feed_whose_catch_up_it_has_queued() {
         List<String> appliedB = new CopyOnWriteArrayList<>();
         CatchupProjectionFeed<Event> b = feed("b", "history-b", event -> appliedB.add(event.id()), new Marker(), Event::id);
@@ -668,7 +752,7 @@ class CrossFeedActivationTest {
         await().atMost(WAIT).untilAsserted(() -> assertThat(appliedB).containsExactly("to-b", "history-b"));
     }
 
-    // Feeds a live feed whose event id extractor runs the action, under that feed's monitor
+    // Feeds a live feed whose event id extractor runs the action
     private Future<?> deliveryWhoseExtractorRuns(Runnable action) {
         AtomicBoolean ran = new AtomicBoolean();
         CatchupProjectionFeed<Event> a = feed("a", "history-a", event -> {}, new Marker(), event -> {
