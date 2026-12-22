@@ -29,6 +29,7 @@ import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
+import org.occurrent.subscription.CatchupListener;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
 import org.slf4j.LoggerFactory;
@@ -45,6 +46,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -303,6 +305,83 @@ class StreamCatchupWaitsForTheActionOfAParkedReplayTest {
             assertDoesNotReturnBeforeTheActionStarts("cancel of b", () -> model.cancelSubscription(B));
         } finally {
             release.countDown();
+            assertThat(subscribe).as("the subscribe of b").succeedsWithin(10, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void a_stop_made_while_a_parked_replay_is_being_run_again_does_not_return_before_the_action_of_the_earlier_attempt_returns() throws Exception {
+        // Given a listener that holds the second time b is told that its catch-up started
+        CountDownLatch relaunchHeldInTheListener = new CountDownLatch(1);
+        CountDownLatch releaseTheListener = new CountDownLatch(1);
+        AtomicInteger catchupsStarted = new AtomicInteger();
+        model.listenForCatchup(B, new CatchupListener() {
+            @Override
+            public void catchupStarted(Object episode) {
+                if (catchupsStarted.incrementAndGet() == 2) {
+                    relaunchHeldInTheListener.countDown();
+                    awaitLatch(releaseTheListener);
+                }
+            }
+
+            @Override
+            public void historyRead(Object episode) {
+            }
+        });
+        // And an action of b that keeps running
+        heldOnce.set(true);
+        CountDownLatch releaseTheAction = new CountDownLatch(1);
+        AtomicBoolean firstCall = new AtomicBoolean(true);
+        AtomicBoolean firstCallReturned = new AtomicBoolean();
+        writeEvents(2);
+        CompletableFuture<Subscription> subscribe = supplyOnAnotherThread("subscribe-of-b", () -> model.subscribe(B, StartAtTime.beginningOfTime(), event -> {
+            if (firstCall.compareAndSet(true, false)) {
+                actionEntered.countDown();
+                awaitLatch(releaseTheAction);
+                firstCallReturned.set(true);
+            }
+        }));
+        CompletableFuture<Void> relaunch = null;
+        CompletableFuture<Void> stop = null;
+        try {
+            assertThat(actionEntered.await(10, TimeUnit.SECONDS)).as("whether the action of b is running").isTrue();
+
+            // And a stop of the replays that gave up waiting for the action and parked the replay of b
+            assertThat(onAnotherThread("stop-of-the-replays", model::stopReplay)).as("the stop of the replays").succeedsWithin(10, TimeUnit.SECONDS);
+
+            // And a start(false) that lets replays run again and leaves the replay of b parked
+            assertThat(onAnotherThread("start-false-of-the-model", () -> model.start(false))).as("the start(false) of the model").succeedsWithin(10, TimeUnit.SECONDS);
+            assertThat(catchupsStarted).as("how many times b was told that its catch-up started after the start(false)").hasValue(1);
+
+            // And another thread running the parked replay again, held in the listener
+            relaunch = onAnotherThread("relaunch-of-parked-replays", model::relaunchParkedReplays);
+            assertThat(relaunchHeldInTheListener.await(10, TimeUnit.SECONDS)).as("whether the relaunch of b is held in its listener").isTrue();
+            assertThat(firstCallReturned).as("whether the action of b returned before the stop").isFalse();
+            assertThat(relaunch).as("the relaunch held in the listener").isNotDone();
+
+            // When the model is stopped
+            stop = onAnotherThread("stop-of-the-model", model::stop);
+            // Shorter than ACTION_WAIT, after which a stop that waits for the action gives up
+            try {
+                stop.get(500, TimeUnit.MILLISECONDS);
+            } catch (TimeoutException waitsForTheAction) {
+                // The stop waits for the action, which is released below
+            }
+
+            // Then the stop has not returned while the action is still running
+            assertThat(stop.isDone()).as("whether stop() returned while the action of b let through before it was still running").isFalse();
+            releaseTheAction.countDown();
+            releaseTheListener.countDown();
+            assertThat(stop).as("the stop of the model").succeedsWithin(10, TimeUnit.SECONDS);
+        } finally {
+            releaseTheListener.countDown();
+            releaseTheAction.countDown();
+            if (relaunch != null) {
+                assertThat(relaunch).as("the relaunch of the parked replays").succeedsWithin(10, TimeUnit.SECONDS);
+            }
+            if (stop != null) {
+                assertThat(stop).as("the stop of the model").succeedsWithin(15, TimeUnit.SECONDS);
+            }
             assertThat(subscribe).as("the subscribe of b").succeedsWithin(10, TimeUnit.SECONDS);
         }
     }

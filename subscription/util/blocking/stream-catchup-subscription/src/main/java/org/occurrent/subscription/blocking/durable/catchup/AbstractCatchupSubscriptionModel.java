@@ -191,6 +191,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // Replays whose CatchupListener registerOrPark tells that they start, which are neither parked nor registered yet,
     // so a cancel made from the listener on that thread finds them. Changed under the handover lock of the id
     private final ConcurrentMap<String, List<ParkedReplay>> launchingReplays = new ConcurrentHashMap<>();
+    // Each call to an action that a replay let through and that hasn't returned. Kept apart from the replay, so a
+    // cancel, pause or stop finds it also while the replay is in none of the maps
+    private final Set<AdmittedCall> callsUnderWay = ConcurrentHashMap.newKeySet();
     // Identifies which attempt currently owns a subscriptionId, kept separately from runningCatchupSubscriptions
     // (which stays a plain presence marker, its shipped shape) so a cancelled attempt's replay thread, resuming
     // after a later attempt has taken the id over, can tell it is no longer current instead of clobbering the
@@ -4321,10 +4324,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 getWrappedSubscriptionModel().pauseSubscription(subscriptionId);
             }
             // The replay this pause holds, or one held before it, can still have a call to the action under way
-            ParkedReplay held = parkedReplays.get(subscriptionId);
-            if (held != null) {
-                held.replay().addCallToWaitFor(subscriptionId, admitted);
-            }
+            addCallsUnderWay(subscriptionId::equals, admitted);
         }
         awaitTheAdmittedActions(admitted, "pause");
     }
@@ -4516,16 +4516,6 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             this.leftOutOfAResumeAtAPosition = held.leftOutOfAResumeAtAPosition;
             this.storedPositionUnknown = held.storedPositionUnknown;
             this.lastAdmittedCall = held.lastAdmittedCall;
-        }
-
-        // Adds the last call to the action that the replay let through to the ones a cancel, a pause or a stop waits for.
-        // Not on the thread of the attempt that let it through, since a call made from inside the action would wait for
-        // itself
-        private void addCallToWaitFor(String subscriptionId, List<ActionInFlight> admitted) {
-            AdmittedCall call = lastAdmittedCall;
-            if (call != null && call.attempt() != CURRENT_ATTEMPT.get()) {
-                admitted.add(new ActionInFlight(subscriptionId, call.returned(), call.unwanted()));
-            }
         }
 
         // Done once the last call to the action that the replay let through has returned
@@ -4848,11 +4838,13 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         CatchupAttempt attempt = CURRENT_ATTEMPT.get();
         CompletableFuture<Void> actionReturned = new CompletableFuture<>();
         CompletableFuture<Void> actionUnwanted = new CompletableFuture<>();
+        AdmittedCall admittedCall = new AdmittedCall(attempt, actionReturned, actionUnwanted);
         try (HandoverLock ignored = lockHandover(subscriptionId)) {
             if (!shouldKeepReplaying(subscriptionId)) {
                 return false;
             }
-            attempt.replay.lastAdmittedCall = new AdmittedCall(attempt, actionReturned, actionUnwanted);
+            attempt.replay.lastAdmittedCall = admittedCall;
+            callsUnderWay.add(admittedCall);
         }
         // markShuttingDown takes no handover lock. It writes shuttingDown before it reads the stage, and this writes the
         // stage before it reads shuttingDown, so a shutdown racing the lines above is seen by one of the two.
@@ -4863,9 +4855,19 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             betweenHandoverLockAndAction.run();
             UnwantedDelivery.run(subscriptionId, getWrappedSubscriptionModel(), actionUnwanted, delivery);
         } finally {
+            callsUnderWay.remove(admittedCall);
             actionReturned.complete(null);
         }
         return true;
+    }
+
+    // Adds to admitted each call in callsUnderWay of a subscription concerns answers true for. Not one of the calling
+    // attempt, since a call made from inside the action would wait for itself
+    private void addCallsUnderWay(Predicate<String> concerns, List<ActionInFlight> admitted) {
+        CatchupAttempt calling = CURRENT_ATTEMPT.get();
+        callsUnderWay.stream()
+                .filter(call -> call.attempt() != calling && concerns.test(call.attempt().subscriptionId))
+                .forEach(call -> admitted.add(new ActionInFlight(call.attempt().subscriptionId, call.returned(), call.unwanted())));
     }
 
     /**
@@ -6494,15 +6496,13 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 attempt.replay.cancelled = true;
                 return attempt;
             });
-            // The action and the store waited for only by the child that runs the attempt, since the children share
-            // currentAttempt and a dispatcher cancels on each of them. Any child that finds the attempt records the
-            // dropped replay below, which is one shared record whichever child adds it
-            if (cancelled != null && cancelled.owner == this) {
-                cancelled.replay.addCallToWaitFor(subscriptionId, admitted);
-                if (cancelled != CURRENT_ATTEMPT.get()) {
-                    storesUnderWay = cancelled.replay.storeUnderWay;
-                }
+            // Only the child that runs the attempt waits for its store, since the children share currentAttempt and a
+            // dispatcher cancels on each of them. Any child that finds the attempt records the dropped replay below,
+            // which is one shared record whichever child adds it
+            if (cancelled != null && cancelled.owner == this && cancelled != CURRENT_ATTEMPT.get()) {
+                storesUnderWay = cancelled.replay.storeUnderWay;
             }
+            addCallsUnderWay(subscriptionId::equals, admitted);
             // Kept until the attempt and every earlier one it waits for have returned, whichever path removes it from
             // currentAttempt later. The wait for the action above gives up after a second, and an attempt that never
             // reached the action removes itself at once, so without this a later replay or live event of the id could
@@ -6527,8 +6527,6 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             for (ParkedReplay replay : dropped) {
                 replay.replay().cancelled = true;
                 replay.replay().result.cancel(false);
-                // No attempt may be current for it, while the call an earlier one let through is still under way
-                replay.replay().addCallToWaitFor(subscriptionId, admitted);
                 waitForTheDroppedReplay(subscriptionId, replay.earlierAttemptsDone());
                 storesUnderWay = CompletableFuture.allOf(storesUnderWay, replay.replay().storeUnderWay);
             }
@@ -6940,10 +6938,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * <p>
      * A replay lets no event through to the subscriber's action once it is parked. A call to the action that a replay
      * started before that is waited for, up to a second for all of them together. Past the second this returns all the
-     * same and logs a {@code WARN} naming the subscriptions whose action still runs. It waits for each replay of this
-     * model it claims, cancelled or not, so a stop after a cancel whose action still runs waits for that action again.
-     * It also waits for each replay parked before it, by a pause or an earlier stop, whose action still runs, and a
-     * cancel after this waits again for one this parked.
+     * same and logs a {@code WARN} naming the subscriptions whose action still runs. It waits for every such call of a
+     * replay of this model that hasn't returned, also one of a replay that was cancelled, one a pause or an earlier stop
+     * parked, and one that is being run again. So a stop after a cancel whose action still runs waits for that action
+     * again, and a cancel after this waits again for one this parked.
      * <p>
      * It runs alone, as {@link #runInTurn} describes, and waits with no deadline for a {@link #start(boolean)},
      * {@link #stop()} or {@code shutdown()} under way, unless code a caller supplied holds it up as {@link #runInTurn}
@@ -6992,18 +6990,18 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             return;
         }
         Set<String> waitedForAbove = new HashSet<>();
-        // Both steps run when the first throws, so a park that gives up doesn't keep the stop from waiting for the
-        // handovers under way
-        runEach(List.<Runnable>of(() -> parkTheCurrentAttempts(admitted, waitedForAbove), () -> awaitTheHandoversUnderWay(waitedForAbove)), Runnable::run);
+        // Every step runs when an earlier one throws, so a park that gives up doesn't keep the stop from waiting for the
+        // handovers under way or for the calls. The calls are read last, once each listed attempt is parked, so a call
+        // it let through before the park is among them. So is one of a parked replay or of one being run again
+        runEach(List.<Runnable>of(() -> parkTheCurrentAttempts(waitedForAbove), () -> awaitTheHandoversUnderWay(waitedForAbove),
+                () -> addCallsUnderWay(subscriptionId -> true, admitted)), Runnable::run);
     }
 
-    private void parkTheCurrentAttempts(List<ActionInFlight> admitted, Set<String> waitedForAbove) {
+    private void parkTheCurrentAttempts(Set<String> waitedForAbove) {
         List<Map.Entry<String, CatchupAttempt>> listed;
         // Listed under the lock that counts the list, so an attempt registerOrPark puts in currentAttempt either is
         // listed or finds the count moved, see oweTheParkOfAStopThatMissed
         synchronized (lifecycleLock) {
-            // A replay a pause or an earlier stop parked isn't listed, and its call to the action can still be under way
-            parkedReplays.forEach((subscriptionId, parked) -> parked.replay().addCallToWaitFor(subscriptionId, admitted));
             listed = List.copyOf(currentAttempt.entrySet());
             attemptListings++;
             relaunchesBegunAtTheLastListing = relaunchesBegun;
@@ -7020,7 +7018,6 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 attempt.parkAskedInItsAction = false;
                 try (Claim ignored = claim(entry.getKey(), STOPPED_ALL_THE_SAME); HandoverLock alsoIgnored = lockHandover(entry.getKey())) {
                     parkIfStillCurrent(entry.getKey(), attempt);
-                    attempt.replay.addCallToWaitFor(entry.getKey(), admitted);
                 }
             }
         });
