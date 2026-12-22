@@ -24,10 +24,13 @@ import com.mongodb.WriteError;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.model.Aggregates;
+import com.mongodb.client.model.Filters;
 import com.mongodb.client.model.Projections;
+import com.mongodb.client.model.Updates;
 import org.bson.BsonDocument;
 import org.bson.BsonMaximumSizeExceededException;
 import org.bson.Document;
+import org.bson.types.ObjectId;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayNameGeneration;
@@ -78,6 +81,8 @@ class SpringMongoSagaStateStoreTooLargeWriteRetryTest {
     private static final Instant NOW = Instant.parse("2026-01-01T00:00:00Z");
     private static final String COLLECTION = "saga-too-large-write-retry";
     private static final int MAX_DOCUMENT_SIZE = 16 * 1024 * 1024;
+    // The instanceId element of a document, a type byte, the name with its terminator and the ObjectId
+    private static final int INSTANCE_ID_FIELD_SIZE = 1 + "instanceId".length() + 1 + 12;
     private static final int RETRIES_THE_STRATEGY_WOULD_MAKE = 5;
     // The server's refusal of an update whose resulting document is over 16 MiB
     private static final int UPDATE_RESULT_TOO_LARGE = 17419;
@@ -177,6 +182,59 @@ class SpringMongoSagaStateStoreTooLargeWriteRetryTest {
             }
         }
         return null;
+    }
+
+    // Saves an instance with an empty state and removes its instance id, as 0.34.0 wrote it, then answers the next
+    // version of it, whose document without an instance id takes the given size
+    private SagaEnvelope<String> replacementOfSizeForADocumentFrom0_34(SpringMongoSagaStateStore<String> store, String sagaId, int size) {
+        assertThat(SagaEnvelopes.of(store, null).compareAndSave(sagaId, instance(sagaId, "", 1), 0)).isTrue();
+        client.getDatabase(database).getCollection(COLLECTION).updateOne(Filters.eq("_id", sagaId), Updates.unset("instanceId"));
+        int empty = storedSize(sagaId);
+        return instance(sagaId, "x".repeat(size - empty), 2);
+    }
+
+    @Test
+    void fits_agrees_with_the_replacement_of_a_0_34_0_document_that_goes_over_16_MiB_by_the_instance_id_it_is_given() {
+        // Given
+        SpringMongoSagaStateStore<String> store = store(counting(0));
+        SagaEnvelopes<String> envelopes = SagaEnvelopes.of(store, null);
+        SagaEnvelope<String> candidate = replacementOfSizeForADocumentFrom0_34(store, "legacy-over", MAX_DOCUMENT_SIZE - INSTANCE_ID_FIELD_SIZE + 1);
+        int before = storedSize("legacy-over");
+
+        // When
+        boolean fits = envelopes.fits(store, candidate);
+        Throwable thrown = catchThrowable(() -> envelopes.compareAndSave("legacy-over", candidate, 1));
+
+        // Then
+        assertAll(
+                () -> assertThat(thrown == null).as("the write is stored exactly when fits says so, fits=%s", fits).isEqualTo(fits),
+                () -> assertThat(fits).isFalse(),
+                () -> assertThat(serverFailure(thrown)).as("the server refused it").isNotNull()
+                        .extracting(MongoServerException::getCode).isIn(UPDATE_RESULT_TOO_LARGE, BSON_OBJECT_TOO_LARGE),
+                () -> assertThat(storedSize("legacy-over")).as("the stored document is as it was").isEqualTo(before)
+        );
+    }
+
+    @Test
+    void a_replacement_of_a_0_34_0_document_that_reaches_16_MiB_with_the_instance_id_it_is_given_fits_and_is_stored() {
+        // Given
+        SpringMongoSagaStateStore<String> store = store(counting(0));
+        SagaEnvelopes<String> envelopes = SagaEnvelopes.of(store, null);
+        SagaEnvelope<String> candidate = replacementOfSizeForADocumentFrom0_34(store, "legacy-full", MAX_DOCUMENT_SIZE - INSTANCE_ID_FIELD_SIZE);
+
+        // When
+        boolean fits = envelopes.fits(store, candidate);
+        boolean saved = envelopes.compareAndSave("legacy-full", candidate, 1);
+
+        // Then
+        assertAll(
+                () -> assertThat(fits).isTrue(),
+                () -> assertThat(saved).isTrue(),
+                () -> assertThat(storedSize("legacy-full")).isEqualTo(MAX_DOCUMENT_SIZE),
+                () -> assertThat(requireNonNull(client.getDatabase(database).getCollection(COLLECTION)
+                        .find(Filters.eq("_id", "legacy-full")).projection(Projections.include("instanceId")).first()).get("instanceId"))
+                        .isEqualTo(new ObjectId(new byte[12]))
+        );
     }
 
     @Test

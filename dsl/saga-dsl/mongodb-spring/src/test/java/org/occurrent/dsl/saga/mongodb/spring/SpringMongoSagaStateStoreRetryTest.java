@@ -24,6 +24,7 @@ import com.mongodb.ReadPreference;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.model.Filters;
+import com.mongodb.client.model.Updates;
 import com.mongodb.event.CommandListener;
 import com.mongodb.event.CommandStartedEvent;
 import org.junit.jupiter.api.AfterEach;
@@ -280,6 +281,74 @@ class SpringMongoSagaStateStoreRetryTest {
 
         assertThat(deletes.get()).isEqualTo(1);
         assertThat(envelopes.find(sagaId)).as("the selected instance after a save").isEmpty();
+    }
+
+    // Saves an instance and removes its instance id, so the document is stored as 0.34.0 wrote it
+    private void saveAsFrom0_34(SagaEnvelope<Payment> instance) {
+        var envelopes = SagaEnvelopes.of(new SpringMongoSagaStateStore<>(healthy(), COLLECTION, Payment.class), null);
+        assertThat(envelopes.compareAndSave(instance.sagaId(), instance, 0)).isTrue();
+        client.getDatabase(database).getCollection(COLLECTION).updateOne(Filters.eq("_id", instance.sagaId()), Updates.unset("instanceId"));
+    }
+
+    @Test
+    void a_delete_that_read_a_0_34_0_document_still_deletes_it_after_a_replacement() {
+        // Given
+        String sagaId = "order-13";
+        var envelopes = SagaEnvelopes.of(new SpringMongoSagaStateStore<>(healthy(), COLLECTION, Payment.class), null);
+        saveAsFrom0_34(payment(sagaId));
+        var store = deletingAfter(() -> assertThat(envelopes.compareAndSave(sagaId, replacementPayment(sagaId), 1)).isTrue());
+
+        // When
+        store.delete(sagaId);
+
+        // Then
+        assertThat(envelopes.find(sagaId)).as("the selected instance after a replacement").isEmpty();
+    }
+
+    @Test
+    void a_delete_that_read_a_0_34_0_document_keeps_an_instance_inserted_since_with_the_same_creation_time() {
+        // Given
+        String sagaId = "order-14";
+        var envelopes = SagaEnvelopes.of(new SpringMongoSagaStateStore<>(healthy(), COLLECTION, Payment.class), null);
+        saveAsFrom0_34(payment(sagaId));
+        var sameCreationTime = new SagaEnvelope<>(sagaId, new Payment(99L), SagaStatus.ACTIVE, 1, List.of(), Map.of(), null,
+                payment(sagaId).createdAt(), NOW, null, null, true, null, Map.of(), null);
+        var store = deletingAfter(() -> {
+            client.getDatabase(database).getCollection(COLLECTION).deleteOne(Filters.eq("_id", sagaId));
+            assertThat(envelopes.compareAndSave(sagaId, sameCreationTime, 0)).isTrue();
+        });
+
+        // When
+        store.delete(sagaId);
+
+        // Then
+        assertThat(envelopes.find(sagaId)).as("the instance inserted after the read")
+                .hasValueSatisfying(instance -> assertThat(instance.state()).isEqualTo(new Payment(99L)));
+    }
+
+    @Test
+    void a_delete_that_read_a_replaced_0_34_0_document_keeps_a_later_replaced_one_with_another_creation_time() {
+        // Given
+        String sagaId = "order-15";
+        var envelopes = SagaEnvelopes.of(new SpringMongoSagaStateStore<>(healthy(), COLLECTION, Payment.class), null);
+        saveAsFrom0_34(payment(sagaId));
+        assertThat(envelopes.compareAndSave(sagaId, replacementPayment(sagaId), 1)).isTrue();
+        var later = new SagaEnvelope<>(sagaId, new Payment(7L), SagaStatus.ACTIVE, 1, List.of(), Map.of(), null,
+                NOW, NOW, null, null, true, null, Map.of(), null);
+        var laterReplaced = new SagaEnvelope<>(sagaId, new Payment(8L), SagaStatus.ACTIVE, 2, List.of(), Map.of(), null,
+                NOW, NOW, null, null, true, null, Map.of(), null);
+        var store = deletingAfter(() -> {
+            client.getDatabase(database).getCollection(COLLECTION).deleteOne(Filters.eq("_id", sagaId));
+            saveAsFrom0_34(later);
+            assertThat(envelopes.compareAndSave(sagaId, laterReplaced, 1)).isTrue();
+        });
+
+        // When
+        store.delete(sagaId);
+
+        // Then
+        assertThat(envelopes.find(sagaId)).as("the instance created after the read")
+                .hasValueSatisfying(instance -> assertThat(instance.state()).isEqualTo(new Payment(8L)));
     }
 
     private SpringMongoSagaStateStore<Payment> deletingAfter(Runnable beforeWrite) {
