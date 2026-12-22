@@ -95,6 +95,7 @@ import org.springframework.transaction.support.DefaultTransactionStatus;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.lang.ref.WeakReference;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.net.URI;
@@ -108,6 +109,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.function.IntConsumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 
@@ -660,7 +662,7 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
             }
             // A lost compare-and-set matches nothing rather than throwing, so the retry never sees it
             List<Bson> replacement = replacing(document);
-            Bson filter = replacementFilter(document, expectedVersion);
+            Bson filter = replacementFilter(saga, document, expectedVersion);
             return retried(() -> writeDurably(collectionName, collection -> collection.updateOne(filter, replacement)).getMatchedCount() > 0);
         });
     }
@@ -1283,7 +1285,7 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
             Objects.requireNonNull(replayed, "replayed cannot be null");
             Document document = toDocument(saga);
             List<Bson> replacement = replacing(document);
-            Bson instanceFilter = replacementFilter(document, expectedVersion);
+            Bson instanceFilter = replacementFilter(saga, document, expectedVersion);
             Document filter = skippedInputFilter(saga.sagaId(), quarantineId, replayed.key()).append(SKIPPED_SEQ, replayed.seq());
             // A record already gone was applied by another release, so applying it again here would apply it twice. A
             // release that deletes it meanwhile writes the instance too, so the replacement then conflicts and the
@@ -1349,20 +1351,47 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
     public boolean fits(StoredSaga candidate) {
         Objects.requireNonNull(candidate, "candidate cannot be null");
         Document document = toDocument(candidate);
-        return fitsWithInstanceId(document)
+        return fitsWithInstanceId(document, size -> lastMeasured.set(new MeasuredSize(new WeakReference<>(candidate), size)))
                || fitsDocument(document, true) && joiningCallersTransaction(() -> storedWithoutInstanceId(candidate.sagaId()));
     }
 
-    private boolean fitsWithInstanceId(Document document) {
-        return fitsDocument(new Document(document).append(INSTANCE_ID, new ObjectId()), false);
+    // The size fits measured last on this thread, which the save of that saga reuses. The saga is held weakly, so a
+    // pooled thread does not keep up to 16 MiB of state reachable
+    private final ThreadLocal<@Nullable MeasuredSize> lastMeasured = new ThreadLocal<>();
+
+    private record MeasuredSize(WeakReference<StoredSaga> saga, int bytes) {
+    }
+
+    private boolean fitsWithInstanceId(Document document, IntConsumer measuredSize) {
+        return fitsDocument(withNewInstanceId(document), false, measuredSize);
+    }
+
+    private static Document withNewInstanceId(Document document) {
+        return new Document(document).append(INSTANCE_ID, new ObjectId());
     }
 
     // The compare-and-set filter of a replacement. One that fits only without an instance id matches only a document
     // without one, as fits measured it, so an instance inserted under the same saga id since is a lost compare-and-set.
-    // One that fits neither way matches by version alone, so the server refuses it as too large
-    private Bson replacementFilter(Document document, long expectedVersion) {
-        Bson filter = versionIs(document.getString(ID), expectedVersion);
-        return fitsWithInstanceId(document) || !fitsDocument(document, true) ? filter : withoutInstanceId(filter);
+    // One that fits neither way matches by version alone, so the server refuses it as too large.
+    // The exact check encodes the instance several times, so it runs only near the limit. A statement is at most the
+    // measured document, the saga id of at most 3 bytes per char and a few hundred bytes of operators, which fit in the
+    // 16 KiB that MAX_STATEMENT_SIZE allows beyond MAX_DOCUMENT_SIZE
+    private Bson replacementFilter(StoredSaga saga, Document document, long expectedVersion) {
+        Bson filter = versionIs(saga.sagaId(), expectedVersion);
+        if (sizeWithInstanceId(saga, document) + 3L * saga.sagaId().length() <= MAX_DOCUMENT_SIZE) {
+            return filter;
+        }
+        return fitsWithInstanceId(document, size -> { }) || !fitsDocument(document, true) ? filter : withoutInstanceId(filter);
+    }
+
+    // Measured here only for a save that fits did not measure
+    private int sizeWithInstanceId(StoredSaga saga, Document document) {
+        MeasuredSize measured = lastMeasured.get();
+        if (measured != null && saga.equals(measured.saga().get())) {
+            return measured.bytes();
+        }
+        CodecRegistry codecs = instances(databaseFactory.getMongoDatabase()).getCodecRegistry();
+        return new RawBsonDocument(withNewInstanceId(document), codecs.get(Document.class)).getByteBuffer().remaining();
     }
 
     private static Bson withoutInstanceId(Bson filter) {
@@ -1378,8 +1407,12 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
         return fitsDocument(candidate, false);
     }
 
-    // A replacement without an instance id is sent with the filter that requires none
     private boolean fitsDocument(Document candidate, boolean replacedWithoutInstanceId) {
+        return fitsDocument(candidate, replacedWithoutInstanceId, size -> { });
+    }
+
+    // A replacement without an instance id is sent with the filter that requires none
+    private boolean fitsDocument(Document candidate, boolean replacedWithoutInstanceId, IntConsumer measuredSize) {
         CodecRegistry codecs = instances(databaseFactory.getMongoDatabase()).getCodecRegistry();
         RawBsonDocument document = new RawBsonDocument(candidate, codecs.get(Document.class));
         // The write compares the stored version, a long like the candidate's, so the filter encodes to the same size
@@ -1390,7 +1423,9 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
         written.remove(INSTANCE_ID);
         BsonArray replacement = new BsonArray(replacing(written).stream().<BsonValue>map(stage -> stage.toBsonDocument(BsonDocument.class, codecs)).toList());
         BsonDocument update = withoutState(candidate).toBsonDocument(BsonDocument.class, codecs);
-        return document.getByteBuffer().remaining() <= MAX_DOCUMENT_SIZE
+        int documentSize = document.getByteBuffer().remaining();
+        measuredSize.accept(documentSize);
+        return documentSize <= MAX_DOCUMENT_SIZE
                && encodedSize(statement(replacementFilter, replacement), codecs) <= MAX_STATEMENT_SIZE
                && encodedSize(statement(filter, update), codecs) <= MAX_STATEMENT_SIZE;
     }
