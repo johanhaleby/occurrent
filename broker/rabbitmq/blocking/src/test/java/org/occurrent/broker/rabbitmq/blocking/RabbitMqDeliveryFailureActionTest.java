@@ -574,7 +574,7 @@ class RabbitMqDeliveryFailureActionTest {
     }
 
     private static ListAppender<ILoggingEvent> captureLogOf(Logger log) {
-        ListAppender<ILoggingEvent> logged = new ListAppender<>();
+        ListAppender<ILoggingEvent> logged = new ThreadSafeListAppender();
         logged.start();
         ((ch.qos.logback.classic.Logger) log).addAppender(logged);
         return logged;

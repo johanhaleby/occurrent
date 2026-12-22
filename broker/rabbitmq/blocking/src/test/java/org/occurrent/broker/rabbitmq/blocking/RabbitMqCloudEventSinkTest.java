@@ -44,7 +44,7 @@ import static org.mockito.Mockito.verify;
 class RabbitMqCloudEventSinkTest extends RabbitMqTestSupport {
 
     private final ch.qos.logback.classic.Logger sinkLog = (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(RabbitMqCloudEventSink.class);
-    private final ListAppender<ILoggingEvent> logged = new ListAppender<>();
+    private final ListAppender<ILoggingEvent> logged = new ThreadSafeListAppender();
 
     @BeforeEach
     void captureLog() {

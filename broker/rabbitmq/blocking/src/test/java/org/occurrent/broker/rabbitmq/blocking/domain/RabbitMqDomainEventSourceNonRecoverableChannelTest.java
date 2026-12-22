@@ -37,6 +37,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 import org.mockito.ArgumentCaptor;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
 import org.occurrent.dsl.projection.blocking.DomainEventFeed;
+import org.occurrent.broker.rabbitmq.blocking.ThreadSafeListAppender;
 import org.slf4j.LoggerFactory;
 
 import java.lang.reflect.Method;
@@ -66,7 +67,7 @@ class RabbitMqDomainEventSourceNonRecoverableChannelTest {
     private static final String QUEUE = "queue-of-the-non-recoverable-channel-test";
 
     private final ch.qos.logback.classic.Logger sourceLog = (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(RabbitMqDomainEventSource.class);
-    private final ListAppender<ILoggingEvent> logged = new ListAppender<>();
+    private final ListAppender<ILoggingEvent> logged = new ThreadSafeListAppender();
 
     @BeforeEach
     void captureLog() {

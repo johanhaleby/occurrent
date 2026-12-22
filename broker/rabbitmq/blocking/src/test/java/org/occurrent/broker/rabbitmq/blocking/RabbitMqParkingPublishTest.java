@@ -78,7 +78,7 @@ class RabbitMqParkingPublishTest extends RabbitMqTestSupport {
         factory.setUri(amqpUrl());
         factory.setMetricsCollector(metrics);
         Logger log = (Logger) LoggerFactory.getLogger(RabbitMqCloudEventSource.class);
-        ListAppender<ILoggingEvent> logged = new ListAppender<>();
+        ListAppender<ILoggingEvent> logged = new ThreadSafeListAppender();
         logged.start();
         log.addAppender(logged);
 

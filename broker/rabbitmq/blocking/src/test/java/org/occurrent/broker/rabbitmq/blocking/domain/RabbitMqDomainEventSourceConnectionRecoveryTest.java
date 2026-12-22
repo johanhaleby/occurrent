@@ -37,6 +37,7 @@ import org.occurrent.broker.rabbitmq.blocking.RecordingRabbitMqSourceListener;
 import org.occurrent.dsl.projection.blocking.DomainEventFeed;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import org.occurrent.filter.Filter;
+import org.occurrent.broker.rabbitmq.blocking.ThreadSafeListAppender;
 import org.slf4j.LoggerFactory;
 import org.testcontainers.containers.Container;
 import org.testcontainers.containers.RabbitMQContainer;
@@ -205,7 +206,7 @@ class RabbitMqDomainEventSourceConnectionRecoveryTest {
             feed.goLive("proj");
 
             ch.qos.logback.classic.Logger sourceLogger = (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(RabbitMqDomainEventSource.class);
-            ListAppender<ILoggingEvent> sourceLog = new ListAppender<>();
+            ListAppender<ILoggingEvent> sourceLog = new ThreadSafeListAppender();
             sourceLog.start();
             sourceLogger.addAppender(sourceLog);
 

@@ -339,7 +339,7 @@ class RabbitMqCloudEventSourceWorkerThreadTest extends RabbitMqTestSupport {
             }
         });
         ch.qos.logback.classic.Logger sourceLog = (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(RabbitMqCloudEventSource.class);
-        ListAppender<ILoggingEvent> logged = new ListAppender<>();
+        ListAppender<ILoggingEvent> logged = new ThreadSafeListAppender();
         logged.start();
         sourceLog.addAppender(logged);
 

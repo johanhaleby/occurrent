@@ -542,7 +542,7 @@ public abstract class AbstractRabbitMqSourceCallbackOrderContract extends Rabbit
         probe.failuresLeft.put("e1", new AtomicInteger(Integer.MAX_VALUE));
         publishAll(FOUR_EVENTS);
         Logger sourceLog = (Logger) LoggerFactory.getLogger(sourceClass());
-        ListAppender<ILoggingEvent> logged = new ListAppender<>();
+        ListAppender<ILoggingEvent> logged = new ThreadSafeListAppender();
         logged.start();
         sourceLog.addAppender(logged);
 

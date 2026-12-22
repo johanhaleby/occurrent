@@ -473,7 +473,7 @@ class RabbitMqCloudEventSourceConnectionRecoveryTest {
             });
 
             ch.qos.logback.classic.Logger sourceLogger = (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(RabbitMqCloudEventSource.class);
-            ListAppender<ILoggingEvent> sourceLog = new ListAppender<>();
+            ListAppender<ILoggingEvent> sourceLog = new ThreadSafeListAppender();
             sourceLog.start();
             sourceLogger.addAppender(sourceLog);
 

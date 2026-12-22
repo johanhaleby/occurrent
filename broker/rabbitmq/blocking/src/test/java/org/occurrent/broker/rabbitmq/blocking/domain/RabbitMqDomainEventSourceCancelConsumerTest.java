@@ -44,6 +44,7 @@ import org.mockito.InOrder;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
 import org.occurrent.dsl.projection.blocking.DomainEventFeed;
 import org.occurrent.subscription.RoutingOutcome;
+import org.occurrent.broker.rabbitmq.blocking.ThreadSafeListAppender;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
@@ -96,7 +97,7 @@ class RabbitMqDomainEventSourceCancelConsumerTest {
     private final RabbitMqDeliveryWorker worker = new RabbitMqDeliveryWorker("rabbitmq-domainevent-source-worker-queue", "queue",
             LoggerFactory.getLogger(RabbitMqDomainEventSourceCancelConsumerTest.class), fence);
     private final ch.qos.logback.classic.Logger sourceLog = (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(RabbitMqDomainEventSource.class);
-    private final ListAppender<ILoggingEvent> logged = new ListAppender<>();
+    private final ListAppender<ILoggingEvent> logged = new ThreadSafeListAppender();
     private RabbitMqDomainEventSource<Object> source;
 
     @SuppressWarnings("unchecked")
