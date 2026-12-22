@@ -137,6 +137,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // A leaf lock, held only to read or write stopped and the fields below, so no method is called and no other lock
     // is taken while it is held
     private final Object lifecycleLock = new Object();
+    private final SharedCatchupState sharedState;
     // Orders start(..), stop() and shutdown() of this model and of every other child of the same dispatcher
     private final ReentrantLock modelLock;
     private final List<Runnable> leftUntilTheModelLockIsFree;
@@ -394,7 +395,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         this.subscriptionModel = Objects.requireNonNull(subscriptionModel, "subscriptionModel cannot be null");
         this.config = Objects.requireNonNull(config, "config cannot be null");
         this.subscriptionModelContextType = Objects.requireNonNull(subscriptionModelContextType, "subscriptionModelContextType cannot be null");
-        Objects.requireNonNull(sharedState, "sharedState cannot be null");
+        this.sharedState = Objects.requireNonNull(sharedState, "sharedState cannot be null");
         this.handoverLocks = sharedState.handoverLocks;
         this.currentAttempt = sharedState.currentAttempt;
         this.runningCatchupSubscriptions = sharedState.runningCatchupSubscriptions;
@@ -450,6 +451,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         private final Set<AskedFirst> askedFirst = ConcurrentHashMap.newKeySet();
         // Taken by start(..), stop() and shutdown(), so one of them runs at a time across every child
         private final ReentrantLock modelLock = new ReentrantLock();
+        // The synchronous start(true) that owns the model lock and waits for resumes left by nested starts.
+        private @Nullable StartResumes outerStart;
         // The takeovers left until the thread holding modelLock has released it, see onceTheModelLockIsFree. Read and
         // written only under modelLock
         private final List<Runnable> leftUntilTheModelLockIsFree = new ArrayList<>();
@@ -1213,7 +1216,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * lock, from code another start runs such as a {@code StartAt.dynamic} function or the live delegate's
      * {@code start(..)}, starts each checkpoint read on a separate thread. A subscription whose read has returned can
      * resume while other reads are still blocked. A resume with a pending read or a busy claim continues once the
-     * outer call releases the lock.
+     * outer call releases the lock. A synchronous outer {@code start(true)} waits for these resumes before returning. If another
+     * call ends a pending resume, the outer start can return while its checkpoint read is still blocked.
      * <p>
      * It runs alone, as {@link #runInTurn} describes, and waits with no deadline for a {@link #stop()},
      * {@code shutdown()} or {@link #resumeSubscription(String)} under way, unless code a caller supplied holds it up as
@@ -1460,6 +1464,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         private Map<String, ResumeRead> reads = Map.of();
         private final Map<String, AbstractCatchupSubscriptionModel> parkedForStart = new ConcurrentHashMap<>();
         private final Map<String, DeferredResume> afterTheTurn = new LinkedHashMap<>();
+        private final List<Runnable> resumesAfterUnlock = new ArrayList<>();
+        private final List<StartResumes> nestedStarts = new ArrayList<>();
         // The handle of each one the live delegate resumed, in the turn or after it from threads of their own, waited for
         // once all of them are resumed
         private final Map<String, LiveResume> resumedLive = Collections.synchronizedMap(new LinkedHashMap<>());
@@ -1676,40 +1682,43 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         // reads that have returned and defers any waits until it releases the lock.
         void resumeAfterTheTurn(boolean onTheLifecycleThread) {
             LifecycleCall startCall = call;
-            if (startCall == null) {
-                return;
-            }
-            Consumer<String> resume = id -> {
-                CompletableFuture<@Nullable ResumeRead> pending = afterTheTurn.get(id).nestedRead();
-                if (pending == null && !reads.containsKey(id)) {
-                    pending = reading.get(id);
-                }
-                resumeOwed(id, startCall, pending);
-            };
             // Neither waits for what the live delegate resumed. Under the model lock no pause or stop could end that wait,
             // and on the lifecycle thread no caller waits for this start, while the calls handed over after it would
             if (modelLock.isHeldByCurrentThread()) {
-                resumeEach(afterTheTurn.keySet(), resume);
+                StartResumes outerStart = sharedState.outerStart;
+                if (outerStart != null) {
+                    outerStart.nestedStarts.add(this);
+                }
+                if (startCall != null) {
+                    resumeEach(afterTheTurn.keySet(), id -> resumeAfterTheTurn(id, startCall));
+                }
                 return;
             }
             if (onTheLifecycleThread) {
-                if (!afterTheTurn.isEmpty()) {
-                    runPerIdCallsInOrder(afterTheTurn.keySet(), id -> () -> resumeEach(Set.of(id), resume), e -> logHandedCallThrew(model, "start(..)", e),
+                if (startCall != null && !afterTheTurn.isEmpty()) {
+                    runPerIdCallsInOrder(afterTheTurn.keySet(), id -> () -> resumeEach(Set.of(id), subscriptionId -> resumeAfterTheTurn(subscriptionId, startCall)),
+                            e -> logHandedCallThrew(model, "start(..)", e),
                             (readsBegan == null ? System.nanoTime() : readsBegan) + LIFECYCLE_WAIT.toNanos());
                 }
                 return;
             }
-            try {
-                resumeEachAtOnce(afterTheTurn.keySet(), resume);
-            } catch (Throwable e) {
-                try {
-                    waitForTheLiveResumes();
-                } catch (Throwable waitFailed) {
-                    addSuppressed(e, waitFailed);
+            if (startCall != null) {
+                for (String id : afterTheTurn.keySet()) {
+                    resumesAfterUnlock.add(() -> resumeEach(Set.of(id), subscriptionId -> resumeAfterTheTurn(subscriptionId, startCall)));
                 }
-                throw e;
             }
-            waitForTheLiveResumes();
+            runEach(List.<Runnable>of(
+                    () -> runResumesAtOnce(resumesAfterUnlock),
+                    this::waitForTheLiveResumes,
+                    () -> runEach(nestedStarts, StartResumes::waitForTheLiveResumes)), Runnable::run);
+        }
+
+        private void resumeAfterTheTurn(String subscriptionId, LifecycleCall startCall) {
+            CompletableFuture<@Nullable ResumeRead> pending = afterTheTurn.get(subscriptionId).nestedRead();
+            if (pending == null && !reads.containsKey(subscriptionId)) {
+                pending = reading.get(subscriptionId);
+            }
+            resumeOwed(subscriptionId, startCall, pending);
         }
 
         private void resumeOwed(String subscriptionId, LifecycleCall startCall, @Nullable CompletableFuture<@Nullable ResumeRead> late) {
@@ -1786,8 +1795,14 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
 
         private void resumeOnceTheLockIsFree(String subscriptionId, LifecycleCall startCall,
                                              @Nullable CompletableFuture<@Nullable ResumeRead> pending) {
+            Runnable resume = () -> resumeEach(Set.of(subscriptionId), id -> resumeOwed(id, startCall, pending));
+            StartResumes outerStart = sharedState.outerStart;
+            if (outerStart != null) {
+                outerStart.resumesAfterUnlock.add(resume);
+                return;
+            }
             onceTheModelLockIsFree(model, subscriptionId, () -> {
-                resumeEach(Set.of(subscriptionId), id -> resumeOwed(id, startCall, pending));
+                resume.run();
                 return keptFromRunning(subscriptionId);
             });
         }
@@ -2000,7 +2015,16 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         AtomicBoolean began = new AtomicBoolean();
         runStartWithCheckpointPreparation(resumes, resumeAutomatically, began, () -> runAfterTheHandedCalls(call, null, handedShutdownsReturnedWhenMade, () -> {
             began.set(true);
-            body.run();
+            if (resumeAutomatically && modelLock.getHoldCount() == 1) {
+                sharedState.outerStart = resumes;
+                try {
+                    body.run();
+                } finally {
+                    sharedState.outerStart = null;
+                }
+            } else {
+                body.run();
+            }
         }), false);
     }
 
@@ -2124,17 +2148,16 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     }
 
     /**
-     * Resumes each of {@code subscriptionIds} as {@link #resumeEach} does, each on a thread of its own and all of them
-     * at once, so one whose resume waits, such as for its checkpoint storage, holds up no other. Returns once all of
-     * them have returned or thrown, and then throws as {@link #resumeEach} does, in the order of {@code subscriptionIds}.
+     * Runs each resume on its own thread so each subscription can resume while another waits for its checkpoint.
+     * Waits for every resume and reports failures in list order as {@link #runEach} does.
      */
-    static void resumeEachAtOnce(Set<String> subscriptionIds, Consumer<String> resume) {
+    private static void runResumesAtOnce(List<Runnable> resumeCalls) {
         List<CompletableFuture<@Nullable Throwable>> resumes = new ArrayList<>();
-        for (String subscriptionId : subscriptionIds) {
+        for (Runnable resume : resumeCalls) {
             CompletableFuture<@Nullable Throwable> resumed = new CompletableFuture<>();
             START_RESUME_THREADS.newThread(() -> {
                 try {
-                    resumeEach(Set.of(subscriptionId), resume);
+                    resume.run();
                     resumed.complete(null);
                 } catch (Throwable e) {
                     // Every Throwable, thrown on the calling thread once every resume has returned

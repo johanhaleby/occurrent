@@ -26,10 +26,13 @@ import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
+import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
 
 import java.net.URI;
+import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Map;
@@ -40,11 +43,14 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
+import static org.occurrent.subscription.blocking.durable.catchup.CheckpointStorageConfig.useCheckpointStorage;
 
 /**
  * A {@code start(true)} nested in a live start or in a {@code StartAt.dynamic} function resumes paused
@@ -62,7 +68,10 @@ class StreamCatchupNestedStartResumesPausedSubscriptionsTest {
     private final AtomicBoolean acted = new AtomicBoolean();
     private final AtomicReference<@Nullable Throwable> nestedStartThrew = new AtomicReference<>();
     private final CountDownLatch nestedStartReturned = new CountDownLatch(1);
-    private final CountDownLatch outerStartReturned = new CountDownLatch(1);
+    private final AtomicBoolean holdFirstCheckpoint = new AtomicBoolean();
+    private final CountDownLatch firstCheckpointRead = new CountDownLatch(1);
+    private final CountDownLatch firstCheckpointMayReturn = new CountDownLatch(1);
+    private CompletableFuture<Void> outerStart;
     private final Map<String, List<String>> delivered = new ConcurrentHashMap<>();
 
     @BeforeEach
@@ -70,11 +79,22 @@ class StreamCatchupNestedStartResumesPausedSubscriptionsTest {
         inMemory = new InMemorySubscriptionModel();
         wrapped = new HookedSubscriptionModel(inMemory);
         eventStore = new InMemoryEventStore(inMemory).withoutStreamPosition();
-        model = new StreamCatchupSubscriptionModel(wrapped, eventStore, new CatchupSubscriptionModelConfig(100));
+        InMemoryCheckpointStorage storage = new InMemoryCheckpointStorage() {
+            @Override
+            public @Nullable Checkpoint read(String subscriptionId) {
+                if (holdFirstCheckpoint.get() && subscriptionId.equals("first")) {
+                    firstCheckpointRead.countDown();
+                    HookedSubscriptionModel.awaitLatch(firstCheckpointMayReturn);
+                }
+                return super.read(subscriptionId);
+            }
+        };
+        model = new StreamCatchupSubscriptionModel(wrapped, eventStore, new CatchupSubscriptionModelConfig(100, useCheckpointStorage(storage)));
     }
 
     @AfterEach
     void shut_down_without_waiting_for_a_start_that_never_returned() {
+        firstCheckpointMayReturn.countDown();
         shutDownOnADaemonThread(model::shutdown);
         shutDownOnADaemonThread(inMemory::shutdown);
     }
@@ -105,12 +125,21 @@ class StreamCatchupNestedStartResumesPausedSubscriptionsTest {
         givenTwoPausedSubscriptionsInAStoppedModel(() -> {
             if (acted.compareAndSet(false, true)) {
                 model.stop();
+                holdFirstCheckpoint.set(true);
                 nestedStart();
             }
         });
 
         // When the model is started
         startOffTheTestThread();
+
+        assertThat(firstCheckpointRead.await(15, TimeUnit.SECONDS)).as("whether the nested start reads the first checkpoint").isTrue();
+        assertThat(nestedStartReturned.await(15, TimeUnit.SECONDS)).as("whether the nested start returns with the checkpoint blocked").isTrue();
+        await().atMost(10, TimeUnit.SECONDS).until(() -> inMemory.isRunning("second"));
+        assertThat(inMemory.isPaused("first")).isTrue();
+        assertThatThrownBy(() -> outerStart.get(1, TimeUnit.SECONDS))
+                .as("the outer start while the live delegate still holds first paused").isInstanceOf(TimeoutException.class);
+        firstCheckpointMayReturn.countDown();
 
         // Then both starts return, and each subscription runs and gets what is written afterwards
         assertThatBothStartsReturnedAndEachSubscriptionResumed();
@@ -143,18 +172,12 @@ class StreamCatchupNestedStartResumesPausedSubscriptionsTest {
     }
 
     private void startOffTheTestThread() {
-        CompletableFuture.runAsync(() -> {
-            try {
-                model.start(true);
-            } finally {
-                outerStartReturned.countDown();
-            }
-        }, daemonExecutor("outer-start"));
+        outerStart = CompletableFuture.runAsync(() -> model.start(true), daemonExecutor("outer-start"));
     }
 
     private void assertThatBothStartsReturnedAndEachSubscriptionResumed() throws Exception {
         assertThat(nestedStartReturned.await(15, TimeUnit.SECONDS)).as("whether the nested start returned").isTrue();
-        assertThat(outerStartReturned.await(15, TimeUnit.SECONDS)).as("whether the outer start returned").isTrue();
+        assertThat(outerStart).as("whether the outer start returned").succeedsWithin(Duration.ofSeconds(15));
         assertThat(nestedStartThrew.get()).as("what the nested start threw").isNull();
         for (String id : IDS) {
             assertThat(model.isPaused(id)).as("whether " + id + " is paused once the starts returned").isFalse();
