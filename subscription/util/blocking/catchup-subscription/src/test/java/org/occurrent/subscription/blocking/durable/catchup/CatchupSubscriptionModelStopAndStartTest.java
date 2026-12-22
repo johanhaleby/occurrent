@@ -29,11 +29,14 @@ import org.occurrent.eventstore.api.SortBy;
 import org.occurrent.eventstore.api.blocking.EventStoreQueries;
 import org.occurrent.eventstore.api.blocking.internal.CatchupReadScope;
 import org.occurrent.eventstore.api.blocking.internal.CatchupReads;
+import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import org.occurrent.filter.Filter;
 import org.occurrent.subscription.AgnosticSubscriptionFilter;
 import org.occurrent.subscription.CatchupListener;
 import org.occurrent.subscription.Checkpoint;
+import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionAlreadyRunningException;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.UnknownSubscriptionException;
@@ -41,11 +44,13 @@ import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
 import org.occurrent.subscription.api.blocking.RepositionableSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.api.blocking.SubscriptionModel;
+import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
 
 import java.net.URI;
 import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -53,6 +58,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.BiFunction;
@@ -61,6 +67,7 @@ import java.util.stream.Stream;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.awaitility.Awaitility.await;
+import static org.occurrent.subscription.blocking.durable.catchup.CheckpointStorageConfig.useCheckpointStorage;
 
 /**
  * What {@code start(..)} and {@code resumeSubscription(..)} do on a stopped blocking catch-up model, for both
@@ -208,7 +215,7 @@ class CatchupSubscriptionModelStopAndStartTest {
 
     @ParameterizedTest
     @MethodSource("models")
-    void a_start_that_throws_after_resuming_one_subscription_keeps_the_model_started(BiFunction<FakeLiveModel, EventStoreQueries, SubscriptionModel> modelOver) {
+    void a_start_that_throws_after_the_wrapped_model_resumed_one_subscription_keeps_the_model_started_and_resumes_the_others(BiFunction<FakeLiveModel, EventStoreQueries, SubscriptionModel> modelOver) {
         FakeLiveModel live = new FakeLiveModel();
         SubscriptionModel model = modelOver.apply(live, history());
         List<String> receivedByC = new CopyOnWriteArrayList<>();
@@ -225,9 +232,8 @@ class CatchupSubscriptionModelStopAndStartTest {
         assertThat(b.waitUntilStarted(STARTED_WITHIN)).as("b started on a model whose live model runs").isTrue();
         live.publish(cloudEvent("3"));
         assertThat(receivedByB).containsExactly("1", "2", "3");
-        assertThat(model.isPaused("c")).as("c, which the failing start did not resume, paused").isTrue();
-        assertThat(model.resumeSubscription("c").waitUntilStarted(STARTED_WITHIN)).as("c resumed").isTrue();
-        assertThat(receivedByC).containsExactly("1", "2", "3");
+        await().atMost(STARTED_WITHIN).untilAsserted(() -> assertThat(receivedByC).as("c, which the failing start resumed").containsExactly("1", "2", "3"));
+        assertThat(model.isPaused("c")).as("c paused").isFalse();
     }
 
     @ParameterizedTest
@@ -278,57 +284,35 @@ class CatchupSubscriptionModelStopAndStartTest {
 
     @ParameterizedTest
     @MethodSource("models")
-    void a_resume_from_a_catchup_listener_on_a_replay_thread_still_in_the_live_model_when_a_failing_start_ends_keeps_the_model_started(BiFunction<FakeLiveModel, EventStoreQueries, SubscriptionModel> modelOver) {
+    void a_catchup_listener_of_a_replay_subscribed_while_a_failing_start_starts_the_live_model_does_not_run_and_the_model_ends_stopped(BiFunction<FakeLiveModel, EventStoreQueries, SubscriptionModel> modelOver) {
         FakeLiveModel live = new FakeLiveModel();
-        GatedHistory history = history();
-        SubscriptionModel model = modelOver.apply(live, history);
+        SubscriptionModel model = modelOver.apply(live, history());
         assertThat(model.subscribe("a", StartAtTime.beginningOfTime(), e -> {}).waitUntilStarted(STARTED_WITHIN)).as("a handed over").isTrue();
-        CountDownLatch releaseResume = new CountDownLatch(1);
-        live.blockNextResumeUntil = releaseResume;
-        AtomicReference<Subscription> resumed = new AtomicReference<>();
-        CountDownLatch listenerReturned = new CountDownLatch(1);
-        // A replay thread outside the action calls without the lock, so its resume reaches the live model while the start is under way
-        Runnable startTheReplayOfC = resumeFromTheReplayOfCWhenItHasReadTheHistory(model, "a", resumed, listenerReturned);
-        model.stop();
-        failStartWhile(model, live, () -> {
-            startTheReplayOfC.run();
-            awaitWithin(live.resumeEntered);
+        CountDownLatch listenerRan = new CountDownLatch(1);
+        listenForTheHistoryReadOfC(model, () -> {
+            listenerRan.countDown();
+            model.resumeSubscription("a");
         });
-        releaseResume.countDown();
-        awaitWithin(listenerReturned);
-        assertThat(resumed.get().waitUntilStarted(STARTED_WITHIN)).as("a resumed").isTrue();
-        List<String> receivedByB = new CopyOnWriteArrayList<>();
-
-        Subscription b = model.subscribe("b", StartAtTime.beginningOfTime(), e -> receivedByB.add(e.getId()));
-
-        assertThat(b.waitUntilStarted(STARTED_WITHIN)).as("b started after a resume that started the live model").isTrue();
-        live.publish(cloudEvent("3"));
-        assertThat(receivedByB).containsExactly("1", "2", "3");
-    }
-
-    @ParameterizedTest
-    @MethodSource("models")
-    void a_resume_from_a_catchup_listener_on_a_replay_thread_that_returned_before_a_failing_start_ends_keeps_the_model_started(BiFunction<FakeLiveModel, EventStoreQueries, SubscriptionModel> modelOver) {
-        FakeLiveModel live = new FakeLiveModel();
-        GatedHistory history = history();
-        SubscriptionModel model = modelOver.apply(live, history);
-        assertThat(model.subscribe("a", StartAtTime.beginningOfTime(), e -> {}).waitUntilStarted(STARTED_WITHIN)).as("a handed over").isTrue();
-        AtomicReference<Subscription> resumed = new AtomicReference<>();
-        CountDownLatch listenerReturned = new CountDownLatch(1);
-        Runnable startTheReplayOfC = resumeFromTheReplayOfCWhenItHasReadTheHistory(model, "a", resumed, listenerReturned);
         model.stop();
+        AtomicReference<Boolean> listenerRanWhileStarting = new AtomicReference<>();
         failStartWhile(model, live, () -> {
-            startTheReplayOfC.run();
-            awaitWithin(listenerReturned);
+            model.subscribe("c", StartAtTime.beginningOfTime(), e -> {});
+            try {
+                listenerRanWhileStarting.set(listenerRan.await(500, TimeUnit.MILLISECONDS));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
+            }
         });
-        assertThat(resumed.get().waitUntilStarted(STARTED_WITHIN)).as("a resumed").isTrue();
-        List<String> receivedByB = new CopyOnWriteArrayList<>();
 
-        Subscription b = model.subscribe("b", StartAtTime.beginningOfTime(), e -> receivedByB.add(e.getId()));
+        model.subscribe("b", StartAtTime.beginningOfTime(), e -> {});
 
-        assertThat(b.waitUntilStarted(STARTED_WITHIN)).as("b started after a resume that started the live model").isTrue();
-        live.publish(cloudEvent("3"));
-        assertThat(receivedByB).containsExactly("1", "2", "3");
+        assertThat(listenerRanWhileStarting.get()).as("whether the listener of c ran while the failing start was under way").isFalse();
+        assertThat(listenerRan.getCount()).as("runs of the listener of c left").isEqualTo(1);
+        assertThat(model.isPaused("a")).as("a paused").isTrue();
+        assertThat(model.isPaused("c")).as("c paused").isTrue();
+        assertThat(model.isPaused("b")).as("b paused").isTrue();
+        assertThat(live.isRunning()).as("live model running").isFalse();
     }
 
     @ParameterizedTest
@@ -427,37 +411,47 @@ class CatchupSubscriptionModelStopAndStartTest {
 
     @ParameterizedTest
     @MethodSource("models")
-    void a_failing_start_and_a_resume_from_a_catchup_listener_whose_action_stops_the_model_both_return_when_the_live_model_answers_isRunning_under_the_lock_it_delivers_with(BiFunction<FakeLiveModel, EventStoreQueries, SubscriptionModel> modelOver) throws InterruptedException {
+    void a_failing_start_on_a_running_model_and_a_resume_from_a_catchup_listener_whose_action_stops_the_model_both_return_when_the_live_model_answers_isRunning_under_the_lock_it_delivers_with(BiFunction<FakeLiveModel, EventStoreQueries, SubscriptionModel> modelOver) throws InterruptedException {
         FakeLiveModel live = new FakeLiveModel();
         GatedHistory history = history();
         SubscriptionModel model = modelOver.apply(live, history);
         AtomicReference<Thread> failingStart = new AtomicReference<>();
         CountDownLatch resumeReturned = new CountDownLatch(1);
         CountDownLatch delivering = new CountDownLatch(1);
+        CountDownLatch failingStartReturned = new CountDownLatch(1);
         assertThat(model.subscribe("a", StartAtTime.beginningOfTime(), e -> {
             if (e.getId().equals("3")) {
                 delivering.countDown();
-                awaitBlocked(failingStart.get());
+                awaitBlockedOrReturned(failingStart.get(), failingStartReturned);
                 model.stop();
             }
         }).waitUntilStarted(STARTED_WITHIN)).as("a handed over").isTrue();
         Runnable startTheReplayOfC = resumeFromTheReplayOfCWhenItHasReadTheHistory(model, "a", new AtomicReference<>(), resumeReturned);
-        model.stop();
+        model.pauseSubscription("a");
+        assertThat(live.isPaused("a")).as("a paused in the live model").isTrue();
         live.publish(cloudEvent("3"));
         live.isRunningTakesTheMonitor = true;
         CountDownLatch release = new CountDownLatch(1);
         live.blockNextStartUntil = release;
         live.failNextStart = FailMode.BEFORE_EFFECT;
-        Thread failing = Thread.ofPlatform().daemon().unstarted(() -> catchThrowable(() -> model.start(false)));
+        Thread failing = Thread.ofPlatform().daemon().unstarted(() -> {
+            try {
+                catchThrowable(() -> model.start(false));
+            } finally {
+                failingStartReturned.countDown();
+            }
+        });
         failingStart.set(failing);
         failing.start();
-        awaitWithin(live.startEntered);
-        // A replay thread outside the action calls without the lock, so its resume reaches the live model, which hands it 3
-        // while it holds its monitor, as the start is under way
-        startTheReplayOfC.run();
-        awaitWithin(delivering);
-
-        release.countDown();
+        try {
+            awaitWithin(live.startEntered);
+            // The model runs, so the replay of c runs while the start is under way, and its listener calls outside the
+            // action without the lock. Its resume reaches the live model, which hands it 3 while it holds its monitor
+            startTheReplayOfC.run();
+            awaitWithin(delivering);
+        } finally {
+            release.countDown();
+        }
 
         failing.join(STARTED_WITHIN.toMillis());
         assertThat(failing.isAlive()).as("failing start still waiting").isFalse();
@@ -518,58 +512,117 @@ class CatchupSubscriptionModelStopAndStartTest {
     }
 
     @Test
-    void a_replay_in_flight_hands_over_when_a_start_that_resumes_automatically_waits_for_a_failing_start_that_has_not_parked_it_yet() throws InterruptedException {
-        ReplayAfterAFailingStart replay = startWhileAFailingStartHasNotParkedTheReplay(true);
+    void start_resumes_another_subscription_while_a_positioned_resume_waits_for_the_held_replay() {
+        FakeLiveModel live = new FakeLiveModel();
+        InMemoryEventStore store = new InMemoryEventStore();
+        store.write("history", List.of(cloudEvent("1"), cloudEvent("2")));
+        InMemoryCheckpointStorage storage = new InMemoryCheckpointStorage();
+        CatchupSubscriptionModel model = new CatchupSubscriptionModel(live, store, new CatchupSubscriptionModelConfig(100, useCheckpointStorage(storage)));
+        CountDownLatch actionEntered = new CountDownLatch(1);
+        CountDownLatch releaseAction = new CountDownLatch(1);
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        AtomicInteger activeActions = new AtomicInteger();
+        AtomicInteger maxActiveActions = new AtomicInteger();
+        try {
+            model.subscribePaused("a", null, StartAt.subscriptionModelDefault(), event -> {
+                maxActiveActions.accumulateAndGet(activeActions.incrementAndGet(), Math::max);
+                try {
+                    delivered.add(event.getId());
+                    if (event.getId().equals("1")) {
+                        actionEntered.countDown();
+                        awaitWithin(releaseAction, Duration.ofSeconds(15));
+                    }
+                } finally {
+                    activeActions.decrementAndGet();
+                }
+            });
+            Subscription other = model.subscribePaused("b", null, StartAt.now(), event -> {});
+            storage.save("a", GlobalCheckpoint.of(0));
+            model.resumeSubscription("a");
+            awaitWithin(actionEntered);
+            model.stop();
+            model.start(false);
 
-        assertThat(replay.a().waitUntilStarted(STARTED_WITHIN)).as("a started").isTrue();
-        replay.live().publish(cloudEvent("3"));
-        assertThat(replay.receivedByA()).containsExactly("1", "2", "3");
+            AtomicReference<Thread> repositioningThread = new AtomicReference<>();
+            CompletableFuture<Subscription> repositioning = CompletableFuture.supplyAsync(() -> {
+                repositioningThread.set(Thread.currentThread());
+                return model.resumeSubscription("a", StartAt.checkpoint(new StringBasedCheckpoint("present")));
+            });
+            await("the positioned resume reaches the replay wait").atMost(STARTED_WITHIN).until(() -> {
+                Thread thread = repositioningThread.get();
+                return thread != null && Arrays.stream(thread.getStackTrace()).anyMatch(frame -> frame.getMethodName().equals("awaitTheActions"));
+            });
+            CompletableFuture<Void> starting = CompletableFuture.runAsync(() -> model.start(true));
+
+            assertThat(other.waitUntilStarted(STARTED_WITHIN)).as("the other subscription runs while the positioned resume holds the claim").isTrue();
+            assertThat(repositioning).isNotDone();
+            assertThat(starting).isNotDone();
+            assertThat(delivered).containsExactly("1");
+            assertThat(maxActiveActions).hasValue(1);
+
+            releaseAction.countDown();
+            assertThat(repositioning).succeedsWithin(STARTED_WITHIN);
+            assertThat(starting).succeedsWithin(STARTED_WITHIN);
+            live.publish(cloudEvent("3"));
+            assertThat(delivered).containsExactly("1", "3");
+            assertThat(maxActiveActions).hasValue(1);
+        } finally {
+            releaseAction.countDown();
+            model.shutdown();
+        }
     }
 
-    @Test
-    void a_replay_that_a_failing_start_parked_before_a_start_that_does_not_resume_automatically_came_runs_again_on_a_resume() throws InterruptedException {
-        ReplayAfterAFailingStart replay = startWhileAFailingStartHasNotParkedTheReplay(false);
-        assertThat(replay.model().isPaused("a")).as("a, which a start that does not resume automatically leaves parked").isTrue();
+    @ParameterizedTest
+    @MethodSource("models")
+    void a_subscription_made_while_a_failing_start_starts_the_live_model_parks_without_reading_history_until_a_start_that_resumes_automatically(BiFunction<FakeLiveModel, EventStoreQueries, SubscriptionModel> modelOver) {
+        ParkedByAFailingStart parked = subscribeWhileAFailingStartStartsTheLiveModel(modelOver);
 
-        replay.model().resumeSubscription("a");
+        parked.model().start(true);
 
-        assertThat(replay.a().waitUntilStarted(STARTED_WITHIN)).as("a started").isTrue();
-        replay.live().publish(cloudEvent("3"));
-        assertThat(replay.receivedByA()).containsExactly("1", "2", "3");
+        assertThat(parked.a().waitUntilStarted(STARTED_WITHIN)).as("a started").isTrue();
+        parked.live().publish(cloudEvent("3"));
+        assertThat(parked.receivedByA()).containsExactly("1", "2", "3");
     }
 
-    private record ReplayAfterAFailingStart(FakeLiveModel live, ParkWaitingStreamCatchupSubscriptionModel model, Subscription a, List<String> receivedByA) {
+    @ParameterizedTest
+    @MethodSource("models")
+    void a_subscription_made_while_a_failing_start_starts_the_live_model_parks_without_reading_history_until_a_resume_after_a_start_that_does_not_resume_automatically(BiFunction<FakeLiveModel, EventStoreQueries, SubscriptionModel> modelOver) {
+        ParkedByAFailingStart parked = subscribeWhileAFailingStartStartsTheLiveModel(modelOver);
+        parked.model().start(false);
+        assertThat(parked.model().isPaused("a")).as("a, which a start that does not resume automatically leaves parked").isTrue();
+
+        parked.model().resumeSubscription("a");
+
+        assertThat(parked.a().waitUntilStarted(STARTED_WITHIN)).as("a started").isTrue();
+        parked.live().publish(cloudEvent("3"));
+        assertThat(parked.receivedByA()).containsExactly("1", "2", "3");
     }
 
-    // Returns once the start has returned and the replay's history read is let through
-    private ReplayAfterAFailingStart startWhileAFailingStartHasNotParkedTheReplay(boolean resumeSubscriptionsAutomatically) throws InterruptedException {
+    private record ParkedByAFailingStart(FakeLiveModel live, SubscriptionModel model, Subscription a, List<String> receivedByA) {
+    }
+
+    // Subscribes a on a stopped model while a start that fails before taking effect starts the live model, and returns
+    // once that start has thrown, with the history read open again
+    private static ParkedByAFailingStart subscribeWhileAFailingStartStartsTheLiveModel(BiFunction<FakeLiveModel, EventStoreQueries, SubscriptionModel> modelOver) {
         FakeLiveModel live = new FakeLiveModel();
         GatedHistory history = history();
-        ParkWaitingStreamCatchupSubscriptionModel model = new ParkWaitingStreamCatchupSubscriptionModel(live, history);
+        SubscriptionModel model = modelOver.apply(live, history);
         model.stop();
-        CountDownLatch releaseFailingStart = new CountDownLatch(1);
-        live.blockNextStartUntil = releaseFailingStart;
-        live.failNextStart = FailMode.BEFORE_EFFECT;
-        Thread failing = Thread.ofPlatform().daemon().unstarted(() -> catchThrowable(() -> model.start(false)));
-        model.waitingThread = failing;
-        failing.start();
-        awaitWithin(live.startEntered);
-        // The failing start already allows replays to run, so a's replay runs and waits in the history read
-        CountDownLatch gate = new CountDownLatch(1);
-        history.gate = gate;
         List<String> receivedByA = new CopyOnWriteArrayList<>();
-        Subscription a = model.subscribe("a", StartAtTime.beginningOfTime(), e -> receivedByA.add(e.getId()));
-        awaitWithin(history.queried);
-        releaseFailingStart.countDown();
-        awaitWithin(model.aboutToPark);
-
-        CompletableFuture<Void> starting = callOnAnotherThread(() -> model.start(resumeSubscriptionsAutomatically));
-        assertThat(starting).as("the start while the failing start has not parked the replay").isNotDone();
-        model.park.countDown();
-        failing.join(STARTED_WITHIN.toMillis());
-        assertThat(starting).as("the start").succeedsWithin(STARTED_WITHIN);
-        gate.countDown();
-        return new ReplayAfterAFailingStart(live, model, a, receivedByA);
+        AtomicReference<Subscription> a = new AtomicReference<>();
+        // A replay that runs waits in the history read, so a reads as not paused until it is parked
+        history.gate = new CountDownLatch(1);
+        try {
+            failStartWhile(model, live, () -> {
+                a.set(model.subscribe("a", StartAtTime.beginningOfTime(), e -> receivedByA.add(e.getId())));
+                assertThat(model.isPaused("a")).as("a, subscribed while the live model starts, paused").isTrue();
+            });
+            assertThat(history.queried.getCount()).as("history reads for a before the failing start returned").isEqualTo(1);
+            assertThat(model.isPaused("a")).as("a paused after the failing start").isTrue();
+        } finally {
+            history.gate.countDown();
+        }
+        return new ParkedByAFailingStart(live, model, a.get(), receivedByA);
     }
 
     @ParameterizedTest
@@ -614,43 +667,28 @@ class CatchupSubscriptionModelStopAndStartTest {
         history.gate.countDown();
     }
 
-    // Waits up to the given time for thread to block on a monitor, and returns either way
-    private static void awaitBlocked(Thread thread) {
+    // Waits up to the given time for thread to block on a monitor or for returned to count down, and returns either way.
+    // The composite's failing start(false) of started children never asks the live model isRunning(), so it never blocks
+    private static void awaitBlockedOrReturned(Thread thread, CountDownLatch returned) {
         long until = System.nanoTime() + STARTED_WITHIN.toNanos();
-        while (thread.getState() != Thread.State.BLOCKED && System.nanoTime() < until) {
+        while (thread.getState() != Thread.State.BLOCKED && returned.getCount() > 0 && System.nanoTime() < until) {
             Thread.onSpinWait();
         }
     }
 
-    // Holds the first handover lock that waitingThread asks for until park counts down, which for a failing start is
-    // the lock it parks a replay in flight under
-    private static final class ParkWaitingStreamCatchupSubscriptionModel extends StreamCatchupSubscriptionModel {
-        volatile @Nullable Thread waitingThread;
-        final CountDownLatch aboutToPark = new CountDownLatch(1);
-        final CountDownLatch park = new CountDownLatch(1);
-
-        private ParkWaitingStreamCatchupSubscriptionModel(FakeLiveModel live, EventStoreQueries history) {
-            super(live, history, new CatchupSubscriptionModelConfig(1000));
-        }
-
-        @Override
-        protected HandoverLock lockHandover(String subscriptionId) {
-            if (Thread.currentThread() == waitingThread) {
-                waitingThread = null;
-                aboutToPark.countDown();
-                awaitWithin(park);
-            }
-            return super.lockHandover(subscriptionId);
-        }
-    }
-
-    // Runs start(false) on another thread with a live model whose start fails before it takes effect, and runs
-    // whileStarting after that start has begun and before it throws
     // Listens for the replay of c, from the beginning of time, to resume the subscription once it has read the history,
-    // and returns what subscribes c from another thread. A start that is under way allows the next replay to run, so the
-    // replay of a c subscribed then runs the listener on its own thread, outside the action, without the model lock
+    // and returns what subscribes c from another thread. On a running model the replay of c runs the listener on its own
+    // thread, outside the action, without the model lock
     private static Runnable resumeFromTheReplayOfCWhenItHasReadTheHistory(SubscriptionModel model, String subscriptionId,
                                                                           AtomicReference<Subscription> resumed, CountDownLatch listenerReturned) {
+        listenForTheHistoryReadOfC(model, () -> {
+            resumed.set(model.resumeSubscription(subscriptionId));
+            listenerReturned.countDown();
+        });
+        return () -> CompletableFuture.runAsync(() -> model.subscribe("c", StartAtTime.beginningOfTime(), e -> {}));
+    }
+
+    private static void listenForTheHistoryReadOfC(SubscriptionModel model, Runnable historyRead) {
         CatchupListener listener = new CatchupListener() {
             @Override
             public void catchupStarted(Object episode) {
@@ -658,8 +696,7 @@ class CatchupSubscriptionModelStopAndStartTest {
 
             @Override
             public void historyRead(Object episode) {
-                resumed.set(model.resumeSubscription(subscriptionId));
-                listenerReturned.countDown();
+                historyRead.run();
             }
         };
         if (model instanceof CatchupSubscriptionModel catchup) {
@@ -667,9 +704,10 @@ class CatchupSubscriptionModelStopAndStartTest {
         } else {
             ((StreamCatchupSubscriptionModel) model).listenForCatchup("c", listener);
         }
-        return () -> CompletableFuture.runAsync(() -> model.subscribe("c", StartAtTime.beginningOfTime(), e -> {}));
     }
 
+    // Runs start(false) on another thread with a live model whose start fails before it takes effect, and runs
+    // whileStarting after that start has begun and before it throws
     private static void failStartWhile(SubscriptionModel model, FakeLiveModel live, Runnable whileStarting) {
         CountDownLatch release = new CountDownLatch(1);
         live.blockNextStartUntil = release;
@@ -726,8 +764,12 @@ class CatchupSubscriptionModelStopAndStartTest {
     }
 
     private static void awaitWithin(CountDownLatch latch) {
+        awaitWithin(latch, STARTED_WITHIN);
+    }
+
+    private static void awaitWithin(CountDownLatch latch, Duration timeout) {
         try {
-            assertThat(latch.await(STARTED_WITHIN.toMillis(), TimeUnit.MILLISECONDS)).as("latch counted down in time").isTrue();
+            assertThat(latch.await(timeout.toMillis(), TimeUnit.MILLISECONDS)).as("latch counted down in time").isTrue();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException(e);

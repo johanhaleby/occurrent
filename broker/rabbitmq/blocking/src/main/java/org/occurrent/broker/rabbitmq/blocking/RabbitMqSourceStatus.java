@@ -17,15 +17,15 @@
 package org.occurrent.broker.rabbitmq.blocking;
 
 /**
- * Whether a {@link RabbitMqCloudEventSource} or a {@code RabbitMqDomainEventSource} still works, as its
- * {@code status()} method reports it.
+ * The state of a {@link RabbitMqCloudEventSource} or a {@code RabbitMqDomainEventSource}, based on its lifecycle
+ * and the shutdown and recovery information from the RabbitMQ client.
+ *
+ * @see RabbitMqCloudEventSource#status() Troubleshooting stalled delivery
  */
 public enum RabbitMqSourceStatus {
 
     /**
-     * The source has neither stopped nor been closed. It does not say that a consumer is registered at the broker,
-     * since the source has none while what it delivers to is paused, not yet started or not yet ready. Whether the
-     * connection is up is a separate question, which {@code isConnected()} answers.
+     * The source is running or waiting for subscription readiness or client recovery.
      */
     OPEN,
 
@@ -38,5 +38,12 @@ public enum RabbitMqSourceStatus {
     /**
      * The application closed the source.
      */
-    CLOSED
+    CLOSED,
+
+    /**
+     * The channel closed on an NIO connection and the client has yet to notify the source of the connection
+     * shutdown. The client can still send that notification or reopen the channel. This state persists if the
+     * client's shutdown executor rejects the task that would send the notification and run recovery.
+     */
+    AWAITING_SHUTDOWN
 }

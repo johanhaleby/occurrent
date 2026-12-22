@@ -41,6 +41,7 @@ import org.occurrent.subscription.api.blocking.IntrospectableSubscriptions;
 import org.occurrent.subscription.api.blocking.RepositionableSubscriptions;
 import org.occurrent.subscription.api.blocking.StartRefusalReportingSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
+import org.occurrent.subscription.api.blocking.internal.RetryExhaustingSubscriptions;
 import org.occurrent.subscription.internal.ExecutorShutdown;
 import org.occurrent.subscription.mongodb.blocking.changestream.internal.ChangeStreamSubscriptions;
 import org.occurrent.subscription.mongodb.internal.MongoCommons;
@@ -85,7 +86,7 @@ import static org.occurrent.subscription.mongodb.spring.blocking.SpringMongoSubs
  * the position can resolve to a checkpoint, and its start is refused if it resolves to the present.
  */
 @NullMarked
-public class SpringMongoSubscriptionModel implements CheckpointAwareSubscriptionModel, IntrospectableSubscriptions, RepositionableSubscriptions, HistoryLossReportingSubscriptions, QuietPositionReportingSubscriptions, StartRefusalReportingSubscriptions, CommitOrderedSubscriptions, RedeliveringSubscriptions, SmartLifecycle {
+public class SpringMongoSubscriptionModel implements CheckpointAwareSubscriptionModel, IntrospectableSubscriptions, RepositionableSubscriptions, HistoryLossReportingSubscriptions, QuietPositionReportingSubscriptions, StartRefusalReportingSubscriptions, CommitOrderedSubscriptions, RedeliveringSubscriptions, RetryExhaustingSubscriptions, SmartLifecycle {
 
     /**
      * {@code true} while {@code restartSubscriptionsOnChangeStreamHistoryLost} is off. With it on, the answer is
@@ -559,6 +560,11 @@ public class SpringMongoSubscriptionModel implements CheckpointAwareSubscription
     @Override
     public boolean isPaused(String subscriptionId) {
         return subscriptions.isPaused(subscriptionId);
+    }
+
+    @Override
+    public boolean hasStoppedOpening(String subscriptionId, Subscription resumed) {
+        return subscriptions.hasStoppedOpening(subscriptionId, resumed);
     }
 
     // SmartLifecycle

@@ -28,6 +28,7 @@ import com.mongodb.reactivestreams.client.MongoClient;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
 import org.bson.Document;
+import org.bson.types.Decimal128;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
@@ -35,11 +36,14 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.occurrent.cloudevents.OccurrentCloudEventExtension;
+import org.occurrent.eventstore.api.PositionRange;
 import org.occurrent.eventstore.api.dcb.DcbCloudEvents;
 import org.occurrent.eventstore.api.dcb.Tag;
 import org.occurrent.eventstore.mongodb.dcb.internal.DcbDocumentMapper;
 import org.occurrent.eventstore.mongodb.dcb.internal.DcbMarkerModel;
+import org.occurrent.filter.Filter;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 import org.occurrent.testing.mongodb.OccurrentMongoFlush;
 import org.occurrent.testsupport.mongodb.MongoTestDatabase;
@@ -61,12 +65,18 @@ import reactor.core.publisher.Flux;
 import java.net.URI;
 import java.util.List;
 import java.util.UUID;
+import java.util.function.Consumer;
+import java.util.function.UnaryOperator;
+import java.util.stream.Stream;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatNoException;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.tuple;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.occurrent.eventstore.api.EventStoreCapability.DCB;
 import static org.occurrent.eventstore.api.EventStoreCapability.STREAM;
 
 /**
@@ -85,6 +95,9 @@ class ReactorMongoEventStoreDamagedEventWarningTest {
 
     private static final URI SOURCE = URI.create("urn:test");
     private static final String EVENT_COLLECTION = "events";
+    // A DCB store builds the position and tag index on its collection, and the flush keeps indexes, so the DCB tests
+    // keep to a collection of their own, or the compound index refuses the array positions the other tests store.
+    private static final String DCB_COLLECTION = "dcb_events";
     private static final Tag TAG = Tag.parse("name:1");
 
     @Container
@@ -304,6 +317,292 @@ class ReactorMongoEventStoreDamagedEventWarningTest {
     }
 
     @Test
+    void a_dcb_store_refuses_to_start_over_events_whose_position_counter_document_is_missing() {
+        appendDcbEvents(3);
+        deleteThePositionCounter(DCB_COLLECTION);
+
+        assertThatThrownBy(() -> newDcbEventStore(builder -> builder))
+                .as("DCB reads stop at the counter and the next append reserves a position an event already holds, so a store that starts over a counter missing from a collection holding positions hides events")
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("update-event-repair.md")
+                .hasMessageContaining("'" + DCB_COLLECTION + "'");
+    }
+
+    @Test
+    void a_dcb_store_refuses_to_start_over_a_position_counter_below_the_highest_position() {
+        appendDcbEvents(3);
+        giveThePositionCounter(DCB_COLLECTION, new StoredCounterShapes.Shape("the long 1", 1L, false));
+
+        assertThatThrownBy(() -> newDcbEventStore(builder -> builder))
+                .as("a counter of 1 hides the events at positions 2 and 3 from every DCB read")
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("update-event-repair.md")
+                .hasMessageContaining("'" + DCB_COLLECTION + "'");
+    }
+
+    @Test
+    void a_dcb_store_restarts_over_a_position_counter_equal_to_the_highest_position() {
+        appendDcbEvents(3);
+
+        assertThatNoException()
+                .as("a healthy store must start again over its own events")
+                .isThrownBy(() -> newDcbEventStore(builder -> builder));
+    }
+
+    @Test
+    void a_dcb_store_starts_over_a_position_counter_above_the_highest_position() {
+        appendDcbEvents(3);
+        giveThePositionCounter(DCB_COLLECTION, new StoredCounterShapes.Shape("the long 99", 99L, true));
+
+        assertThatNoException()
+                .as("a counter ahead of the events only leaves a gap in the positions, which hides nothing")
+                .isThrownBy(() -> newDcbEventStore(builder -> builder));
+    }
+
+    @Test
+    void a_dcb_store_starts_over_an_empty_collection_without_a_position_counter() {
+        assertThatNoException()
+                .as("every store starts like this, with no event and no counter")
+                .isThrownBy(() -> newDcbEventStore(builder -> builder));
+    }
+
+    @Test
+    void a_dcb_store_refuses_to_start_over_events_whose_position_counter_is_a_double() {
+        appendDcbEvents(3);
+        giveThePositionCounter(DCB_COLLECTION, new StoredCounterShapes.Shape("the double 3.0", 3.0d, false));
+
+        assertThatThrownBy(() -> newDcbEventStore(builder -> builder))
+                .as("$inc rounds a double past 2^53, so only an int32 or an int64 counter is one the store can keep exact")
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("update-event-repair.md")
+                .hasMessageContaining("'" + DCB_COLLECTION + "'");
+    }
+
+    @Test
+    void a_dcb_store_told_to_require_repaired_events_still_refuses_to_start_over_events_whose_position_counter_document_is_missing() {
+        appendDcbEvents(3);
+        deleteThePositionCounter(DCB_COLLECTION);
+
+        assertThatThrownBy(() -> newDcbEventStore(builder -> builder.requireRepairedEvents(true)))
+                .as("requireRepairedEvents(true) refused this before the default did, and must keep doing so")
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("updateEvent damaged")
+                .hasMessageContaining("update-event-repair.md");
+    }
+
+    @Test
+    void a_dcb_store_over_events_reports_a_negative_position_counter_as_negative_and_not_as_behind_the_events() {
+        appendDcbEvents(3);
+        giveThePositionCounter(DCB_COLLECTION, new StoredCounterShapes.Shape("the long -2", -2L, false));
+
+        assertThatThrownBy(() -> newDcbEventStore(builder -> builder))
+                .as("the negative counter is the more specific refusal and has its own remedy")
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("position counter")
+                .hasMessageContaining("is below 0");
+    }
+
+    @Test
+    void a_positioned_stream_store_refuses_to_start_over_events_whose_position_counter_document_is_missing() {
+        newEventStore().write("stream:1", Flux.just(event("Defined"), event("Renamed"))).block();
+        deleteThePositionCounter(EVENT_COLLECTION);
+
+        assertThatThrownBy(this::newEventStore)
+                .as("a store that writes positions must not start over a counter missing from a collection holding positions, since reads in position order stop at the counter and the next append reserves a position an event already holds")
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("update-event-repair.md")
+                .hasMessageContaining("'" + EVENT_COLLECTION + "'");
+    }
+
+    @Test
+    void a_positioned_stream_store_refuses_a_string_position_without_a_counter() {
+        newEventStore().write("stream:1", Flux.just(event("Defined"))).block();
+        makeTheNewestEventsPositionAString();
+        deleteThePositionCounter(EVENT_COLLECTION);
+
+        assertThatThrownBy(this::newEventStore)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("below the highest position")
+                .hasMessageContaining(EVENT_COLLECTION);
+    }
+
+    @Test
+    void a_positioned_stream_store_refuses_to_start_over_a_position_counter_below_the_highest_position() {
+        newEventStore().write("stream:1", Flux.just(event("Defined"), event("Renamed"), event("Archived"))).block();
+        giveThePositionCounter(EVENT_COLLECTION, new StoredCounterShapes.Shape("the long 1", 1L, false));
+
+        assertThatThrownBy(this::newEventStore)
+                .as("a counter of 1 hides the events at positions 2 and 3 from every read in position order")
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("update-event-repair.md")
+                .hasMessageContaining("'" + EVENT_COLLECTION + "'");
+    }
+
+    @Test
+    void a_positioned_stream_store_restarts_over_a_position_counter_equal_to_the_highest_position() {
+        newEventStore().write("stream:1", Flux.just(event("Defined"), event("Renamed"), event("Archived"))).block();
+
+        assertThatNoException()
+                .as("a healthy store must start again over its own events")
+                .isThrownBy(this::newEventStore);
+    }
+
+    @Test
+    void a_positioned_stream_store_starts_over_an_empty_collection_without_a_position_counter() {
+        assertThatNoException()
+                .as("every store starts like this, with no event and no counter")
+                .isThrownBy(this::newEventStore);
+    }
+
+    @Test
+    void a_stream_store_without_position_starts_over_events_whose_position_counter_document_is_missing() {
+        newEventStore().write("stream:1", Flux.just(event("Defined"), event("Renamed"))).block();
+        deleteThePositionCounter(EVENT_COLLECTION);
+
+        assertThatNoException()
+                .as("a store that writes no position never reserves one, so the missing counter hides nothing it will write over")
+                .isThrownBy(() -> newEventStore(builder -> builder.withoutStreamPosition()));
+    }
+
+    @ParameterizedTest(name = "requireRepairedEvents = {0}")
+    @ValueSource(booleans = {false, true})
+    void a_positioned_store_reopens_and_replays_its_last_position_at_an_exhausted_counter(boolean requireRepairedEvents) {
+        giveThePositionCounter(DCB_COLLECTION, new StoredCounterShapes.Shape("two below the largest long", Long.MAX_VALUE - 2, true));
+        UnaryOperator<EventStoreConfig.Builder> configure = builder -> builder.eventStoreCapabilities(STREAM, DCB)
+                .withStreamPosition().requireRepairedEvents(requireRepairedEvents);
+        ReactorMongoEventStore store = newDcbEventStore(configure);
+        CloudEvent previous = event("Previous");
+        CloudEvent last = event("Last");
+        store.write("stream:1", Flux.just(previous, last)).block();
+        Document storedCounter = counterDocument(DCB_COLLECTION);
+        assertThat(storedCounter.get(DcbMarkerModel.COUNTER_POSITION)).isEqualTo(Long.MAX_VALUE);
+
+        ReactorMongoEventStore reopened = assertDoesNotThrow(() -> newDcbEventStore(configure),
+                "A store must reopen at the last valid position so its events can be replayed");
+        assertThat(reopened.readInPositionOrder(Filter.all(), PositionRange.fromBeginning()).collectList().block())
+                .extracting(CloudEvent::getId, OccurrentCloudEventExtension::getPosition)
+                .containsExactly(tuple(previous.getId(), Long.MAX_VALUE - 1), tuple(last.getId(), Long.MAX_VALUE));
+
+        List<Document> storedEvents = mongoTemplate.findAll(Document.class, DCB_COLLECTION).collectList().block();
+        assertThatThrownBy(() -> reopened.write("stream:1", Flux.just(event("Beyond"))).block())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("too few positions left in the int64 range for a batch of size 1");
+        assertThat(mongoTemplate.findAll(Document.class, DCB_COLLECTION).collectList().block()).containsExactlyInAnyOrderElementsOf(storedEvents);
+        assertThat(counterDocument(DCB_COLLECTION)).isEqualTo(storedCounter);
+    }
+
+    @ParameterizedTest(name = "DCB append = {0}")
+    @ValueSource(booleans = {false, true})
+    void an_append_reserves_the_last_position_but_refuses_a_batch_that_needs_two(boolean dcb) {
+        giveThePositionCounter(DCB_COLLECTION, new StoredCounterShapes.Shape("one below the largest long", Long.MAX_VALUE - 1, true));
+        ReactorMongoEventStore store = newDcbEventStore(builder -> builder.eventStoreCapabilities(STREAM, DCB).withStreamPosition());
+        Consumer<List<CloudEvent>> append = dcb
+                ? events -> store.append(events.stream().map(cloudEvent -> DcbCloudEvents.withTags(cloudEvent, List.of(TAG))).toList()).block()
+                : events -> store.write("stream:1", Flux.fromIterable(events)).block();
+
+        assertThatThrownBy(() -> append.accept(List.of(event("First"), event("Second"))))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("too few positions left in the int64 range for a batch of size 2");
+        assertThat(mongoTemplate.findAll(Document.class, DCB_COLLECTION).collectList().block()).isEmpty();
+        assertThat(counter(DCB_COLLECTION)).isEqualTo(Long.MAX_VALUE - 1);
+
+        append.accept(List.of(event("Last")));
+
+        assertThat(mongoTemplate.findAll(Document.class, DCB_COLLECTION).map(doc -> doc.getLong(OccurrentCloudEventExtension.POSITION))
+                .collectList().block()).containsExactly(Long.MAX_VALUE);
+        assertThat(counter(DCB_COLLECTION)).isEqualTo(Long.MAX_VALUE);
+        assertThatThrownBy(() -> append.accept(List.of(event("Beyond"))))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("too few positions left in the int64 range for a batch of size 1");
+        assertThat(mongoTemplate.findAll(Document.class, DCB_COLLECTION).map(doc -> doc.getLong(OccurrentCloudEventExtension.POSITION))
+                .collectList().block()).containsExactly(Long.MAX_VALUE);
+        assertThat(counter(DCB_COLLECTION)).isEqualTo(Long.MAX_VALUE);
+    }
+
+    @Test
+    void a_dcb_store_refuses_to_start_when_an_event_holds_an_array_position_and_the_position_counter_document_is_missing() {
+        appendDcbEvents(2);
+        insertAnEventHoldingTheRawPosition(DCB_COLLECTION, List.of(100L));
+        deleteThePositionCounter(DCB_COLLECTION);
+
+        assertThatThrownBy(() -> newDcbEventStore(builder -> builder))
+                .as("the array [100] sorts above the valid positions 1 and 2 and cannot be compared with the counter, so it must not stand in for the highest position and let a missing counter through")
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("position counter")
+                .hasMessageContaining("update-event-repair.md")
+                .hasMessageContaining("'" + DCB_COLLECTION + "'");
+    }
+
+    @Test
+    void a_dcb_store_refuses_to_start_when_an_event_holds_an_array_position_and_the_position_counter_is_below_the_highest_scalar_position() {
+        appendDcbEvents(2);
+        insertAnEventHoldingTheRawPosition(DCB_COLLECTION, List.of(100L));
+        giveThePositionCounter(DCB_COLLECTION, new StoredCounterShapes.Shape("the long 1", 1L, false));
+
+        assertThatThrownBy(() -> newDcbEventStore(builder -> builder))
+                .as("a counter of 1 hides the event at position 2 from every DCB read, and the array at 100 must not hide that")
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("position counter")
+                .hasMessageContaining("update-event-repair.md")
+                .hasMessageContaining("'" + DCB_COLLECTION + "'");
+    }
+
+    @Test
+    void a_dcb_store_starts_when_an_event_holds_an_array_position_and_the_position_counter_equals_the_highest_scalar_position() {
+        appendDcbEvents(2);
+        insertAnEventHoldingTheRawPosition(DCB_COLLECTION, List.of(100L));
+
+        assertThatNoException()
+                .as("the default check never refuses a right counter, and what the array holds is for requireRepairedEvents to refuse")
+                .isThrownBy(() -> newDcbEventStore(builder -> builder));
+    }
+
+    @Test
+    void a_positioned_stream_store_refuses_to_start_when_an_event_holds_an_array_position_and_the_position_counter_document_is_missing() {
+        newEventStore().write("stream:1", Flux.just(event("Defined"), event("Renamed"))).block();
+        insertAnEventHoldingTheRawPosition(EVENT_COLLECTION, List.of(100L));
+        deleteThePositionCounter(EVENT_COLLECTION);
+
+        assertThatThrownBy(this::newEventStore)
+                .as("the array [100] must not stand in for the highest position and let a missing counter through")
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("position counter")
+                .hasMessageContaining("update-event-repair.md")
+                .hasMessageContaining("'" + EVENT_COLLECTION + "'");
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("positiveInfinities")
+    void a_dcb_store_refuses_to_start_when_an_event_holds_a_position_of_positive_infinity_and_the_position_counter_document_is_missing(Object infinity) {
+        appendDcbEvents(2);
+        insertAnEventHoldingTheRawPosition(DCB_COLLECTION, infinity);
+        deleteThePositionCounter(DCB_COLLECTION);
+
+        assertThatThrownBy(() -> newDcbEventStore(builder -> builder))
+                .as("positive infinity sorts above every position and is above any counter")
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("position counter")
+                .hasMessageContaining("'" + DCB_COLLECTION + "'");
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("positiveInfinities")
+    void a_dcb_store_refuses_to_start_when_an_event_holds_a_position_of_positive_infinity_even_when_the_position_counter_is_right_for_the_other_events(Object infinity) {
+        appendDcbEvents(2);
+        insertAnEventHoldingTheRawPosition(DCB_COLLECTION, infinity);
+
+        assertThatThrownBy(() -> newDcbEventStore(builder -> builder))
+                .as("a counter of 2 is right for the positions 1 and 2, and no counter is above positive infinity")
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("position counter")
+                .hasMessageContaining("'" + DCB_COLLECTION + "'");
+    }
+
+    private static Stream<Object> positiveInfinities() {
+        return Stream.of(Double.POSITIVE_INFINITY, Decimal128.POSITIVE_INFINITY);
+    }
+
+    @Test
     void a_store_told_to_require_repaired_events_refuses_even_when_it_writes_no_position() {
         newEventStore().write("stream:1", Flux.just(event("Defined"))).block();
         makePositionAString();
@@ -400,13 +699,66 @@ class ReactorMongoEventStoreDamagedEventWarningTest {
                 .append(DcbDocumentMapper.DCB_TAGS_INDEX_FIELD, List.of(TAG.canonical()));
     }
 
-    private long counter() {
+    private void appendDcbEvents(int count) {
+        ReactorMongoEventStore store = newDcbEventStore(builder -> builder);
+        for (int i = 0; i < count; i++) {
+            store.append(List.of(DcbCloudEvents.withTags(event("E" + i), List.of(TAG)))).block();
+        }
+        assertThat(counter(DCB_COLLECTION)).isEqualTo(count);
+    }
+
+    // Raw, so that the position is stored as given, which no store would write
+    private void insertAnEventHoldingTheRawPosition(String eventCollection, Object position) {
+        String id = UUID.randomUUID().toString();
         try (com.mongodb.client.MongoClient blockingClient = MongoClients.create(mongoDBContainer.getReplicaSetUrl())) {
-            Document counter = requireNonNull(blockingClient.getDatabase(databaseName)
-                    .getCollection(DcbMarkerModel.positionCollectionName(EVENT_COLLECTION))
+            blockingClient.getDatabase(databaseName).getCollection(eventCollection).insertOne(new Document()
+                    .append("specversion", "1.0")
+                    .append("id", id)
+                    .append("source", SOURCE.toString())
+                    .append("type", "Raw")
+                    .append(OccurrentCloudEventExtension.STREAM_ID, id)
+                    .append(OccurrentCloudEventExtension.STREAM_VERSION, 1L)
+                    .append(OccurrentCloudEventExtension.POSITION, position));
+        }
+    }
+
+    private void deleteThePositionCounter(String eventCollection) {
+        try (com.mongodb.client.MongoClient blockingClient = MongoClients.create(mongoDBContainer.getReplicaSetUrl())) {
+            blockingClient.getDatabase(databaseName).getCollection(DcbMarkerModel.positionCollectionName(eventCollection))
+                    .deleteOne(new Document("_id", DcbMarkerModel.POSITION_DOCUMENT_ID));
+        }
+    }
+
+    private void giveThePositionCounter(String eventCollection, StoredCounterShapes.Shape shape) {
+        try (com.mongodb.client.MongoClient blockingClient = MongoClients.create(mongoDBContainer.getReplicaSetUrl())) {
+            StoredCounterShapes.give(blockingClient.getDatabase(databaseName).getCollection(DcbMarkerModel.positionCollectionName(eventCollection)),
+                    DcbMarkerModel.POSITION_DOCUMENT_ID, DcbMarkerModel.COUNTER_POSITION, shape);
+        }
+    }
+
+    private ReactorMongoEventStore newDcbEventStore(UnaryOperator<EventStoreConfig.Builder> customize) {
+        EventStoreConfig config = customize.apply(new EventStoreConfig.Builder()
+                        .eventStoreCollectionName(DCB_COLLECTION)
+                        .transactionConfig(transactionManager)
+                        .timeRepresentation(TimeRepresentation.RFC_3339_STRING)
+                        .eventStoreCapabilities(STREAM, DCB))
+                .build();
+        return new ReactorMongoEventStore(mongoTemplate, config);
+    }
+
+    private long counter() {
+        return counter(EVENT_COLLECTION);
+    }
+
+    private long counter(String eventCollection) {
+        return ((Number) requireNonNull(counterDocument(eventCollection).get(DcbMarkerModel.COUNTER_POSITION))).longValue();
+    }
+
+    private Document counterDocument(String eventCollection) {
+        try (com.mongodb.client.MongoClient blockingClient = MongoClients.create(mongoDBContainer.getReplicaSetUrl())) {
+            return requireNonNull(blockingClient.getDatabase(databaseName)
+                    .getCollection(DcbMarkerModel.positionCollectionName(eventCollection))
                     .find(new Document("_id", DcbMarkerModel.POSITION_DOCUMENT_ID)).first());
-            // Spring increments by an int, so the counter is not always an int64
-            return ((Number) requireNonNull(counter.get(DcbMarkerModel.COUNTER_POSITION))).longValue();
         }
     }
 

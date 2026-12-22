@@ -64,7 +64,7 @@ class RabbitMqDomainEventSourceBuildContractTest extends AbstractRabbitMqSourceB
         when(catchUpMarker.exists("proj")).thenReturn(true);
         Owner owner = owner();
         owner.build(spec());
-        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection()).failNextOpenChannelCalls(1);
+        RabbitMqInstrumentedConnection wrapped = instrumentedPlainConnection().failNextOpenChannelCalls(1);
         RetryStrategy retry = retryEverything().onAfterRetry((info, error) -> {
             if (info.wasSuccessfulRetryAttempt()) {
                 owner.catchUpAndWait();

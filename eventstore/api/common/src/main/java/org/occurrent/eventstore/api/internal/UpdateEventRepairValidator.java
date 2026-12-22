@@ -63,6 +63,23 @@ public final class UpdateEventRepairValidator {
     }
 
     /**
+     * Create the {@link IllegalStateException} to throw when a DCB store finds its position counter missing, not an
+     * int32 or an int64 of 0 or more, or below the highest position an event holds, whether or not
+     * {@code requireRepairedEvents(true)} is set.
+     *
+     * @param eventStoreCollectionName the name of the event collection whose position counter is behind its events
+     * @return the exception to throw
+     */
+    public static IllegalStateException counterBehindEvents(String eventStoreCollectionName) {
+        return new IllegalStateException("The position counter of the event collection '" + eventStoreCollectionName + "'"
+                + " is missing, is not an int32 or an int64 of 0 or more, or is below the highest position an event"
+                + " holds, which is what a collection copied or renamed without its position collection looks like."
+                + " DCB reads stop at the counter, so they would not return those events, and the next append would"
+                + " reserve a position an event already holds. This store will not start. Raise the counter to at"
+                + " least the highest position, as the position counter section of " + RUNBOOK + " describes.");
+    }
+
+    /**
      * Create the {@link IllegalStateException} to throw when {@code requireRepairedEvents(true)} is set and the event
      * collection holds an event whose position or tag index is wrong, whether Occurrent's own {@code updateEvent}
      * damaged it or a position was set by hand, or when the position counter is one the stores cannot use.

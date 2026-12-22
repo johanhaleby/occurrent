@@ -136,6 +136,36 @@ other sections compile fine and behave differently, so read them first.
   Compiles unchanged.
 - [A DCB subscription on a wrapped `CatchupThenPushSubscriptionModel` fails the startup](#a-dcb-subscription-on-a-wrapped-catchupthenpushsubscriptionmodel-fails-the-startup).
   The blocking Spring Boot starter refuses it with `UnsupportedSubscriptionFilterException`. Compiles unchanged.
+- `MongoEventStore`, `SpringMongoEventStore` and `ReactorMongoEventStore` check the counter at startup for DCB
+  stores and stream stores with positions on. They read the highest stored position and then the counter on the
+  primary, once at majority read concern and once at local read concern. They count positions stored as strings
+  by their numeric value, so `"10"` is above `"9"`.
+
+  At each read concern the stores refuse an unreadable counter or one below the highest position, including a
+  missing counter when there are positioned events. This applies even when `requireRepairedEvents` is off.
+  The local counter must also cover the value read at majority, even if all positioned events have been deleted.
+
+  A store with a valid counter at `Long.MAX_VALUE` can start, read and replay its events. If a batch needs more
+  positions than remain, the store throws `IllegalStateException` before it changes the counter or writes an event.
+
+  If you copied or renamed an event collection without its `<events>_position` collection, repair the counter offline.
+  Stop every writer and consumer of the affected store before the first repair write, including the automated run.
+  Wait for in-flight work to finish and checkpoints to be saved. Keep writers and consumers stopped through position
+  verification and consumer recovery.
+
+  Use trusted records to establish a minimum before changing the counter. It must cover the highest stored position,
+  every position a consumer recorded and every value the counter ever held. Use an event position for that minimum
+  only if your records explain it.
+
+  Confirm the counter write with a majority read-back. Verify the position of every event an update or hand edit
+  may have touched against trusted records and complete
+  [the restart checks](../runbooks/update-event-repair.md#the-restart-rule).
+
+  For each correction, record the CloudEvent ID and source and both positions. Check whether the move changes the
+  order in which the consumer applied events, even if the restored position is above its checkpoint. If state
+  depends on that order, rebuild from before the earlier position or reconcile against the corrected order without
+  repeating effects that already happened.
+  [Consumer recovery steps](../runbooks/update-event-repair.md#7-you-consumer-recovery-after-a-position-repair).
 
 ### Subscriptions and catch-up
 
@@ -211,6 +241,9 @@ other sections compile fine and behave differently, so read them first.
 - [A blocking catch-up's pause holds a replay at once](#a-blocking-catch-ups-pause-holds-a-replay-at-once).
   The action gets no event of the replay once `pauseSubscription(id)` has returned, and a resume replays again from the
   last stored position. Compiles unchanged.
+- [A blocking catch-up's `start(true)` starts the wrapped model with `start(false)`](#a-blocking-catch-ups-starttrue-starts-the-wrapped-model-with-startfalse).
+  The catch-up resumes the subscriptions the wrapped model holds paused itself, and leaves paused one that was paused
+  while the wrapped model started. A wrapped model of your own no longer gets `start(true)`. Compiles unchanged.
 - [A blocking catch-up's start, stop and resume from inside an action take effect once the action has returned](#a-blocking-catch-ups-start-stop-and-resume-from-inside-an-action-take-effect-once-the-action-has-returned).
   A `start(..)`, `stop()` or `resumeSubscription(id)` from a replay's or a live call's action returns at once and takes
   effect once the action has returned. Compiles unchanged.
@@ -388,9 +421,13 @@ other sections compile fine and behave differently, so read them first.
 
 #### RabbitMQ
 
+- [Wrapped RabbitMQ connections with automatic recovery](#wrapped-rabbitmq-connections-with-automatic-recovery).
+  For automatic recovery, pass the Java client's own `AutorecoveringConnection` directly to either source builder.
+  Both builders throw `IllegalArgumentException` if a wrapped connection or its channel implements `Recoverable`.
 - [A RabbitMQ source consumes again after a recovery without topology recovery](#a-rabbitmq-source-consumes-again-after-a-recovery-without-topology-recovery).
-  A source on a connection with topology recovery turned off registers a new consumer after a recovery. A source stops
-  in three cases where it kept running in 0.34.0. Two log lines change their text. Compiles unchanged.
+  A source on the Java client's own recovering connection can register a new consumer after a recovery with topology
+  recovery turned off. A source stops in three cases where it kept running in 0.34.0. Two log lines change their text.
+  Compiles unchanged.
 - [A blocking catch-up waits for its live feed before it replays](#a-blocking-catch-up-waits-for-its-live-feed-before-it-replays).
   A source built after its catch-up started no longer loses an event published before the source bound its queue,
   except a Kafka source set to `latest` or `by_duration`. An annotated subscription, projection, saga or snapshot
@@ -2218,17 +2255,40 @@ feeds. Once the type has no `accept(..)`, the call resolves to nothing and the r
 `acceptOrDefer(..)`. A recipe that runs after the upgrade has no type to match on, so `UpgradeToOccurrent_0_35` has
 nothing to add, and the four entries stay in `UpgradeToOccurrent_0_34`.
 
+## Wrapped RabbitMQ connections with automatic recovery
+
+`RabbitMqCloudEventSource.Builder.build()` and `RabbitMqDomainEventSource.Builder.build()` throw
+`IllegalArgumentException` if the connection or its channel implements `Recoverable` and the connection is a
+wrapper. The builder rejects the connection before declaring topology or starting a consumer and closes the
+channel it opened for the check.
+
+For automatic recovery, pass the Java client's own `AutorecoveringConnection` from
+`ConnectionFactory.newConnection()` directly to the builder. Make this change where you create the source or supply
+its connection bean. The OpenRewrite recipe cannot select the connection for you.
+
+A plain connection with automatic recovery disabled is also accepted.
+
+A connection wrapper and its channel wrapper can both hide `Recoverable`. The startup check accepts them and the
+source starts without consumer recovery listeners.
+
+With topology recovery off, the client reopens the channel without its consumer and the source stops consuming
+after a recovery. With topology recovery on, the client can send a consumer tag the recovered channel already
+accepted. RabbitMQ can close the shared connection with 530 and disconnect every consumer on it.
+
+See [the startup runbook](../runbooks/rabbitmq-source-startup.md) and
+[#1354](https://github.com/johanhaleby/occurrent/issues/1354).
+
 ## A RabbitMQ source consumes again after a recovery without topology recovery
 
 A `RabbitMqCloudEventSource` or `RabbitMqDomainEventSource` on a connection with automatic recovery and topology
-recovery turned off stopped consuming after a recovery in 0.34.0. From 0.35.0 it registers a new consumer
-once the recovery has finished and consumes again. The reason is in
+recovery turned off stopped consuming after a recovery in 0.34.0. From 0.35.0, a source built with the Java client's
+own `AutorecoveringConnection` can register a new consumer after the connection recovers. The reason is in
 [ADR 153](../architecture/decisions/0153-a-rabbitmq-source-registers-a-new-consumer-when-a-recovery-leaves-it-without-one.md),
 and the report is [#1066](https://github.com/johanhaleby/occurrent/issues/1066).
 
-Nothing in your code changes. If you restart the source after a recovery, or turned topology recovery on only to keep
-the source consuming, you can stop doing that. With topology recovery on, the source keeps the consumer the client
-registered and starts no second one.
+On the Java client's own `AutorecoveringConnection` with topology recovery on, the source can keep the consumer the
+client registers again. When a registration overlaps recovery, the poll cancels any tag it retires before starting
+a new consumer.
 
 A source now stops, with a line at `error`, in three cases where 0.34.0 kept it running. Closing its channel puts the
 delivery back on the queue.
@@ -2247,20 +2307,10 @@ delivery back on the queue.
   `406 PRECONDITION_FAILED` after a delivery outlived `consumer_timeout`, or a connection without automatic recovery
   closed the client's own channel. In 0.34.0 a source holding a delivery tried to release it again and logged a warning
   on every poll, and one holding none consumed nothing and logged nothing. A source holding none stops too, and when the
-  application closed the channel or its connection, the line is at `warn`. On a channel that wraps the client's own and
-  isn't `Recoverable`, a connection close that amqp-client's default recovery-triggering condition accepts doesn't stop
-  the source, as in 0.34.0, whether or not the connection under the wrapper recovers, since a recovery there may reopen
-  the channel. The source logs a warning when it's built on such a channel, and if no recovery reopens it, the source
-  stays up and consumes nothing.
+  application closed the channel or its connection, the line is at `warn`.
 
-An `IOException` because the connection dropped doesn't stop the source. It keeps running and consumes again after the
-recovery.
-
-The source judges recovery by amqp-client's default recovery-triggering condition, since the client doesn't expose the
-one a connection was built with. If you give a `ConnectionFactory` a condition of your own with
-`setConnectionRecoveryTriggeringCondition`, the source stays up and consumes nothing after a close your condition
-rejects and the default accepts. [#1353](https://github.com/johanhaleby/occurrent/issues/1353) proposes letting you give
-the source your condition.
+If the poll detects a connection drop that explains the `IOException`, the source waits for the client's recovery
+decision. On the Java client's own `AutorecoveringConnection`, a source whose channel reopens can consume again.
 
 Two log lines of the delivery failure policy have new text, and a search or an alert on the old one stops matching.
 
@@ -2271,6 +2321,40 @@ Two log lines of the delivery failure policy have new text, and a search or an a
 
 Both are still logged at `warn`. After a recovery the client ignores an acknowledgement for a tag from before it, so the
 old text said more than the source knew.
+
+### The RabbitMQ connection recovery condition
+
+Set a custom condition on the `ConnectionFactory` with `setConnectionRecoveryTriggeringCondition`. In 0.34.0, a source
+could keep waiting after that condition declined a broker close. The poll now stops the source once the client finishes
+without reopening its channel. Closing or aborting the outer connection leaves the channel closed even if your
+condition accepts the shutdown. For automatic recovery, pass the Java client's own `AutorecoveringConnection`
+as described in [the wrapped connection section](#wrapped-rabbitmq-connections-with-automatic-recovery).
+Any connection decorator must forward shutdown listener registration and the client's shutdown signals for the source
+to detect a close.
+
+When an automatically recovering NIO connection closes its channel, `status()` reports `AWAITING_SHUTDOWN` while
+the source waits for the client's connection shutdown notification. Once the client sends it, the source can report
+`OPEN` during recovery for as long as recovery takes.
+
+Every executor you supply when configuring or opening the connection must accept tasks while the connection is in use.
+This includes the shared consumer executor, shutdown executor, the NIO I/O and connection shutdown executors,
+topology recovery executor, heartbeat executor, and any Netty event loop. Use the client's defaults unless you need
+your own executors.
+
+### Stalled RabbitMQ delivery
+
+If delivery stalls, check the queue for messages waiting to be delivered or acknowledged. The Spring Boot
+`rabbitMqBroker` health indicator for the source reports `status` and `connected`.
+
+| Source status | Spring Boot health | What to check |
+|---|---|---|
+| `OPEN` | `UP` if the connection reports itself open, `DOWN` otherwise | Check for rejected tasks in the executors you supplied to the RabbitMQ client, starting with the shared consumer executor. A rejected task can leave delivery callbacks waiting on an open channel. |
+| `AWAITING_SHUTDOWN` | `DOWN` | If you use a connection decorator, check that it forwards [shutdown listener registration and the client's shutdown signals](#the-rabbitmq-connection-recovery-condition) so the source receives the notification it's waiting for. Check whether the NIO connection shutdown executor rejected the shutdown task. If you haven't set a separate one, check the NIO I/O executor. |
+
+If an executor rejected a task, correct its configuration so it accepts tasks while the connection is in use.
+If delivery stays stalled, close the affected sources and connection, then open a new connection and build the
+sources again. Restarting the application also works if it opens the connection and builds the sources at startup.
+When the connection closes, RabbitMQ requeues any deliveries for which it has yet to receive an acknowledgement.
 
 ## The reactive `executeAndReturnState` emits a non-null state
 
@@ -4737,6 +4821,48 @@ Nothing, unless the action can't take the events after the last stored position 
 often during the replay with `PersistCheckpointDuringCatchupPhase`, or make the action skip an event it has already
 handled.
 
+## A blocking catch-up's `start(true)` starts the wrapped model with `start(false)`
+
+In 0.34.0 `start(true)` on the blocking `StreamCatchupSubscriptionModel`, `DcbCatchupSubscriptionModel` and
+`CatchupSubscriptionModel` usually called `start(true)` on the subscription model it wraps, which then resumed every
+subscription it held paused. Now the catch-up model always calls `start(false)` on the wrapped model, and once that
+call has returned the catch-up model itself resumes each subscription the wrapped model holds paused, as
+`resumeSubscription(id)` does. See [#1820](https://github.com/johanhaleby/occurrent/issues/1820).
+
+### Who is affected
+
+* Code that pauses a subscription, or calls `stop()` or `stopReplay()`, while the wrapped model's `start(..)` runs,
+  for example from a listener or a `StartAt.dynamic(..)` function that the start calls.
+* A wrapped subscription model of your own whose `start(true)` does more than resume the subscriptions it holds
+  paused.
+
+### What changes
+
+* A subscription paused while the wrapped model's `start(..)` ran stays paused once the start has returned, and its
+  action gets no event after the pause has returned. In 0.34.0 the wrapped model's `start(true)` resumed it again.
+* After a `stop()` or a `stopReplay()` made while the wrapped model's `start(..)` ran, the start resumes no
+  subscription and runs no parked replay. A later `start(true)` or `resumeSubscription(id)` does.
+* When the wrapped model's `start(false)` throws and the wrapped model runs afterwards, the catch-up model resumes the
+  subscriptions the wrapped model holds paused, also when the wrapped model threw before it took effect, or after
+  resuming only some of them. In 0.34.0 such a start left the rest paused.
+* The wrapped model's `start(..)` always gets `false`, so anything your wrapped model does only in `start(true)` no
+  longer runs when the catch-up model starts. Once that `start(false)` has returned, the catch-up model calls
+  `resumeSubscription(id)` on it instead, for each subscription it holds paused that the cases above don't leave paused.
+* The catch-up model then waits for the handle each of those resumes returned, as the MongoDB models' own
+  `start(true)` does, so `start(true)` still returns once each change stream has opened or its subscription no longer
+  runs, and still throws a refusal to open. A `start(true)` handed over from an action doesn't wait.
+* The subscriptions the catch-up model resumes are those the wrapped model lists through `IntrospectableSubscriptions`,
+  or, for a wrapped model without it, those made through the catch-up model. A wrapped model of your own without
+  `IntrospectableSubscriptions` resumes a subscription registered directly on it itself. In 0.34.0 its own
+  `start(true)` resumed such a subscription, except when a subscription of the catch-up model was to replay on its
+  resume, was being taken over or was being cancelled, since the catch-up model then resumed only its own.
+
+### What to do
+
+Nothing, unless you wrote the wrapped subscription model yourself and its `start(true)` does work beyond resuming its
+paused subscriptions. Move that work into `start(false)`, or into `resumeSubscription(id)` when it belongs to one
+subscription.
+
 ## A blocking catch-up's start, stop and resume from inside an action take effect once the action has returned
 
 `start(..)` and `stop()` on the blocking `StreamCatchupSubscriptionModel`, `DcbCatchupSubscriptionModel` and
@@ -4744,6 +4870,30 @@ handled.
 against all three. A `start(..)`, `stop()` or `resumeSubscription(id)` called from inside the action of a replay or a
 live call of the same model returns at once and takes effect on another thread once the action has returned. See
 [ADR 177](../architecture/decisions/0177-a-lifecycle-call-takes-effect-at-one-instant-as-in-some-serial-order.md).
+
+If `cancelSubscription(id)` is in progress, `start(true)` can resume the other subscriptions while it waits for that
+cancel. The resume stays pending even if the cancel takes longer than 10 seconds. If the cancel throws and the wrapped
+model keeps that subscription paused, the start resumes it. A successful cancel removes the subscription, and a
+shutdown drops any resume that still waits for the cancel.
+
+`start(true)` skips the checkpoint read for a parked replay. If a replay parks while the start waits for a checkpoint
+outside the model lock, the start stops waiting even after the 10-second preparation deadline. It runs the parked
+replay from the position it already holds if the resume is still due.
+
+The start can return while a deferred checkpoint read is still blocked if a pause, a successful cancel, another
+resume, a stop or a shutdown takes off the queued resume. A successful cancel can do this before the start
+finishes its turn.
+
+When code running inside a start calls `start(true)` again, a subscription whose checkpoint read has returned can
+resume while another read is still blocked. A pending resume continues after the outer start releases the model
+lock. A pause, a successful cancel or a park can reach that subscription while the read is still blocked.
+
+If another call holds the subscription's claim, the relaunch waits for it outside the model lock. If the replay is
+gone and the wrapped model still holds the same subscription paused, the normal resume reads the checkpoint outside
+the lock.
+
+An explicit `resumeSubscription(id)` of an unknown or successfully cancelled id throws
+`UnknownSubscriptionException` even while a concurrent `start(true)` finishes.
 
 ### Who is affected
 
@@ -4782,7 +4932,11 @@ the catch-up is not affected.
   seconds for, such as one whose checkpoint storage doesn't answer, is withdrawn and changes nothing, unless it has
   entered its turn under the model's lock or taken the subscription's claim by then. Either way the calls handed over
   after it go on, and that is logged at `ERROR` too. One that isn't withdrawn takes effect once it finishes, after
-  those calls. A resume that a handed `start(true)` left until after its turn is never withdrawn, and a `stop()`, or a pause or a cancel of that subscription that returns, or a new subscribe of it, made after the start's turn keeps it from changing anything. A `resumeSubscription(id)` of that subscription made while that resume is still to run throws `SubscriptionAlreadyRunningException` and changes nothing, unless a `stop()` came after the start's turn. Made before the action hands a call over, these calls run at once as in 0.34.0.
+  those calls. Made before the action hands a call over, these calls run at once as in 0.34.0.
+* A resume queued by a handed `start(true)` is never withdrawn. A later `stop()`, a successful pause or cancel, or
+  a new registration for the id prevents that resume from changing the subscription. While the start still owes a
+  resume for a registered subscription, an explicit `resumeSubscription(id)` throws
+  `SubscriptionAlreadyRunningException` unless a `stop()` has intervened.
 * After a `stop()` from a replay's action, that replay delivers no further event once the action has returned, also
   when the lifecycle thread hasn't run the `stop()` yet. Other replays can go on to their next event until the
   lifecycle thread runs it. After a `stop()` from a live call's action, the wrapped model can go on delivering live

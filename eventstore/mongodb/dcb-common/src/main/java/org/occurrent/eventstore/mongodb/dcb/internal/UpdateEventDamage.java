@@ -55,6 +55,9 @@ import static org.occurrent.cloudevents.OccurrentCloudEventExtension.POSITION;
 @NullMarked
 public final class UpdateEventDamage {
 
+    /** A string position above the largest value a counter can hold. */
+    public static final long STRING_POSITION_OVERFLOW = -1;
+
     // What DcbCloudEvents joins the tags in a dcbtags string with
     private static final String TAG_SEPARATOR = "\n";
 
@@ -77,6 +80,32 @@ public final class UpdateEventDamage {
      */
     public static Bson positionStoredAsString() {
         return type(POSITION, BsonType.STRING);
+    }
+
+    /**
+     * Reads a stored string position for comparison with a nonnegative counter.
+     *
+     * @return the positive integer value, {@link #STRING_POSITION_OVERFLOW} if it exceeds {@link Long#MAX_VALUE},
+     * or zero for any other stored value
+     */
+    public static long stringPositionForCounter(@Nullable Object stored) {
+        if (!(stored instanceof String position) || position.isEmpty() || position.charAt(0) == '-') {
+            return 0;
+        }
+
+        int firstDigit = position.charAt(0) == '+' ? 1 : 0;
+        long value = 0;
+        for (int i = firstDigit; i < position.length(); i++) {
+            int digit = Character.digit(position.charAt(i), 10);
+            if (digit < 0) {
+                return 0;
+            }
+            // An overflowing prefix still needs its remaining digits checked.
+            if (value != STRING_POSITION_OVERFLOW) {
+                value = value <= (Long.MAX_VALUE - digit) / 10 ? value * 10 + digit : STRING_POSITION_OVERFLOW;
+            }
+        }
+        return value;
     }
 
     /**

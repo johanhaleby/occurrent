@@ -27,6 +27,7 @@ import com.rabbitmq.client.Recoverable;
 import com.rabbitmq.client.ShutdownListener;
 import com.rabbitmq.client.ShutdownSignalException;
 import com.rabbitmq.client.impl.ChannelN;
+import com.rabbitmq.client.impl.recovery.AutorecoveringConnection;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -118,7 +119,8 @@ class RabbitMqDomainEventSourceNonRecoverableChannelTest {
 
     @Test
     void building_a_source_on_a_recoverable_channel_does_not_warn_about_it() throws Exception {
-        RabbitMqDomainEventSource<Object> source = built(mock(Channel.class, withSettings().extraInterfaces(Recoverable.class)));
+        RabbitMqDomainEventSource<Object> source = built(mock(AutorecoveringConnection.class),
+                mock(Channel.class, withSettings().extraInterfaces(Recoverable.class)));
         try {
             assertThat(wrapperWarnings()).isEmpty();
         } finally {
@@ -163,7 +165,10 @@ class RabbitMqDomainEventSourceNonRecoverableChannelTest {
     }
 
     private static RabbitMqDomainEventSource<Object> built(Channel channel) throws Exception {
-        Connection connection = mock(Connection.class);
+        return built(mock(Connection.class), channel);
+    }
+
+    private static RabbitMqDomainEventSource<Object> built(Connection connection, Channel channel) throws Exception {
         when(connection.openChannel()).thenReturn(Optional.of(channel));
         when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class))).thenReturn("consumer-tag-1");
         return RabbitMqDomainEventSource.builder(connection, feed(), QUEUE)

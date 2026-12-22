@@ -36,20 +36,12 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.occurrent.subscription.blocking.durable.catchup.CheckpointStorageConfig.useCheckpointStorage;
 
 /**
- * A {@code start(true)} nested inside another start reads the checkpoint of each subscription the live delegate holds
- * paused on the thread that holds the model lock, and a checkpoint storage that doesn't answer for one subscription holds
- * that thread for good. A {@code shutdown()} from another thread waits for that lock, shuts the live delegate down while it
- * waits, and gives up after {@link AbstractCatchupSubscriptionModel#LIFECYCLE_WAIT} by throwing, as it does behind code a
- * caller supplied, instead of waiting for a storage nobody bounds.
- * <p>
- * Each test asserts with a bounded wait on a shutdown run off the test thread, so a shutdown that never returns fails on
- * its assertion rather than on a timeout.
+ * A shutdown completes while a nested start's checkpoint read is still blocked.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 class StreamCatchupShutdownBehindANestedStartWaitingForAStorageTest {
@@ -62,9 +54,6 @@ class StreamCatchupShutdownBehindANestedStartWaitingForAStorageTest {
     private AnswersNothingForOneSubscription storage;
     private StreamCatchupSubscriptionModel model;
     private final AtomicBoolean acted = new AtomicBoolean();
-    private final AtomicReference<@Nullable Throwable> shutdownThrew = new AtomicReference<>();
-    private final CountDownLatch shutdownReturned = new CountDownLatch(1);
-    private volatile long shutdownTookNanos;
 
     @BeforeEach
     void create_a_model_over_a_wrapped_model_with_a_checkpoint_storage_that_answers_nothing_for_one_subscription() {
@@ -84,43 +73,31 @@ class StreamCatchupShutdownBehindANestedStartWaitingForAStorageTest {
 
     @Test
     @Timeout(60)
-    void a_shutdown_gives_up_behind_a_start_nested_in_a_start_at_function_whose_checkpoint_read_does_not_return_and_has_shut_down_the_live_delegate() throws Exception {
+    void a_shutdown_completes_while_a_start_nested_in_a_start_at_function_has_a_blocked_checkpoint_read() throws Exception {
         // Given two paused subscriptions in a stopped model, the first of which has a function that stops the model and starts it
         givenTwoPausedSubscriptionsInAStoppedModel(() -> {
             if (acted.compareAndSet(false, true)) {
                 model.stop();
+                storage.doesNotAnswerForTheSecondSubscription();
                 model.start(true);
             }
         });
-        startOffTheTestThread();
-        assertThat(storage.readEntered.await(15, TimeUnit.SECONDS)).as("whether the nested start waits for the checkpoint of " + NOT_ANSWERED_FOR).isTrue();
-
-        // When
-        shutDownOffTheTestThread();
-
-        // Then
-        assertTheShutdownGaveUpAndShutTheLiveDelegateDown();
+        assertShutdownCompletesWhileCheckpointIsBlocked();
     }
 
     @Test
     @Timeout(60)
-    void a_shutdown_gives_up_behind_a_start_nested_in_the_start_of_the_live_delegate_whose_checkpoint_read_does_not_return_and_has_shut_down_the_live_delegate() throws Exception {
+    void a_shutdown_completes_while_a_start_nested_in_the_live_delegate_has_a_blocked_checkpoint_read() throws Exception {
         // Given two paused subscriptions in a stopped model, and a live delegate whose start starts the model
         givenTwoPausedSubscriptionsInAStoppedModel(() -> {
         });
         wrapped.beforeStart = () -> {
             if (acted.compareAndSet(false, true)) {
+                storage.doesNotAnswerForTheSecondSubscription();
                 model.start(true);
             }
         };
-        startOffTheTestThread();
-        assertThat(storage.readEntered.await(15, TimeUnit.SECONDS)).as("whether the nested start waits for the checkpoint of " + NOT_ANSWERED_FOR).isTrue();
-
-        // When
-        shutDownOffTheTestThread();
-
-        // Then
-        assertTheShutdownGaveUpAndShutTheLiveDelegateDown();
+        assertShutdownCompletesWhileCheckpointIsBlocked();
     }
 
     private void givenTwoPausedSubscriptionsInAStoppedModel(Runnable onAskedByTheStart) {
@@ -137,44 +114,20 @@ class StreamCatchupShutdownBehindANestedStartWaitingForAStorageTest {
             assertThat(model.isPaused(id)).as("whether " + id + " is paused before the start").isTrue();
         }
         model.stop();
-        storage.doesNotAnswerForTheSecondSubscription();
         armed.set(true);
     }
 
-    private void startOffTheTestThread() {
-        CompletableFuture.runAsync(() -> {
-            try {
-                model.start(true);
-            } catch (Throwable e) {
-                // A start whose nested start the shutdown gave up on may fail once the storage answers
-            }
-        }, daemonExecutor("outer-start"));
-    }
+    private void assertShutdownCompletesWhileCheckpointIsBlocked() throws InterruptedException {
+        CompletableFuture<Void> start = CompletableFuture.runAsync(() -> model.start(true), daemonExecutor("outer-start"));
+        assertThat(storage.readEntered.await(15, TimeUnit.SECONDS)).as("the nested start reads the blocked checkpoint").isTrue();
 
-    private void shutDownOffTheTestThread() {
-        CompletableFuture.runAsync(() -> {
-            long before = System.nanoTime();
-            try {
-                model.shutdown();
-            } catch (Throwable e) {
-                shutdownThrew.set(e);
-            } finally {
-                shutdownTookNanos = System.nanoTime() - before;
-                shutdownReturned.countDown();
-            }
-        }, daemonExecutor("shutdown-under-test"));
-    }
-
-    private void assertTheShutdownGaveUpAndShutTheLiveDelegateDown() throws InterruptedException {
-        // The wait is 10 seconds, so a shutdown that has not returned after twice that waits for the storage for good
-        assertThat(shutdownReturned.await(25, TimeUnit.SECONDS)).as("whether shutdown() returned while the nested start waited for a checkpoint storage that doesn't answer").isTrue();
-        assertThat(shutdownThrew.get()).as("what shutdown() threw").isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining(AbstractCatchupSubscriptionModel.SHUT_DOWN_PAST_A_WAIT);
-        assertThat(Duration.ofNanos(shutdownTookNanos)).as("how long shutdown() took").isLessThan(Duration.ofSeconds(20));
+        assertThat(CompletableFuture.runAsync(model::shutdown, daemonExecutor("shutdown-under-test")))
+                .as("shutdown completes while the checkpoint is still blocked").succeedsWithin(Duration.ofSeconds(5));
+        assertThat(start).as("start returns after shutdown while the checkpoint is still blocked").succeedsWithin(Duration.ofSeconds(5));
         assertThat(wrapped.shutdowns.get()).as("the shutdowns of the live delegate").isPositive();
+        assertThat(inMemory.subscriptionIds()).isEmpty();
     }
 
-    // Reads of the checkpoint of one subscription wait until the test lets them answer, but not those a start makes ahead of its turns on threads of their own, so the read that waits is the nested start's, made on the thread that holds the model lock
     private static final class AnswersNothingForOneSubscription extends InMemoryCheckpointStorage {
         private final CountDownLatch readEntered = new CountDownLatch(1);
         private final CountDownLatch answers = new CountDownLatch(1);
@@ -190,7 +143,7 @@ class StreamCatchupShutdownBehindANestedStartWaitingForAStorageTest {
 
         @Override
         public @Nullable Checkpoint read(String subscriptionId) {
-            if (waits && NOT_ANSWERED_FOR.equals(subscriptionId) && !Thread.currentThread().isVirtual()) {
+            if (waits && NOT_ANSWERED_FOR.equals(subscriptionId)) {
                 readEntered.countDown();
                 try {
                     answers.await(60, TimeUnit.SECONDS);
