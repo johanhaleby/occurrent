@@ -215,8 +215,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // The lifecycle thread of the models whose handed call runs on this thread, see runOnTheLifecycleThreadAndWait
     private static final ThreadLocal<@Nullable Executor> RUNS_ON_THE_LIFECYCLE_THREAD = new ThreadLocal<>();
     // The threads that run the resumes a start(true) left until after its turn, one for each subscription, so one whose
-    // checkpoint storage doesn't answer holds up no other. Platform threads, as HANDED_PER_ID_CALL_THREADS are, since the
-    // live delegate can wait inside synchronized
+    // checkpoint storage doesn't answer holds up no other, unless threads can't be started, see runResumesAtOnce. Platform
+    // threads, as HANDED_PER_ID_CALL_THREADS are, since the live delegate can wait inside synchronized
     private static final ThreadFactory START_RESUME_THREADS = Thread.ofPlatform().daemon().name("occurrent-catchup-start-resume", 0)
             .inheritInheritableThreadLocals(false).factory();
     // How often a replay run again checks, while an earlier attempt's action still runs, whether it should still wait
@@ -2149,13 +2149,20 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
 
     /**
      * Runs each resume on its own thread so each subscription can resume while another waits for its checkpoint.
-     * Waits for every resume and reports failures in list order as {@link #runEach} does.
+     * A resume whose thread can't be started runs on the calling thread after a thread has been tried for every
+     * resume, so two such resumes run one after the other. Waits for every resume and reports failures of the resumes
+     * in list order as {@link #runEach} does. A failure to start a thread isn't thrown.
      */
     private static void runResumesAtOnce(List<Runnable> resumeCalls) {
+        runResumesAtOnce(resumeCalls, START_RESUME_THREADS);
+    }
+
+    static void runResumesAtOnce(List<Runnable> resumeCalls, ThreadFactory threads) {
         List<CompletableFuture<@Nullable Throwable>> resumes = new ArrayList<>();
+        List<Runnable> withoutThread = new ArrayList<>();
         for (Runnable resume : resumeCalls) {
             CompletableFuture<@Nullable Throwable> resumed = new CompletableFuture<>();
-            START_RESUME_THREADS.newThread(() -> {
+            Runnable run = () -> {
                 try {
                     resume.run();
                     resumed.complete(null);
@@ -2163,9 +2170,16 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                     // Every Throwable, thrown on the calling thread once every resume has returned
                     resumed.complete(e);
                 }
-            }).start();
+            };
+            try {
+                threads.newThread(run).start();
+            } catch (Throwable e) {
+                // Such as an OutOfMemoryError for a native thread. The resume still runs, below
+                withoutThread.add(run);
+            }
             resumes.add(resumed);
         }
+        withoutThread.forEach(Runnable::run);
         runEach(resumes, resumed -> {
             awaitUninterruptibly(resumed.thenAccept(failed -> {
             }));
