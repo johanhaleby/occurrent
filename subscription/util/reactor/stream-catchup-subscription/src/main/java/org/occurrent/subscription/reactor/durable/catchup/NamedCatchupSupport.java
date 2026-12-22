@@ -1235,14 +1235,19 @@ final class NamedCatchupSupport {
         return taking;
     }
 
-    // Called with the monitor of taking held, for a takeover of a subscription the caller paused while its takeover was
-    // proposed. Parked until a resume, or a start(true) that returned, launches it, since the wrapped model calls the
-    // action of a paused subscription for no event, and the takeover replay would call it for each event it reads. A
-    // takeover already launched, by a start that held the pause and then threw, hands over paused.
+    // For a takeover of a subscription the caller paused while its takeover was proposed. Parked until a resume, or a
+    // start(true) that returned, launches it, since the wrapped model calls the action of a paused subscription for no
+    // event, and the takeover replay would call it for each event it reads. A takeover already launched, by a start that
+    // held the pause and then threw, hands over paused. The monitor of taking is taken only before its first launch,
+    // since a handover of a launched one can hold it across the wrapped subscribe or resume.
     private static void pauseTakeOver(CatchupState taking) {
         taking.pendingPause.set(true);
         if (taking.launchPending) {
-            taking.parked.set(true);
+            synchronized (taking) {
+                if (taking.launchPending) {
+                    taking.parked.set(true);
+                }
+            }
         }
     }
 
@@ -1816,7 +1821,7 @@ final class NamedCatchupSupport {
     // Once the wrapped start returned, clears each pause the start held that no pause or resume changed since, and adds
     // each replay it unpaused to unpaused. A handover that waited on a pause this start cleared is added to woken, even
     // while another start still holds a pause it found before a pause or a resume changed it. Takes no monitor of a
-    // state, see releaseHeldPauses.
+    // state, for the reason releaseHeldPauses names.
     private void clearHeldPauses(List<HeldPause> held, Set<CatchupState> unpaused, List<Sinks.Empty<Void>> woken) {
         for (HeldPause pause : held) {
             CatchupState state = pause.state();
@@ -1837,8 +1842,8 @@ final class NamedCatchupSupport {
     }
 
     // Adds to woken, once no start holds the pause set now, the handovers that waited on it. Takes no monitor of a
-    // state, since a handover can already hold it across the wrapped subscribe or resume, and the start would wait for
-    // that call to return. PendingPause synchronizes itself.
+    // launched state, since a handover can already hold it across the wrapped subscribe or resume, and the start would
+    // wait for that call to return. PendingPause synchronizes itself.
     private void releaseHeldPauses(List<HeldPause> held, List<Sinks.Empty<Void>> woken) {
         for (HeldPause pause : held) {
             CatchupState state = pause.state();
@@ -1864,19 +1869,19 @@ final class NamedCatchupSupport {
 
     // Called under the lock of the id. A takeover applied while a start held the pause asked for its proposal runs
     // unpaused, as the start resumes it, and waits to hand over, see handOver. Once no start holds that pause and none
-    // that returned cleared it, the pause moves onto the takeover before the takeover is woken, so it hands over paused.
+    // that returned cleared it, the pause is set on the takeover before the hold on the record is released, so every
+    // read by its handover finds the pause held or set.
     private void releasePauseAsked(String subscriptionId, Owned record, PendingPause.Hold hold, List<Sinks.Empty<Void>> woken) {
-        record.pauseAsked.release(hold);
         CatchupState taking = catchingUp.get(subscriptionId);
-        if (taking != null && owned.get(subscriptionId) == record && record.pauseAsked.get()) {
-            synchronized (taking) {
-                if (!taking.handedOver.get() && !taking.cancelled.get()) {
-                    record.pauseAsked.set(false);
-                    pauseTakeOver(taking);
-                    addWake(woken, taking.pendingPause);
-                }
+        if (taking != null && owned.get(subscriptionId) == record && !taking.cancelled.get() && record.pauseAsked.isSetOnceReleased(hold)) {
+            pauseTakeOver(taking);
+            addWake(woken, taking.pendingPause);
+            // Read after the pause is set, so a handover still under way reads it. After a done one it stays on the record
+            if (!taking.handedOver.get()) {
+                record.pauseAsked.set(false);
             }
         }
+        record.pauseAsked.release(hold);
         addWake(woken, record.pauseAsked);
     }
 
@@ -2332,7 +2337,8 @@ final class NamedCatchupSupport {
         volatile Consumer<Object> launcher = launched -> {
         };
         // Written under the state monitor. Set until nextLaunch names the first launch. Volatile, since start(true)
-        // reads it without the monitor to pick the states it claims before its wakes.
+        // reads it without the monitor to pick the states it claims before its wakes, and pauseTakeOver to tell whether
+        // it needs the monitor.
         volatile boolean launchPending = true;
 
         CatchupState(@Nullable HandedOver takesOver) {
@@ -2472,143 +2478,6 @@ final class NamedCatchupSupport {
         // start(true) that reopened the run and then threw resumed nothing, and the proposal the new run reports holds
         // it then. Cleared by a resume and by a start(true) that returned, changed under the per-id lock.
         final PendingPause pauseAsked = new PendingPause();
-    }
-
-    // Whether a pause is asked for, with a count of the changes to it. A start(true) under way holds the pause it found
-    // until the wrapped start returned, see holdPause. A held pause reads as resumed by that start, as it did when the
-    // start cleared it up front, but stays set, so a start that throws doesn't clear it. A pause or a resume during
-    // the start changes it, and then that start no longer holds it. Each start holds the pause at the change it found,
-    // so a start clears only the pause it held, never one set after it, which another start may hold. A handover waits
-    // while a start holds the pause set now, and is woken once none does, see takeWake.
-    static final class PendingPause {
-        static final long NOT_PENDING = -1;
-        private boolean pending;
-        private long changes;
-        private final List<Hold> holds = new ArrayList<>();
-        // What the handovers waiting while the pause set now is held wait for, null when none waits
-        private Sinks.@Nullable Empty<Void> waiters;
-        // No start holds the pause set now any more, and the waiters are still to be woken
-        private boolean wakeDue;
-
-        // One start's hold, at the change of the pause it found, moved to the change a restore made of the pause it held
-        static final class Hold {
-            private long at;
-
-            private Hold(long at) {
-                this.at = at;
-            }
-        }
-
-        // As a caller reads it, so false while a start holds it
-        synchronized boolean get() {
-            return pending && !held();
-        }
-
-        synchronized void set(boolean pending) {
-            boolean wasHeld = held();
-            this.pending = pending;
-            changes++;
-            noteHeldEnded(wasHeld);
-        }
-
-        // A pause of a held pause sets it again, so it holds once the start returned
-        synchronized boolean getAndSet(boolean pending) {
-            boolean was = get();
-            if (was != pending) {
-                set(pending);
-            }
-            return was;
-        }
-
-        // Set whether a start holds it or not
-        synchronized boolean isSet() {
-            return pending;
-        }
-
-        private boolean held() {
-            return pending && holds.stream().anyMatch(hold -> hold.at == changes);
-        }
-
-        private boolean heldBy(Hold hold) {
-            return pending && hold.at == changes && holds.contains(hold);
-        }
-
-        private void noteHeldEnded(boolean wasHeld) {
-            if (wasHeld && !held() && waiters != null) {
-                wakeDue = true;
-            }
-        }
-
-        // Null when no pause is set, so there is nothing to hold
-        synchronized @Nullable Hold hold() {
-            if (!pending) {
-                return null;
-            }
-            Hold hold = new Hold(changes);
-            holds.add(hold);
-            return hold;
-        }
-
-        // What completes once no start holds the pause set now, or null when none holds it. A handover that waited on
-        // it asks again once it completed.
-        synchronized @Nullable Mono<Void> whileHeld() {
-            if (!held()) {
-                return null;
-            }
-            if (waiters == null) {
-                waiters = Sinks.empty();
-            }
-            return waiters.asMono();
-        }
-
-        // What to complete, with no lock held, once no start holds the pause the waiters waited on, null when nothing
-        // is to be woken. A handover runs on the thread that completes it. A wait after this gets a new sink.
-        synchronized Sinks.@Nullable Empty<Void> takeWake() {
-            if (!wakeDue) {
-                return null;
-            }
-            wakeDue = false;
-            Sinks.Empty<Void> woken = waiters;
-            waiters = null;
-            return woken;
-        }
-
-        // Once a wrapped start returned, clears the pause it held unless a pause or a resume changed it since
-        synchronized boolean clearIfHeld(Hold hold) {
-            if (!heldBy(hold)) {
-                return false;
-            }
-            set(false);
-            return true;
-        }
-
-        // Once a start returned, whether it cleared the pause or not
-        synchronized void release(Hold hold) {
-            boolean wasHeld = held();
-            holds.remove(hold);
-            noteHeldEnded(wasHeld);
-        }
-
-        // Answers the change that cleared the pause, or NOT_PENDING when none was set
-        synchronized long clear() {
-            if (!pending) {
-                return NOT_PENDING;
-            }
-            set(false);
-            return changes;
-        }
-
-        // Sets the pause cleared again unless it changed since, held again by the starts that held it as it was cleared
-        synchronized void restore(long cleared) {
-            if (changes == cleared) {
-                set(true);
-                for (Hold hold : holds) {
-                    if (hold.at == cleared - 1) {
-                        hold.at = changes;
-                    }
-                }
-            }
-        }
     }
 
     // A takeover of the live start made lost, proposed by a report from run. heldPaused is whether the wrapped model
