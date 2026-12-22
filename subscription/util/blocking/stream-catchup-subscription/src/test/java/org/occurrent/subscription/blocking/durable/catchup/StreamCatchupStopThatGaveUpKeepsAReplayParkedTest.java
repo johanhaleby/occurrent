@@ -81,6 +81,7 @@ class StreamCatchupStopThatGaveUpKeepsAReplayParkedTest {
 
     private final CountDownLatch listenerWaiting = new CountDownLatch(1);
     private final CountDownLatch listenerMayReturn = new CountDownLatch(1);
+    private final CountDownLatch stopHoldsTheModelLock = new CountDownLatch(1);
     private final AtomicBoolean listenerWaited = new AtomicBoolean();
     private final AtomicInteger catchupStarts = new AtomicInteger();
     private final AtomicBoolean actionOfXFailed = new AtomicBoolean();
@@ -292,6 +293,7 @@ class StreamCatchupStopThatGaveUpKeepsAReplayParkedTest {
         eventStore = new InMemoryEventStore(inMemory).withoutStreamPosition();
         live = new HistoryLosingLiveModel().withoutHistoryBack(new StringBasedCheckpoint("live-start-1"));
         model = new StreamCatchupSubscriptionModel(live, eventStore, new CatchupSubscriptionModelConfig(100));
+        model.runBetweenStoppedAndTheList(stopHoldsTheModelLock::countDown);
         listenerWaitsNow = listenerWaitsWhen;
         model.listenForCatchup(X, aListenerThatWaitsForAStop());
     }
@@ -304,6 +306,7 @@ class StreamCatchupStopThatGaveUpKeepsAReplayParkedTest {
         live = new HistoryLosingLiveModel();
         CatchupSubscriptionModelConfig config = new CatchupSubscriptionModelConfig(100, useCheckpointStorage(storage).andPersistCheckpointDuringCatchupPhaseForEveryNEvents(1));
         model = new StreamCatchupSubscriptionModel(live, eventStore, config);
+        model.runBetweenStoppedAndTheList(stopHoldsTheModelLock::countDown);
         listenerWaitsNow = actionOfXFailed::get;
         model.listenForCatchup(X, aListenerThatWaitsForAStop());
     }
@@ -336,7 +339,9 @@ class StreamCatchupStopThatGaveUpKeepsAReplayParkedTest {
     }
 
     // The stop gives up, and z is resumed after that and before the listener returns, which starts the model the stop left stopped
-    private void resumeZAfterTheStopGaveUp() {
+    private void resumeZAfterTheStopGaveUp() throws InterruptedException {
+        // A resume of z made before the stop holds the model lock can take that lock first, and the stop then pauses z again
+        assertThat(stopHoldsTheModelLock.await(15, TimeUnit.SECONDS)).as("whether the stop holds the model lock before z is resumed").isTrue();
         CompletableFuture<Subscription> resumeOfZ = CompletableFuture.supplyAsync(() -> model.resumeSubscription(Z));
         assertThatTheStopGaveUp();
         assertThat(resumeOfZ).as("the resume of z made while the listener waited").succeedsWithin(A_BOUND_PAST_THE_LIFECYCLE_WAIT_SECONDS, TimeUnit.SECONDS);
