@@ -17,6 +17,7 @@
 package org.occurrent.broker.rabbitmq.blocking;
 
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFailureAction;
+import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryWorker;
 import com.rabbitmq.client.AMQP.BasicProperties;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Consumer;
@@ -32,6 +33,7 @@ import org.occurrent.subscription.push.blocking.PushSubscriptionModel;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.net.URI;
 import java.time.Duration;
@@ -120,10 +122,11 @@ class RabbitMqCloudEventSourceLocalRetryTest {
         verify(channel).basicCancel(TAG);
         verify(channel, times(1)).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
 
-        await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
-            poll();
-            verify(channel, times(2)).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
-        });
+        // The next poll registers nothing until the worker has run the cancelled consumer's end
+        await().atMost(5, TimeUnit.SECONDS).until(worker()::isIdle);
+        poll();
+
+        verify(channel, times(2)).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
         verify(channel).basicCancel(TAG);
         verify(channel, never()).close();
     }
@@ -193,6 +196,12 @@ class RabbitMqCloudEventSourceLocalRetryTest {
         var event = CloudEventBuilder.v1().withId(id).withType("test").withSource(URI.create("urn:test")).build();
         BasicProperties properties = RabbitMqCloudEventMapper.toBasicProperties(event, java.util.Map.of());
         consumer.handleDelivery(TAG, new Envelope(tag, false, "", ""), properties, RabbitMqCloudEventMapper.toBody(event));
+    }
+
+    private RabbitMqDeliveryWorker worker() throws ReflectiveOperationException {
+        Field field = source.getClass().getDeclaredField("worker");
+        field.setAccessible(true);
+        return (RabbitMqDeliveryWorker) field.get(source);
     }
 
     private void poll() throws ReflectiveOperationException {
