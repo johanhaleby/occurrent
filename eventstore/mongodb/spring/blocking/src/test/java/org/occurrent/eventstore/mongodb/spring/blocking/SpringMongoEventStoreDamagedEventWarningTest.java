@@ -422,6 +422,18 @@ class SpringMongoEventStoreDamagedEventWarningTest {
     }
 
     @Test
+    void a_positioned_stream_store_refuses_a_string_position_without_a_counter() {
+        newEventStore().write("stream:1", List.of(event("Defined")));
+        makeTheNewestEventsPositionAString();
+        deleteThePositionCounter(EVENT_COLLECTION);
+
+        assertThatThrownBy(this::newEventStore)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("below the highest position")
+                .hasMessageContaining(EVENT_COLLECTION);
+    }
+
+    @Test
     void a_positioned_stream_store_refuses_to_start_over_a_position_counter_below_the_highest_position() {
         newEventStore().write("stream:1", List.of(event("Defined"), event("Renamed"), event("Archived")));
         giveThePositionCounter(EVENT_COLLECTION, new StoredCounterShapes.Shape("the long 1", 1L, false));

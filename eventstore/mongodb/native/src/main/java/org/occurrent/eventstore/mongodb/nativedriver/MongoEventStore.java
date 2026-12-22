@@ -69,6 +69,7 @@ import org.occurrent.retry.RetryStrategy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.math.BigInteger;
 import java.net.URI;
 import java.time.Duration;
 import java.util.*;
@@ -1522,12 +1523,13 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         // A numeric array element can match the number filter and sort above a scalar position.
         Bson scalarPositions = and(UpdateEventDamage.positionIsANumber(),
                 not(type(OccurrentCloudEventExtension.POSITION, BsonType.ARRAY)));
-        Document highestPositioned = eventCollection.withReadConcern(readConcern).withReadPreference(ReadPreference.primary())
-                .find(scalarPositions)
+        MongoCollection<Document> events = eventCollection.withReadConcern(readConcern).withReadPreference(ReadPreference.primary());
+        Document highestPositioned = events.find(scalarPositions)
                 .sort(descending(OccurrentCloudEventExtension.POSITION))
                 .limit(1)
                 .projection(Projections.include(OccurrentCloudEventExtension.POSITION))
                 .first();
+        BigInteger highestStringPosition = highestStringPosition(events);
         Document counter = positionCollection.withReadConcern(readConcern).withReadPreference(ReadPreference.primary())
                 .find(eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID)).first();
         if (!requireRepairedEvents && UpdateEventDamage.negativeCounter(counter)) {
@@ -1535,13 +1537,33 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         }
         // Positive infinity and numbers too large for a double exceed every valid counter.
         Object position = highestPositioned == null ? null : highestPositioned.get(OccurrentCloudEventExtension.POSITION);
-        if ((position instanceof Number number && number.doubleValue() == Double.POSITIVE_INFINITY)
-                || UpdateEventDamage.wrongCounter(highestPositioned, counter)) {
+        Long counterValue = counter == null ? Long.valueOf(0) : UpdateEventDamage.counterValue(counter.get(DcbMarkerModel.COUNTER_POSITION));
+        if (counterValue == null || (position instanceof Number number && number.doubleValue() == Double.POSITIVE_INFINITY)
+                || UpdateEventDamage.wrongCounter(highestPositioned, counter)
+                || highestStringPosition.compareTo(BigInteger.valueOf(counterValue)) > 0) {
             throw requireRepairedEvents
                     ? UpdateEventRepairValidator.damagedEventsExist(eventCollection.getNamespace().getCollectionName())
                     : UpdateEventRepairValidator.counterBehindEvents(eventCollection.getNamespace().getCollectionName());
         }
-        return counter == null ? 0L : requireNonNull(UpdateEventDamage.counterValue(counter.get(DcbMarkerModel.COUNTER_POSITION)));
+        return counterValue;
+    }
+
+    // The position index finds the strings. Parse them as integers because the index orders them as text.
+    private static BigInteger highestStringPosition(MongoCollection<Document> events) {
+        BigInteger highest = BigInteger.ZERO;
+        try (MongoCursor<Document> cursor = events.find(UpdateEventDamage.positionStoredAsString())
+                .projection(Projections.include(OccurrentCloudEventExtension.POSITION)).iterator()) {
+            while (cursor.hasNext()) {
+                if (cursor.next().get(OccurrentCloudEventExtension.POSITION) instanceof String position) {
+                    try {
+                        highest = highest.max(new BigInteger(position));
+                    } catch (NumberFormatException ignored) {
+                        // The damaged-event check handles strings that hold no integer position.
+                    }
+                }
+            }
+        }
+        return highest;
     }
 
     private static boolean collectionExists(MongoDatabase mongoDatabase, String collectionName) {

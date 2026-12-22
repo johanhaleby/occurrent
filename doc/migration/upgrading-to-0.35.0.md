@@ -137,10 +137,14 @@ other sections compile fine and behave differently, so read them first.
 - [A DCB subscription on a wrapped `CatchupThenPushSubscriptionModel` fails the startup](#a-dcb-subscription-on-a-wrapped-catchupthenpushsubscriptionmodel-fails-the-startup).
   The blocking Spring Boot starter refuses it with `UnsupportedSubscriptionFilterException`. Compiles unchanged.
 - `MongoEventStore`, `SpringMongoEventStore` and `ReactorMongoEventStore` check the counter at startup for DCB
-  stores and stream stores with positions on. They read the highest stored numeric position and then the counter
-  on the primary, once at majority read concern and once at local read concern. At each read concern they refuse
-  an unreadable counter or one below that position, including a missing counter when there are positioned events.
+  stores and stream stores with positions on. They read the highest stored position and then the counter on the
+  primary, once at majority read concern and once at local read concern. They count positions stored as strings
+  by their numeric value, so `"10"` is above `"9"`.
+
+  At each read concern the stores refuse an unreadable counter or one below the highest position, including a
+  missing counter when there are positioned events. This applies even when `requireRepairedEvents` is off.
   The local counter must also cover the value read at majority, even if all positioned events have been deleted.
+
   A store with a valid counter at `Long.MAX_VALUE` can start, read and replay its events. If a batch needs more
   positions than remain, the store throws `IllegalStateException` before it changes the counter or writes an event.
 

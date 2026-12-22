@@ -66,11 +66,9 @@ An update function that returned a replacement event built from scratch, without
 document that matches neither query and that looks like an ordinary stream event. If you ran one of those over
 DCB events, see [the damage this cannot find](#the-damage-this-cannot-find).
 
-From 0.34.0 a store that writes position also runs the first of these itself when it starts, and logs a warning
-naming this runbook when it finds something. It runs only the first, because that is the one that costs nothing, so
-a silent startup rules out a damaged position rather than every kind of damage. Run the second query yourself. By
-default a store that writes no position runs neither query, so run both yourself there unless you turn on the
-setting below.
+A store that writes positions checks the [position counter](#position-counter-repair) at startup. With the
+default settings, if the counter check passes and the store finds a position stored as a string, it logs a
+warning that points to this runbook. Run the tag query yourself to check for missing tag arrays.
 
 Set `EventStoreConfig.Builder.requireRepairedEvents(true)` if you would rather the store refused to start than kept
 accepting conditional appends against a damaged event. It is off by default.
@@ -78,6 +76,8 @@ accepting conditional appends against a damaged event. It is off by default.
 With the setting on, the store checks event positions, tag fields and the counter at startup, including the damage
 both queries above find. A startup that finds no damaged event reads the whole collection. The checks run even on a
 store that turned position off over unpositioned history.
+
+On a store that writes no positions with the setting off, run both queries yourself.
 
 The store can still refuse after a repair run if the tool could not fix an event. Step 5 covers the remaining fixes.
 
@@ -186,9 +186,8 @@ refuses to start while such an event is left, so turn the setting off once you h
 
 **`POSITION_ALREADY_TAKEN`.** Two events claim one position and the unique index refuses the second. Nothing in
 either document says which one is entitled to it. Look at both events and decide, then set the loser's position by
-hand or accept that it stays outside position-ordered reads. If you accept it, the loser's position stays a string,
-and a store with `requireRepairedEvents` on refuses to start while it is there, so turn the setting off once you have
-accepted the loss.
+hand or accept that it stays outside position-ordered reads. If you leave the string, follow
+[the restart rule](#the-restart-rule) before starting with `requireRepairedEvents` off.
 
 **`POSITION_NOT_A_NUMBER`.** The position is not a whole number, a string that does not parse as one or a stored
 fraction, NaN, array or number above the largest `long`. No known Occurrent path produces this, so it points at
@@ -236,11 +235,13 @@ If you cannot tell what the tags were, the tool has nothing to rebuild the tag a
 
 #### Position counter repair
 
-`MongoEventStore`, `SpringMongoEventStore` and `ReactorMongoEventStore` check the
-counter at startup if they write positions or if `requireRepairedEvents` is on. They read the highest numeric
-position and then the counter on the primary, once at majority read concern and once at local read concern.
-At each read concern the counter must be an int32 or int64 at or above zero and cover that position. The lookup
-excludes strings and arrays so a malformed field cannot hide a valid position.
+`MongoEventStore`, `SpringMongoEventStore` and `ReactorMongoEventStore` check the counter at startup if they
+write positions or if `requireRepairedEvents` is on. On the primary, they read the positions and then the
+counter, once at majority read concern and once at local read concern.
+
+At each read concern the counter must be a nonnegative BSON int32 or int64 and at least as high as every position
+visible to that read. The store compares an integer string by its value, so `"10"` is above `"9"`, and skips
+array fields. A store that writes positions checks the counter even when `requireRepairedEvents` is off.
 
 The local counter must also be at least the counter read at majority. This check still applies if you deleted
 the highest positioned events or if no positioned events remain.
@@ -251,9 +252,11 @@ positions than remain, the store throws `IllegalStateException` before it change
 A counter at `Long.MAX_VALUE - 1` has room for one more event. A batch of two fails and the last position remains
 available for a later append.
 
-A missing counter document counts as zero at startup. A new collection can start with no counter, and a collection
-with positive positions cannot. After a lowered counter reaches a majority, it can pass startup if it still covers
-every surviving event. The next append can then reuse a position a consumer already read past.
+A missing counter document counts as zero at startup. A new collection can start with no counter. A single event
+with position `"1"` is enough to make startup fail with no counter.
+
+After a lowered counter reaches a majority, it can pass startup if it still covers every surviving event.
+The next append can then reuse a position a consumer already read past.
 
 A DCB read can return the counter as `lastSequencePosition` even if an append reserved that position and failed.
 Deleting events preserves the counter value, so the highest surviving position can be below both the old
@@ -267,7 +270,8 @@ store is stopped and that in-flight work has finished.
 Establish and record a trusted minimum `<n>` before changing the counter. Use the largest of the bounds you
 establish for these three values:
 
-1. The highest numeric position in the event collection, including any position you restored by hand.
+1. The highest position in the event collection, including positions stored as integer strings and any position
+   you restored by hand.
    Use an event position for `<n>` only if your records explain why that event has that position. If they
    don't, decide how to recover before changing the counter.
 2. Every position any consumer recorded for this store, including `lastSequencePosition`. Check where each
@@ -278,16 +282,20 @@ establish for these three values:
    earlier copies, such as the one left behind by a rename.
    For a double or `Decimal128`, round up the higher of the stored value and the value read through a double.
 
-After the position repairs in this pass, run the following query on the primary and repeat it with
-`readConcern("local")`. Check the higher result against your records before using it for `<n>`.
-Both reads include string positions you've restored as numbers and skip positions still stored as strings.
+After the position repairs in this pass, run these queries on the primary. Repeat both with
+`readConcern("local")`. The first returns the highest BSON numeric position. The second lists positions
+still stored as strings.
 
 ```javascript
 db.events.find({ $expr: { $isNumber: "$position" } }, { position: 1 }).sort({ position: -1 }).limit(1).readConcern("majority")
+db.events.find({ $expr: { $eq: [{ $type: "$position" }, "string"] } }, { position: 1 }).readConcern("majority")
 ```
 
-If a numeric position exceeds the largest int64, follow [the hand-fix instructions](#remaining-event-repairs) to
-record the correction and restore the original value before proceeding.
+Compare integer strings by their exact integer values. Find the highest position across both queries and both
+read concerns, and check it against your records before using it for `<n>`.
+
+If a position exceeds the largest int64, follow [the hand-fix instructions](#remaining-event-repairs) to record
+the correction and restore the original value before proceeding.
 
 The counter is the `position` field of the document with `_id: "dcb"`. Look for it in your event collection's
 companion collection, `events_position` when the event collection is called `events`.
@@ -302,7 +310,7 @@ If a consumer's checkpoint history is unavailable, check how it records position
 records this store's `lastSequencePosition`, a proven upper bound for the counter also bounds what it could
 have recorded.
 
-An empty result for the event query or the absence of a local checkpoint tells you nothing about the old bounds.
+Empty results for the event queries or the absence of a local checkpoint tell you nothing about the old bounds.
 Use `0` only if you know this store has never assigned a position, held a higher counter or had a position
 recorded by a consumer.
 
@@ -367,29 +375,28 @@ db.events.updateOne({ _id: ObjectId("<_id>") }, { $set: { position: NumberLong("
 Write this and the other hand fixes in this step at `w: "majority"`. Include the restored position when you
 recheck `<n>` before the next counter write.
 
-Without such a record, leave the string in place and turn `requireRepairedEvents` off once you have accepted the
-loss. Removing the string does not help. A DCB event without a position is a `POSITION_LOST` event, which keeps the
-store refusing all the same. An event without `dcbtags` and without a position looks like history written before
-position existed, which is [damage this cannot find](#the-damage-this-cannot-find), and the position backfill would
-give it a position it never had. If it is the oldest event, a store without DCB whose position is only on by default
-also turns position off for the whole collection at its next startup.
+If you leave a string after accepting the loss of that event from position-ordered reads, turn
+`requireRepairedEvents` off only after you meet [the restart rule](#the-restart-rule). A store that writes positions
+still refuses startup if the string holds an integer above the counter.
+
+Keep the stored position as evidence. A DCB event with its position removed counts as `POSITION_LOST`. An event
+without `dcbtags` and without a position looks like history written before position existed, and the backfill
+would give it a position it never had. If it is the oldest event, a store without DCB whose position is on by
+default also turns position off for the whole collection at startup.
+[Damage the repair cannot find](#the-damage-this-cannot-find).
 
 When you set a position by hand, use the original position from your records. It has to be above zero, and the
 unique `position` index refuses a value another event holds. Include the restored position when you recheck
 `<n>` before changing the counter.
 
-A store with `requireRepairedEvents` on refuses to start if a position is at or below zero. A store that writes
-positions or has `requireRepairedEvents` on also refuses if a numeric position exceeds the counter. Check both
-limits after the fix and run the third query again after the counter write. Read at majority as in step 6.
+A store with `requireRepairedEvents` on refuses to start if a position is at or below zero. After a hand fix,
+check for nonpositive BSON numeric positions at majority. The query should return no events.
 
 ```javascript
-db.events.find({ position: { $lte: 0 } })
-db.events_position.findOne({ _id: "dcb" })
-db.events.find({ position: { $gt: NumberLong("<counter>") } })
+db.events.find({ position: { $lte: 0 } }).readConcern("majority")
 ```
 
-The first query should find nothing. The second returns the counter document. Fill in its `position` in the
-third query, which should also find nothing.
+After the counter write, [verify the counter and positions at both read concerns](#counter-verification).
 
 **Write down the range this run reported before you do anything else.** The finished-run log line names it,
 `Repaired positions ranged from X to Y`, or says `No position was repaired` when the run has nothing to report. A
@@ -429,8 +436,9 @@ skips the numbers in between.
    repair again. Keep every run's range.
 4. When a run reports no `POSITION_ABOVE_COUNTER` event at or below the counter you last read back, go on to step 6.
 
-A `POSITION_ABOVE_COUNTER` event whose position is still a string can stay above the final counter if you
-decided to leave it, as step 5 describes.
+A `POSITION_ABOVE_COUNTER` event whose position is still a string must also be covered by the final counter.
+If the counter cannot cover it, keep writers and consumers stopped until you can restore the position
+from trusted records.
 If step 6 finds damage, follow [the restart rule](#the-restart-rule) before repeating this loop.
 
 ### 6. [you] Verify
@@ -459,8 +467,6 @@ db.events.countDocuments({ position: { $exists: true }, $expr: { $not: [validPos
 db.events.countDocuments({ dcbtags: { $exists: true }, position: null })
 db.events.countDocuments({ dcbtags: { $exists: true }, $expr: { $not: [validTags] } })
 db.events.countDocuments({ dcbtags: { $exists: false }, dcbTags: { $exists: true } })
-db.events.find({ $expr: validPosition }, { position: 1 }).sort({ position: -1 }).limit(1)
-db.events_position.findOne({ _id: "dcb", $expr: { $in: [{ $type: "$position" }, ["int", "long"]] } })
 ```
 
 `validPosition` holds for a positive integer that fits in a `long`, the only kind of position a store assigns.
@@ -475,14 +481,25 @@ an empty line or whitespace around a tag. The fourth counts a tag array on an ev
 reads return under tags the event does not have. The first
 count can also find a plain stream event whose `position` holds `null`, which the repair neither reports nor fixes,
 since nothing in the document says what it was. To set the position from your records, follow
-[the hand-fix instructions](#remaining-event-repairs). If you accepted the loss, turn `requireRepairedEvents` off.
+[the hand-fix instructions](#remaining-event-repairs). If you accepted the loss, follow
+[the restart rule](#the-restart-rule) before starting with `requireRepairedEvents` off.
 
-Run the last two queries in order. The `find` returns the highest position that matches `validPosition`, if
-there is one. That position must be at or below the counter that `findOne` returns.
+#### Counter verification
 
-The `$type` expression in `findOne` checks the whole `position` field, so it skips doubles and arrays even if an
-array contains an int32 or an int64. If it returns `null`, the counter document is missing or its `position` has
+On the primary, repeat [the two position queries](#the-minimum-safe-counter-value) at majority and local read
+concern. At each read concern, run the counter query after the position queries.
+
+```javascript
+db.events_position.find({ _id: "dcb", $expr: { $in: [{ $type: "$position" }, ["int", "long"]] } }).readConcern("majority")
+```
+
+The `$type` expression checks the whole `position` field, so it skips doubles and arrays even if an
+array contains an int32 or an int64. If the query returns no document, the counter is missing or its `position` has
 the wrong type.
+
+At each read concern, check that the counter is at least `<n>` and at least as high as every position visible
+to that read, including the integer values of any strings. Check that the local counter is at least the majority
+counter.
 
 #### The restart rule
 
@@ -491,13 +508,11 @@ Keep every writer and consumer stopped. Complete these five checks before you re
 1. You established `<n>` from trusted evidence as described in [The minimum safe counter value](#the-minimum-safe-counter-value).
 2. The repair loop in step 5 is stable. Its last run reported no `POSITION_ABOVE_COUNTER` event at or below the counter
    you last read back, and you have restored no position by hand since that run.
-3. The `findOne` above returns the counter at majority, with an int32 or int64 `position` at or above `<n>`.
-4. On a majority read, the four counts are `0` apart from the events you accepted in step 5, and the `find`
-   returns no position above the counter.
-5. For every event an update or hand edit may have touched, use trusted records to establish its original
-   position and verify that it matches what you read at majority. Check every such event, including positions
-   below the maximum returned by the `find`. If the records show that an event had no position, verify that it
-   still has none.
+3. [Counter verification](#counter-verification) passes for both majority and local reads.
+4. On a majority read, the four counts are `0` apart from the events you accepted in step 5.
+5. For every event an update or hand edit may have touched, use trusted records to establish its original position.
+   Verify that it matches what you read at majority, including positions below the highest one found during
+   counter verification. If the records show an event had no position, verify that it still has none.
 
 If you cannot identify all the events an update or hand edit may have touched, or if even one of their positions
 cannot be established from trusted records, keep writers and consumers stopped while you decide how to recover.
@@ -509,14 +524,13 @@ Restart writers and consumers only after these checks pass and [consumer recover
 is complete. Restart writers on 0.34.0 or later so `updateEvent` preserves repaired positions and tags. If the
 counter is at `Long.MAX_VALUE`, keep writers stopped.
 
-The four counts can be above `0` for events you accepted in step 5. Those include events with a position left
-as a string and plain stream events whose `position` holds `null`. The counter still has to cover every
-position that matches `validPosition`, and the records check still applies to every event an update or hand
-edit may have touched.
+The four counts can be above `0` for events you accepted in step 5, including plain stream events whose
+`position` holds `null` and events whose position is still a string. Counter verification and the records
+check still apply.
 
 If the repair or hand fixes were written at `w: 1`, a failover can roll back a restored position or a rebuilt tag
-array after the tool reported success. The counter read-back and the `find` can both pass because the counter is
-a different document and the `find` reads only valid numeric positions.
+array after the tool reported success. Counter verification can still pass if the counter covers the
+old position.
 
 The four counts check for this damage. A position-based or DCB consumer can skip events if the damage is still
 there when it starts.

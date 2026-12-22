@@ -41,6 +41,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.occurrent.cloudevents.OccurrentCloudEventExtension;
 import org.occurrent.eventstore.mongodb.dcb.internal.DcbMarkerModel;
+import org.occurrent.eventstore.mongodb.dcb.internal.UpdateEventDamage;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 
 import java.lang.reflect.InvocationHandler;
@@ -72,6 +73,25 @@ class MongoEventStorePositionCounterTest {
     @Test
     void startup_checks_the_counter_against_an_event_that_is_only_visible_with_local_reads() {
         assertStartupRejectsCounter(1L, 1L, 1L, 100L, ReadConcern.LOCAL);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void startup_rejects_a_string_position_above_the_counter_at_either_read_concern(boolean onlyVisibleLocally) {
+        String counterName = DcbMarkerModel.positionCollectionName("events");
+        long counter = 9_007_199_254_740_992L;
+        assertThatThrownBy(() -> store((collection, concern) -> {
+            if (collection.equals(counterName)) {
+                return new Document(DcbMarkerModel.COUNTER_POSITION, counter);
+            }
+            return onlyVisibleLocally && ReadConcern.MAJORITY.equals(concern)
+                    ? null
+                    : new Document(OccurrentCloudEventExtension.POSITION, "9007199254740993");
+        }, (filter, options) -> {
+            throw new AssertionError("Startup must not reserve a position");
+        }, creation -> {
+            throw new AssertionError("Startup must not create the counter");
+        })).isInstanceOf(IllegalStateException.class).hasMessageContaining("below the highest position");
     }
 
     @ParameterizedTest
@@ -204,11 +224,31 @@ class MongoEventStorePositionCounterTest {
         return proxy(MongoCollection.class, (self, method, args) -> switch (method.getName()) {
             case "getNamespace" -> new MongoNamespace("test", name);
             case "createIndex" -> "index";
-            case "find" -> proxy(FindIterable.class, (find, call, arguments) -> switch (call.getName()) {
-                case "first" -> read.apply(name, readConcern);
-                case "sort", "limit", "projection" -> find;
-                default -> throw new AssertionError("Unexpected find call " + call.getName());
-            });
+            case "find" -> {
+                BsonDocument filter = args == null ? new BsonDocument() : ((Bson) args[0]).toBsonDocument();
+                boolean stringPositions = UpdateEventDamage.positionStoredAsString().toBsonDocument().equals(filter);
+                yield proxy(FindIterable.class, (find, call, arguments) -> switch (call.getName()) {
+                    case "first" -> {
+                        Document document = read.apply(name, readConcern);
+                        yield document != null && filter.containsKey("$and")
+                                && document.get(OccurrentCloudEventExtension.POSITION) instanceof String ? null : document;
+                    }
+                    case "iterator" -> {
+                        Document document = read.apply(name, readConcern);
+                        var matches = (stringPositions && document != null
+                                && document.get(OccurrentCloudEventExtension.POSITION) instanceof String
+                                ? List.of(document) : List.<Document>of()).iterator();
+                        yield proxy(MongoCursor.class, (cursor, next, ignored) -> switch (next.getName()) {
+                            case "hasNext" -> matches.hasNext();
+                            case "next" -> matches.next();
+                            case "close" -> null;
+                            default -> throw new AssertionError("Unexpected cursor call " + next.getName());
+                        });
+                    }
+                    case "sort", "limit", "projection" -> find;
+                    default -> throw new AssertionError("Unexpected find call " + call.getName());
+                });
+            }
             case "estimatedDocumentCount" -> 0L;
             case "getWriteConcern" -> WriteConcern.MAJORITY;
             case "getTimeout" -> null;

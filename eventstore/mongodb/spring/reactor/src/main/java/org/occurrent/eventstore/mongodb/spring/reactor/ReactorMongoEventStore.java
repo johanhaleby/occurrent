@@ -108,6 +108,7 @@ import reactor.util.retry.Retry;
 import reactor.util.retry.RetryBackoffSpec;
 
 import java.lang.reflect.Field;
+import java.math.BigInteger;
 import java.net.URI;
 import java.time.Duration;
 import java.util.*;
@@ -1594,25 +1595,48 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
                 .next()
                 .map(Optional::of)
                 .defaultIfEmpty(Optional.empty())
-                .flatMap(highestPositioned -> mongoTemplate.findOne(counterQuery, Document.class, dcbPositionCollectionName)
+                .zipWhen(ignored -> highestStringPosition(eventStoreCollectionName, mongoTemplate, readConcern))
+                .flatMap(highestPositions -> mongoTemplate.findOne(counterQuery, Document.class, dcbPositionCollectionName)
                         .map(Optional::of)
                         .defaultIfEmpty(Optional.empty())
-                        .flatMap(counter -> {
+                        .map(counter -> {
                             Document counterDocument = counter.orElse(null);
                             if (!requireRepairedEvents && UpdateEventDamage.negativeCounter(counterDocument)) {
-                                return Mono.error(UpdateEventRepairValidator.negativeCounter(eventStoreCollectionName));
+                                throw UpdateEventRepairValidator.negativeCounter(eventStoreCollectionName);
                             }
                             // Positive infinity and numbers too large for a double exceed every valid counter.
-                            Object position = highestPositioned.map(event -> event.get(OccurrentCloudEventExtension.POSITION)).orElse(null);
-                            if ((position instanceof Number number && number.doubleValue() == Double.POSITIVE_INFINITY)
-                                    || UpdateEventDamage.wrongCounter(highestPositioned.orElse(null), counterDocument)) {
-                                return Mono.error(requireRepairedEvents
+                            Document highestPositioned = highestPositions.getT1().orElse(null);
+                            Object position = highestPositioned == null ? null : highestPositioned.get(OccurrentCloudEventExtension.POSITION);
+                            Long counterValue = counterDocument == null ? Long.valueOf(0)
+                                    : UpdateEventDamage.counterValue(counterDocument.get(DcbMarkerModel.COUNTER_POSITION));
+                            if (counterValue == null || (position instanceof Number number && number.doubleValue() == Double.POSITIVE_INFINITY)
+                                    || UpdateEventDamage.wrongCounter(highestPositioned, counterDocument)
+                                    || highestPositions.getT2().compareTo(BigInteger.valueOf(counterValue)) > 0) {
+                                throw requireRepairedEvents
                                         ? UpdateEventRepairValidator.damagedEventsExist(eventStoreCollectionName)
-                                        : UpdateEventRepairValidator.counterBehindEvents(eventStoreCollectionName));
+                                        : UpdateEventRepairValidator.counterBehindEvents(eventStoreCollectionName);
                             }
-                            return Mono.just(counterDocument == null ? 0L
-                                    : requireNonNull(UpdateEventDamage.counterValue(counterDocument.get(DcbMarkerModel.COUNTER_POSITION))));
+                            return counterValue;
                         }));
+    }
+
+    // The position index finds the strings. Parse them as integers because the index orders them as text.
+    private static Mono<BigInteger> highestStringPosition(String eventStoreCollectionName, ReactiveMongoTemplate mongoTemplate,
+                                                          ReadConcern readConcern) {
+        return mongoTemplate.execute(eventStoreCollectionName, collection ->
+                        collection.withReadConcern(readConcern).withReadPreference(ReadPreference.primary())
+                                .find(UpdateEventDamage.positionStoredAsString())
+                                .projection(Projections.include(OccurrentCloudEventExtension.POSITION)))
+                .reduce(BigInteger.ZERO, (highest, event) -> {
+                    if (event.get(OccurrentCloudEventExtension.POSITION) instanceof String position) {
+                        try {
+                            return highest.max(new BigInteger(position));
+                        } catch (NumberFormatException ignored) {
+                            // The damaged-event check handles strings that hold no integer position.
+                        }
+                    }
+                    return highest;
+                });
     }
 
     private static Mono<String> createIndex(String eventStoreCollectionName, ReactiveMongoTemplate mongoTemplate, Bson index, IndexOptions indexOptions) {

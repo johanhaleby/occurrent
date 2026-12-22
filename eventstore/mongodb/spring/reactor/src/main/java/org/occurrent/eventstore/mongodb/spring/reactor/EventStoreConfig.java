@@ -354,34 +354,35 @@ public class EventStoreConfig {
          * written, fail construction with an {@link IllegalStateException}. That is any event whose position is not a
          * positive integer, any DCB event whose {@code dcbtags} has a line that is empty or has whitespace around it or
          * whose {@code dcbTags} index does not hold the tags its {@code dcbtags} lists, any event with a {@code dcbTags}
-         * field and no {@code dcbtags}, a counter that is not an int32 or int64 at or above zero, the types every writer stores, and a position
-         * above the counter, which counts as zero when the counter document is missing, as every read takes it to be.
-         * Reads in position order skip an event with such a position, read it wrong or fail on it, and with no counter
-         * they return nothing. DCB reads find a DCB event by its index alone, so they skip it under a tag the index
+         * field and no {@code dcbtags}, or a counter that fails the startup check described below.
+         * Reads in position order can skip, misread or fail on an event with a damaged position.
+         * DCB reads find a DCB event by its index alone, so they skip it under a tag the index
          * lacks or find it under one it does not have, and a conditional append can then miss a conflict with a DCB
          * event they skip. Occurrent's own {@code updateEvent}
          * produced such events in 0.33.0 or earlier, by storing a position as a string or by dropping a DCB event's
          * {@code dcbTags} index, its position, or both, and a position set by hand can produce one too. A non DCB event
          * with no position field at all is what {@code requireBackfilledPosition} checks.
          *
-         * <p>{@code requireRepairedEvents} is off by default. A store that writes positions still checks the counter
-         * against the highest numeric position on the primary at both majority and local read concern.
-         * The counter read at local read concern must also be at least the counter read at majority.
-         * The store warns about positions stored as strings. Turn this setting on to refuse startup when the
-         * collection contains any of the damaged events described above.
+         * <p>The startup counter check runs if the store writes positions or {@code requireRepairedEvents} is on.
+         * At both majority and local read concern on the primary, the counter must be a nonnegative BSON int32
+         * or int64 and at least as high as every position the read can see. The store compares a position stored
+         * as an integer string by its value. A missing counter document counts as zero.
+         *
+         * <p>The local counter must also be at least the majority counter, even if no positioned events remain.
+         * Both checks apply to a store that writes positions even when {@code requireRepairedEvents} is off.
+         *
+         * <p>{@code requireRepairedEvents} is off by default. If the counter check passes with the setting off,
+         * the store logs a warning when it finds a position stored as a string. Turn the setting on to refuse
+         * startup when the collection contains any of the damaged events described above.
          *
          * <p>A valid counter at {@link Long#MAX_VALUE} still allows startup, reads and replays. An append that needs
          * more positions throws {@link IllegalStateException} without changing the counter or events.
          *
          * <p>An event the repair described in {@code doc/runbooks/update-event-repair.md} cannot fix, such as a DCB
          * event whose position is gone, can keep the store from starting until you fix it by hand, as step 5 of that
-         * runbook describes, or turn this off once you have accepted it. Step 6 of that runbook runs the same checks
-         * as queries. No index can compare a {@code dcbTags} index with {@code dcbtags}, so a startup that finds no
-         * damage reads the whole collection.
-         *
-         * <p>This applies whether or not the store writes position, since the two ways a store ends up writing none
-         * are {@code withoutStreamPosition()} and position being turned off at startup over unpositioned history,
-         * and neither means the damage stopped mattering.
+         * runbook describes. Step 6 of the runbook shows how to verify the events and the counter before restarting.
+         * With the setting on, startup checks the collection for damaged events even if the store writes no
+         * positions. If it finds no damage, it reads the whole collection.
          *
          * @return The same {@code Builder} instance.
          */
