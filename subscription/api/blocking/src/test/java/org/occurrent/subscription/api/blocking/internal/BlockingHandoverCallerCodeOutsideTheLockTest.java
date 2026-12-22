@@ -379,7 +379,7 @@ class BlockingHandoverCallerCodeOutsideTheLockTest {
         Hold replaying = new Hold();
         AtomicBoolean extractorReturned = new AtomicBoolean();
         BlockingHandover<String, String> handover = handover(holdingOn("h", replaying),
-                marking(extracting.firstTimeFor("k"), extractorReturned));
+                marking(extracting.firstTimeFor("k"), "k", extractorReturned));
         Future<Boolean> catchUp = executor.submit(() -> handover.catchUp(new Source(List.of("h"), false)));
         replaying.awaitEntered();
         Caller caller = startCaller(() -> handover.accept("k"));
@@ -413,7 +413,7 @@ class BlockingHandoverCallerCodeOutsideTheLockTest {
         Hold replaying = new Hold();
         AtomicBoolean extractorReturned = new AtomicBoolean();
         BlockingHandover<String, String> handover = handover(holdingOn("h", replaying),
-                marking(extracting.firstTimeFor("k"), extractorReturned));
+                marking(extracting.firstTimeFor("k"), "k", extractorReturned));
         Future<Boolean> catchUp = executor.submit(() -> handover.catchUp(new Source(List.of("h"), false)));
         replaying.awaitEntered();
         Caller caller = startCaller(() -> handover.accept("k"));
@@ -440,7 +440,7 @@ class BlockingHandoverCallerCodeOutsideTheLockTest {
         Hold replaying = new Hold();
         AtomicBoolean extractorReturned = new AtomicBoolean();
         BlockingHandover<String, String> handover = BlockingHandover.create(holdingOn("h", replaying),
-                marking(extracting.firstTimeFor("k"), extractorReturned),
+                marking(extracting.firstTimeFor("k"), "k", extractorReturned),
                 new CatchupThenLiveOptions(CatchupThenLiveOptions.DEFAULT_DEDUP_CACHE_SIZE, 1), NOUN);
         BlockingHandover<String, String> other = feederOf(handover);
         Future<Boolean> catchUp = executor.submit(() -> handover.catchUp(new Source(List.of("h"), false)));
@@ -471,6 +471,83 @@ class BlockingHandoverCallerCodeOutsideTheLockTest {
         assertThat(delivered).containsExactly("h");
     }
 
+    @Test
+    void a_payload_whose_caller_gave_up_before_its_key_was_read_does_not_fail_the_catch_up() {
+        Hold extracting = new Hold();
+        Hold replaying = new Hold();
+        AtomicBoolean extractorReturned = new AtomicBoolean();
+        Function<String, String> holdingOnP1 = marking(extracting.firstTimeFor("p1"), "p1", extractorReturned);
+        BlockingHandover<String, String> handover = handover(holdingOn("h", replaying), payload -> {
+            if (payload.equals("p2")) {
+                throw new IllegalStateException("no key");
+            }
+            return holdingOnP1.apply(payload);
+        });
+        Future<Boolean> catchUp = executor.submit(() -> handover.catchUp(new Source(List.of("h"), false)));
+        replaying.awaitEntered();
+        assertThat(executor.submit(() -> handover.acceptReportingDelivery("p1"))).succeedsWithin(WAIT);
+        Caller caller = startCaller(() -> handover.accept("p2"));
+        awaitWaiting(new AtomicReference<>(caller.thread()));
+        replaying.release();
+        extracting.awaitEntered();
+
+        caller.thread().interrupt();
+
+        assertThat(caller.outcome()).failsWithin(WAIT)
+                .withThrowableOfType(ExecutionException.class)
+                .havingCause()
+                .isInstanceOf(BlockingHandover.PreDispatchRefusalException.class)
+                .withMessage(HandoverMessages.interruptedBeforeApplied(NOUN));
+        assertThat(extractorReturned).isFalse();
+        extracting.release();
+        assertThat(catchUp).succeedsWithin(WAIT).isEqualTo(true);
+        assertThat(executor.submit(() -> handover.accept("later"))).succeedsWithin(WAIT);
+        assertThat(delivered).containsExactly("h", "p1", "later");
+    }
+
+    @ParameterizedTest
+    @EnumSource(LateKey.class)
+    void a_payload_whose_caller_gave_up_while_its_key_was_read_does_not_fail_the_catch_up(LateKey lateKey) {
+        Hold extracting = new Hold();
+        Hold replaying = new Hold();
+        AtomicBoolean extractorReturned = new AtomicBoolean();
+        BlockingHandover<String, String> handover = handover(holdingOn("h", replaying), payload -> {
+            if (!payload.equals("p2")) {
+                return payload;
+            }
+            extracting.hold();
+            extractorReturned.set(true);
+            if (lateKey == LateKey.THROWS) {
+                throw new IllegalStateException("no key");
+            }
+            return null;
+        });
+        Future<Boolean> catchUp = executor.submit(() -> handover.catchUp(new Source(List.of("h"), false)));
+        replaying.awaitEntered();
+        assertThat(executor.submit(() -> handover.acceptReportingDelivery("p1"))).succeedsWithin(WAIT);
+        Caller caller = startCaller(() -> handover.accept("p2"));
+        awaitWaiting(new AtomicReference<>(caller.thread()));
+        replaying.release();
+        extracting.awaitEntered();
+
+        caller.thread().interrupt();
+
+        assertThat(caller.outcome()).failsWithin(WAIT)
+                .withThrowableOfType(ExecutionException.class)
+                .havingCause()
+                .isInstanceOf(BlockingHandover.PreDispatchRefusalException.class)
+                .withMessage(HandoverMessages.interruptedBeforeApplied(NOUN));
+        assertThat(extractorReturned).isFalse();
+        extracting.release();
+        assertThat(catchUp).succeedsWithin(WAIT).isEqualTo(true);
+        assertThat(executor.submit(() -> handover.accept("later"))).succeedsWithin(WAIT);
+        assertThat(delivered).containsExactly("h", "p1", "later");
+    }
+
+    private enum LateKey {
+        THROWS, RETURNS_NULL
+    }
+
     private record Caller(Thread thread, Future<?> outcome) {
     }
 
@@ -481,11 +558,11 @@ class BlockingHandoverCallerCodeOutsideTheLockTest {
         return new Caller(thread, outcome);
     }
 
-    private static Function<String, String> marking(Function<String, String> extractor, AtomicBoolean returnedForK) {
+    private static Function<String, String> marking(Function<String, String> extractor, String marked, AtomicBoolean returned) {
         return payload -> {
             String key = extractor.apply(payload);
-            if (payload.equals("k")) {
-                returnedForK.set(true);
+            if (payload.equals(marked)) {
+                returned.set(true);
             }
             return key;
         };

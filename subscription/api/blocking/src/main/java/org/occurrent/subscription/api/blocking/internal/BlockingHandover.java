@@ -646,7 +646,7 @@ public final class BlockingHandover<T, K> {
                 if (held.answer == Answer.PENDING) {
                     // Taken out of the buffer so a caller that gives up does not leave its place taken. One the drain
                     // already took may still be applied, and the redelivery that follows is de-duplicated.
-                    buffer.remove(held);
+                    held.answered = buffer.remove(held);
                     throw new PreDispatchRefusalException(this, HandoverMessages.interruptedBeforeApplied(noun), e);
                 }
             }
@@ -1958,9 +1958,23 @@ public final class BlockingHandover<T, K> {
         if (undecided.isEmpty()) {
             return goLiveOrStop(drain, stopsRequestedBefore);
         }
+        List<Held<T>> keyed = new ArrayList<>(undecided.size());
         List<K> keys = new ArrayList<>(undecided.size());
         for (Held<T> buffered : undecided) {
-            keys.add(dedupKeyToDecideWith(buffered.payload));
+            if (hasLeftBuffer(buffered)) {
+                continue;
+            }
+            try {
+                keys.add(dedupKeyToDecideWith(buffered.payload));
+                keyed.add(buffered);
+            } catch (VirtualMachineError | LinkageError fatal) {
+                throw fatal;
+            } catch (Throwable e) {
+                // A payload that left the buffer while its key was read must not fail the drain for the others
+                if (!hasLeftBuffer(buffered)) {
+                    throw e;
+                }
+            }
         }
         synchronized (lock) {
             throwIfBufferOverflowedUnderLock();
@@ -1971,8 +1985,8 @@ public final class BlockingHandover<T, K> {
             alreadyReplayed = new ArrayList<>();
             repeats = new ArrayList<>();
             repeatKeys = new ArrayList<>();
-            for (int i = 0; i < undecided.size(); i++) {
-                Held<T> buffered = undecided.get(i);
+            for (int i = 0; i < keyed.size(); i++) {
+                Held<T> buffered = keyed.get(i);
                 // The copied payloads still in the buffer are at its front, in the same order. One that is not next
                 // was answered or given up on while the keys were read.
                 if (buffer.peek() != buffered) {
@@ -2059,6 +2073,12 @@ public final class BlockingHandover<T, K> {
             lock.notifyAll();
         }
         return false;
+    }
+
+    private boolean hasLeftBuffer(Held<T> undecided) {
+        synchronized (lock) {
+            return undecided.answered;
+        }
     }
 
     // Ends the drain once the buffer was found empty. The source is asked outside the lock, so the buffer is read again
@@ -2674,6 +2694,7 @@ public final class BlockingHandover<T, K> {
         private @Nullable Throwable failure;
         // Guarded by lock. Whether a drain has answered this payload, which is also set for one nobody waits on, so a
         // drain an interrupt cut short puts back exactly the payloads it did not get to.
+        // Also set when a stop, a failure or a caller that gives up takes the payload out of the buffer.
         private boolean answered;
 
         private Held(T payload, boolean awaited) {
