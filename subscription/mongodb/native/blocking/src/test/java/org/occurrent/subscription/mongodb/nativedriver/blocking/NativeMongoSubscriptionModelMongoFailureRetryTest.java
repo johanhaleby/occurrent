@@ -84,6 +84,8 @@ class NativeMongoSubscriptionModelMongoFailureRetryTest {
     private static final MongoDBContainer mongoDBContainer = FailPoint.container();
 
     private final ConcurrentHashMap<String, AtomicInteger> commandsStarted = new ConcurrentHashMap<>();
+    // Run on the thread that sends the command, before it is sent
+    private final ConcurrentHashMap<String, Runnable> whenStarted = new ConcurrentHashMap<>();
     private MongoClient mongoClient;
     private ExecutorService executor;
     private NativeMongoSubscriptionModel subscriptionModel;
@@ -94,6 +96,8 @@ class NativeMongoSubscriptionModelMongoFailureRetryTest {
             @Override
             public void commandStarted(CommandStartedEvent event) {
                 commandsStarted.computeIfAbsent(event.getCommandName(), name -> new AtomicInteger()).incrementAndGet();
+                whenStarted.getOrDefault(event.getCommandName(), () -> {
+                }).run();
             }
         };
         mongoClient = MongoClients.create(MongoClientSettings.builder()
@@ -277,6 +281,37 @@ class NativeMongoSubscriptionModelMongoFailureRetryTest {
             assertThat(event.getThrowableProxy()).isNull();
         });
         assertThat(started("aggregate")).isEqualTo(1);
+    }
+
+    @Test
+    void an_attempt_that_fails_after_shutdown_is_logged_once_at_debug_and_never_at_warn() {
+        // Shutting down while the command is in flight, since a shutdown during a backoff ends the retry without a new attempt
+        FailPoint.closingTheConnectionOf(mongoClient, "hostInfo", FailPoint.times(1));
+        whenStarted.put("hostInfo", subscriptionModel::shutdown);
+        Logger modelLog = (Logger) LoggerFactory.getLogger(NativeMongoSubscriptionModel.class);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        Level originalLevel = modelLog.getLevel();
+        modelLog.addAppender(appender);
+        modelLog.setLevel(Level.DEBUG);
+        try {
+            assertTimeoutPreemptively(Duration.ofSeconds(30), () ->
+                    assertThatThrownBy(() -> subscriptionModel.globalCheckpoint())
+                            .satisfies(e -> assertThat(MongoCommons.isTransientFailure(e)).isTrue()));
+        } finally {
+            modelLog.setLevel(originalLevel);
+            modelLog.detachAppender(appender);
+            appender.stop();
+        }
+
+        List<ILoggingEvent> failures = appender.list.stream()
+                .filter(event -> event.getFormattedMessage().contains("for the global checkpoint"))
+                .collect(Collectors.toList());
+        assertThat(failures).hasSize(1).allSatisfy(event -> {
+            assertThat(event.getLevel()).isEqualTo(Level.DEBUG);
+            assertThat(event.getFormattedMessage()).contains("shutting down");
+        });
+        assertThat(started("hostInfo")).isEqualTo(1);
     }
 
     @Test
