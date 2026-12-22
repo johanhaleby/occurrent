@@ -247,10 +247,12 @@ class SpringMongoSagaStateStoreQuarantineEndedTest {
         StoredSaga handed = codec.encode(active("order-1", "handed another state", 2));
         boolean ended = store.compareAndSaveQuarantineEnded(handed, 1, QUARANTINE_ID);
 
-        Document after = rawInstance("order-1");
+        Document written = rawInstance("order-1");
+        Document after = StoredInstanceIds.withoutInstanceId(written);
         SagaEnvelope<String> found = envelopes.findWithoutState("order-1").orElseThrow();
         assertAll(
                 () -> assertThat(ended).isTrue(),
+                () -> assertThat(written.get("instanceId")).as("the instance id is kept").isEqualTo(before.get("instanceId")),
                 () -> assertThat(after.get(SagaCodec.STATE)).as("the stored state").isNotNull().isEqualTo(before.get(SagaCodec.STATE)),
                 () -> assertThat(envelopes.find("order-1").orElseThrow().state()).isEqualTo("original"),
                 () -> assertThat(found.status()).isEqualTo(SagaStatus.ACTIVE),

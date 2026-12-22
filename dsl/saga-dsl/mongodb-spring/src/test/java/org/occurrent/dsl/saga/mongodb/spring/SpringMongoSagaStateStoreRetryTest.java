@@ -220,6 +220,38 @@ class SpringMongoSagaStateStoreRetryTest {
     }
 
     @Test
+    void a_delete_retried_after_the_first_remove_took_effect_keeps_a_new_instance_with_the_same_creation_time() {
+        // Given
+        String sagaId = "order-12";
+        var envelopes = SagaEnvelopes.of(new SpringMongoSagaStateStore<>(healthy(), COLLECTION, Payment.class), null);
+        assertThat(envelopes.compareAndSave(sagaId, payment(sagaId), 0)).isTrue();
+        var sameCreationTime = new SagaEnvelope<>(sagaId, new Payment(99L), SagaStatus.ACTIVE, 1, List.of(), Map.of(), null,
+                payment(sagaId).createdAt(), NOW, null, null, true, null, Map.of(), null);
+        AtomicInteger retries = new AtomicInteger();
+        RetryStrategy retry = RetryStrategy.retry().maxAttempts(2).onBeforeRetry(failure -> {
+            retries.incrementAndGet();
+            assertThat(client.getDatabase(database).getCollection(COLLECTION)
+                    .withReadPreference(ReadPreference.primary()).withReadConcern(ReadConcern.LOCAL)
+                    .find(Filters.eq("_id", sagaId)).first()).as("the first remove took effect").isNull();
+            assertThat(envelopes.compareAndSave(sagaId, sameCreationTime, 0)).isTrue();
+        });
+        var store = new SpringMongoSagaStateStore<>(healthy(), COLLECTION, Payment.class, null, retry);
+
+        // When
+        try (FailPoint failure = FailPoint.answeringWithAWriteConcernError(client, "delete", 1, WRITE_CONCERN_FAILED)) {
+            store.delete(sagaId);
+        }
+
+        // Then
+        assertAll(
+                () -> assertThat(retries.get()).isEqualTo(1),
+                () -> assertThat(deletes.get()).as("delete commands sent, including the retry").isEqualTo(2),
+                () -> assertThat(envelopes.find(sagaId)).as("the instance created before the retry")
+                        .hasValueSatisfying(instance -> assertThat(instance.state()).isEqualTo(new Payment(99L)))
+        );
+    }
+
+    @Test
     void a_delete_that_selected_no_instance_keeps_an_instance_created_before_its_write() {
         String sagaId = "order-10";
         var envelopes = SagaEnvelopes.of(new SpringMongoSagaStateStore<>(healthy(), COLLECTION, Payment.class), null);

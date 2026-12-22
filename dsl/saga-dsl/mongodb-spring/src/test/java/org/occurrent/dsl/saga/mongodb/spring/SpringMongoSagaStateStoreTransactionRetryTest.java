@@ -461,10 +461,14 @@ class SpringMongoSagaStateStoreTransactionRetryTest {
         }
 
         private SkippedInput saveNewQuarantinedInstance(String sagaId, SpringMongoSagaStateStore<Payment> store) {
+            return saveNewQuarantinedInstance(sagaId, store, NOW);
+        }
+
+        private SkippedInput saveNewQuarantinedInstance(String sagaId, SpringMongoSagaStateStore<Payment> store, Instant createdAt) {
             String quarantineId = "q-new";
             var failure = new SagaFailure(sagaId + "@10", 10L, NOW, IllegalStateException.class.getName(), "boom", null, quarantineId);
             var instance = new SagaEnvelope<>(sagaId, new Payment(99L), SagaStatus.QUARANTINED, 1, List.of(),
-                    Map.of(), null, NOW, NOW, null, null, true, failure, Map.of(), 1L);
+                    Map.of(), null, createdAt, NOW, null, null, true, failure, Map.of(), 1L);
             var skipped = new SkippedInput(0, sagaId + "@10", heldEvent(sagaId + "@10"));
             assertThat(SagaEnvelopes.of(store, null).compareAndSaveSkipped(store, instance, 0, quarantineId, skipped)).isTrue();
             return skipped;
@@ -584,6 +588,30 @@ class SpringMongoSagaStateStoreTransactionRetryTest {
             assertThat(sentOf("findAndModify")).as("the commit retry leaves the transaction body alone").isEqualTo(1);
             assertThat(setup.find(sagaId)).as("the new quarantined instance").isPresent();
             assertThat(setup.findSkippedInputs(sagaId, "q-new", 10)).containsExactlyElementsOf(newInputs);
+        }
+
+        @Test
+        void retrying_the_delete_transaction_keeps_a_new_quarantined_instance_with_the_same_creation_time() {
+            // Given
+            String sagaId = "order-19";
+            var setup = aQuarantinedInstanceWithTwoRecords(sagaId, storeOn(template, RetryStrategy.none()));
+            List<SkippedInput> newInputs = new ArrayList<>();
+            var store = storeOn(template, RetryStrategy.retry().maxAttempts(2).onBeforeRetry(failure -> {
+                setup.delete(sagaId);
+                newInputs.add(saveNewQuarantinedInstance(sagaId, setup, quarantined(sagaId, 1).createdAt()));
+            }));
+
+            // When
+            try (FailPoint failure = FailPoint.failing(client, "findAndModify", 1, WRITE_CONFLICT, MongoException.TRANSIENT_TRANSACTION_ERROR_LABEL)) {
+                store.delete(sagaId);
+            }
+
+            // Then
+            assertThat(newInputs).hasSize(1);
+            assertAll(
+                    () -> assertThat(setup.find(sagaId)).as("the new quarantined instance").isPresent(),
+                    () -> assertThat(setup.findSkippedInputs(sagaId, "q-new", 10)).as("the new instance's skipped input").containsExactlyElementsOf(newInputs)
+            );
         }
 
         @Test

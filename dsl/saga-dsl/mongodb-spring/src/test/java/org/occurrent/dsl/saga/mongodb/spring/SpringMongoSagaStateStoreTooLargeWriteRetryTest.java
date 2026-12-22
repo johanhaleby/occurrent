@@ -63,8 +63,9 @@ import static org.junit.jupiter.api.Assertions.assertAll;
  * caller after one attempt, whatever its retry strategy retries. The attempts are counted as the calls of the
  * {@link FlakyMongoTemplate} that reach {@code execute}, which every write goes through, and a control shows that a
  * transient failure of the same write is counted twice, so the count tells a retry from none. The driver refuses to
- * insert a document over the limit before it sends it, and the server refuses an update whose statement is small but
- * whose resulting document would go over it, which is how it refuses a replacement of a stored instance as well.
+ * insert a document over the limit before it sends it, the server refuses an update whose statement is small but whose
+ * resulting document would go over it, and it refuses a replacement of a stored instance that holds a string of 16 MiB
+ * or more.
  */
 @Testcontainers
 @DisplayNameGeneration(ReplaceUnderscores.class)
@@ -80,7 +81,9 @@ class SpringMongoSagaStateStoreTooLargeWriteRetryTest {
     private static final int RETRIES_THE_STRATEGY_WOULD_MAKE = 5;
     // The server's refusal of an update whose resulting document is over 16 MiB
     private static final int UPDATE_RESULT_TOO_LARGE = 17419;
-    // What MongoDB 8.3 and later answers instead, BSONObjectTooLarge
+    // The server's refusal of a replacement holding a string of 16 MiB or more, RCString too large
+    private static final int STRING_TOO_LARGE = 16493;
+    // What MongoDB 8.3 and later answers instead of 17419, BSONObjectTooLarge
     private static final int BSON_OBJECT_TOO_LARGE = 10334;
     // Any other server refusal, which the strategy retries
     private static final int SOME_OTHER_SERVER_ERROR = 9999;
@@ -215,7 +218,7 @@ class SpringMongoSagaStateStoreTooLargeWriteRetryTest {
 
         assertAll(
                 () -> assertThat(serverFailure(thrown)).as("the server refused it").isNotNull(),
-                () -> assertThat(serverFailure(thrown).getCode()).isEqualTo(UPDATE_RESULT_TOO_LARGE),
+                () -> assertThat(serverFailure(thrown).getCode()).isEqualTo(STRING_TOO_LARGE),
                 () -> assertThat(template.calls() - before).as("one attempt, never retried").isEqualTo(1)
         );
     }
