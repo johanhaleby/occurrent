@@ -1626,6 +1626,48 @@ class BlockingHandoverTest {
         }
     }
 
+    @Test
+    void a_waiting_catch_up_completes_when_recording_the_key_of_the_delivery_it_waits_for_throws() throws Exception {
+        // Given
+        CountDownLatch delivering = new CountDownLatch(1);
+        CountDownLatch releaseDelivery = new CountDownLatch(1);
+        AtomicBoolean keysBroken = new AtomicBoolean();
+        BlockingHandover<String, FragileKey> handover = BlockingHandover.create(payload -> {
+            delivering.countDown();
+            awaitLatch(releaseDelivery);
+            keysBroken.set(true);
+        }, payload -> new FragileKey(payload, payload.hashCode(), () -> failKeyIf(keysBroken.get())),
+                CatchupThenLiveOptions.defaults(), NOUN);
+        handover.catchUp(source(List.of(), true));
+        FutureTask<Void> accept = new FutureTask<>(() -> handover.accept("a"), null);
+        FutureTask<Boolean> catchUp = new FutureTask<>(() -> handover.catchUp(source(List.of(), false)));
+        Thread accepting = new Thread(accept, "accepting");
+        Thread replaying = new Thread(catchUp, "replaying");
+        try {
+            accepting.start();
+            awaitLatch(delivering);
+            replaying.start();
+            awaitWaiting(replaying);
+
+            // When
+            releaseDelivery.countDown();
+
+            // Then
+            assertThat(accept).failsWithin(Duration.ofSeconds(5))
+                    .withThrowableOfType(ExecutionException.class)
+                    .havingRootCause()
+                    .withMessage("bad key");
+            assertThat(catchUp).as("the catch-up that was waiting for the delivery of a")
+                    .succeedsWithin(Duration.ofSeconds(5));
+        } finally {
+            releaseDelivery.countDown();
+            accepting.interrupt();
+            replaying.interrupt();
+            accepting.join(TimeUnit.SECONDS.toMillis(5));
+            replaying.join(TimeUnit.SECONDS.toMillis(5));
+        }
+    }
+
     private static Object dedupKeyOf(Object reservation) {
         try {
             Field keyField = reservation.getClass().getDeclaredField("key");

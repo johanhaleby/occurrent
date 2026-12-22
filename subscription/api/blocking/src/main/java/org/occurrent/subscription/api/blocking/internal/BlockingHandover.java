@@ -2592,7 +2592,6 @@ public final class BlockingHandover<T, K> {
         }
         synchronized (lock) {
             reservations.forEach(this::release);
-            lock.notifyAll();
         }
     }
 
@@ -2603,9 +2602,11 @@ public final class BlockingHandover<T, K> {
     }
 
     // Assumes lock is held. Marked first, so the removal matches this reservation by reference and compares no key.
+    // Wakes the waiters here, so a release on the way out of a throw cannot leave a catch-up asleep.
     private void release(Reservation reservation) {
         reservation.released = true;
         inFlight.remove(reservation);
+        lock.notifyAll();
     }
 
     private K dedupKey(T payload) {
