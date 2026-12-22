@@ -31,7 +31,7 @@ import java.lang.reflect.Field;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashSet;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -1394,11 +1394,11 @@ class BlockingHandoverTest {
         AtomicBoolean offeredDuringPause = new AtomicBoolean();
         Field inFlightField = BlockingHandover.class.getDeclaredField("inFlight");
         inFlightField.setAccessible(true);
-        inFlightField.set(handover, new HashSet<String>() {
+        inFlightField.set(handover, new HashMap<Object, Object>() {
             @Override
-            public boolean remove(Object key) {
-                boolean removed = super.remove(key);
-                if (removed && key.equals("A") && pauseAtReleaseOfA.compareAndSet(true, false)) {
+            public Object remove(Object reservation) {
+                Object removed = super.remove(reservation);
+                if (removed != null && dedupKeyOf(reservation).equals("A") && pauseAtReleaseOfA.compareAndSet(true, false)) {
                     pausedAtReleaseOfA.countDown();
                     while (!offeredDuringPause.get()) {
                         try {
@@ -1453,6 +1453,217 @@ class BlockingHandoverTest {
             releaseRedelivery.countDown();
             first.interrupt();
             catchUp.interrupt();
+        }
+    }
+
+    @Test
+    void a_later_catch_up_delivers_both_payloads_after_a_round_interrupted_by_a_key_whose_release_would_throw() {
+        // Given
+        CountDownLatch replaying = new CountDownLatch(1);
+        CountDownLatch releaseReplay = new CountDownLatch(1);
+        AtomicBoolean keysBroken = new AtomicBoolean();
+        AtomicBoolean interrupted = new AtomicBoolean();
+        List<String> applied = new CopyOnWriteArrayList<>();
+        BlockingHandover<String, FragileKey> handover = BlockingHandover.create(payload -> {
+            if (payload.equals("h")) {
+                replaying.countDown();
+                awaitLatch(releaseReplay);
+            }
+            applied.add(payload);
+        }, payload -> new FragileKey(payload, payload.hashCode(), () -> {
+            if (payload.equals("bad") && interrupted.compareAndSet(false, true)) {
+                Thread.currentThread().interrupt();
+                keysBroken.set(true);
+            }
+            failKeyIf(keysBroken.get());
+        }), CatchupThenLiveOptions.defaults(), NOUN);
+        ExecutorService executor = Executors.newCachedThreadPool();
+        try {
+            Future<Boolean> catchUp = executor.submit(() -> handover.catchUp(source(List.of("h"), false)));
+            awaitLatch(replaying);
+            handover.acceptReportingDelivery("a");
+            handover.acceptReportingDelivery("bad");
+            releaseReplay.countDown();
+            assertThat(catchUp).failsWithin(Duration.ofSeconds(5))
+                    .withThrowableOfType(ExecutionException.class)
+                    .havingRootCause()
+                    .withMessage("bad key");
+            keysBroken.set(false);
+
+            // When
+            Future<Boolean> later = executor.submit(() -> handover.catchUp(source(List.of(), true)));
+
+            // Then
+            assertThat(later).as("the catch-up after the interrupted round").succeedsWithin(Duration.ofSeconds(5));
+            assertThat(applied).containsExactly("h", "a", "bad");
+            // A catch-up that replays waits until no delivery holds a key
+            assertThat(executor.submit(() -> handover.catchUp(source(List.of(), false))))
+                    .as("a replaying catch-up once both payloads are delivered")
+                    .succeedsWithin(Duration.ofSeconds(5));
+        } finally {
+            releaseReplay.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void a_key_sharing_its_hash_with_a_delivery_still_running_is_released_when_its_equals_throws_after_a_failed_delivery() {
+        // Given
+        CountDownLatch deliveringA = new CountDownLatch(1);
+        CountDownLatch releaseA = new CountDownLatch(1);
+        AtomicBoolean keysBroken = new AtomicBoolean();
+        AtomicBoolean failedB = new AtomicBoolean();
+        List<String> applied = new CopyOnWriteArrayList<>();
+        BlockingHandover<String, FragileKey> handover = BlockingHandover.create(payload -> {
+            if (payload.equals("a")) {
+                deliveringA.countDown();
+                awaitLatch(releaseA);
+            } else if (failedB.compareAndSet(false, true)) {
+                keysBroken.set(true);
+                throw new IllegalStateException("delivery of b failed");
+            }
+            applied.add(payload);
+        }, payload -> new FragileKey(payload, 1, () -> failKeyIf(keysBroken.get())), CatchupThenLiveOptions.defaults(), NOUN);
+        handover.catchUp(source(List.of(), true));
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> a = executor.submit(() -> handover.acceptReportingDelivery("a"));
+            awaitLatch(deliveringA);
+            Throwable thrownByB = catchThrowable(() -> handover.acceptReportingDelivery("b"));
+            keysBroken.set(false);
+
+            // When
+            handover.acceptReportingDelivery("b");
+
+            // Then
+            assertSoftly(softly -> {
+                softly.assertThat(thrownByB).as("what the failed delivery of b threw").hasMessage("delivery of b failed");
+                softly.assertThat(applied).as("what was applied while a was still running").containsExactly("b");
+            });
+            releaseA.countDown();
+            assertThat(a).succeedsWithin(Duration.ofSeconds(5));
+        } finally {
+            releaseA.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void a_later_catch_up_delivers_a_drained_payload_again_when_recording_its_key_throws() {
+        // Given
+        CountDownLatch replaying = new CountDownLatch(1);
+        CountDownLatch releaseReplay = new CountDownLatch(1);
+        AtomicBoolean keysBroken = new AtomicBoolean();
+        AtomicBoolean brokeKeys = new AtomicBoolean();
+        List<String> applied = new CopyOnWriteArrayList<>();
+        BlockingHandover<String, FragileKey> handover = BlockingHandover.create(payload -> {
+            if (payload.equals("h")) {
+                replaying.countDown();
+                awaitLatch(releaseReplay);
+            }
+            applied.add(payload);
+            if (payload.equals("a") && brokeKeys.compareAndSet(false, true)) {
+                keysBroken.set(true);
+                Thread.currentThread().interrupt();
+            }
+        }, payload -> new FragileKey(payload, payload.hashCode(), () -> failKeyIf(keysBroken.get())),
+                CatchupThenLiveOptions.defaults(), NOUN);
+        ExecutorService executor = Executors.newCachedThreadPool();
+        try {
+            Future<Boolean> catchUp = executor.submit(() -> handover.catchUp(source(List.of("h"), false)));
+            awaitLatch(replaying);
+            handover.acceptReportingDelivery("a");
+            handover.acceptReportingDelivery("b");
+            releaseReplay.countDown();
+            assertThat(catchUp).failsWithin(Duration.ofSeconds(5))
+                    .withThrowableOfType(ExecutionException.class)
+                    .havingRootCause()
+                    .withMessage("bad key");
+            keysBroken.set(false);
+
+            // When
+            Future<Boolean> later = executor.submit(() -> handover.catchUp(source(List.of(), true)));
+
+            // Then
+            assertThat(later).as("the catch-up after the failed round").succeedsWithin(Duration.ofSeconds(5));
+            assertThat(applied).containsExactly("h", "a", "a", "b");
+        } finally {
+            releaseReplay.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void a_live_payload_is_delivered_again_when_recording_its_key_threw_after_its_first_delivery() {
+        // Given
+        AtomicBoolean keysBroken = new AtomicBoolean();
+        AtomicBoolean brokeKeys = new AtomicBoolean();
+        List<String> applied = new CopyOnWriteArrayList<>();
+        BlockingHandover<String, FragileKey> handover = BlockingHandover.create(payload -> {
+            applied.add(payload);
+            if (brokeKeys.compareAndSet(false, true)) {
+                keysBroken.set(true);
+                Thread.currentThread().interrupt();
+            }
+        }, payload -> new FragileKey(payload, payload.hashCode(), () -> failKeyIf(keysBroken.get())),
+                CatchupThenLiveOptions.defaults(), NOUN);
+        handover.catchUp(source(List.of(), true));
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            assertThat(executor.submit(() -> handover.acceptReportingDelivery("a"))).failsWithin(Duration.ofSeconds(5))
+                    .withThrowableOfType(ExecutionException.class)
+                    .havingRootCause()
+                    .withMessage("bad key");
+            keysBroken.set(false);
+
+            // When
+            handover.acceptReportingDelivery("a");
+
+            // Then
+            assertThat(applied).containsExactly("a", "a");
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    private static Object dedupKeyOf(Object reservation) {
+        try {
+            Field keyField = reservation.getClass().getDeclaredField("key");
+            keyField.setAccessible(true);
+            return keyField.get(reservation);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError("inFlight no longer holds reservations with a key field", e);
+        }
+    }
+
+    private static void failKeyIf(boolean broken) {
+        if (broken) {
+            throw new IllegalStateException("bad key");
+        }
+    }
+
+    // A dedup key whose hashCode and equals run the test's check first
+    private static final class FragileKey {
+        private final String id;
+        private final int hash;
+        private final Runnable check;
+
+        private FragileKey(String id, int hash, Runnable check) {
+            this.id = id;
+            this.hash = hash;
+            this.check = check;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            check.run();
+            return other instanceof FragileKey key && id.equals(key.id);
+        }
+
+        @Override
+        public int hashCode() {
+            check.run();
+            return hash;
         }
     }
 
