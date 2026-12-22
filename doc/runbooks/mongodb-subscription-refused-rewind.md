@@ -14,9 +14,9 @@ If the checkpoint has neither operation time nor a resume token, `waitUntilStart
    record saved with its write version. Verify you can restore it. Read back any edit or restore before restarting writers.
 4. Verify replay and live delivery on every rebuilt read model before switching readers.
 
-If you can't meet these rules, keep the current process and store running and do not rebuild.
-An `InMemoryEventStore` loses its history at process exit. A store built with `oldFeed::accept` keeps sending
-appends to the old feed.
+If you can't follow these rules, keep the current process and store running. Use MongoDB in production and
+`InMemoryEventStore` for tests and experiments. To recover an in-memory run, restart the test or experiment
+from its own event history if you can recreate that history.
 
 ## Fresh state under a new subscription id
 

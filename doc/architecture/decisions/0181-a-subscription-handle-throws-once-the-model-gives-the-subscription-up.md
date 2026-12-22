@@ -59,7 +59,7 @@ handle reports as not started.
   `UnsupportedStartAtException` with the lost checkpoint.
 * If a history-loss listener throws before taking over, the retry strategy decides whether to try again. If it gives
   up, the worker keeps the id without recording a history-loss refusal.
-  [Listener retry logs and recovery](../../runbooks/mongodb-subscription-refused-rewind.md#listener-retries-that-give-up)
+  See the [listener retry logs](../../runbooks/mongodb-subscription-refused-rewind.md#listener-retries-that-give-up).
 * A replacement start that returns the pending dynamic `StartAt` itself also ends the rewind if its checkpoint is
   refused. The earlier rewind stays pending if a replacement supplies the refused checkpoint directly or by calling
   `pending.get(ctx)`. A plain resume can encounter the same refusal when it retries that rewind. A start with a valid
@@ -76,7 +76,7 @@ handle reports as not started.
 ## Consequences
 
 * A fresh registration can deliver while an old handler is still running because cancel frees the id without
-  waiting for it. A checkpoint ahead of the retained state can skip events. See the
+  waiting for it. When you need to rebuild, leave the stored checkpoint in place and follow the
   [recovery runbook](../../runbooks/mongodb-subscription-refused-rewind.md).
 * A caller that waits on a kept handle, such as a readiness check that calls `waitUntilStarted(Duration.ZERO)`, gets an
   `UnsupportedStartAtException` when the model refuses or holds the subscription as described above. It has to
