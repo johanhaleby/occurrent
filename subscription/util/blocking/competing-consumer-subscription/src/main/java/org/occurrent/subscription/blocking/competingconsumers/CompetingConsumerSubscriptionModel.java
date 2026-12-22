@@ -1026,7 +1026,7 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
                         // Nothing acts on a refusal of a cancelled consumer, and shutdown no longer finds it, so a handle
                         // waiting for that throws what the wrapped model refused with, once the id is free
                         if (startRefusal != null) {
-                            startRefusal.actedOn();
+                            startRefusal.forgotten();
                         }
                     }
                 }));
@@ -4567,7 +4567,7 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
             addOnce(failures, e);
         }
         // Nothing acts on a refusal from here, so a handle waiting for that throws what the wrapped model refused with
-        startRefusals.values().forEach(StartRefusal::actedOn);
+        startRefusals.values().forEach(StartRefusal::forgotten);
         startRefusals.clear();
         givenUp.clear();
         heldAfterARefusal.clear();
@@ -5550,10 +5550,7 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
     // then. Acted on at once when the subscription's lock is free, and otherwise by a try once the call holding it has
     // returned, or once the subscribe making the consumer has returned
     private void startRefused(String subscriptionId, UnsupportedStartAtException refused) {
-        actOnReport(subscriptionId, startRefusal -> {
-            startRefusal.reportedAt = Instant.now();
-            startRefusal.reported.set(refused);
-        });
+        actOnReport(subscriptionId, startRefusal -> startRefusal.reported(refused));
     }
 
     // Told as a refusal is, see startRefused, once the wrapped model holds a consumer paused, because it got no position
@@ -5718,8 +5715,7 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
         if (forget) {
             forgetTheRefusedStart(key, startRefusal, refused);
         } else {
-            startRefusal.reported.compareAndSet(refused, null);
-            startRefusal.actedOn();
+            startRefusal.refusalSettled(refused);
         }
     }
 

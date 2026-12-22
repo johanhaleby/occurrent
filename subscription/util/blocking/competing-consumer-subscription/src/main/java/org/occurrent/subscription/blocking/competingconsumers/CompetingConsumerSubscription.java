@@ -7,8 +7,10 @@ import org.occurrent.subscription.api.blocking.Subscription;
 
 import java.time.Duration;
 import java.time.Instant;
-import java.util.Objects;
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.StringJoiner;
@@ -69,28 +71,46 @@ public class CompetingConsumerSubscription implements Subscription {
 
     @Override
     public boolean waitUntilStarted(Duration timeout) {
-        startRefusal.throwIfRefused();
+        if (startRefusal.isRefused()) {
+            // The id is free, so nothing is waited for. The wrapped handle is only asked what it refused with
+            startRefusal.throwIfRefused(refusalOfTheWrappedHandle());
+        }
         long started = System.nanoTime();
         try {
             return getSubscription().map(s -> s.waitUntilStarted(timeout)).orElse(true);
         } catch (UnsupportedStartAtException refusedInTheWrappedModel) {
             // The wrapped handle throws as soon as the wrapped model refused, before the model here has given the lease
-            // back and freed the id, so a subscribe of the id right after the throw could find it still in use. A wrapped
-            // model that holds the subscription paused instead says so, which ends the wait once the model here has held
-            // it paused too and given the lease back, or has found that the hold ended first
+            // back and freed the id, so a subscribe of the id right after the throw could find it still in use. The wait
+            // ends once the model here has acted on the report of this refusal, by freeing the id, by finding that the
+            // wrapped model runs or holds the subscription again, or for a hold by holding it paused too
             startRefusal.awaitActedOn(refusedInTheWrappedModel, timeout, started);
-            startRefusal.throwIfRefused();
+            startRefusal.throwIfRefused(refusedInTheWrappedModel);
             throw refusedInTheWrappedModel;
         }
     }
 
-    // Shared by every handle made for one competing consumer, from its subscribe until the model forgets it. A refusal
-    // the model acted on ends the wait of every handle, so after one it acted on without forgetting the consumer, a
-    // handle whose wrapped handle a later refusal throws from no longer waits, and can throw before the id is free. That
-    // includes a handle a resume returns. A wait per refusal could not tell which report a handle's refusal is, since
-    // the wrapped model can throw before it reports, and waiting for the wrong one would hold the handle until the wait
-    // runs out. A hold can be told apart. The wrapped model gives each copy of a held refusal, the one a handle throws and
-    // the one each listener gets, the same cause, so a handle waits for the report of its own hold.
+    // What the wrapped handle throws without waiting, or null when it throws no refusal. The caller's interrupt is
+    // cleared while the handle is asked, since a handle may answer an interrupted caller before it reads its refusal
+    private @Nullable UnsupportedStartAtException refusalOfTheWrappedHandle() {
+        boolean interrupted = Thread.interrupted();
+        try {
+            getSubscription().ifPresent(s -> s.waitUntilStarted(Duration.ZERO));
+            return null;
+        } catch (UnsupportedStartAtException refusal) {
+            return refusal;
+        } catch (RuntimeException notARefusal) {
+            return null;
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    // Shared by every handle made for one competing consumer, from its subscribe until the model forgets it. The wrapped
+    // model gives every copy of one refusal or hold the same cause, so a handle waits for the report with the cause of
+    // what it caught, and a report of another run, such as one from before a pause and a resume, doesn't end that wait.
+    // Forgetting the consumer ends every wait, since the id is free by then
     static final class StartRefusal {
         // The longest a handle waits for the model to act. A report can fail to come, and the caller's timeout can be
         // endless. A subscribe of the id after the handle gave up acts on a report the model has not acted on yet
@@ -109,26 +129,52 @@ public class CompetingConsumerSubscription implements Subscription {
         // Only waited for when the wrapped model reports its refusals, since nothing would act on one otherwise
         private final boolean reportedByTheWrappedModel;
         private final Object monitor = new Object();
-        // Set once a refusal was acted on, and once the consumer is cancelled or the model shuts down
-        private boolean actedOn;
-        // The causes of the holds whose report the model acted on, or dropped because the hold had ended. A late report
-        // of a subscribe cancelled since adds one no handle of this subscribe waits for
-        private final Set<Throwable> settledHolds = new HashSet<>();
+        // Set once a refusal forgot the consumer, and once the consumer is cancelled or the model shuts down
+        private boolean forgotten;
+        // The causes of the refusals reported and not acted on yet, oldest first
+        private final List<Throwable> refusalsNotActedOn = new ArrayList<>();
+        // The causes of the refusals and holds whose report the model acted on without forgetting the consumer, or
+        // dropped because the hold had ended. A late report of a subscribe cancelled since adds one no handle of this
+        // subscribe waits for
+        private final Set<Throwable> settled = new HashSet<>();
 
         StartRefusal(boolean reportedByTheWrappedModel) {
             this.reportedByTheWrappedModel = reportedByTheWrappedModel;
         }
 
-        void refused(UnsupportedStartAtException refusal) {
-            refused = refusal;
-            actedOn();
+        // Told by the wrapped model, under the monitor of the competing consumer model
+        void reported(UnsupportedStartAtException refusal) {
+            synchronized (monitor) {
+                refusalsNotActedOn.add(heldBy(refusal));
+            }
+            reportedAt = Instant.now();
+            reported.set(refusal);
         }
 
-        // Once a refusal was acted on without forgetting the consumer, and once the consumer is cancelled or the model
-        // shuts down
-        void actedOn() {
+        void refused(UnsupportedStartAtException refusal) {
+            refused = refusal;
+            forgotten();
+        }
+
+        // Once a refusal forgot the consumer, and once the consumer is cancelled or the model shuts down
+        void forgotten() {
             synchronized (monitor) {
-                actedOn = true;
+                forgotten = true;
+                monitor.notifyAll();
+            }
+        }
+
+        // Once the report of this refusal was acted on without forgetting the consumer. The reports before it are settled with
+        // it, since the model acts on the state of the consumer and not on the report. One that came after it stays
+        // until it is acted on
+        void refusalSettled(UnsupportedStartAtException refusal) {
+            synchronized (monitor) {
+                reported.compareAndSet(refusal, null);
+                int actedOn = refusalsNotActedOn.indexOf(heldBy(refusal));
+                List<Throwable> settledNow = refusalsNotActedOn.subList(0, actedOn + 1);
+                settled.addAll(settledNow);
+                settledNow.clear();
+                settled.add(heldBy(refusal));
                 monitor.notifyAll();
             }
         }
@@ -136,7 +182,7 @@ public class CompetingConsumerSubscription implements Subscription {
         // Once a report of a hold was acted on, or dropped because the hold had ended
         void holdSettled(UnsupportedStartAtException report) {
             synchronized (monitor) {
-                settledHolds.add(heldBy(report));
+                settled.add(heldBy(report));
                 monitor.notifyAll();
             }
         }
@@ -151,7 +197,7 @@ public class CompetingConsumerSubscription implements Subscription {
             Throwable hold = heldBy(thrown);
             synchronized (monitor) {
                 try {
-                    while (!actedOn && !settledHolds.contains(hold)) {
+                    while (!forgotten && !settled.contains(hold)) {
                         long now = System.nanoTime();
                         long left = Math.min(timeoutNanos - (now - started), LONGEST_WAIT_NANOS - (now - failed));
                         if (left <= 0) {
@@ -171,14 +217,25 @@ public class CompetingConsumerSubscription implements Subscription {
             return cause == null ? refusal : cause;
         }
 
-        // A copy for every handle that throws it, so a caller adding to what it caught changes nothing another caller gets
-        private void throwIfRefused() {
+        private boolean isRefused() {
+            return refused != null;
+        }
+
+        // A copy for every handle that throws it, so a caller adding to what it caught changes nothing another caller gets.
+        // The model forgets the consumer on whichever report it reads once the wrapped model no longer has it, which can
+        // be a late one of a cancelled subscribe of the id or of an earlier run, so a handle that caught a refusal with
+        // another cause throws what it caught
+        private void throwIfRefused(@Nullable UnsupportedStartAtException caught) {
             UnsupportedStartAtException refusal = refused;
-            if (refusal != null) {
-                UnsupportedStartAtException copy = new UnsupportedStartAtException(refusal.startAt(), requireNonNull(refusal.getMessage()));
-                copy.initCause(refusal);
-                throw copy;
+            if (refusal == null) {
+                return;
             }
+            if (caught != null && heldBy(caught) != heldBy(refusal)) {
+                throw caught;
+            }
+            UnsupportedStartAtException copy = new UnsupportedStartAtException(refusal.startAt(), requireNonNull(refusal.getMessage()));
+            copy.initCause(refusal);
+            throw copy;
         }
     }
 }
