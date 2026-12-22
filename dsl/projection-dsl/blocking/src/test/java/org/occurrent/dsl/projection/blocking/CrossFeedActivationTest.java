@@ -28,8 +28,10 @@ import org.occurrent.eventstore.api.PositionRange;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import org.occurrent.filter.Filter;
 import org.occurrent.subscription.GlobalCheckpoint;
+import org.occurrent.subscription.RoutingOutcome;
 import org.occurrent.subscription.api.blocking.internal.BlockingHandover;
 import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
+import org.occurrent.subscription.internal.HandoverMessages;
 
 import java.lang.reflect.Field;
 import java.net.URI;
@@ -39,6 +41,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -515,6 +518,175 @@ class CrossFeedActivationTest {
         } finally {
             liveA.cancel(true);
         }
+    }
+
+    @Test
+    void waiting_on_a_feed_is_refused_when_the_extractor_has_queued_its_go_live() throws Exception {
+        List<String> appliedB = new CopyOnWriteArrayList<>();
+        CatchupProjectionFeed<Event> b = feed("b", "history-b", event -> appliedB.add(event.id()), new Marker(), Event::id);
+        Future<?> buffered = bufferedBehindTheDrain(b, new Event("held"));
+
+        Future<?> liveA = deliveryWhoseExtractorRuns(() -> {
+            b.goLive();
+            b.acceptAndWait(new Event("to-b"));
+        });
+
+        assertRefusedFromAnotherHandover(liveA);
+        assertThat(buffered).succeedsWithin(WAIT);
+        await().atMost(WAIT).until(b::isReadyForLiveDelivery);
+        assertThat(appliedB).containsExactly("held");
+    }
+
+    @Test
+    void waiting_on_a_feed_is_refused_when_the_extractor_has_queued_its_catch_up() {
+        List<String> appliedB = new CopyOnWriteArrayList<>();
+        CatchupProjectionFeed<Event> b = feed("b", "history-b", event -> appliedB.add(event.id()), new Marker(), Event::id);
+
+        Future<?> liveA = deliveryWhoseExtractorRuns(() -> {
+            b.catchUp();
+            b.acceptAndWait(new Event("to-b"));
+        });
+
+        assertRefusedFromAnotherHandover(liveA);
+        await().atMost(WAIT).untilAsserted(() -> {
+            assertThat(b.isReadyForLiveDelivery()).isTrue();
+            assertThat(appliedB).containsExactly("history-b");
+        });
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @ValueSource(strings = {"goLive", "catchUp"})
+    void waiting_on_a_domain_feed_is_refused_when_the_extractor_has_queued_its_activation_under_it(String activation) {
+        List<String> appliedB = new CopyOnWriteArrayList<>();
+        InMemoryEventStore store = new InMemoryEventStore();
+        store.write("b", converter.toCloudEvents(List.of(new Event("history-b"))));
+        DomainEventFeed<Event> b = new DomainEventFeed<>(store, converter, Event::id, new Marker());
+        b.register("b", event -> appliedB.add(event.id()), Filter.all());
+        b.liveFeedReady();
+        AtomicBoolean queued = new AtomicBoolean();
+
+        Future<?> liveA = deliveryWhoseExtractorRuns(() -> {
+            queued.set(BlockingHandover.deferActivation(b, () -> {
+                if (activation.equals("goLive")) {
+                    b.goLive("b");
+                } else {
+                    b.catchUp("b");
+                }
+            }));
+            b.acceptAndWait(new Event("to-b"));
+        });
+
+        assertRefusedFromAnotherHandover(liveA);
+        assertThat(queued).isTrue();
+        // Delivered only once the queued activation has run
+        await().atMost(WAIT).until(() -> b.acceptOrDefer(new Event("after")) == RoutingOutcome.DELIVERED);
+        assertThat(appliedB).containsExactlyElementsOf(activation.equals("goLive")
+                ? List.of("after") : List.of("history-b", "after"));
+    }
+
+    // B goes live only after a replay that needs A's monitor, which A's extractor holds
+    @Test
+    void an_extractor_is_refused_when_it_waits_on_a_feed_whose_replay_feeds_the_extractors_feed() {
+        CountDownLatch replaying = new CountDownLatch(1);
+        CountDownLatch extracting = new CountDownLatch(1);
+        List<String> appliedA = new CopyOnWriteArrayList<>();
+        List<String> appliedB = new CopyOnWriteArrayList<>();
+        AtomicReference<CatchupProjectionFeed<Event>> feedB = new AtomicReference<>();
+        CatchupProjectionFeed<Event> a = feed("a", "history-a", event -> appliedA.add(event.id()), new Marker(), event -> {
+            if (event.id().equals("to-a")) {
+                extracting.countDown();
+                feedB.get().acceptAndWait(new Event("to-b"));
+            }
+            return event.id();
+        });
+        a.goLive();
+        CatchupProjectionFeed<Event> b = feed("b", "history-b", event -> {
+            if (event.id().equals("history-b")) {
+                replaying.countDown();
+                heldUntil(extracting);
+                a.acceptAndWait(new Event("from-b-replay"));
+            }
+            appliedB.add(event.id());
+        }, new Marker(), Event::id);
+        feedB.set(b);
+
+        Future<?> replay = executor.submit(() -> b.catchUp());
+        reached(replaying, "b replaying");
+        Future<?> liveA = executor.submit(() -> a.acceptAndWait(new Event("to-a")));
+
+        assertRefusedFromAnotherHandover(liveA);
+        assertThat(replay).succeedsWithin(WAIT);
+        assertThat(b.isReadyForLiveDelivery()).isTrue();
+        assertThat(appliedA).containsExactly("from-b-replay");
+        assertThat(executor.submit(() -> b.acceptAndWait(new Event("to-b")))).succeedsWithin(WAIT);
+        assertThat(appliedB).containsExactly("history-b", "to-b");
+    }
+
+    @Test
+    void an_extractor_is_refused_when_it_waits_on_a_draining_feed() throws Exception {
+        CountDownLatch draining = new CountDownLatch(1);
+        CountDownLatch finishDrain = new CountDownLatch(1);
+        List<String> appliedB = new CopyOnWriteArrayList<>();
+        CatchupProjectionFeed<Event> b = feed("b", "history-b", event -> {
+            if (event.id().equals("held")) {
+                draining.countDown();
+                heldUntil(finishDrain);
+            }
+            appliedB.add(event.id());
+        }, new Marker(), Event::id);
+        Future<?> buffered = bufferedBehindTheDrain(b, new Event("held"));
+        Future<?> goLive = executor.submit(() -> b.goLive());
+        try {
+            reached(draining, "b draining");
+
+            Future<?> liveA = deliveryWhoseExtractorRuns(() -> b.acceptAndWait(new Event("to-b")));
+
+            assertRefusedFromAnotherHandover(liveA);
+            assertThat(goLive).isNotDone();
+        } finally {
+            finishDrain.countDown();
+        }
+
+        assertThat(goLive).succeedsWithin(WAIT);
+        assertThat(buffered).succeedsWithin(WAIT);
+        assertThat(executor.submit(() -> b.acceptAndWait(new Event("to-b")))).succeedsWithin(WAIT);
+        assertThat(appliedB).containsExactly("held", "to-b");
+    }
+
+    @Test
+    void an_extractor_can_wait_on_a_live_feed_whose_catch_up_it_has_queued() {
+        List<String> appliedB = new CopyOnWriteArrayList<>();
+        CatchupProjectionFeed<Event> b = feed("b", "history-b", event -> appliedB.add(event.id()), new Marker(), Event::id);
+        b.goLive();
+
+        Future<?> liveA = deliveryWhoseExtractorRuns(() -> {
+            b.catchUp();
+            b.acceptAndWait(new Event("to-b"));
+        });
+
+        assertThat(liveA).succeedsWithin(WAIT);
+        await().atMost(WAIT).untilAsserted(() -> assertThat(appliedB).containsExactly("to-b", "history-b"));
+    }
+
+    // Feeds a live feed whose event id extractor runs the action, under that feed's monitor
+    private Future<?> deliveryWhoseExtractorRuns(Runnable action) {
+        AtomicBoolean ran = new AtomicBoolean();
+        CatchupProjectionFeed<Event> a = feed("a", "history-a", event -> {}, new Marker(), event -> {
+            if (event.id().equals("to-a") && ran.compareAndSet(false, true)) {
+                action.run();
+            }
+            return event.id();
+        });
+        a.goLive();
+        return executor.submit(() -> a.acceptAndWait(new Event("to-a")));
+    }
+
+    private static void assertRefusedFromAnotherHandover(Future<?> delivery) {
+        assertThat(delivery).failsWithin(WAIT)
+                .withThrowableOfType(ExecutionException.class)
+                .havingCause()
+                .isInstanceOf(BlockingHandover.PreDispatchRefusalException.class)
+                .withMessage(HandoverMessages.acceptedFromAnotherHandover("projection feed"));
     }
 
     // Holds the event in the buffer of a feed that is not live, since acceptAndWait keeps it there until the feed goes

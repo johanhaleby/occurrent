@@ -217,8 +217,8 @@ public final class BlockingHandover<T, K> {
      * delivery. Also
      * thrown to a caller waiting for the drain to apply its payload when the catch-up fails, when the caller is
      * interrupted, or when {@link Source#alreadyDeliveredByReplay(Object)} threw for a payload the replay applied, to
-     * one that fed the payload from inside the own deliveries or callbacks of this or any other blocking handover
-     * while this handover was not live, and by {@link #accept(Object)}
+     * one that fed the payload from inside the own code of this or any other blocking handover while this handover
+     * was not live, and by {@link #accept(Object)}
      * for every payload {@link #acceptReportingDelivery(Object)} would report {@code false} for. None of those
      * payloads was reported handled, so the caller offers it again.
      * Distinct from any other {@link IllegalStateException} either method can throw, in particular one a delivered
@@ -445,8 +445,9 @@ public final class BlockingHandover<T, K> {
      * to end and then folds the payload on the calling thread.
      * <p>
      * A call made while the handover is not live from inside the own code of any blocking handover, this handover
-     * or another, throws instead of waiting. That code is a replayed or live fold, a fold the drain runs, or a
-     * {@link Source} callback, and a catch-up of the handover running it can be waiting for it. So two handovers
+     * or another, throws instead of waiting. That code is a replayed or live fold, a fold the drain runs, the
+     * {@code dedupId} function or a {@link Source} callback, and a catch-up of the handover running it can be waiting
+     * for it. So two handovers
      * whose code feeds each other while both catch up would otherwise wait for each other forever. Once the handover
      * is live, such a call folds the payload on the calling thread like any other.
      * <p>
@@ -532,7 +533,7 @@ public final class BlockingHandover<T, K> {
             // live however fast payloads come, and this payload is then decided as if it had just come. Not from
             // inside any handover's own code, since a drain or a replay can be waiting for that code, and nothing
             // waits for a thread outside it.
-            boolean waitsForDrain = callsIntoAnyHandover.get() == null;
+            boolean waitsForDrain = !insideAnyHandover();
             while (waitsForDrain && draining && !live && !stopped && catchUpFailure == null) {
                 try {
                     lock.wait();
@@ -595,7 +596,7 @@ public final class BlockingHandover<T, K> {
                 return Answer.BUFFERED;
             } else if (callDepth.get() != null) {
                 throw new PreDispatchRefusalException(this, HandoverMessages.acceptedFromOwnDelivery(noun));
-            } else if (callsIntoAnyHandover.get() != null) {
+            } else if (insideAnyHandover()) {
                 // From inside another handover's code. That handover's catch-up can be waiting for this thread, and
                 // this handover's drain or replay can be waiting for that catch-up, so the payload is refused rather
                 // than waited for.
@@ -611,6 +612,12 @@ public final class BlockingHandover<T, K> {
         }
         deliverLive(payload, deliverKey, replayedBy);
         return Answer.APPLIED;
+    }
+
+    // Whether this thread is in the code of any handover, an event ID extractor included, which runs as a callback
+    // without counting as a call into the handover
+    private static boolean insideAnyHandover() {
+        return callsIntoAnyHandover.get() != null || activeCallback.get() != null;
     }
 
     // Assumes lock is held. Releases it while it waits, since the drain, a stop and a failure all answer under it.
@@ -1546,7 +1553,7 @@ public final class BlockingHandover<T, K> {
     // a thread of their own, in the same record and order, and that thread runs them the way
     // runCatchUpsAskedByOwnCode(..) does. An ask another thread runs is left to it.
     private void handOffCatchUpsAskedByOwnCode() {
-        if (callsIntoAnyHandover.get() != null || activeCallback.get() != null) {
+        if (insideAnyHandover()) {
             return;
         }
         Thread runner = null;
@@ -1589,7 +1596,7 @@ public final class BlockingHandover<T, K> {
     // when throwFailure is set, since the code that asked was told true and a live payload's caller has its payload
     // applied.
     private void runCatchUpsAskedByOwnCode(boolean throwFailure) {
-        if (callsIntoAnyHandover.get() != null || activeCallback.get() != null) {
+        if (insideAnyHandover()) {
             return;
         }
         while (true) {

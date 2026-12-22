@@ -289,7 +289,8 @@ other sections compile fine and behave differently, so read them first.
 - [A blocking catch-up holds live events until it has delivered what it held](#a-blocking-catch-up-holds-live-events-until-it-has-delivered-what-it-held).
   `acceptOrDefer(..)` answers `DEFERRED` until the events held during the replay are delivered, where 0.34.0 went live
   before that, and a write to the in-memory event store and a `goLive()` wait meanwhile. An `acceptAndWait(..)` from
-  the handler of another blocking catch-up throws while the feed isn't live. Compiles unchanged.
+  the handler or event ID extractor of another blocking catch-up throws while the feed isn't live. Compiles
+  unchanged.
 - [A full live buffer fails a blocking catch-up push subscription](#a-full-live-buffer-fails-a-blocking-catch-up-push-subscription).
   An event written once the buffer is full fails the catch-up, where 0.34.0 refused the event and went live without
   it. Compiles unchanged.
@@ -5557,8 +5558,8 @@ submits to an executor and then waits on, waits forever the same way.
 wired with `readinessSource(..)` stays paused until the catch-up holds nothing.
 A projection that calls `acceptAndWait(..)` on its own feed while it applies an event gets an `IllegalStateException`
 for a held event, as it already did during the replay.
-A projection, view or handler of a blocking catch-up feed or subscription that calls `acceptAndWait(..)` on another
-blocking feed gets an `IllegalStateException` while that other feed isn't live. In 0.34.0 the call waited for that
+A projection, view, event ID extractor or handler of a blocking catch-up feed or subscription that calls
+`acceptAndWait(..)` on another blocking feed gets an `IllegalStateException` while that other feed isn't live. In 0.34.0 the call waited for that
 feed's catch-up, or applied the event at once while the feed delivered what it held, and two catch-ups whose handlers
 fed each other this way could wait for each other forever. The call stays refused.
 Code that lets the refusal escape while it applies a replayed event, or one its catch-up held, can fail that catch-up
@@ -5972,7 +5973,9 @@ This applies to `CatchupProjectionFeed.catchUp()` and `goLive()`, and to `Domain
 
 A `goLive()` or `goLive(id)` on a target that has no request queued, no replay or delivery of held events running and no events held goes live before the call returns, so the callback can deliver to the target right after it. A `goLive()` made while the last request queued for the target is a `goLive()` adds nothing to the queue. A call that finds 1000 requests already queued for its target throws an `IllegalStateException` and queues nothing, which fails the event the callback was applying.
 
-See [#1605](https://github.com/johanhaleby/occurrent/issues/1605).
+An `acceptAndWait(..)` from a handler, a callback or an event ID extractor of a blocking catch-up feed or subscription into a feed that isn't live throws an `IllegalStateException`. An extractor can run while its own feed is locked, and the replay it would wait for can need that lock. The call is refused even when the target would have gone live by itself, for example while its catch-up runs on another thread. The event isn't buffered, so it can be fed again once the target is live. A call into a live feed still applies the event, and a call that doesn't wait still buffers it.
+
+See [#1605](https://github.com/johanhaleby/occurrent/issues/1605) and [#1686](https://github.com/johanhaleby/occurrent/issues/1686).
 
 ## A catch-up subscription on an in-memory event store reads the store itself
 
