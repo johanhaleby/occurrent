@@ -30,11 +30,13 @@ import com.mongodb.client.model.IndexOptions;
 import com.mongodb.client.model.Indexes;
 import com.mongodb.client.model.Projections;
 import com.mongodb.client.model.ReturnDocument;
+import com.mongodb.client.model.UpdateOptions;
 import com.mongodb.client.model.Updates;
 import com.mongodb.reactivestreams.client.ClientSession;
 import com.mongodb.reactivestreams.client.MongoCollection;
 import io.cloudevents.CloudEvent;
 import org.bson.BsonTimestamp;
+import org.bson.BsonType;
 import org.bson.Document;
 import org.bson.conversions.Bson;
 import org.bson.types.ObjectId;
@@ -118,6 +120,7 @@ import static org.occurrent.cloudevents.OccurrentCloudEventExtension.STREAM_VERS
 import static org.occurrent.eventstore.api.EventStoreCapability.DCB;
 import static org.occurrent.eventstore.api.EventStoreCapability.STREAM;
 import static org.occurrent.eventstore.api.SortBy.SortDirection.ASCENDING;
+import static org.occurrent.eventstore.mongodb.dcb.internal.UpdateEventDamage.STRING_POSITION_OVERFLOW;
 import static org.occurrent.eventstore.mongodb.internal.MongoExceptionTranslator.isDuplicateKeyErrorOnStreamVersionIndex;
 import static org.occurrent.eventstore.mongodb.internal.MongoExceptionTranslator.translateException;
 import static org.occurrent.mongodb.spring.sortconversion.internal.SortConverter.convertToSpringSort;
@@ -181,9 +184,6 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         long deadlineNanos = System.nanoTime() + deadline.toNanos();
         return TRANSIENT_CONFLICT_RETRY.modifyErrorFilter(isRetryable -> throwable -> isRetryable.test(throwable) && System.nanoTime() - deadlineNanos < 0);
     }
-
-    private static final Retry COLD_START_COUNTER_RETRY = Retry.fixedDelay(5, Duration.ofMillis(20))
-            .filter(ReactorMongoEventStore::isDuplicateKeyError);
 
     // An "any stream version" write cannot legitimately fail on a version race, so a conflict from a concurrent writer
     // is retried rather than surfaced. Applied only when the condition really is any-version, since a caller who asked
@@ -744,7 +744,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
 
     private Mono<DcbAppendResult> appendInTransaction(List<CloudEvent> events, @Nullable DcbAppendCondition condition,
             String streamId, long firstPosition, AppendId appendId, int stripe) {
-        long lastPosition = firstPosition + events.size() - 1;
+        long lastPosition = firstPosition + (events.size() - 1);
         return currentStreamVersion(streamId).flatMap(currentStreamVersion -> {
             Mono<Map<String, Document>> conditionAndMarkers = condition == null
                     ? incrementConflictMarkers(DcbMarkerModel.eventMarkerKeys(events, stripe), lastPosition)
@@ -908,23 +908,34 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
     }
 
     private Mono<Long> reservePositions(int eventCount) {
-        // The factory's own database instead of mongoTemplate, which would bind the update to a transaction in the
-        // subscriber context. It waits for majority, see DcbMarkerModel.reservationWriteConcern.
+        Bson counterId = Filters.eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID);
+        Bson fits = Filters.and(counterId,
+                Filters.gte(DcbMarkerModel.COUNTER_POSITION, 0L),
+                Filters.lte(DcbMarkerModel.COUNTER_POSITION, Long.MAX_VALUE - eventCount),
+                Filters.or(Filters.type(DcbMarkerModel.COUNTER_POSITION, BsonType.INT32),
+                        Filters.type(DcbMarkerModel.COUNTER_POSITION, BsonType.INT64)),
+                Filters.not(Filters.type(DcbMarkerModel.COUNTER_POSITION, BsonType.ARRAY)));
+        Bson increment = Updates.inc(DcbMarkerModel.COUNTER_POSITION, (long) eventCount);
+        FindOneAndUpdateOptions returnUpdatedCounter = new FindOneAndUpdateOptions().returnDocument(ReturnDocument.AFTER);
+        // Use the factory's database to keep the reservation outside the caller's transaction.
         return mongoTemplate.getMongoDatabaseFactory().getMongoDatabase()
-                .flatMap(database -> Mono.from(reservationCollection(database.getCollection(dcbPositionCollectionName)).findOneAndUpdate(
-                        Filters.eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID),
-                        Updates.inc(DcbMarkerModel.COUNTER_POSITION, eventCount),
-                        new FindOneAndUpdateOptions().upsert(true).returnDocument(ReturnDocument.AFTER))))
-                .map(updated -> ((Number) updated.get(DcbMarkerModel.COUNTER_POSITION)).longValue() - eventCount + 1)
-                // Translated the way mongoTemplate would, so a caller sees the same exceptions as from the rest of the store
+                .flatMap(database -> {
+                    MongoCollection<Document> collection = reservationCollection(database.getCollection(dcbPositionCollectionName));
+                    Mono<Long> reserveFromExistingCounter = Mono.defer(() -> Mono.from(collection.findOneAndUpdate(fits, increment, returnUpdatedCounter)))
+                            .map(updated -> ((Number) updated.get(DcbMarkerModel.COUNTER_POSITION)).longValue() - eventCount + 1);
+                    // Match only the counter ID when creating it. If another writer inserts it, retry the guarded increment.
+                    return reserveFromExistingCounter.switchIfEmpty(Mono.defer(() -> Mono.from(collection.updateOne(counterId,
+                                    Updates.setOnInsert(DcbMarkerModel.COUNTER_POSITION, (long) eventCount), new UpdateOptions().upsert(true)))
+                            .map(result -> result.getUpsertedId() != null)
+                            .onErrorResume(ReactorMongoEventStore::isDuplicateKeyError, error -> Mono.just(false))
+                            .flatMap(inserted -> inserted ? Mono.just(1L) : reserveFromExistingCounter)));
+                })
                 .onErrorMap(RuntimeException.class, e -> {
                     RuntimeException translated = mongoTemplate.getMongoDatabaseFactory().getExceptionTranslator().translateExceptionIfPossible(e);
                     return translated == null ? e : translated;
                 })
-                // Cold-start race: when the counter document does not exist yet, concurrent upserts all try to insert it
-                // and all but one get a duplicate key. On retry the document exists and the upsert becomes an update.
-                // No transaction holds the upsert, so the retry needs no ownership check.
-                .retryWhen(COLD_START_COUNTER_RETRY);
+                .switchIfEmpty(Mono.error(() -> new IllegalStateException("The position counter of the event collection '"
+                        + eventStoreCollectionName + "' has too few positions left in the int64 range for a batch of size " + eventCount + ".")));
     }
 
     private MongoCollection<Document> reservationCollection(MongoCollection<Document> collection) {
@@ -1539,18 +1550,22 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
     // store and a position above the counter, a missing one counting as zero, at the cost of a collection scan.
     private Mono<Void> warnOrFailOnEventsDamagedByUpdateEvent(String eventStoreCollectionName, ReactiveMongoTemplate mongoTemplate) {
         Bson damaged = requireRepairedEvents ? UpdateEventDamage.wrongPositionOrTagIndex() : UpdateEventDamage.positionStoredAsString();
-        // A negative counter is refused whatever requireRepairedEvents says, the next append would lose its event.
-        return mongoTemplate.findById(DcbMarkerModel.POSITION_DOCUMENT_ID, Document.class, dcbPositionCollectionName)
-                // With requireRepairedEvents set, wrongCounter below refuses it with the repair message.
-                .filter(counter -> !requireRepairedEvents && UpdateEventDamage.negativeCounter(counter))
-                .flatMap(negative -> Mono.<Void>error(UpdateEventRepairValidator.negativeCounter(eventStoreCollectionName)))
-                .switchIfEmpty(warnOrFailOnDamagedEvents(eventStoreCollectionName, mongoTemplate, damaged));
+        return readCheckedPositionCounter(eventStoreCollectionName, mongoTemplate, ReadConcern.MAJORITY)
+                .flatMap(majorityPosition -> readCheckedPositionCounter(eventStoreCollectionName, mongoTemplate, ReadConcern.LOCAL)
+                        .flatMap(localPosition -> {
+                            if (localPosition < majorityPosition) {
+                                return Mono.error(new IllegalStateException("The local position counter of the event collection '" + eventStoreCollectionName + "'"
+                                        + " (" + localPosition + ") is below the counter read at majority (" + majorityPosition + ")."
+                                        + " Follow the position counter section of doc/runbooks/update-event-repair.md."));
+                            }
+                            return Mono.empty();
+                        }))
+                .then(warnOrFailOnDamagedEvents(eventStoreCollectionName, mongoTemplate, damaged));
     }
 
     private Mono<Void> warnOrFailOnDamagedEvents(String eventStoreCollectionName, ReactiveMongoTemplate mongoTemplate, Bson damaged) {
         return mongoTemplate.execute(eventStoreCollectionName, collection ->
                         collection.find(damaged).limit(1).projection(Projections.include(ID)).first()).hasElements()
-                .flatMap(hasDamagedEvents -> hasDamagedEvents || !requireRepairedEvents ? Mono.just(hasDamagedEvents) : wrongCounter(eventStoreCollectionName, mongoTemplate))
                 .flatMap(hasDamagedEvents -> {
             if (!hasDamagedEvents) {
                 return Mono.<Void>empty();
@@ -1563,11 +1578,16 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
         });
     }
 
-    // Reads the highest position before the counter, which is what keeps an append in flight from looking like a
-    // position above it. UpdateEventDamage.wrongCounter says why.
-    private Mono<Boolean> wrongCounter(String eventStoreCollectionName, ReactiveMongoTemplate mongoTemplate) {
+    // Writers reserve a position before inserting the event, so read the highest position first.
+    private Mono<Long> readCheckedPositionCounter(String eventStoreCollectionName, ReactiveMongoTemplate mongoTemplate, ReadConcern readConcern) {
+        // A numeric array element can match the number filter and sort above a scalar position.
+        Bson scalarPositions = Filters.and(UpdateEventDamage.positionIsANumber(),
+                Filters.not(Filters.type(OccurrentCloudEventExtension.POSITION, BsonType.ARRAY)));
+        Query counterQuery = Query.query(where(ID).is(DcbMarkerModel.POSITION_DOCUMENT_ID))
+                .withReadConcern(readConcern).withReadPreference(ReadPreference.primary());
         return mongoTemplate.execute(eventStoreCollectionName, collection ->
-                        collection.find(UpdateEventDamage.positionIsANumber())
+                        collection.withReadConcern(readConcern).withReadPreference(ReadPreference.primary())
+                                .find(scalarPositions)
                                 .sort(com.mongodb.client.model.Sorts.descending(OccurrentCloudEventExtension.POSITION))
                                 .limit(1)
                                 .projection(Projections.include(OccurrentCloudEventExtension.POSITION))
@@ -1575,10 +1595,41 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
                 .next()
                 .map(Optional::of)
                 .defaultIfEmpty(Optional.empty())
-                .flatMap(highestPositioned -> mongoTemplate.findById(DcbMarkerModel.POSITION_DOCUMENT_ID, Document.class, dcbPositionCollectionName)
+                .zipWhen(ignored -> highestStringPosition(eventStoreCollectionName, mongoTemplate, readConcern))
+                .flatMap(highestPositions -> mongoTemplate.findOne(counterQuery, Document.class, dcbPositionCollectionName)
                         .map(Optional::of)
                         .defaultIfEmpty(Optional.empty())
-                        .map(counter -> UpdateEventDamage.wrongCounter(highestPositioned.orElse(null), counter.orElse(null))));
+                        .map(counter -> {
+                            Document counterDocument = counter.orElse(null);
+                            if (!requireRepairedEvents && UpdateEventDamage.negativeCounter(counterDocument)) {
+                                throw UpdateEventRepairValidator.negativeCounter(eventStoreCollectionName);
+                            }
+                            // Positive infinity and numbers too large for a double exceed every valid counter.
+                            Document highestPositioned = highestPositions.getT1().orElse(null);
+                            Object position = highestPositioned == null ? null : highestPositioned.get(OccurrentCloudEventExtension.POSITION);
+                            Long counterValue = counterDocument == null ? Long.valueOf(0)
+                                    : UpdateEventDamage.counterValue(counterDocument.get(DcbMarkerModel.COUNTER_POSITION));
+                            if (counterValue == null || (position instanceof Number number && number.doubleValue() == Double.POSITIVE_INFINITY)
+                                    || UpdateEventDamage.wrongCounter(highestPositioned, counterDocument)
+                                    || highestPositions.getT2() == STRING_POSITION_OVERFLOW || highestPositions.getT2() > counterValue) {
+                                throw requireRepairedEvents
+                                        ? UpdateEventRepairValidator.damagedEventsExist(eventStoreCollectionName)
+                                        : UpdateEventRepairValidator.counterBehindEvents(eventStoreCollectionName);
+                            }
+                            return counterValue;
+                        }));
+    }
+
+    // The position index finds the strings. Parse them as integers because the index orders them as text.
+    private static Mono<Long> highestStringPosition(String eventStoreCollectionName, ReactiveMongoTemplate mongoTemplate,
+                                                    ReadConcern readConcern) {
+        return mongoTemplate.execute(eventStoreCollectionName, collection ->
+                        collection.withReadConcern(readConcern).withReadPreference(ReadPreference.primary())
+                                .find(UpdateEventDamage.positionStoredAsString())
+                                .projection(Projections.include(OccurrentCloudEventExtension.POSITION)))
+                .map(event -> UpdateEventDamage.stringPositionForCounter(event.get(OccurrentCloudEventExtension.POSITION)))
+                .takeUntil(position -> position == STRING_POSITION_OVERFLOW)
+                .reduce(0L, (highest, position) -> position == STRING_POSITION_OVERFLOW ? position : Math.max(highest, position));
     }
 
     private static Mono<String> createIndex(String eventStoreCollectionName, ReactiveMongoTemplate mongoTemplate, Bson index, IndexOptions indexOptions) {

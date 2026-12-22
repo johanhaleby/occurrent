@@ -23,6 +23,7 @@ import com.mongodb.client.result.UpdateResult;
 import io.cloudevents.CloudEvent;
 import org.bson.BsonDocument;
 import org.bson.BsonTimestamp;
+import org.bson.BsonType;
 import org.bson.Document;
 import org.bson.conversions.Bson;
 import org.jspecify.annotations.NullMarked;
@@ -91,6 +92,7 @@ import static org.occurrent.eventstore.api.SortBy.*;
 import static org.occurrent.eventstore.api.SortBy.SortDirection.ASCENDING;
 import static org.occurrent.eventstore.api.WriteCondition.StreamVersionWriteCondition;
 import static org.occurrent.eventstore.api.WriteCondition.anyStreamVersion;
+import static org.occurrent.eventstore.mongodb.dcb.internal.UpdateEventDamage.STRING_POSITION_OVERFLOW;
 import static org.occurrent.eventstore.mongodb.internal.MongoExceptionTranslator.isDuplicateKeyErrorOnStreamVersionIndex;
 import static org.occurrent.eventstore.mongodb.internal.MongoExceptionTranslator.translateException;
 import static org.occurrent.eventstore.mongodb.internal.OccurrentCloudEventMongoDocumentMapper.convertToDocument;
@@ -801,7 +803,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         // across transient-transaction-error retries, a doomed or condition-failed append abandons it, so position
         // may have gaps (DCB permits this, see ADR 0021).
         long firstPosition = reservePositions(eventsToAppend.size());
-        long lastPosition = firstPosition + eventsToAppend.size() - 1;
+        long lastPosition = firstPosition + (eventsToAppend.size() - 1);
         // A DCB append always persists at least one event (validateDcbEvents above refuses an empty list), so this
         // is minted unconditionally, unlike the stream write path.
         AppendId appendId = AppendId.mint();
@@ -998,20 +1000,37 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
      * for at most {@code markerVersionsCommitTimeout}, or the client's {@code timeoutMS} when that is set and not 0.
      */
     private long reservePositions(int eventCount) {
-        // Retry the cold-start race: when the counter document does not exist yet, concurrent upserts all try to insert
-        // it and all but one get a duplicate key. On retry the document exists, so the upsert becomes an update.
-        return RetryStrategy.retry()
-                .backoff(Backoff.fixed(20))
-                .maxAttempts(5)
-                .retryIf(MongoEventStore::isDuplicateKeyError)
-                .execute(() -> {
-                    Document updated = reservationCollection().findOneAndUpdate(
-                            eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID),
-                            Updates.inc(DcbMarkerModel.COUNTER_POSITION, (long) eventCount),
-                            new FindOneAndUpdateOptions().upsert(true).returnDocument(ReturnDocument.AFTER));
-                    long lastPosition = ((Number) requireNonNull(updated, "DCB position document cannot be null").get(DcbMarkerModel.COUNTER_POSITION)).longValue();
-                    return lastPosition - eventCount + 1;
-                });
+        Bson counterId = eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID);
+        Bson fits = and(counterId,
+                gte(DcbMarkerModel.COUNTER_POSITION, 0L),
+                lte(DcbMarkerModel.COUNTER_POSITION, Long.MAX_VALUE - eventCount),
+                or(type(DcbMarkerModel.COUNTER_POSITION, BsonType.INT32),
+                        type(DcbMarkerModel.COUNTER_POSITION, BsonType.INT64)),
+                not(type(DcbMarkerModel.COUNTER_POSITION, BsonType.ARRAY)));
+        Bson increment = Updates.inc(DcbMarkerModel.COUNTER_POSITION, (long) eventCount);
+        FindOneAndUpdateOptions returnUpdatedCounter = new FindOneAndUpdateOptions().returnDocument(ReturnDocument.AFTER);
+        MongoCollection<Document> collection = reservationCollection();
+        Document updated = collection.findOneAndUpdate(fits, increment, returnUpdatedCounter);
+        if (updated == null) {
+            // Match only the counter ID when creating it. If another writer inserts it, retry the guarded increment.
+            try {
+                if (collection.updateOne(counterId, Updates.setOnInsert(DcbMarkerModel.COUNTER_POSITION, (long) eventCount),
+                        new UpdateOptions().upsert(true)).getUpsertedId() != null) {
+                    return 1;
+                }
+            } catch (MongoException e) {
+                if (ErrorCategory.fromErrorCode(e.getCode()) != ErrorCategory.DUPLICATE_KEY) {
+                    throw e;
+                }
+            }
+            updated = collection.findOneAndUpdate(fits, increment, returnUpdatedCounter);
+        }
+        if (updated == null) {
+            throw new IllegalStateException("The position counter of the event collection '"
+                    + eventCollection.getNamespace().getCollectionName() + "' has too few positions left in the int64 range for a batch of size " + eventCount + ".");
+        }
+        long lastPosition = ((Number) updated.get(DcbMarkerModel.COUNTER_POSITION)).longValue();
+        return lastPosition - eventCount + 1;
     }
 
     private MongoCollection<Document> reservationCollection() {
@@ -1474,18 +1493,21 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     // is wrong. The warning looks for a string position only, what updateEvent wrote before 0.34.0, which reads no index
     // keys on a store that was never damaged. requireRepairedEvents refuses every event whose position is not a
     // positive integer, every event whose tag fields are not what an append writes, a counter no writer would
-    // store and a position above the counter, a missing one counting as zero, at the cost of a collection scan.
+    // store and a position above the counter, a missing one counting as zero, at the cost of a collection scan. A store
+    // that writes positions runs the counter checks regardless of requireRepairedEvents.
     private static void warnOrFailOnEventsDamagedByUpdateEvent(MongoCollection<Document> eventCollection, MongoCollection<Document> positionCollection, boolean requireRepairedEvents) {
-        // A negative counter is refused whatever requireRepairedEvents says, the next append would lose its event.
-        // With it set, wrongCounter below refuses it with the repair message.
-        if (!requireRepairedEvents && UpdateEventDamage.negativeCounter(positionCollection.find(eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID)).first())) {
-            throw UpdateEventRepairValidator.negativeCounter(eventCollection.getNamespace().getCollectionName());
+        long majorityPosition = readCheckedPositionCounter(eventCollection, positionCollection, requireRepairedEvents, ReadConcern.MAJORITY);
+        long localPosition = readCheckedPositionCounter(eventCollection, positionCollection, requireRepairedEvents, ReadConcern.LOCAL);
+        if (localPosition < majorityPosition) {
+            throw new IllegalStateException("The local position counter of the event collection '" + eventCollection.getNamespace().getCollectionName() + "'"
+                    + " (" + localPosition + ") is below the counter read at majority (" + majorityPosition + ")."
+                    + " Follow the position counter section of doc/runbooks/update-event-repair.md.");
         }
         Bson damaged = requireRepairedEvents ? UpdateEventDamage.wrongPositionOrTagIndex() : UpdateEventDamage.positionStoredAsString();
         // Whether one exists, not what is in it. Without the projection this pulls a whole stored event, payload and
         // all, into the startup path of an affected store.
         Document firstDamagedEvent = eventCollection.find(damaged).limit(1).projection(Projections.include(ID)).first();
-        if (firstDamagedEvent == null && !(requireRepairedEvents && wrongCounter(eventCollection, positionCollection))) {
+        if (firstDamagedEvent == null) {
             return;
         }
         String collectionName = eventCollection.getNamespace().getCollectionName();
@@ -1495,16 +1517,51 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         log.warn(UpdateEventRepairValidator.damagedEventsMessage(collectionName));
     }
 
-    // The highest position is read before the counter, which is what keeps an append in flight from looking like a
-    // position above it. UpdateEventDamage.wrongCounter says why.
-    private static boolean wrongCounter(MongoCollection<Document> eventCollection, MongoCollection<Document> positionCollection) {
-        Document highestPositioned = eventCollection.find(UpdateEventDamage.positionIsANumber())
+    // Writers reserve a position before inserting the event, so read the highest position first.
+    private static long readCheckedPositionCounter(MongoCollection<Document> eventCollection, MongoCollection<Document> positionCollection,
+                                                   boolean requireRepairedEvents, ReadConcern readConcern) {
+        // A numeric array element can match the number filter and sort above a scalar position.
+        Bson scalarPositions = and(UpdateEventDamage.positionIsANumber(),
+                not(type(OccurrentCloudEventExtension.POSITION, BsonType.ARRAY)));
+        MongoCollection<Document> events = eventCollection.withReadConcern(readConcern).withReadPreference(ReadPreference.primary());
+        Document highestPositioned = events.find(scalarPositions)
                 .sort(descending(OccurrentCloudEventExtension.POSITION))
                 .limit(1)
                 .projection(Projections.include(OccurrentCloudEventExtension.POSITION))
                 .first();
-        Document counter = positionCollection.find(eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID)).first();
-        return UpdateEventDamage.wrongCounter(highestPositioned, counter);
+        long highestStringPosition = highestStringPosition(events);
+        Document counter = positionCollection.withReadConcern(readConcern).withReadPreference(ReadPreference.primary())
+                .find(eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID)).first();
+        if (!requireRepairedEvents && UpdateEventDamage.negativeCounter(counter)) {
+            throw UpdateEventRepairValidator.negativeCounter(eventCollection.getNamespace().getCollectionName());
+        }
+        // Positive infinity and numbers too large for a double exceed every valid counter.
+        Object position = highestPositioned == null ? null : highestPositioned.get(OccurrentCloudEventExtension.POSITION);
+        Long counterValue = counter == null ? Long.valueOf(0) : UpdateEventDamage.counterValue(counter.get(DcbMarkerModel.COUNTER_POSITION));
+        if (counterValue == null || (position instanceof Number number && number.doubleValue() == Double.POSITIVE_INFINITY)
+                || UpdateEventDamage.wrongCounter(highestPositioned, counter)
+                || highestStringPosition == STRING_POSITION_OVERFLOW || highestStringPosition > counterValue) {
+            throw requireRepairedEvents
+                    ? UpdateEventRepairValidator.damagedEventsExist(eventCollection.getNamespace().getCollectionName())
+                    : UpdateEventRepairValidator.counterBehindEvents(eventCollection.getNamespace().getCollectionName());
+        }
+        return counterValue;
+    }
+
+    // The position index finds the strings. Parse them as integers because the index orders them as text.
+    private static long highestStringPosition(MongoCollection<Document> events) {
+        long highest = 0;
+        try (MongoCursor<Document> cursor = events.find(UpdateEventDamage.positionStoredAsString())
+                .projection(Projections.include(OccurrentCloudEventExtension.POSITION)).iterator()) {
+            while (cursor.hasNext()) {
+                long position = UpdateEventDamage.stringPositionForCounter(cursor.next().get(OccurrentCloudEventExtension.POSITION));
+                if (position == STRING_POSITION_OVERFLOW) {
+                    return STRING_POSITION_OVERFLOW;
+                }
+                highest = Math.max(highest, position);
+            }
+        }
+        return highest;
     }
 
     private static boolean collectionExists(MongoDatabase mongoDatabase, String collectionName) {

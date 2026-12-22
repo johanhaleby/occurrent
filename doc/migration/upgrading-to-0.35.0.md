@@ -136,6 +136,36 @@ other sections compile fine and behave differently, so read them first.
   Compiles unchanged.
 - [A DCB subscription on a wrapped `CatchupThenPushSubscriptionModel` fails the startup](#a-dcb-subscription-on-a-wrapped-catchupthenpushsubscriptionmodel-fails-the-startup).
   The blocking Spring Boot starter refuses it with `UnsupportedSubscriptionFilterException`. Compiles unchanged.
+- `MongoEventStore`, `SpringMongoEventStore` and `ReactorMongoEventStore` check the counter at startup for DCB
+  stores and stream stores with positions on. They read the highest stored position and then the counter on the
+  primary, once at majority read concern and once at local read concern. They count positions stored as strings
+  by their numeric value, so `"10"` is above `"9"`.
+
+  At each read concern the stores refuse an unreadable counter or one below the highest position, including a
+  missing counter when there are positioned events. This applies even when `requireRepairedEvents` is off.
+  The local counter must also cover the value read at majority, even if all positioned events have been deleted.
+
+  A store with a valid counter at `Long.MAX_VALUE` can start, read and replay its events. If a batch needs more
+  positions than remain, the store throws `IllegalStateException` before it changes the counter or writes an event.
+
+  If you copied or renamed an event collection without its `<events>_position` collection, repair the counter offline.
+  Stop every writer and consumer of the affected store before the first repair write, including the automated run.
+  Wait for in-flight work to finish and checkpoints to be saved. Keep writers and consumers stopped through position
+  verification and consumer recovery.
+
+  Use trusted records to establish a minimum before changing the counter. It must cover the highest stored position,
+  every position a consumer recorded and every value the counter ever held. Use an event position for that minimum
+  only if your records explain it.
+
+  Confirm the counter write with a majority read-back. Verify the position of every event an update or hand edit
+  may have touched against trusted records and complete
+  [the restart checks](../runbooks/update-event-repair.md#the-restart-rule).
+
+  For each correction, record the CloudEvent ID and source and both positions. Check whether the move changes the
+  order in which the consumer applied events, even if the restored position is above its checkpoint. If state
+  depends on that order, rebuild from before the earlier position or reconcile against the corrected order without
+  repeating effects that already happened.
+  [Consumer recovery steps](../runbooks/update-event-repair.md#7-you-consumer-recovery-after-a-position-repair).
 
 ### Subscriptions and catch-up
 

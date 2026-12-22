@@ -423,9 +423,7 @@ class SpringMongoEventStoreDcbConcurrencyTest {
     // partition hash, two distinct boundaries may collide to the same partition stream, which
     // causes a WriteConflict (a separate implementation concern). This test is scoped to
     // proving query-scoped isolation, not partition placement, so we eliminate the variable.
-    // The cold-start counter race (concurrent first upserts of the position document) is handled by
-    // reservePositions itself (it retries the duplicate key), so this test deliberately does NOT pre-warm and
-    // exercises the concurrent first append directly.
+    // When the first appends run concurrently, one creates the counter and the others reserve from it.
     // ---------------------------------------------------------------------------
     @Test
     void disjoint_boundaries_do_not_falsely_serialize() throws Exception {
