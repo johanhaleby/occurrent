@@ -338,7 +338,8 @@ class CatchupLifecycleSlowStorageTest {
                 }
             });
             assertThat(otherStalled.await(20, TimeUnit.SECONDS)).as("whether the other node stalled in its second event").isTrue();
-            hold = storage.holdTheReadOfAReplayThreadAfter(0);
+            // The first read on the replay thread is the one the first run makes before it delivers
+            hold = storage.holdTheReadOfAReplayThreadAfter(1);
             CompletableFuture.runAsync(() -> resumer.resumeSubscription(X), daemonExecutor("resume-of-x"));
             assertThat(hold.entered.await(20, TimeUnit.SECONDS)).as("whether the handover of the replay of x reached the storage read").isTrue();
         }
@@ -503,8 +504,7 @@ class CatchupLifecycleSlowStorageTest {
                 synchronized (this) {
                     if (replayThreadReadHold == onReplayThread && replayThreadReadsToLetThrough-- == 0) {
                         replayThreadReadHold = null;
-                        next = onReplayThread;
-                    }
+                        next = onReplayThread;                    }
                 }
             }
             wait(next != null ? next : standingReadHolds.get(subscriptionId));

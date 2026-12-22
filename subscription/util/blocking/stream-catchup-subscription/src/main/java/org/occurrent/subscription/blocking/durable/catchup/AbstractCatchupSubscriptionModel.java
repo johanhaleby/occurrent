@@ -3493,7 +3493,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             // Asked again once the live start is resolved, since resolving it reads checkpoint storage, which can keep
             // it waiting past a stop that gave up on this replay's handover lock. The replay then parks as it would
             // have at endReplayIfStillCurrent, and the live delegate isn't resumed after the stop has returned. A rerun
-            // replays from the last catch-up position it stored and resolves the live start again
+            // goes live from the live start this stored, since the history before it was read, or replays from the last
+            // catch-up position when nothing was stored
             if ((stopped || attempt.owesAPark()) && !shuttingDown) {
                 parkIfStillCurrent(subscriptionId, attempt);
                 return new CatchupSubscription(subscriptionId, attempt.replay.result, forgotten(subscriptionId, null));
@@ -4332,8 +4333,13 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         // Set along with heldByAPause. Completes once the action the replay was in when the pause held it, and the
         // thread of every earlier attempt at it, have returned
         private volatile CompletableFuture<Void> actionWhenHeld = CompletableFuture.completedFuture(null);
-        // The last position an attempt at this replay stored, which the next attempt replays from
+        // The last position an attempt at this replay stored, which the next attempt replays from unless another node
+        // stored a later checkpoint
         private final AtomicReference<@Nullable Checkpoint> lastStored = new AtomicReference<>();
+        // Set by the first run, so a later run knows that it is one, see storedByAnotherNode
+        private volatile boolean hasRun;
+        // The first run found a checkpoint stored that it didn't start from, or couldn't read the storage
+        private volatile boolean startedOverAnotherCheckpoint;
         // Done once the position store an attempt at this replay last began has returned, which a cancel waits for
         // before the stored position is deleted, and a resume at a given position before it stores one. Set under the
         // handover lock, in the same span as the check that the replay may still store.
@@ -4383,6 +4389,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             this.handle = held.handle;
             this.longestReplay = held.longestReplay;
             this.lastStored.set(held.lastStored.get());
+            this.hasRun = held.hasRun;
+            this.startedOverAnotherCheckpoint = held.startedOverAnotherCheckpoint;
         }
 
         // The replay a resume runs again once the live delegate lost the live start of this one and its handle failed
@@ -4588,6 +4596,93 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             positionMayHaveMoved(subscriptionId);
         }
         CURRENT_ATTEMPT.get().replay.lastStored.set(checkpoint);
+    }
+
+    /**
+     * Returns the checkpoint another node stored while the calling attempt's replay was held, for this run of the replay
+     * to start from, or {@code null} when the run starts from {@code lastStored} or {@code firstStartAt}. The first run
+     * of a replay always gets {@code null}.
+     * <p>
+     * A later run gets {@code null} when a start from the stored checkpoint could skip an event, or can't be made:
+     * <ul>
+     * <li>nothing is stored</li>
+     * <li>a checkpoint was stored before the replay first ran, and the replay didn't start from it. Another node can
+     * have gone live from that checkpoint without reading the history this replay reads</li>
+     * <li>the checkpoint has no live start, or the wrapped model no longer has the history from it</li>
+     * <li>the live delegate is told to store nothing, or the application keeps the checkpoint with its own state</li>
+     * <li>the storage or the wrapped model throws, which is logged at {@code WARN}</li>
+     * </ul>
+     * It also gets {@code null} when this replay has read as far as the stored checkpoint. Call it only on the virtual
+     * thread {@link #startCatchupAsync} started for this attempt.
+     *
+     * @param firstStartAt Where the first run of the replay starts
+     */
+    @Nullable Checkpoint storedByAnotherNode(String subscriptionId, StartAt startAt, StartAt firstStartAt, @Nullable Checkpoint lastStored) {
+        CatchupAttempt attempt = CURRENT_ATTEMPT.get();
+        ReplayState replay = attempt.replay;
+        boolean firstRun = !replay.hasRun;
+        replay.hasRun = true;
+        UseCheckpointInStorage cfg = returnIfCheckpointStorageConfigIs(UseCheckpointInStorage.class, configured -> configured).orElse(null);
+        if (cfg == null || startAt.get(new SubscriptionModelContext(getWrappedSubscriptionModel().getClass())) == null || startsFromALiveStartItKept(startAt)) {
+            return null;
+        }
+        if (firstRun) {
+            // Set before the read, so it stays set when the read throws
+            replay.startedOverAnotherCheckpoint = true;
+        } else if (replay.startedOverAnotherCheckpoint) {
+            return null;
+        }
+        try {
+            Checkpoint stored = cfg.storage().read(subscriptionId);
+            if (firstRun) {
+                replay.startedOverAnotherCheckpoint = stored != null && !(firstStartAt instanceof StartAtCheckpoint first && samePosition(stored, first.checkpoint));
+                return null;
+            }
+            if (stored == null || samePosition(stored, lastStored) || hasReadAsFarAs(stored, lastStored)) {
+                return null;
+            }
+            Checkpoint liveFrom = isCatchupCheckpoint(stored) ? CatchupCheckpoints.parse(stored).liveFrom() : stored;
+            return liveFrom != null && wrappedModelCanResumeFrom(liveFrom) ? stored : null;
+        } catch (RuntimeException e) {
+            if (endedUnwanted(attempt, e)) {
+                throw e;
+            }
+            log.warn("Couldn't read whether another node stored a checkpoint for catch-up subscription {}. If its replay is held and runs again, it can deliver again what another node delivered meanwhile.", subscriptionId, e);
+            return null;
+        }
+    }
+
+    // Whether startAt is a catch-up checkpoint with a live start, which the application kept with its own state, see
+    // keptInTheStart
+    private boolean startsFromALiveStartItKept(StartAt startAt) {
+        return startAt.get(generateSubscriptionModelContext()) instanceof StartAtCheckpoint given && isCatchupCheckpoint(given.checkpoint)
+                && CatchupCheckpoints.parse(given.checkpoint).liveFrom() != null;
+    }
+
+    // Another node that starts from the beginning stores a position before the one this replay had reached
+    private static boolean hasReadAsFarAs(Checkpoint stored, @Nullable Checkpoint lastStored) {
+        if (lastStored == null || !isCatchupCheckpoint(stored)) {
+            return false;
+        }
+        CatchupCheckpoints.Start other = CatchupCheckpoints.parse(stored);
+        return switch (CatchupCheckpoints.parse(lastStored)) {
+            case CatchupCheckpoints.Position own -> other instanceof CatchupCheckpoints.Position position && position.position() <= own.position();
+            case CatchupCheckpoints.Time own -> other instanceof CatchupCheckpoints.Time time
+                    && !OffsetDateTime.parse(time.time(), RFC_3339_DATE_TIME_FORMATTER).isAfter(OffsetDateTime.parse(own.time(), RFC_3339_DATE_TIME_FORMATTER));
+        };
+    }
+
+    /**
+     * Hands the calling attempt over to the live delegate through {@code handOver} without a replay, once another node
+     * has read the history and gone live.
+     */
+    Subscription goLiveWithoutReplaying(String subscriptionId, Supplier<Subscription> handOver) {
+        // The listener was told that a catch-up started, and a recording projection records nothing until it is told
+        // that the history is read
+        if (shouldKeepReplaying(subscriptionId)) {
+            historyRead(subscriptionId);
+        }
+        return handOverUnderLock(subscriptionId, () -> endReplayIfStillCurrent(subscriptionId) ? handOver.get() : new CancelledSubscription(subscriptionId));
     }
 
     /**

@@ -269,6 +269,8 @@ class StreamCatchupStartThatThrowsRunsParkedReplaysTest {
         }
 
         assertThat(start).as("start returns after x's claim is released while its checkpoint read is still held").succeedsWithin(5, TimeUnit.SECONDS);
+        assertThat(checkpointReadEntered.await(5, TimeUnit.SECONDS)).as("the replay of x has reached the held checkpoint read").isTrue();
+        releaseCheckpointRead.countDown();
         eventually(5, () -> assertThat(idsDeliveredToX).containsExactlyElementsOf(idsOf(history)));
         assertThat(model.hasParkedReplay(X)).isFalse();
     }
@@ -418,6 +420,7 @@ class StreamCatchupStartThatThrowsRunsParkedReplaysTest {
             assertThat(model.hasParkedReplay(X)).isTrue();
         }
 
+        releaseCheckpointRead.countDown();
         eventually(5, () -> assertThat(idsDeliveredToX).containsExactlyElementsOf(idsOf(history)));
         assertThat(model.hasParkedReplay(X)).isFalse();
     }

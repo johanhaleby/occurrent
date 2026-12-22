@@ -264,7 +264,30 @@ public class StreamCatchupSubscriptionModel extends AbstractCatchupSubscriptionM
 
     // The replay of the history from firstStartAt, or null when firstStartAt starts live. A replay that stop() cut
     // short runs again from the last position it stored, as a restart would, so the stored position does not move back.
+    // When another node stored a later checkpoint meanwhile, the start is decided again from that one.
     private @Nullable CatchupReplay replayFrom(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action, StartAt firstStartAt) {
+        CatchupReplay replay = decideReplay(subscriptionId, filter, startAt, action, firstStartAt);
+        if (replay == null) {
+            return null;
+        }
+        return lastStored -> {
+            Checkpoint stored = storedByAnotherNode(subscriptionId, startAt, firstStartAt, lastStored);
+            if (stored == null) {
+                return replay.replayFrom(lastStored);
+            }
+            StartAt storedStartAt = StartAt.checkpoint(stored);
+            CatchupReplay fromStored = decideReplay(subscriptionId, filter, startAt, action, storedStartAt);
+            if (fromStored != null) {
+                return fromStored.replayFrom(null);
+            }
+            // A store that writes no position can't replay from one, and going live there would skip the history
+            return isCatchupCheckpoint(stored) ? replay.replayFrom(lastStored)
+                    : goLiveWithoutReplaying(subscriptionId, () -> handOver(subscriptionId, withCapabilityScope(filter), goingLiveFrom(startAt, storedStartAt), action));
+        };
+    }
+
+    // The replay a start at firstStartAt asks for, or null when it starts live
+    private @Nullable CatchupReplay decideReplay(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action, StartAt firstStartAt) {
         StreamStart streamStart = classifyStreamStart(firstStartAt, subscriptionModelContextType);
         if (streamStoreWritesPosition()) {
             return switch (streamStart) {
