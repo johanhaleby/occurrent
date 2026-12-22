@@ -93,6 +93,7 @@ class CompetingConsumerReportsItsStatusTest {
         wrapped.isRunningGate.set(null);
         strategy.unregisterGate = null;
         strategy.registerGate = null;
+        strategy.hasLockWaitsForTheUnregister = false;
         model.shutdown();
     }
 
@@ -776,9 +777,9 @@ class CompetingConsumerReportsItsStatusTest {
         try {
             assertThat(inside.await(10, SECONDS)).as("the forget is waiting for the lease strategy").isTrue();
 
-            // Then it is reported with the status it had, the refusal as its failure, and not as given up since the id is not free
+            // Then it is reported as standby since the lease is being given back, with the refusal as the failure, and not as given up since the id is not free
             CompetingConsumerStatus givingBack = status();
-            assertThat(givingBack.state()).as("state while the lease is given back").isEqualTo(State.LEASE_HELD);
+            assertThat(givingBack.state()).as("state while the lease is given back").isEqualTo(State.STANDBY);
             assertThat(givingBack.failure().cause()).isInstanceOf(UnsupportedStartAtException.class).hasMessageContaining("Refused the start of " + ID);
             assertThat(model.competingConsumerStatuses()).as("statuses").containsExactly(givingBack);
         } finally {
@@ -787,6 +788,41 @@ class CompetingConsumerReportsItsStatusTest {
         }
         assertThat(forget.isAlive()).as("the forget is alive").isFalse();
         assertThat(status().state()).isEqualTo(State.GIVEN_UP);
+    }
+
+    @Test
+    void reads_the_statuses_without_waiting_for_a_lease_strategy_whose_hasLock_waits_behind_the_unregister_of_a_refused_start() throws Exception {
+        // Given a subscription that runs, refused by the wrapped model, and a lease strategy that answers hasLock only after its unregister
+        strategy.grantOnRegister = true;
+        subscribe();
+        assertThat(status().state()).as("state before the refusal").isEqualTo(State.LEASE_HELD);
+        CountDownLatch inside = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        strategy.unregisterGate = new Gate(inside, release);
+        AtomicReference<@Nullable List<CompetingConsumerStatus>> statuses = new AtomicReference<>();
+        Thread forget = new Thread(() -> wrapped.refuse(ID));
+        Thread reader = new Thread(() -> statuses.set(model.competingConsumerStatuses()));
+        forget.start();
+        try {
+            assertThat(inside.await(10, SECONDS)).as("the forget is waiting for the lease strategy").isTrue();
+            strategy.hasLockWaitsForTheUnregister = true;
+
+            // When the statuses are read while the unregister has not answered
+            reader.start();
+            reader.join(5_000);
+
+            // Then the read has returned, with the refusal as the failure
+            assertThat(reader.isAlive()).as("the status read is waiting for the unregister").isFalse();
+            assertThat(statuses.get()).as("statuses").singleElement().satisfies(status -> {
+                assertThat(status.state()).as("state while the lease is given back").isEqualTo(State.STANDBY);
+                assertThat(status.failure().cause()).isInstanceOf(UnsupportedStartAtException.class).hasMessageContaining("Refused the start of " + ID);
+            });
+        } finally {
+            release.countDown();
+            forget.join(10_000);
+            reader.join(10_000);
+        }
+        assertThat(forget.isAlive()).as("the forget is alive").isFalse();
     }
 
     @Test
@@ -1222,6 +1258,7 @@ class CompetingConsumerReportsItsStatusTest {
         private volatile boolean releasesFail;
         private volatile @Nullable Gate unregisterGate;
         private volatile @Nullable Gate registerGate;
+        private volatile boolean hasLockWaitsForTheUnregister;
         private final AtomicBoolean unregisterFailsOnce = new AtomicBoolean();
         private final AtomicInteger unregisterCalls = new AtomicInteger();
 
@@ -1261,6 +1298,10 @@ class CompetingConsumerReportsItsStatusTest {
 
         @Override
         public boolean hasLock(String subscriptionId, String subscriberId) {
+            @Nullable Gate gate = unregisterGate;
+            if (hasLockWaitsForTheUnregister && gate != null) {
+                gate.pass();
+            }
             @Nullable Error error = hasLockError;
             if (error != null) {
                 throw error;

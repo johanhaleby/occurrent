@@ -50,15 +50,17 @@ under, and the status is read under that monitor too, all but `hasLock`. What a 
 therefore `GIVEN_UP` exactly while the id is free for a new subscribe, and a subscribe that finds the id free always
 finds the given-up status, and removes it. A cancel waits for the subscription's lock, which the model holds while it forgets the subscription. Before
 that step, a refusal the wrapped model has reported is the failure of the state the subscription is in, so the
-component is down from the report on.
+component is down from the report on. When the wrapped model made the subscription again after the refusal, the model
+keeps it once it acts on the report, and the refusal stops being the failure.
 
 The model frees the id only once the lease strategy's unregister has returned or thrown. Until then the status is the
 one the subscription had when the model forgot it, with the refusal as the failure, and a subscribe of the id throws
-`DuplicateSubscriptionIdException` at once. With the id free during the unregister, such a subscribe would reserve it
-and then wait for the subscription's lock, which the model holds while it forgets the subscription, for as long as the
-lease store takes to answer. Giving the lease back without that lock instead would let a subscribe register a lease
-under the same subscriber id that the old unregister then removes. When the wrapped model made the subscription again after the refusal, the model
-keeps it once it acts on the report, and the refusal stops being the failure.
+`DuplicateSubscriptionIdException` at once. The model stores that status whole when it forgets the subscription, and
+one that ran is `STANDBY`, so reading it doesn't call `hasLock`. A lease strategy that answers `hasLock` only once the
+unregister has answered therefore can't hold up a status read or the health response. With the id free during the
+unregister, a subscribe of the id would reserve it and then wait for the subscription's lock, which the model holds while it
+forgets the subscription, for as long as the lease store takes to answer. Giving the lease back without that lock
+instead would let a subscribe register a lease under the same subscriber id that the old unregister then removes.
 
 A status is what the model saw while the read ran. The read calls `hasLock` after it releases the monitor, so a give-up
 that frees the id meanwhile, or a subscribe that takes the id again, can make the read answer `LEASE_HELD` or

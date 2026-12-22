@@ -566,10 +566,11 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
     // Per subscription id forgotten after the wrapped model refused its start, until the id is subscribed again or
     // cancelled, or this model is shut down
     private final ConcurrentMap<String, CompetingConsumerStatus> givenUp = new ConcurrentHashMap<>();
-    // Per subscription id forgotten after the wrapped model refused its start, the status it had when it was forgotten,
-    // until giving its lease back has returned or thrown. Read and written under the monitor only. The id stays in use
-    // until then, so a subscribe of it can't register a lease that the unregister under way would remove.
-    private final Map<String, StatusRead> leasesGivenBackAfterARefusal = new HashMap<>();
+    // Per subscription id forgotten after the wrapped model refused its start, the status a read answers until giving its
+    // lease back has returned or thrown. Read and written under the monitor only. The id stays in use until then, so a
+    // subscribe of it can't register a lease that the unregister under way would remove. The status is stored whole, so
+    // a read of it doesn't ask the lease strategy, which may answer only once the unregister has.
+    private final Map<String, CompetingConsumerStatus> leasesGivenBackAfterARefusal = new HashMap<>();
     private final StartRefusalListener startRefusalListener = new StartRefusalListener() {
         @Override
         public void handleStartRefusal(String subscriptionId, UnsupportedStartAtException refusal) {
@@ -2126,7 +2127,8 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
      * so {@link #subscriptionIds()} no longer lists it, but this method reports it until the id is subscribed again or
      * cancelled. The status is {@code GIVEN_UP} exactly while the id is free for a new subscribe. Before this node
      * frees it, the refusal is the failure of the state the subscription is in, also while the lease strategy is still
-     * giving the lease back.</li>
+     * giving the lease back. During that give-back this method doesn't ask the lease strategy, so a subscription that
+     * ran is {@code STANDBY}.</li>
      * </ul>
      * A call to the lease strategy or the wrapped model that throws, and that this model tries again, makes the
      * subscription failing, with that failure, until a try succeeds. A subscription that is
@@ -2149,16 +2151,17 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
             if (given != null) {
                 return Optional.of(given);
             }
-            // The status it had when it was forgotten, with the refusal as the failure, until its lease is given back
-            @Nullable StatusRead givingTheLeaseBack = shutDown ? null : leasesGivenBackAfterARefusal.get(subscriptionId);
-            @Nullable SubscriptionIdAndSubscriberId key = competingConsumerWithId(subscriptionId);
+            // Read without asking the lease strategy, so an unregister that the strategy hasn't answered yet can't hold
+            // up the read
+            @Nullable CompetingConsumerStatus givingTheLeaseBack = shutDown ? null : leasesGivenBackAfterARefusal.get(subscriptionId);
             if (givingTheLeaseBack != null) {
-                read = givingTheLeaseBack;
-            } else if (key != null) {
-                read = readStatusOf(key);
-            } else {
+                return Optional.of(givingTheLeaseBack);
+            }
+            @Nullable SubscriptionIdAndSubscriberId key = competingConsumerWithId(subscriptionId);
+            if (key == null) {
                 return Optional.empty();
             }
+            read = readStatusOf(key);
         }
         return Optional.of(read.status());
     }
@@ -2244,6 +2247,11 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
             CompetingConsumerStatus.State answered = state != null ? state
                     : holdsTheLease(key) ? CompetingConsumerStatus.State.LEASE_HELD : CompetingConsumerStatus.State.STANDBY;
             return new CompetingConsumerStatus(key.subscriptionId(), key.subscriberId(), answered, failure);
+        }
+
+        // STANDBY for one that ran, without asking the lease strategy, since this node is giving the lease back
+        private CompetingConsumerStatus statusWhileGivingTheLeaseBack() {
+            return new CompetingConsumerStatus(key.subscriptionId(), key.subscriberId(), state != null ? state : CompetingConsumerStatus.State.STANDBY, failure);
         }
     }
 
@@ -5732,9 +5740,9 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
     }
 
     // One step under the monitor that a subscribe reserves the id under and a status is read under. The id stays in use,
-    // with the status the consumer had and the refusal as its failure, until its lease is given back.
+    // with the refusal as its failure and STANDBY for one that ran, until its lease is given back.
     private synchronized void forgetKeepingTheIdUntilTheLeaseIsGivenBack(SubscriptionIdAndSubscriberId key, StartRefusal startRefusal, UnsupportedStartAtException refused) {
-        leasesGivenBackAfterARefusal.put(key.subscriptionId(), readStatusOf(key));
+        leasesGivenBackAfterARefusal.put(key.subscriptionId(), readStatusOf(key).statusWhileGivingTheLeaseBack());
         startRefusals.remove(key, startRefusal);
         startRefusal.reported.compareAndSet(refused, null);
         failing.remove(key);
