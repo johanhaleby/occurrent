@@ -424,7 +424,7 @@ class StreamCatchupResumeAtAPositionWhileAReplayAsksWhetherToStoreTest {
         // Given
         List<Integer> delivered = new CopyOnWriteArrayList<>();
         HistoryLossReportingLiveModel live = new HistoryLossReportingLiveModel(inMemory, storage);
-        aReplayThatStoresNoPositionAndThatAResumeAtAPositionLeftParked(live, event -> delivered.add(positionOf(event)));
+        aReplayThatStoresNoPositionAndThatAResumeAtAPositionLeftParked(live, new CatchupSubscriptionModelConfig(100), event -> delivered.add(positionOf(event)));
         startUntilTheParkedReplayHasRunAgain();
         delivered.clear();
 
@@ -439,13 +439,36 @@ class StreamCatchupResumeAtAPositionWhileAReplayAsksWhetherToStoreTest {
         ));
     }
 
-    // Held in the action, since a model with no checkpoint storage asks no predicate about storing
-    private void aReplayThatStoresNoPositionAndThatAResumeAtAPositionLeftParked(RestartableLiveModel restartable, Consumer<CloudEvent> action) throws Exception {
+    @Test
+    void replays_from_the_beginning_again_when_the_live_model_loses_the_live_start_the_parked_replay_handed_over_to_and_the_resume_found_no_stored_position() throws Exception {
+        // Given
+        List<Integer> delivered = new CopyOnWriteArrayList<>();
+        HistoryLossReportingLiveModel live = new HistoryLossReportingLiveModel(inMemory, storage);
+        CatchupSubscriptionModelConfig storesNoReplayedPosition = new CatchupSubscriptionModelConfig(100, useCheckpointStorage(storage).andPersistCheckpointDuringCatchupPhaseWhen(event -> false));
+        aReplayThatStoresNoPositionAndThatAResumeAtAPositionLeftParked(live, storesNoReplayedPosition, event -> delivered.add(positionOf(event)));
+        assertThat(storage.read(ID)).as("stored position after the resume").isNull();
+        startUntilTheParkedReplayHasRunAgain();
+        delivered.clear();
+
+        // When
+        Throwable thrown = catchThrowable(() -> live.losesTheHistoryOfAndCannotRestartThere(ID, LIVE_START));
+
+        // Then
+        await("the subscription is taken over and replays again").atMost(WAIT).untilAsserted(() -> assertAll(
+                () -> assertThat(thrown).as("thrown by the history loss").isNull(),
+                () -> assertThat(delivered).as("positions of the events delivered after the history loss").containsExactlyElementsOf(IntStream.rangeClosed(1, EVENTS).boxed().toList()),
+                () -> assertThat(inMemory.isPaused(ID)).as("left paused").isFalse(),
+                () -> assertThat(inMemory.isRunning(ID)).as("running").isTrue()
+        ));
+    }
+
+    // Held in the action, so it is held whether or not there is checkpoint storage
+    private void aReplayThatStoresNoPositionAndThatAResumeAtAPositionLeftParked(RestartableLiveModel restartable, CatchupSubscriptionModelConfig config, Consumer<CloudEvent> action) throws Exception {
         inMemoryLive = restartable;
         inMemoryLive.subscribe(ID, null, StartAt.now(), event -> {
         });
         inMemoryLive.pauseSubscription(ID);
-        catchup = new StreamCatchupSubscriptionModel(inMemoryLive, eventStore, new CatchupSubscriptionModelConfig(100));
+        catchup = new StreamCatchupSubscriptionModel(inMemoryLive, eventStore, config);
         catchup.subscribe(ID, Replay.POSITION.origin, event -> {
             action.accept(event);
             holdUpTheReplayAt(event);

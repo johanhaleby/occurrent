@@ -6534,7 +6534,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 // over the position the resume stores
                 storeOfAParkedSubscribe = parked.replay().storeUnderWay;
                 // A replay an earlier resume marked keeps its mark when this resume fails. Only marked where positions
-                // are stored, since with no stored position to keep the replay goes live and is taken over as before
+                // are stored, since with no stored position to keep the replay goes live and is taken over as before.
+                // The mark is provisional while the resume runs, and end() lifts it when the resume leaves nothing stored
                 leftOut = parked.replay().leftOutOfAResumeAtAPosition || !storesPositions() ? null : parked.replay();
                 parked = null;
             }
@@ -6670,9 +6671,14 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         }
 
         // The replay stores nothing more and doesn't hand over, and waitUntilStarted on its subscriber's handle returns
-        // false. What is kept for the subscription stays, so a later resumeSubscription(id) can replay again.
+        // false. What is kept for the subscription stays, so a later resumeSubscription(id) can replay again. A replay
+        // left out stays marked only while a position it could write over is stored, so with nothing stored it is taken
+        // over as before when the live delegate loses the live start it goes live from.
         void end() {
             try (HandoverLock ignored = lockHandover(subscriptionId)) {
+                if (leftOut != null && nothingIsStored()) {
+                    leftOut.leftOutOfAResumeAtAPosition = false;
+                }
                 if (held != null && parkedReplays.remove(subscriptionId, held)) {
                     held.replay().cancelled = true;
                     held.replay().result.cancel(false);
@@ -6681,6 +6687,17 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 if (heldByTheResume) {
                     pauseRequestedDuringCatchup.remove(subscriptionId);
                 }
+            }
+        }
+
+        // A read that throws keeps the mark, so the replay can't write over a position the resume stored
+        private boolean nothingIsStored() {
+            try {
+                return returnIfCheckpointStorageConfigIs(UseCheckpointInStorage.class, cfg -> cfg.storage().read(subscriptionId) == null).orElse(true);
+            } catch (RuntimeException e) {
+                log.warn("Couldn't read the stored position of catch-up subscription {} after it was resumed at a given position, so its parked catch-up replay stays kept from storing"
+                        + " and isn't taken over if the live delegate loses the live start it goes live from.", subscriptionId, e);
+                return false;
             }
         }
 
