@@ -24,6 +24,9 @@ import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.ShutdownSignalException;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.mockito.ArgumentCaptor;
 
 import java.io.IOException;
@@ -34,11 +37,14 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.params.provider.Arguments.arguments;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
@@ -91,6 +97,33 @@ class RabbitMqConfirmPublisherTest {
         publisher.publish("exchange", "routingKey", properties, body);
 
         verify(channel).basicPublish(eq("exchange"), eq("routingKey"), eq(true), any(BasicProperties.class), eq(body));
+    }
+
+    @ParameterizedTest
+    @MethodSource("invalidPublishDestinations")
+    void an_unencodable_publish_destination_fails_before_basicPublish_without_retiring_the_channel(
+            String exchange, String routingKey, Class<? extends RuntimeException> expectedFailure) throws Exception {
+        Connection connection = mock(Connection.class);
+        Channel channel = mock(Channel.class);
+        when(connection.openChannel()).thenReturn(Optional.of(channel));
+        when(channel.isOpen()).thenReturn(true);
+        var publisher = new RabbitMqConfirmPublisher(connection, Duration.ofSeconds(5));
+
+        assertThatThrownBy(() -> publisher.publish(exchange, routingKey, new BasicProperties(), new byte[0]))
+                .isExactlyInstanceOf(expectedFailure);
+
+        verify(channel, never()).basicPublish(any(), any(), anyBoolean(), any(), any(byte[].class));
+        verify(channel, never()).close();
+        verify(connection).openChannel();
+    }
+
+    private static Stream<Arguments> invalidPublishDestinations() {
+        String tooLong = "é".repeat(128);
+        return Stream.of(
+                arguments(tooLong, "routingKey", IllegalArgumentException.class),
+                arguments("exchange", tooLong, IllegalArgumentException.class),
+                arguments(null, "routingKey", IllegalStateException.class),
+                arguments("exchange", null, IllegalStateException.class));
     }
 
     /**

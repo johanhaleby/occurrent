@@ -24,15 +24,20 @@ import org.occurrent.broker.rabbitmq.blocking.RabbitMqUnroutableEventException;
 import com.rabbitmq.client.AMQP.BasicProperties;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
+import com.rabbitmq.client.LongString;
 import com.rabbitmq.client.ShutdownSignalException;
+import com.rabbitmq.client.impl.AMQImpl;
+import com.rabbitmq.client.impl.LongStringHelper;
 import org.jspecify.annotations.Nullable;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqTeardown;
 
 import java.io.IOException;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -56,9 +61,9 @@ import java.util.concurrent.locks.ReentrantLock;
  * would otherwise look like success. A publish that times out waiting for the confirm, or is abandoned to an
  * interrupted wait, is left outstanding on the broker's side of that channel, so this publisher retires the channel
  * and opens a fresh one underneath it, and a later publish is never kept waiting on an abandoned one or blamed for
- * its eventual nack. A {@code basicPublish} that throws, for example on a message the client fails to encode,
- * retires the channel the same way, since the client counts the publish as waiting for a confirm before it encodes
- * the message. Each publish carries its own random token in a dedicated header ({@link #RETURN_TOKEN_HEADER}),
+ * its eventual negative acknowledgement. The publisher checks that the message encodes before the client registers
+ * a pending confirm. If {@code basicPublish} throws, the publisher retires the channel because the client may
+ * already be waiting for a confirm. Each publish uses a random token in the {@link #RETURN_TOKEN_HEADER} header,
  * so a {@code basic.return} is matched to the publish it belongs to and never to a different one. That token is
  * deliberately not the AMQP {@code correlationId} property. The parking path in {@link RabbitMqDeliveryFailureAction}
  * republishes a delivery's own original properties through this same publisher, and a caller-supplied
@@ -110,6 +115,9 @@ public final class RabbitMqConfirmPublisher implements AutoCloseable {
         NackedException(String message) {
             super(message);
         }
+    }
+
+    record RetryableParkFailure(RuntimeException cause, boolean nacked) {
     }
 
     public RabbitMqConfirmPublisher(Connection connection, Duration acknowledgementTimeout) {
@@ -182,24 +190,39 @@ public final class RabbitMqConfirmPublisher implements AutoCloseable {
      * including a caller-supplied {@code correlationId}, passes through unchanged.
      */
     public void publish(String exchange, String routingKey, BasicProperties properties, byte[] body) {
+        RetryableParkFailure failure = publishForParking(exchange, routingKey, properties, body);
+        if (failure != null) {
+            throw failure.cause();
+        }
+    }
+
+    /**
+     * Publishes a parking copy. Returns {@code null} once RabbitMQ confirms and routes the copy.
+     * Returns a failure when the source can retry the park. The source treats an exception as an unknown outcome.
+     */
+    public @Nullable RetryableParkFailure publishForParking(String exchange, String routingKey, BasicProperties properties, byte[] body) {
         // basic.return carries no delivery tag, so this internal token is the only way to tell which publish a
         // return belongs to. Kept out of the correlationId property so a caller-supplied one, republished unchanged
         // by the parking path in RabbitMqDeliveryFailureAction, is never overwritten by it.
         String token = UUID.randomUUID().toString();
-        Map<String, Object> headers = properties.getHeaders() == null ? new HashMap<>() : new HashMap<>(properties.getHeaders());
-        headers.put(RETURN_TOKEN_HEADER, token);
-        BasicProperties correlated = properties.builder().headers(headers).build();
-
         publishLock.lock();
         try {
             if (closed) {
                 // Replacing the closed channel would open one that nothing ever closes
-                throw new RabbitMqPublishException("Cannot publish to exchange \"" + exchange + "\" with routing key \"" +
-                        routingKey + "\", this publisher is closed");
+                return new RetryableParkFailure(new RabbitMqPublishException("Cannot publish to exchange \"" + exchange +
+                        "\" with routing key \"" + routingKey + "\", this publisher is closed"), false);
             }
             // A retirement whose reopen failed leaves the closed channel in place, so this replaces it.
             if (!channel.isOpen()) {
                 retireChannel();
+            }
+            BasicProperties correlated;
+            try {
+                correlated = encodeBeforePublishing(exchange, routingKey, properties, token, body);
+            } catch (IOException e) {
+                return new RetryableParkFailure(publishException(exchange, routingKey, e), false);
+            } catch (RuntimeException e) {
+                return new RetryableParkFailure(e, false);
             }
             try {
                 channel.basicPublish(exchange, routingKey, true, correlated, body);
@@ -207,11 +230,7 @@ public final class RabbitMqConfirmPublisher implements AutoCloseable {
                 // Retired once, by the shutdown catch below
                 throw e;
             } catch (IOException | RuntimeException | Error e) {
-                // The client counts the publish as awaiting a confirm before it encodes the message. After any failure
-                // here, such as a UUID header value, a null header name or a messageId over 255 bytes, the channel
-                // still waits for a confirm the broker never sends, and the next publish on it would time out.
-                // A RuntimeException is rethrown unwrapped, so the default retry predicate does not retry a message
-                // that never encodes
+                // The client registers the confirm before sending and calls user hooks during and after the send.
                 retireChannelPreserving(e);
                 throw e;
             }
@@ -220,15 +239,15 @@ public final class RabbitMqConfirmPublisher implements AutoCloseable {
             // the boolean return instead.
             boolean acknowledged = channel.waitForConfirms(acknowledgementTimeout.toMillis());
             if (!acknowledged) {
-                throw new NackedException("Broker sent a negative acknowledgement for a publish to exchange \"" +
-                        exchange + "\" with routing key \"" + routingKey + "\"");
+                return new RetryableParkFailure(new NackedException("Broker sent a negative acknowledgement for a publish to exchange \"" +
+                        exchange + "\" with routing key \"" + routingKey + "\""), true);
             }
             if (returnedTokens.remove(token)) {
-                throw new RabbitMqUnroutableEventException(exchange, routingKey);
+                return new RetryableParkFailure(new RabbitMqUnroutableEventException(exchange, routingKey), false);
             }
+            return null;
         } catch (IOException e) {
-            throw new RabbitMqPublishException("Failed to publish to exchange \"" + exchange +
-                    "\" with routing key \"" + routingKey + "\"", e);
+            throw publishException(exchange, routingKey, e);
         } catch (ShutdownSignalException e) {
             // A dropped connection or channel surfaces here as an unchecked ShutdownSignalException, not as an
             // IOException, so it needs its own catch to reach the caller at all. The RabbitMQ client leaves this
@@ -261,12 +280,67 @@ public final class RabbitMqConfirmPublisher implements AutoCloseable {
         }
     }
 
-    // Called under publishLock, after a publish whose outcome the broker will never report, because waitForConfirms
-    // ended by timeout or by interruption, the channel shut down, or the client could not encode the message. The
-    // RabbitMQ client leaves that publish's delivery tag outstanding on the channel forever, so a later publish on
-    // the same channel would wait on it too and could inherit its eventual nack.
-    // Retiring the channel and opening a fresh one keeps that abandoned publish's outcome from ever being
-    // attributed to a later, unrelated one.
+    private BasicProperties encodeBeforePublishing(String exchange, String routingKey, BasicProperties properties,
+                                                   String token, byte[] body) throws IOException {
+        Map<String, Object> headers = properties.getHeaders() == null ? new HashMap<>() : copyTable(properties.getHeaders());
+        headers.put(RETURN_TOKEN_HEADER, token);
+        BasicProperties correlated = properties.builder().headers(headers).build();
+
+        // Use the client's frame encoders to apply the same limits as basicPublish.
+        int frameSize = correlated.toFrame(0, body == null ? 0 : body.length).size();
+        int frameMax = connection.getFrameMax();
+        if (frameMax > 0 && frameSize > frameMax) {
+            throw new IllegalArgumentException("Content headers exceeded max frame size: " + frameSize + " > " + frameMax);
+        }
+        new AMQImpl.Basic.Publish(0, exchange, routingKey, true, false).toFrame(0);
+        return correlated;
+    }
+
+    private static <K> Map<K, Object> copyTable(Map<K, ?> table) throws IOException {
+        Map<K, Object> copy = new HashMap<>(table.size());
+        for (var entry : table.entrySet()) {
+            copy.put(entry.getKey(), copyHeaderValue(entry.getValue()));
+        }
+        return copy;
+    }
+
+    private static @Nullable Object copyHeaderValue(@Nullable Object value) throws IOException {
+        if (value instanceof LongString string) {
+            // A LongString can return the same stream on each call.
+            long length = string.length();
+            byte[] bytes = string.getStream().readAllBytes();
+            if (bytes.length != length) {
+                throw new IllegalArgumentException("Long string length was " + length + " but its stream contained " + bytes.length + " bytes");
+            }
+            return LongStringHelper.asLongString(bytes);
+        }
+        if (value instanceof Map<?, ?> table) {
+            return copyTable(table);
+        }
+        if (value instanceof List<?> list) {
+            List<@Nullable Object> copy = new ArrayList<>(list.size());
+            for (Object element : list) {
+                copy.add(copyHeaderValue(element));
+            }
+            return copy;
+        }
+        if (value instanceof Object[] array) {
+            Object[] copy = new Object[array.length];
+            for (int i = 0; i < array.length; i++) {
+                copy[i] = copyHeaderValue(array[i]);
+            }
+            return copy;
+        }
+        return value;
+    }
+
+    private static RabbitMqPublishException publishException(String exchange, String routingKey, IOException cause) {
+        return new RabbitMqPublishException("Failed to publish to exchange \"" + exchange +
+                "\" with routing key \"" + routingKey + "\"", cause);
+    }
+
+    // Called under publishLock. A failed publish can have a confirm outstanding on the channel.
+    // Replacing the channel keeps that confirm from affecting the next publish.
     //
     // The old channel's close runs on its own thread rather than this one. Channel#close() sends the close
     // handshake and then blocks, waiting up to the RabbitMQ client's own fixed ten second RPC timeout for the

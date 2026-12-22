@@ -116,7 +116,7 @@ class RabbitMqCloudEventSourceOutcomeRoutingTest {
                 .route(outcome, DELIVERY_TAG, new BasicProperties(), new byte[0]);
 
         assertThat(disposition).isEqualTo(Disposition.HOLD);
-        verify(parkingPublisher, never()).publish(anyString(), anyString(), any(), any());
+        verify(parkingPublisher, never()).publishForParking(anyString(), anyString(), any(), any());
         verify(channel, never()).basicAck(anyLong(), anyBoolean());
         verify(channel, never()).basicNack(anyLong(), anyBoolean(), anyBoolean());
     }
@@ -136,7 +136,7 @@ class RabbitMqCloudEventSourceOutcomeRoutingTest {
                 .route(RoutingOutcome.NOT_DELIVERABLE, DELIVERY_TAG, properties, new byte[0]);
 
         assertThat(disposition).isEqualTo(Disposition.FAIL);
-        verify(parkingPublisher).publish("exchange", "routingKey", properties, new byte[0]);
+        verify(parkingPublisher).publishForParking("exchange", "routingKey", properties, new byte[0]);
     }
 
     /**
@@ -167,7 +167,7 @@ class RabbitMqCloudEventSourceOutcomeRoutingTest {
         verify(channel, never()).basicNack(anyLong(), anyBoolean(), anyBoolean());
         verify(channel, never()).basicReject(anyLong(), anyBoolean());
         verify(channel, never()).close();
-        verify(parkingPublisher, never()).publish(anyString(), anyString(), any(), any());
+        verify(parkingPublisher, never()).publishForParking(anyString(), anyString(), any(), any());
     }
 
     @Test
@@ -217,7 +217,7 @@ class RabbitMqCloudEventSourceOutcomeRoutingTest {
 
         handleDelivery(source, delivery());
 
-        verify(parkingPublisher).publish(anyString(), anyString(), any(), any());
+        verify(parkingPublisher).publishForParking(anyString(), anyString(), any(), any());
         verify(channel, never()).close();
     }
 
@@ -231,7 +231,7 @@ class RabbitMqCloudEventSourceOutcomeRoutingTest {
 
         verify(channel).close();
         verify(channel, never()).basicAck(anyLong(), anyBoolean());
-        verify(parkingPublisher, never()).publish(anyString(), anyString(), any(), any());
+        verify(parkingPublisher, never()).publishForParking(anyString(), anyString(), any(), any());
     }
 
     @Test
@@ -244,7 +244,7 @@ class RabbitMqCloudEventSourceOutcomeRoutingTest {
 
         handleDelivery(source, delivery());
 
-        verify(parkingPublisher).publish(anyString(), anyString(), any(), any());
+        verify(parkingPublisher).publishForParking(anyString(), anyString(), any(), any());
         verify(channel, never()).close();
     }
 

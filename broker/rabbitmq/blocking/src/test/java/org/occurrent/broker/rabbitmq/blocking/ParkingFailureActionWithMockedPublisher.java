@@ -50,7 +50,7 @@ public final class ParkingFailureActionWithMockedPublisher {
         doAnswer(invocation -> {
             publishes.incrementAndGet();
             return null;
-        }).when(publisher).publish(any(), any(), any(), any());
+        }).when(publisher).publishForParking(any(), any(), any(), any());
         return new RabbitMqDeliveryFailureAction(channel, DeliveryFailurePolicy.PARK, publisher,
                 RabbitMqDestination.of("exchange", "routingKey"), LoggerFactory.getLogger(ParkingFailureActionWithMockedPublisher.class), listener);
     }

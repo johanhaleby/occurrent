@@ -19,6 +19,7 @@ import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqConfirmPublisher;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqDeliveryFailureAction;
 import com.rabbitmq.client.AMQP.BasicProperties;
 import com.rabbitmq.client.Channel;
+import com.rabbitmq.client.Connection;
 import org.junit.jupiter.api.Test;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
 import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqHeldWindow;
@@ -26,6 +27,8 @@ import org.occurrent.broker.rabbitmq.blocking.internal.RabbitMqSourceListenerCal
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.time.Duration;
+import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -35,6 +38,7 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 /**
  * What {@link RabbitMqDeliveryFailureAction} tells its listener, against a mocked {@link Channel} and a mocked
@@ -52,9 +56,14 @@ class RabbitMqDeliveryFailureActionListenerTest {
 
     @Test
     void a_park_whose_publish_fails_with_no_copy_parked_tells_the_listener_nothing_and_leaves_the_delivery_for_the_source_to_hold() throws Exception {
-        doThrow(new RabbitMqPublishException("publish failed")).when(parkingPublisher).publish("exchange", "routingKey", new BasicProperties(), new byte[0]);
+        Connection connection = mock(Connection.class);
+        when(connection.openChannel()).thenReturn(Optional.of(mock(Channel.class)));
+        RabbitMqConfirmPublisher closedPublisher = new RabbitMqConfirmPublisher(connection, Duration.ofSeconds(5));
+        closedPublisher.close();
+        RabbitMqDeliveryFailureAction action = new RabbitMqDeliveryFailureAction(channel, DeliveryFailurePolicy.PARK,
+                closedPublisher, PARKING_DESTINATION, LoggerFactory.getLogger(getClass()), calls());
 
-        RabbitMqHeldWindow.Outcome outcome = parking().apply(42L, new BasicProperties(), new byte[0], () -> true);
+        RabbitMqHeldWindow.Outcome outcome = action.apply(42L, new BasicProperties(), new byte[0], () -> true);
 
         assertThat(outcome).isEqualTo(RabbitMqHeldWindow.Outcome.FAILED);
         assertThat(listener.calls()).isEmpty();

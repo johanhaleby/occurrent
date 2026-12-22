@@ -20,10 +20,7 @@ import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventMapper;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventSink;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventSource;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqDestination;
-import org.occurrent.broker.rabbitmq.blocking.RabbitMqPublishException;
-import org.occurrent.broker.rabbitmq.blocking.RabbitMqPublishTimeoutException;
 import org.occurrent.broker.rabbitmq.blocking.RabbitMqSourceException;
-import org.occurrent.broker.rabbitmq.blocking.RabbitMqUnroutableEventException;
 import com.rabbitmq.client.AMQP.BasicProperties;
 import com.rabbitmq.client.AlreadyClosedException;
 import com.rabbitmq.client.Channel;
@@ -215,22 +212,23 @@ public final class RabbitMqDeliveryFailureAction implements AutoCloseable {
                                             BooleanSupplier acknowledgementSent) {
         RabbitMqDestination destination = requireNonNull(parkingDestination);
         BasicProperties parkedProperties = withDestinationHeaders(properties, destination);
+        RabbitMqConfirmPublisher.RetryableParkFailure failure;
         try {
-            requireNonNull(parkingPublisher).publish(destination.exchange(), destination.routingKey(), parkedProperties, body);
+            failure = requireNonNull(parkingPublisher).publishForParking(destination.exchange(), destination.routingKey(), parkedProperties, body);
         } catch (RuntimeException e) {
-            if (e instanceof RabbitMqConfirmPublisher.NackedException) {
-                log.warn("Failed to park delivery tag {}. RabbitMQ refused the copy, and queues with room can still have got one. " +
-                        "The original was not acknowledged here.", deliveryTag, e);
-                return RabbitMqHeldWindow.Outcome.FAILED;
-            }
-            if (noCopyParked(e)) {
-                log.warn("Failed to park delivery tag {}, and no copy was parked. The original was not acknowledged here.",
-                        deliveryTag, e);
-                return RabbitMqHeldWindow.Outcome.FAILED;
-            }
             log.error("Parking delivery tag {} failed after the copy may have reached the broker, so it may or may not " +
                     "be parked.", deliveryTag, e);
             return RabbitMqHeldWindow.Outcome.UNCERTAIN;
+        }
+        if (failure != null) {
+            if (failure.nacked()) {
+                log.warn("Failed to park delivery tag {}. RabbitMQ refused the copy, and queues with room can still have got one. " +
+                        "The original was not acknowledged here.", deliveryTag, failure.cause());
+            } else {
+                log.warn("Failed to park delivery tag {}, and no copy was parked. The original was not acknowledged here.",
+                        deliveryTag, failure.cause());
+            }
+            return RabbitMqHeldWindow.Outcome.FAILED;
         }
         ack(deliveryTag);
         log.warn("Parked a copy of delivery tag {} to exchange \"{}\" routing key \"{}\" and handed the acknowledgement " +
@@ -240,22 +238,6 @@ public final class RabbitMqDeliveryFailureAction implements AutoCloseable {
             listener.parked();
         }
         return RabbitMqHeldWindow.Outcome.TERMINAL;
-    }
-
-    // A park whose copy the broker returned as unroutable, or that failed before anything was sent because the publisher
-    // was closed or the message didn't encode, which the publisher rethrows unwrapped. A nack, a timeout, a shutdown, an
-    // interrupt or an IOException may come after a queue got the copy.
-    static boolean noCopyParked(RuntimeException failure) {
-        if (failure instanceof RabbitMqConfirmPublisher.NackedException) {
-            return false;
-        }
-        if (failure instanceof RabbitMqUnroutableEventException) {
-            return true;
-        }
-        if (failure instanceof RabbitMqPublishException) {
-            return !(failure instanceof RabbitMqPublishTimeoutException) && failure.getCause() == null;
-        }
-        return !(failure instanceof ShutdownSignalException);
     }
 
     /**
