@@ -833,6 +833,7 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
     public Subscription subscribe(String subscriberId, String subscriptionId, SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
         Objects.requireNonNull(subscriberId, "SubscriberId cannot be null");
         Objects.requireNonNull(subscriptionId, "SubscriptionId cannot be null");
+        actOnARefusedStartNotActedOnYet(subscriptionId);
         BeingMade beingMade = reserveSubscriptionId(SubscriptionIdAndSubscriberId.from(subscriptionId, subscriberId));
         try {
             boolean competes = startAt.get(new SubscriptionModelContext(CompetingConsumerSubscriptionModel.class)) != null;
@@ -850,6 +851,21 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
             return makeCompetingConsumerSubscription(beingMade, filter, startAt, action);
         } finally {
             releaseSubscriptionId(beingMade);
+        }
+    }
+
+    // A handle stops waiting for a refusal to be acted on after 2 seconds and throws it, so a caller that subscribes the id
+    // again at once can come before the report, which waits for the subscription's lock. The subscribe acts on the
+    // report first, so the id is free unless the wrapped model holds the subscription again.
+    private void actOnARefusedStartNotActedOnYet(String subscriptionId) {
+        if (startRefusals.entrySet().stream().noneMatch(e -> e.getKey().subscriptionId().equals(subscriptionId) && e.getValue().reported.get() != null)) {
+            return;
+        }
+        SubscriptionLock lock = lockSubscription(subscriptionId);
+        try {
+            startRefusals.keySet().stream().filter(key -> key.subscriptionId().equals(subscriptionId)).toList().forEach(this::forgetIfItsStartWasRefused);
+        } finally {
+            lock.unlock();
         }
     }
 

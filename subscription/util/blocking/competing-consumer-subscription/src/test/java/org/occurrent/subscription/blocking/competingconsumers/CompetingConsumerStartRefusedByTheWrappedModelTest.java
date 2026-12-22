@@ -238,6 +238,50 @@ class CompetingConsumerStartRefusedByTheWrappedModelTest {
     }
 
     @Test
+    void the_id_can_be_subscribed_again_when_the_handle_gave_up_waiting_and_threw_before_the_report_was_acted_on() throws Exception {
+        // Given a resume of the subscription holds its lock for longer than a handle waits for a refusal to be acted on
+        strategy.grantOnRegister = true;
+        Subscription refused = subscribe();
+        CompletableFuture<Void> lockIsHeld = new CompletableFuture<>();
+        CompletableFuture<Void> letGoOfTheLock = new CompletableFuture<>();
+        wrapped.whileAskedIfRunning.set(() -> {
+            lockIsHeld.complete(null);
+            letGoOfTheLock.join();
+        });
+        Thread holder = startThread(() -> catchThrowable(() -> model.resumeSubscription(ID)));
+        await().atMost(EVENTUALLY).until(lockIsHeld::isDone);
+        wrapped.dropAndThrowFromTheHandle(ID);
+        wrapped.report(ID);
+        assertThatThrownBy(() -> refused.waitUntilStarted(Duration.ofSeconds(30)))
+                .as("thrown by the handle of the refused consumer").isInstanceOf(UnsupportedStartAtException.class);
+        assertThat(model.subscriptionIds()).as("subscription ids when the handle threw").contains(ID);
+
+        // When the id is subscribed again, with a start the wrapped model accepts, before the report is acted on
+        wrapped.handlesThatThrow.remove(ID);
+        AtomicReference<@Nullable Subscription> subscribedAgain = new AtomicReference<>();
+        AtomicReference<@Nullable Throwable> thrown = new AtomicReference<>();
+        Thread caller = startThread(() -> {
+            try {
+                subscribedAgain.set(subscribe());
+            } catch (Throwable e) {
+                thrown.set(e);
+            }
+        });
+        await().atMost(EVENTUALLY).until(() -> caller.getState() == Thread.State.WAITING || !caller.isAlive());
+        letGoOfTheLock.complete(null);
+        caller.join(EVENTUALLY);
+        holder.join(EVENTUALLY);
+
+        // Then
+        assertThat(thrown.get()).as("thrown by subscribing the same id again").isNull();
+        Subscription subscription = requireNonNull(subscribedAgain.get());
+        assertAll(
+                () -> assertThat(subscription.waitUntilStarted(Duration.ofSeconds(2))).as("started").isTrue(),
+                () -> assertThat(model.isRunning(ID)).as("running").isTrue()
+        );
+    }
+
+    @Test
     void a_handle_over_a_wrapped_model_that_does_not_report_refusals_throws_the_wrapped_refusal_at_once() {
         // Given
         WrappedModel inner = new WrappedModel();
@@ -659,6 +703,8 @@ class CompetingConsumerStartRefusedByTheWrappedModelTest {
         private final AtomicReference<@Nullable UnsupportedStartAtException> thrownByAHandle = new AtomicReference<>();
         // Run once, by the next subscribe before it returns
         private final AtomicReference<@Nullable Consumer<String>> whileSubscribing = new AtomicReference<>();
+        // Run once, by the next isRunning of a subscription, after it has read the answer it returns
+        private final AtomicReference<@Nullable Runnable> whileAskedIfRunning = new AtomicReference<>();
 
         @Override
         public Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
@@ -737,7 +783,12 @@ class CompetingConsumerStartRefusedByTheWrappedModelTest {
 
         @Override
         public boolean isRunning(String subscriptionId) {
-            return runningIds.contains(subscriptionId);
+            boolean running = runningIds.contains(subscriptionId);
+            @Nullable Runnable during = whileAskedIfRunning.getAndSet(null);
+            if (during != null) {
+                during.run();
+            }
+            return running;
         }
 
         @Override

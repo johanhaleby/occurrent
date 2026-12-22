@@ -93,7 +93,7 @@ public class CompetingConsumerSubscription implements Subscription {
     // the one each listener gets, the same cause, so a handle waits for the report of its own hold.
     static final class StartRefusal {
         // The longest a handle waits for the model to act. A report can fail to come, and the caller's timeout can be
-        // endless.
+        // endless. A subscribe of the id after the handle gave up acts on a report the model has not acted on yet
         private static final long LONGEST_WAIT_NANOS = TimeUnit.SECONDS.toNanos(2);
 
         // Reported by the wrapped model, until the competing consumer model has acted on it
