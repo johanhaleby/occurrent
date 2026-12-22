@@ -224,8 +224,10 @@ class StreamCatchupOwedResumeOfAHandedStartTest {
         };
         CopyOnWriteArrayList<String> deliveredToTheReplacement = new CopyOnWriteArrayList<>();
 
-        // When the start's turn ends with the resume of x owed, and x is subscribed again and paused, and then the read answers
-        givenTheStartIsHandedOverAndTheReadOfXIsHeldWhileTheResumeIsOwed(false);
+        // When the handed start has had its turn, subscribe x again and pause it before the old read answers.
+        givenTheStartIsHandedOverAndTheReadOfXIsHeld();
+        CompletableFuture<Void> nextStart = CompletableFuture.runAsync(() -> model.start(false), daemonExecutor("start-after-the-handed-start"));
+        assertThat(nextStart).as("the next start takes its turn while the cancelled subscription's read is blocked").succeedsWithin(BOUND_SECONDS, TimeUnit.SECONDS);
         assertThat(cancelOfX).as("the cancel of x that ended before the turn did").isCompleted();
         model.subscribePaused(X, null, StartAtTime.beginningOfTime(), event -> deliveredToTheReplacement.add(event.getId()));
         storage.release.countDown();
@@ -251,19 +253,17 @@ class StreamCatchupOwedResumeOfAHandedStartTest {
     }
 
     private void givenTheStartIsHandedOverAndTheReadOfXIsHeldWhileTheResumeIsOwed() throws Exception {
-        givenTheStartIsHandedOverAndTheReadOfXIsHeldWhileTheResumeIsOwed(true);
-    }
-
-    private void givenTheStartIsHandedOverAndTheReadOfXIsHeldWhileTheResumeIsOwed(boolean xIsStillPaused) throws Exception {
-        storage.holds.set(true);
-        eventStore.write(UUID.randomUUID().toString(), List.of(cloudEvent()));
-        assertThat(storage.entered.await(BOUND_SECONDS, TimeUnit.SECONDS)).as("whether the start the action of a handed over read the storage for x").isTrue();
+        givenTheStartIsHandedOverAndTheReadOfXIsHeld();
         // The turn has ended once the resume is owed, which is after the start's wait for its reads, and that wait is
         // the one the wait of the lifecycle thread ends with
         await().atMost(BOUND_SECONDS, TimeUnit.SECONDS).untilAsserted(() -> assertThat(theResumeOwedFor(X)).as("whether the start owes x the resume it left until after its turn").isTrue());
-        if (xIsStillPaused) {
-            assertThat(model.isPaused(X)).as("whether x is paused before its read answered").isTrue();
-        }
+        assertThat(model.isPaused(X)).as("whether x is paused before its read answered").isTrue();
+    }
+
+    private void givenTheStartIsHandedOverAndTheReadOfXIsHeld() throws InterruptedException {
+        storage.holds.set(true);
+        eventStore.write(UUID.randomUUID().toString(), List.of(cloudEvent()));
+        assertThat(storage.entered.await(BOUND_SECONDS, TimeUnit.SECONDS)).as("whether the start the action of a handed over read the storage for x").isTrue();
     }
 
     private boolean theResumeOwedFor(String subscriptionId) throws Exception {

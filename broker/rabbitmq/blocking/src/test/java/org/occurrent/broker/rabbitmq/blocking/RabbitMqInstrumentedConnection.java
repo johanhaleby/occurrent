@@ -42,9 +42,8 @@ import java.util.function.Consumer;
  * the calls of {@code openChannel()}, fail them, and see what happened to each channel the source opened. Public,
  * like {@link RabbitMqTestSupport}, since the tests of the domain source use it too.
  * <p>
- * Only {@code openChannel()} is intercepted. The proxy implements {@link Connection} and nothing else, so it is not
- * the client's {@code AutorecoveringConnection} and a source built on it does not follow that connection's recoveries.
- * The channels it hands out keep every interface of the real channel, so they are still {@code Recoverable}.
+ * Only {@code openChannel()} is intercepted. The proxy implements {@link Connection}. Its channels keep every
+ * interface of the real channel. A source rejects this proxy when the real channel implements {@code Recoverable}.
  */
 public final class RabbitMqInstrumentedConnection {
 

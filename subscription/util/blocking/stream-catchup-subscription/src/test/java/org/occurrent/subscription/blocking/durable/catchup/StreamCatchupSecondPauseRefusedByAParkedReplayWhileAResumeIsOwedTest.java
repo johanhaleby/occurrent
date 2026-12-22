@@ -54,10 +54,13 @@ class StreamCatchupSecondPauseRefusedByAParkedReplayWhileAResumeIsOwedTest {
     private final OwedResumeStreamFixture fixture = new OwedResumeStreamFixture();
     private volatile CountDownLatch replayInTheAction = new CountDownLatch(1);
     private volatile CountDownLatch actionMayReturn = new CountDownLatch(1);
+    private final CountDownLatch firstPauseReturned = new CountDownLatch(1);
+    private final CountDownLatch finishListingPausedSubscriptions = new CountDownLatch(1);
 
     @AfterEach
     void release_the_replay_and_the_read_and_shut_down() throws Exception {
         actionMayReturn.countDown();
+        finishListingPausedSubscriptions.countDown();
         fixture.releaseTheReadAndShutDown();
     }
 
@@ -86,24 +89,32 @@ class StreamCatchupSecondPauseRefusedByAParkedReplayWhileAResumeIsOwedTest {
                     CompletableFuture.runAsync(() -> fixture.model.pauseSubscription(X), daemonExecutor("pause-of-x-in-the-turn")).get(BOUND_SECONDS, TimeUnit.SECONDS);
                 } catch (Throwable e) {
                     pauseInTheTurnThrew.set(e);
+                } finally {
+                    firstPauseReturned.countDown();
                 }
+                HookedSubscriptionModel.awaitLatch(finishListingPausedSubscriptions);
             }
         };
-        CompletableFuture<Void> start = fixture.aStartThatOwesTheResumeOfX();
+        CompletableFuture<Void> start = CompletableFuture.runAsync(() -> fixture.model.start(true), daemonExecutor("start-of-the-model"));
+        assertThat(firstPauseReturned.await(BOUND_SECONDS, TimeUnit.SECONDS)).as("the first pause returns during the start's turn").isTrue();
         assertThat(pauseInTheTurnThrew.get()).as("what the pause made in the turn of the start threw").isNull();
         actionMayReturn.countDown();
         await().atMost(BOUND_SECONDS, TimeUnit.SECONDS).untilAsserted(() -> assertThat(fixture.model.hasParkedReplay(X)).as("whether the replay the turn relaunched parked itself on the pause made in the turn").isTrue());
 
-        // When x is paused again
-        Throwable secondPauseThrew = catchThrowable(() -> fixture.model.pauseSubscription(X));
+        // Hold the claim before the turn ends so the owed relaunch waits while x is paused again.
+        try (AbstractCatchupSubscriptionModel.Claim ignored = fixture.model.claim(X)) {
+            finishListingPausedSubscriptions.countDown();
+            await().atMost(BOUND_SECONDS, TimeUnit.SECONDS).untilAsserted(() -> assertThat(fixture.theResumeOwedFor(X)).as("whether the start owes x the resume it left until after its turn").isTrue());
+            assertThat(start).as("the start while the claim of x is held").isNotDone();
 
-        // Then the resume is still owed, and the pause is refused
-        assertThat(fixture.theResumeOwedFor(X)).as("whether the start still owes x the resume after the refused pause").isTrue();
-        assertThat(secondPauseThrew).as("what the second pause of x threw").isInstanceOf(SubscriptionNotRunningException.class);
-        assertThat(start).as("the start while the read of x is held").isNotDone();
+            Throwable secondPauseThrew = catchThrowable(() -> fixture.model.pauseSubscription(X));
 
-        // And once the read answers, the start resumes x, as the serial order pause, refused pause, start(true) leaves it
-        fixture.storage.release.countDown();
+            assertThat(fixture.theResumeOwedFor(X)).as("whether the start still owes x the resume after the refused pause").isTrue();
+            assertThat(secondPauseThrew).as("what the second pause of x threw").isInstanceOf(SubscriptionNotRunningException.class);
+            assertThat(start).as("the start while the claim of x is held").isNotDone();
+        }
+
+        // Once the claim is free, the start resumes x in the order pause, refused pause, start(true).
         start.get(BOUND_SECONDS, TimeUnit.SECONDS);
         assertThat(fixture.theResumeOwedFor(X)).as("whether the start still owes x the resume after it returned").isFalse();
         assertThat(fixture.model.hasParkedReplay(X)).as("whether x still has a parked replay").isFalse();

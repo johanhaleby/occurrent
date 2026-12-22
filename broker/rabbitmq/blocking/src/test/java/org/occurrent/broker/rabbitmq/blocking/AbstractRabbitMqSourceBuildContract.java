@@ -16,8 +16,12 @@
 
 package org.occurrent.broker.rabbitmq.blocking;
 
+import com.rabbitmq.client.ConnectionFactory;
 import com.rabbitmq.client.GetResponse;
+import com.rabbitmq.client.impl.recovery.AutorecoveringConnection;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.occurrent.retry.RetryStrategy;
 
 import java.util.List;
@@ -40,13 +44,36 @@ import static org.awaitility.Awaitility.await;
  */
 public abstract class AbstractRabbitMqSourceBuildContract extends AbstractRabbitMqSourceRetryContract {
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void a_wrapper_around_a_recovering_connection_is_refused_and_its_channel_is_closed(boolean topologyRecovery) throws Exception {
+        ConnectionFactory factory = new ConnectionFactory();
+        factory.setUri(amqpUrl());
+        factory.setAutomaticRecoveryEnabled(true);
+        factory.setTopologyRecoveryEnabled(topologyRecovery);
+        try (AutorecoveringConnection connection = (AutorecoveringConnection) factory.newConnection()) {
+            RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection);
+            Owner owner = owner();
+
+            assertThatThrownBy(() -> owner.build(spec().connection(wrapped.connection())))
+                    .isExactlyInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("AutorecoveringConnection");
+
+            assertThat(wrapped.channels()).hasSize(1);
+            assertThat(wrapped.channel(0).channel().isOpen()).isFalse();
+            assertThat(connection.isOpen()).isTrue();
+            assertThat(connection.getRecordedConsumers()).isEmpty();
+            assertThat(owner.isLiveFeedReady()).isFalse();
+        }
+    }
+
     @Test
     public void T18_a_source_built_after_a_catch_up_read_is_refused_and_leaves_no_open_channel_and_its_queue() throws Exception {
         // Given
         Owner owner = owner();
         owner.build(spec());
         owner.catchUpAndWait();
-        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection());
+        RabbitMqInstrumentedConnection wrapped = instrumentedPlainConnection();
         String queue = newQueue();
 
         // When
@@ -171,7 +198,7 @@ public abstract class AbstractRabbitMqSourceBuildContract extends AbstractRabbit
         declareQueue(queue, ownKey);
         publish(ownKey, "m1");
         publish(ownKey, "m2");
-        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection());
+        RabbitMqInstrumentedConnection wrapped = instrumentedPlainConnection();
 
         // When
         assertThatThrownBy(() -> owner.build(spec(queue).declareTopology(false).connection(wrapped.connection()))).isExactlyInstanceOf(IllegalStateException.class);
@@ -265,7 +292,7 @@ public abstract class AbstractRabbitMqSourceBuildContract extends AbstractRabbit
         // Given
         Owner owner = owner();
         String queue = newQueue();
-        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection());
+        RabbitMqInstrumentedConnection wrapped = instrumentedPlainConnection();
 
         // When
         Throwable thrown = org.assertj.core.api.Assertions.catchThrowable(() -> owner.build(spec(queue).declareTopology(false).connection(wrapped.connection())));
@@ -287,7 +314,7 @@ public abstract class AbstractRabbitMqSourceBuildContract extends AbstractRabbit
         // Given
         Owner owner = owner();
         String queue = newQueue();
-        RabbitMqInstrumentedConnection wrapped = RabbitMqInstrumentedConnection.around(connection());
+        RabbitMqInstrumentedConnection wrapped = instrumentedPlainConnection();
         AtomicInteger errors = new AtomicInteger();
         RetryStrategy retry = retryEverything().onError(error -> {
             if (errors.incrementAndGet() == 2) {

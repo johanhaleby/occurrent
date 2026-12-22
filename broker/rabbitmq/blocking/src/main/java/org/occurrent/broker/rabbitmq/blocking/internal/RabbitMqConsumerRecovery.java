@@ -16,13 +16,14 @@
 
 package org.occurrent.broker.rabbitmq.blocking.internal;
 
-import org.occurrent.broker.rabbitmq.blocking.RabbitMqCloudEventSource;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.ChannelContinuationTimeoutException;
 import com.rabbitmq.client.Connection;
+import com.rabbitmq.client.Consumer;
 import com.rabbitmq.client.Recoverable;
 import com.rabbitmq.client.RecoveryListener;
 import com.rabbitmq.client.ShutdownSignalException;
+import com.rabbitmq.client.impl.recovery.AutorecoveringChannel;
 import com.rabbitmq.client.impl.recovery.AutorecoveringConnection;
 import com.rabbitmq.client.impl.recovery.ConsumerRecoveryListener;
 import com.rabbitmq.client.impl.recovery.RecordedConsumer;
@@ -74,8 +75,11 @@ public final class RabbitMqConsumerRecovery {
     private final Logger log;
     private final LongSupplier nanoTime;
     private final Object lock = new Object();
-    private boolean detached;
+    private volatile boolean detached;
+    // Kept through detach so channel teardown can forget a retired registration too.
     private @Nullable Registration registration;
+    // Set while consume calls basicConsume, which runs with no lock held, and the cancels brokerCancelled received
+    // meanwhile. Under lock.
     private boolean consuming;
     private final Set<String> cancelledWhileConsuming = new LinkedHashSet<>();
     private @Nullable Runnable removal;
@@ -112,27 +116,49 @@ public final class RabbitMqConsumerRecovery {
     }
 
     /**
-     * Starts following the recoveries of {@code connection}. Does nothing unless it is the client's own
-     * {@link AutorecoveringConnection}, since no other connection calls the listeners this needs, and nothing after
-     * {@link #detach()}. It has to be the connection the source was built with. The one a channel reports through
-     * {@link Channel#getConnection()} is the plain connection underneath, which never calls a recovery listener.
+     * Checks the supplied connection and channel for {@link Recoverable} before the source sets up the channel.
      * <p>
-     * Logs at {@code warn} when {@code connection} is not an {@code AutorecoveringConnection} but it or
-     * {@code channel} recovers, as a {@code Connection} that wraps an {@code AutorecoveringConnection} does. With
-     * topology recovery turned off, the source then stops consuming after a recovery.
+     * For automatic recovery, pass the Java client's own {@link AutorecoveringConnection} directly to the builder.
+     * <p>
+     * If both the connection and channel wrappers hide {@link Recoverable}, this check accepts them. The source starts
+     * without consumer recovery listeners. With topology recovery off, the source stops consuming after a recovery.
+     * With topology recovery on, the client can send a consumer tag the recovered channel already accepted and RabbitMQ
+     * can close the shared connection with 530.
+     *
+     * @throws IllegalArgumentException if the connection or channel implements {@code Recoverable} and the connection
+     *                                  is not the Java client's own {@code AutorecoveringConnection}
+     */
+    public static void requireSupportedConnection(Connection connection, Channel channel, String queue) {
+        if (!(connection instanceof AutorecoveringConnection)
+                && (connection instanceof Recoverable || channel instanceof Recoverable)) {
+            throw new IllegalArgumentException("The RabbitMQ source on queue \"" + queue
+                    + "\" needs the Java client's own AutorecoveringConnection to follow automatic recovery. "
+                    + "With topology recovery on, the client can register a consumer tag twice and RabbitMQ can close "
+                    + "the shared connection with 530. With topology recovery off, the source stops consuming after "
+                    + "a recovery.");
+        }
+    }
+
+    /**
+     * Starts following the recoveries of the Java client's own {@link AutorecoveringConnection} passed directly to
+     * the source builder. On the client's recovering channel, {@link Channel#getConnection()} returns the plain
+     * connection underneath.
+     * <p>
+     * If both wrappers hide {@link Recoverable}, this method installs no consumer recovery listeners.
+     * With topology recovery off, the source stops consuming after a recovery. With topology recovery on, the client can
+     * send a consumer tag the recovered channel already accepted and RabbitMQ can close the shared connection with 530.
+     * <p>
+     * A detached source adds no listeners.
      *
      * @param channel The channel the source consumes on, created from {@code connection}.
+     * @throws IllegalArgumentException if the connection or channel implements {@code Recoverable} and the connection
+     *                                  is not the Java client's own {@code AutorecoveringConnection}
      */
     public void attachTo(Connection connection, Channel channel) {
         requireNonNull(connection, "connection cannot be null");
         requireNonNull(channel, "channel cannot be null");
+        requireSupportedConnection(connection, channel, queue);
         if (!(connection instanceof AutorecoveringConnection recovering)) {
-            if (connection instanceof Recoverable || channel instanceof Recoverable) {
-                log.warn("The connection of the source on queue \"{}\" recovers, but it is a {} rather than the client's own "
-                        + "AutorecoveringConnection, so the source can't follow its recoveries. With topology recovery turned "
-                        + "off, the source stops consuming after a recovery. Build the source with the "
-                        + "AutorecoveringConnection itself.", queue, connection.getClass().getName());
-            }
             return;
         }
         synchronized (lock) {
@@ -164,7 +190,6 @@ public final class RabbitMqConsumerRecovery {
         Runnable toRun;
         synchronized (lock) {
             detached = true;
-            registration = null;
             toRun = removal;
             removal = null;
         }
@@ -174,53 +199,107 @@ public final class RabbitMqConsumerRecovery {
     }
 
     /**
-     * Registers the source's consumer by calling {@code basicConsume}, and holds the tag it returns. Does nothing while
-     * a recovery runs. The lock is not held across {@code basicConsume}, so a recovery can start between the check and
-     * the call. With topology recovery on, the client may then replay the new consumer's tag on the same channel. The
-     * broker answers with a 530 connection close and a second recovery registers a consumer again. Unacknowledged
-     * deliveries go back on their queues and are delivered again, and no event is lost. The source does not hold the
-     * tag in that case. It retires it, and the next {@link #cancelRetired(Channel)} cancels it. Holding the lock
-     * across the call would avoid the close, see issue 1354.
+     * Registers on the current channel. On the client's own recovering channel, keeps the delegate that accepted the
+     * tag with its topology record.
+     */
+    public String register(Channel channel, Consumer callback) throws IOException {
+        Registration current;
+        synchronized (lock) {
+            current = registration;
+        }
+        if (!(channel instanceof AutorecoveringChannel recovering) || current == null || current.channel != channel) {
+            return channel.basicConsume(queue, false, callback);
+        }
+
+        // The wrapper would record the tag without knowing which delegate accepted it.
+        Channel delegate = recovering.getDelegate();
+        String tag = delegate.basicConsume(queue, false, callback);
+        synchronized (lock) {
+            if (!detached) {
+                current.connection.getRecordedConsumers().put(tag, new SourceConsumer(recovering, delegate, tag, callback));
+            }
+        }
+        return tag;
+    }
+
+    /**
+     * Removes the source's consumer records before the channel close can wait for the broker.
+     */
+    public void forgetConsumer(Channel channel) {
+        String tag = consumerTag.getAndSet(null);
+        if (channel instanceof AutorecoveringChannel recovering) {
+            Registration current;
+            synchronized (lock) {
+                current = registration;
+            }
+            if (current != null && current.channel == channel) {
+                // Registration on a delegate does not add the tag to the wrapper's close list.
+                current.recordedOnChannel().forEach(recovering::deleteRecordedConsumer);
+            } else if (tag != null) {
+                recovering.deleteRecordedConsumer(tag);
+            }
+        }
+    }
+
+    /**
+     * Registers the source's consumer and holds its tag. Does nothing during recovery, after detach or while another
+     * registration is pending.
+     * <p>
+     * The channel call runs outside the recovery lock. If recovery starts or ends during registration, the next poll
+     * cancels the returned tag and any other consumer that recovery registered for this source.
      */
     public void consume(Consume basicConsume) throws IOException {
         requireNonNull(basicConsume, "basicConsume cannot be null");
-        long before;
+        long startedUnder;
         synchronized (lock) {
-            if (isRecovering() || consuming || consumerTag.get() != null || !retired.isEmpty()) {
+            if (detached || consuming || isRecovering() || consumerTag.get() != null || !retired.isEmpty()) {
                 return;
             }
-            before = recoveryCount;
+            cancelledWhileConsuming.clear();
             consuming = true;
+            startedUnder = recoveryCount;
         }
-
         String tag;
         try {
             tag = basicConsume.consume();
-        } catch (Throwable failure) {
+        } catch (Throwable e) {
             synchronized (lock) {
                 consuming = false;
-                cancelledWhileConsuming.clear();
             }
-            throw failure;
+            throw e;
         }
-
         synchronized (lock) {
-            boolean cancelled = cancelledWhileConsuming.contains(tag);
             consuming = false;
-            cancelledWhileConsuming.clear();
-            if (recoveryCount == before && !cancelled) {
-                consumerTag.set(tag);
-            } else {
+            if (detached) {
+                return;
+            }
+            if (recoveryCount != startedUnder) {
                 retired.add(tag);
-                if (recoveryCount != before && registration != null) {
-                    retired.addAll(registration.recordedOnChannel());
+                retireUnknownRecordedConsumers();
+            } else if (cancelledWhileConsuming.contains(tag)) {
+                // A cancel delivered before basicConsume returned
+                retired.add(tag);
+            } else {
+                consumerTag.set(tag);
+            }
+        }
+    }
+
+    // Under lock. The client records a consumer when basicConsume returns, and a recovery that ran meanwhile may have
+    // registered it again under a tag the source never saw.
+    private void retireUnknownRecordedConsumers() {
+        Registration current = registration;
+        if (current != null) {
+            for (String recorded : current.recordedOnChannel()) {
+                if (!recorded.equals(consumerTag.get())) {
+                    retired.add(recorded);
                 }
             }
         }
     }
 
     /**
-     * Records a broker cancellation, including one received before the registration call returns.
+     * Records a broker cancellation. One received while the registration call runs is kept until the call returns.
      */
     public void brokerCancelled(String tag) {
         requireNonNull(tag, "tag cannot be null");
@@ -364,13 +443,13 @@ public final class RabbitMqConsumerRecovery {
     /**
      * Retires every consumer in {@code live} that the source neither holds nor has retired, so the next
      * {@link #cancelRetired(Channel)} cancels it. One whose {@code basicConsume} failed after the client had registered
-     * it is such a consumer. Does nothing while a recovery or a registration runs, since either can report a consumer
-     * before the source holds its tag.
+     * it is such a consumer. Does nothing while a recovery runs or a registration is in flight, since it can report a
+     * consumer before the source holds its tag.
      */
     public void retireUntracked(Set<String> live) {
         requireNonNull(live, "live cannot be null");
         synchronized (lock) {
-            if (isRecovering() || consuming) {
+            if (consuming || isRecovering()) {
                 return;
             }
             String held = consumerTag.get();
@@ -453,6 +532,47 @@ public final class RabbitMqConsumerRecovery {
     @FunctionalInterface
     public interface Consume {
         String consume() throws IOException;
+    }
+
+    private final class SourceConsumer extends RecordedConsumer {
+        private final Consumer callback;
+        private Channel attemptedOn;
+        private boolean registered;
+
+        private SourceConsumer(AutorecoveringChannel channel, Channel delegate, String tag, Consumer callback) {
+            super(channel, queue);
+            consumerTag(tag).consumer(callback);
+            this.callback = callback;
+            this.attemptedOn = delegate;
+            this.registered = true;
+        }
+
+        @Override
+        public String recover() throws IOException {
+            Channel delegate;
+            String tag;
+            synchronized (this) {
+                tag = getConsumerTag();
+                delegate = getDelegateChannel();
+                if (detached || (delegate == attemptedOn && registered)) {
+                    return tag;
+                }
+                if (delegate == attemptedOn) {
+                    // A replay without a confirmed reply may already have registered this tag.
+                    throw new IOException("Registration of consumer \"" + tag + "\" was already attempted on this channel");
+                }
+                attemptedOn = delegate;
+                registered = false;
+            }
+            String recoveredTag = delegate.basicConsume(getQueue(), false, tag, false, false, null, callback);
+            synchronized (this) {
+                if (attemptedOn == delegate) {
+                    consumerTag(recoveredTag);
+                    registered = true;
+                }
+            }
+            return recoveredTag;
+        }
     }
 
     private final class Registration implements RecoveryListener, ConsumerRecoveryListener {

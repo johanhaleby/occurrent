@@ -21,8 +21,12 @@ decision 9. The `@RabbitSaga` and `@KafkaSaga` sketches on
 part of this design.
 
 Amended by [ADR 153](0153-a-rabbitmq-source-registers-a-new-consumer-when-a-recovery-leaves-it-without-one.md). A
-RabbitMQ source on a connection with topology recovery turned off registers a new consumer after a recovery, so it no
-longer stops consuming as the 2026-09-15 amendment below says.
+RabbitMQ source built with the Java client's own `AutorecoveringConnection` registers a new consumer when a recovery
+leaves it without one. The builder rejects a wrapper if the connection or its channel implements `Recoverable`.
+
+The client evaluates the application's recovery condition. The source stops if its channel stays closed after the client
+handles the shutdown. Its status includes waiting for an NIO connection shutdown notification. Application-provided client
+executors must accept tasks while the connection is in use.
 
 Corrected by [ADR 159](0159-six-passages-in-released-adrs-do-not-describe-the-code.md). The default
 `destinationsFor(SubscriptionFilter)` answers every `SubscriptionFilter` other than an `AgnosticSubscriptionFilter` or

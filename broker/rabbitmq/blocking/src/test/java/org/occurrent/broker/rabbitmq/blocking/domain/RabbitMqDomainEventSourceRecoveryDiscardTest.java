@@ -24,6 +24,7 @@ import com.rabbitmq.client.Envelope;
 import com.rabbitmq.client.Recoverable;
 import com.rabbitmq.client.RecoveryListener;
 import com.rabbitmq.client.impl.recovery.AutorecoveringChannel;
+import com.rabbitmq.client.impl.recovery.AutorecoveringConnection;
 import com.rabbitmq.client.impl.recovery.RecoveryAwareChannelN;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
@@ -68,7 +69,7 @@ class RabbitMqDomainEventSourceRecoveryDiscardTest {
     @SuppressWarnings("unchecked")
     @Test
     void a_recovery_of_a_channel_that_does_not_expose_its_delivery_tag_offset_drops_nothing() throws Exception {
-        Connection connection = mock(Connection.class);
+        Connection connection = mock(AutorecoveringConnection.class);
         Channel channel = mock(Channel.class, withSettings().extraInterfaces(Recoverable.class));
         when(connection.openChannel()).thenReturn(Optional.of(channel));
         AtomicReference<Consumer> consumer = new AtomicReference<>();
@@ -129,7 +130,7 @@ class RabbitMqDomainEventSourceRecoveryDiscardTest {
     @SuppressWarnings("unchecked")
     @Test
     void a_delivery_from_the_dead_channel_that_reaches_the_source_after_the_recovery_started_is_dropped() throws Exception {
-        Connection connection = mock(Connection.class);
+        Connection connection = mock(AutorecoveringConnection.class);
         AutorecoveringChannel channel = mock(AutorecoveringChannel.class);
         RecoveryAwareChannelN replacement = mock(RecoveryAwareChannelN.class);
         when(connection.openChannel()).thenReturn(Optional.of(channel));
@@ -139,7 +140,7 @@ class RabbitMqDomainEventSourceRecoveryDiscardTest {
         // The dead channel issued tags 1 to 3, so the replacement numbers its deliveries from 4.
         when(replacement.getActiveDeliveryTagOffset()).thenReturn(3L);
         AtomicReference<Consumer> consumer = new AtomicReference<>();
-        when(channel.basicConsume(anyString(), anyBoolean(), any(Consumer.class)))
+        when(replacement.basicConsume(anyString(), anyBoolean(), any(Consumer.class)))
                 .thenAnswer(invocation -> {
                     consumer.set(invocation.getArgument(2));
                     return "consumer-tag";
@@ -168,7 +169,7 @@ class RabbitMqDomainEventSourceRecoveryDiscardTest {
         try {
             ArgumentCaptor<RecoveryListener> recoveryListener = ArgumentCaptor.forClass(RecoveryListener.class);
             verify(channel).addRecoveryListener(recoveryListener.capture());
-            verify(channel, timeout(2000)).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
+            verify(replacement, timeout(2000)).basicConsume(anyString(), anyBoolean(), any(Consumer.class));
             // Mockito records the call before the stub's answer runs, so the consumer is not necessarily stored yet.
             await().atMost(Duration.ofSeconds(2)).until(() -> consumer.get() != null);
 
@@ -181,8 +182,7 @@ class RabbitMqDomainEventSourceRecoveryDiscardTest {
             deliver(consumer.get(), 4, "from-the-recovered-channel");
             releaseFirstCall.countDown();
 
-            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(handled).hasSize(2));
-            Thread.sleep(200);
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(handled).contains("from-the-recovered-channel"));
             assertThat(handled).containsExactly("blocked", "from-the-recovered-channel");
         } finally {
             releaseFirstCall.countDown();

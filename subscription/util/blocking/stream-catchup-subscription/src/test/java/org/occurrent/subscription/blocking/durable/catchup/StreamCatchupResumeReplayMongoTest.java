@@ -2191,10 +2191,10 @@ class StreamCatchupResumeReplayMongoTest {
         CountDownLatch inH2 = new CountDownLatch(1);
         CountDownLatch releaseH2 = new CountDownLatch(1);
         AtomicReference<CompletableFuture<?>> startingInTheCancel = new AtomicReference<>();
-        Runnable startFromAnotherThread = () -> startingInTheCancel.set(callFromAnotherThreadUntilItWaitsIn(() -> {
-            catchupB.start(true);
-            return null;
-        }, "tryLockWithin"));
+        Runnable startFromAnotherThread = () -> {
+            startingInTheCancel.set(CompletableFuture.runAsync(() -> catchupB.start(true)));
+            ((CancelFailingModel) catchupB.getWrappedSubscriptionModel()).awaitStartCheckingPausedSubscriptions();
+        };
         givenAnotherNodeStoredAPosition(countingEntries(inAction, maxInAction, recording("h2", inH2, releaseH2)), durable -> new CancelFailingModel(durable, startFromAnotherThread));
         catchupB.resumeSubscription(subscriptionId);
         assertThat(inH2.await(10, SECONDS)).as("B's replay reaches h2").isTrue();
@@ -2218,10 +2218,10 @@ class StreamCatchupResumeReplayMongoTest {
         CountDownLatch inH2 = new CountDownLatch(1);
         CountDownLatch releaseH2 = new CountDownLatch(1);
         AtomicReference<CompletableFuture<?>> startingInTheCancel = new AtomicReference<>();
-        Runnable startFromAnotherThread = () -> startingInTheCancel.set(callFromAnotherThreadUntilItWaitsIn(() -> {
-            catchupB.start(true);
-            return null;
-        }, "tryLockWithin"));
+        Runnable startFromAnotherThread = () -> {
+            startingInTheCancel.set(CompletableFuture.runAsync(() -> catchupB.start(true)));
+            ((CancelFailingModel) catchupB.getWrappedSubscriptionModel()).awaitStartCheckingPausedSubscriptions();
+        };
         givenAnotherNodeStoredAPosition(countingEntries(inAction, maxInAction, recording("h2", inH2, releaseH2)), durable -> new CancelFailingModel(durable, startFromAnotherThread, false));
         catchupB.resumeSubscription(subscriptionId);
         assertThat(inH2.await(10, SECONDS)).as("B's replay reaches h2").isTrue();
@@ -2371,13 +2371,18 @@ class StreamCatchupResumeReplayMongoTest {
                 starting.completeExceptionally(e);
             }
         });
+        CountDownLatch startSawTheSubscriptionAsNotPaused = new CountDownLatch(1);
         liveDelegate.endTheCancelWhenAskedByTheStartOf(starter, () -> {
+            startSawTheSubscriptionAsNotPaused.countDown();
             liveDelegate.endTheCancel();
             waitUpTo(cancelling, 10);
         });
         starter.start();
-        awaitParkedIn(starting, new AtomicReference<>(starter), "tryLockWithin");
-        liveDelegate.endTheCancel();
+        try {
+            assertThat(startSawTheSubscriptionAsNotPaused.await(10, SECONDS)).as("the start sees the subscription as not paused during the cancel").isTrue();
+        } finally {
+            liveDelegate.endTheCancel();
+        }
         append("afterTheRace", 4);
 
         // Then the cancel threw what the live delegate made it
@@ -2566,11 +2571,9 @@ class StreamCatchupResumeReplayMongoTest {
     @Test
     void a_start_that_resumes_and_is_held_up_reading_the_position_of_another_subscription_does_not_let_the_live_delegate_resume_a_subscription_whose_cancel_the_live_delegate_fails_meanwhile() throws Exception {
         // Given B holds the subscription paused, with the position another node stored, and a second subscription that a start that resumes reads the position of first
-        AtomicReference<CompletableFuture<Void>> starting = new AtomicReference<>();
-        AtomicReference<Thread> startingThread = new AtomicReference<>();
         Runnable letTheStartReadOnAndWaitForIt = () -> {
             storage.releaseTheHeldRead();
-            awaitParkedIn(requireNonNull(starting.get()), startingThread, "tryLockWithin");
+            ((CancelFailingModel) catchupB.getWrappedSubscriptionModel()).awaitStartCheckingPausedSubscriptions();
         };
         givenAnotherNodeStoredAPosition(event -> receivedByB.add(nameOf(event)), durable -> new CancelFailingModel(durable, letTheStartReadOnAndWaitForIt));
         String otherId = requireNonNull(anIdIteratedBefore(subscriptionId));
@@ -2583,17 +2586,14 @@ class StreamCatchupResumeReplayMongoTest {
         storage.holdTheNextReadOf(otherId);
 
         // When B is started with the subscriptions resumed, and it reads the position of the other subscription first
-        starting.set(CompletableFuture.runAsync(() -> {
-            startingThread.set(Thread.currentThread());
-            catchupB.start(true);
-        }));
+        CompletableFuture<Void> starting = CompletableFuture.runAsync(() -> catchupB.start(true));
         assertThat(storage.heldRead.await(10, SECONDS)).as("the start reads the position stored for the other subscription").isTrue();
         // And the live delegate fails to cancel the subscription meanwhile, and something is written afterwards
         assertThatThrownBy(() -> catchupB.cancelSubscription(subscriptionId)).as("the cancel").hasMessageContaining(CancelFailingModel.UNAVAILABLE);
         append("afterTheRace", 4);
 
         // Then the start returns without failing
-        assertThat(failureOf(requireNonNull(starting.get()))).as("what the start threw").isNull();
+        assertThat(failureOf(starting)).as("what the start threw").isNull();
         // And the subscription replays from the position the other node stored, instead of the live delegate resuming it from its own
         await("B delivers what is written after the race").atMost(10, SECONDS)
                 .untilAsserted(() -> assertThat(receivedByB).contains("afterTheRace"));
@@ -3531,6 +3531,7 @@ class StreamCatchupResumeReplayMongoTest {
     private static final class CancelFailingModel extends DelegatingModel implements SubscriptionModelWrapper, RepositionableSubscriptions {
         static final String UNAVAILABLE = "The live delegate cannot cancel";
         private final AtomicBoolean failed = new AtomicBoolean();
+        private final CountDownLatch startCheckedPaused = new CountDownLatch(1);
         private final Runnable beforeItFails;
         private final boolean failsTheCancel;
 
@@ -3548,6 +3549,20 @@ class StreamCatchupResumeReplayMongoTest {
             super(delegate);
             this.beforeItFails = beforeItFails;
             this.failsTheCancel = failsTheCancel;
+        }
+
+        void awaitStartCheckingPausedSubscriptions() {
+            await("the start checks which subscriptions are paused while the cancel is still in progress").atMost(10, SECONDS)
+                    .until(() -> startCheckedPaused.getCount() == 0);
+        }
+
+        @Override
+        public boolean isPaused(String subscriptionId) {
+            boolean paused = super.isPaused(subscriptionId);
+            if (failed.get() && isRunning()) {
+                startCheckedPaused.countDown();
+            }
+            return paused;
         }
 
         @Override
@@ -3609,8 +3624,7 @@ class StreamCatchupResumeReplayMongoTest {
             endCancel.countDown();
         }
 
-        // Runs the step once, on the thread, when it asks whether a subscription is paused for the decision whether any resume replays,
-        // after the answer is read and before it is returned
+        // Runs the step once, after the start has read the false answer and before it receives it.
         void endTheCancelWhenAskedByTheStartOf(Thread thread, Runnable step) {
             whenAsked = step;
             whenAskedBy = thread;
@@ -3633,8 +3647,7 @@ class StreamCatchupResumeReplayMongoTest {
         public boolean isPaused(String subscriptionId) {
             boolean paused = !reportsNotPaused && super.isPaused(subscriptionId);
             Runnable step = whenAsked;
-            if (step != null && Thread.currentThread() == whenAskedBy
-                    && StackWalker.getInstance().walk(frames -> frames.anyMatch(frame -> frame.getMethodName().equals("anyResumeReplays")))) {
+            if (step != null && Thread.currentThread() == whenAskedBy && reportsNotPaused) {
                 whenAsked = null;
                 step.run();
             }

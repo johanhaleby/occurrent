@@ -29,11 +29,14 @@ import org.occurrent.eventstore.api.SortBy;
 import org.occurrent.eventstore.api.blocking.EventStoreQueries;
 import org.occurrent.eventstore.api.blocking.internal.CatchupReadScope;
 import org.occurrent.eventstore.api.blocking.internal.CatchupReads;
+import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import org.occurrent.filter.Filter;
 import org.occurrent.subscription.AgnosticSubscriptionFilter;
 import org.occurrent.subscription.CatchupListener;
 import org.occurrent.subscription.Checkpoint;
+import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionAlreadyRunningException;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.UnknownSubscriptionException;
@@ -41,11 +44,13 @@ import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
 import org.occurrent.subscription.api.blocking.RepositionableSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.api.blocking.SubscriptionModel;
+import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
 
 import java.net.URI;
 import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -53,6 +58,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.BiFunction;
@@ -61,6 +67,7 @@ import java.util.stream.Stream;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.awaitility.Awaitility.await;
+import static org.occurrent.subscription.blocking.durable.catchup.CheckpointStorageConfig.useCheckpointStorage;
 
 /**
  * What {@code start(..)} and {@code resumeSubscription(..)} do on a stopped blocking catch-up model, for both
@@ -504,6 +511,67 @@ class CatchupSubscriptionModelStopAndStartTest {
         assertThat(receivedByB).as("history replayed to b").isEmpty();
     }
 
+    @Test
+    void start_resumes_another_subscription_while_a_positioned_resume_waits_for_the_held_replay() {
+        FakeLiveModel live = new FakeLiveModel();
+        InMemoryEventStore store = new InMemoryEventStore();
+        store.write("history", List.of(cloudEvent("1"), cloudEvent("2")));
+        InMemoryCheckpointStorage storage = new InMemoryCheckpointStorage();
+        CatchupSubscriptionModel model = new CatchupSubscriptionModel(live, store, new CatchupSubscriptionModelConfig(100, useCheckpointStorage(storage)));
+        CountDownLatch actionEntered = new CountDownLatch(1);
+        CountDownLatch releaseAction = new CountDownLatch(1);
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        AtomicInteger activeActions = new AtomicInteger();
+        AtomicInteger maxActiveActions = new AtomicInteger();
+        try {
+            model.subscribePaused("a", null, StartAt.subscriptionModelDefault(), event -> {
+                maxActiveActions.accumulateAndGet(activeActions.incrementAndGet(), Math::max);
+                try {
+                    delivered.add(event.getId());
+                    if (event.getId().equals("1")) {
+                        actionEntered.countDown();
+                        awaitWithin(releaseAction, Duration.ofSeconds(15));
+                    }
+                } finally {
+                    activeActions.decrementAndGet();
+                }
+            });
+            Subscription other = model.subscribePaused("b", null, StartAt.now(), event -> {});
+            storage.save("a", GlobalCheckpoint.of(0));
+            model.resumeSubscription("a");
+            awaitWithin(actionEntered);
+            model.stop();
+            model.start(false);
+
+            AtomicReference<Thread> repositioningThread = new AtomicReference<>();
+            CompletableFuture<Subscription> repositioning = CompletableFuture.supplyAsync(() -> {
+                repositioningThread.set(Thread.currentThread());
+                return model.resumeSubscription("a", StartAt.checkpoint(new StringBasedCheckpoint("present")));
+            });
+            await("the positioned resume reaches the replay wait").atMost(STARTED_WITHIN).until(() -> {
+                Thread thread = repositioningThread.get();
+                return thread != null && Arrays.stream(thread.getStackTrace()).anyMatch(frame -> frame.getMethodName().equals("awaitTheActions"));
+            });
+            CompletableFuture<Void> starting = CompletableFuture.runAsync(() -> model.start(true));
+
+            assertThat(other.waitUntilStarted(STARTED_WITHIN)).as("the other subscription runs while the positioned resume holds the claim").isTrue();
+            assertThat(repositioning).isNotDone();
+            assertThat(starting).isNotDone();
+            assertThat(delivered).containsExactly("1");
+            assertThat(maxActiveActions).hasValue(1);
+
+            releaseAction.countDown();
+            assertThat(repositioning).succeedsWithin(STARTED_WITHIN);
+            assertThat(starting).succeedsWithin(STARTED_WITHIN);
+            live.publish(cloudEvent("3"));
+            assertThat(delivered).containsExactly("1", "3");
+            assertThat(maxActiveActions).hasValue(1);
+        } finally {
+            releaseAction.countDown();
+            model.shutdown();
+        }
+    }
+
     @ParameterizedTest
     @MethodSource("models")
     void a_subscription_made_while_a_failing_start_starts_the_live_model_parks_without_reading_history_until_a_start_that_resumes_automatically(BiFunction<FakeLiveModel, EventStoreQueries, SubscriptionModel> modelOver) {
@@ -696,8 +764,12 @@ class CatchupSubscriptionModelStopAndStartTest {
     }
 
     private static void awaitWithin(CountDownLatch latch) {
+        awaitWithin(latch, STARTED_WITHIN);
+    }
+
+    private static void awaitWithin(CountDownLatch latch, Duration timeout) {
         try {
-            assertThat(latch.await(STARTED_WITHIN.toMillis(), TimeUnit.MILLISECONDS)).as("latch counted down in time").isTrue();
+            assertThat(latch.await(timeout.toMillis(), TimeUnit.MILLISECONDS)).as("latch counted down in time").isTrue();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException(e);

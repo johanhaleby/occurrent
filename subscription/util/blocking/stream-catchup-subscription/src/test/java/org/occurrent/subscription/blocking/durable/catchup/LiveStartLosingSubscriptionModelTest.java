@@ -580,6 +580,79 @@ class LiveStartLosingSubscriptionModelTest {
     }
 
     /**
+     * A pause and a resume made while the gap is written leave the resumed open to go live, as the checkpoint isn't lost
+     * until the gap is written, and the open they took the place of reports nothing.
+     */
+    @Test
+    @Timeout(60)
+    void a_pause_and_a_resume_while_the_gap_is_written_leave_the_resumed_open_live_and_report_nothing() {
+        // Given a model of its own that opens on the calling thread, whose gap write pauses and resumes the subscription at that checkpoint
+        String pausedId = "paused-subscription";
+        InMemorySubscriptionModel delegate = new InMemorySubscriptionModel();
+        AtomicReference<@Nullable LiveStartLosingSubscriptionModel> pausing = new AtomicReference<>();
+        AtomicInteger lossesAsked = new AtomicInteger();
+        LiveStartLosingSubscriptionModel model = new LiveStartLosingSubscriptionModel(delegate, true, true, () -> {
+            pausing.get().pauseSubscription(pausedId);
+            pausing.get().resumeSubscription(pausedId, StartAt.checkpoint(HELD_AT));
+        });
+        pausing.set(model);
+        try {
+            model.addHistoryLossListener(new Answering(() -> {
+                lossesAsked.incrementAndGet();
+                return HistoryLossHandling.takeOver(() -> {
+                });
+            }));
+
+            // When the subscription is opened at that checkpoint
+            model.subscribe(pausedId, null, StartAt.checkpoint(HELD_AT), action());
+
+            // Then the resumed open is live, no listener was asked, and the checkpoint is lost for the next open
+            assertThat(model.isRunning(pausedId)).as("whether the subscription runs after the resume").isTrue();
+            assertThat(model.isPaused(pausedId)).as("whether the subscription reads paused after the resume").isFalse();
+            assertThat(lossesAsked).as("how often a listener was asked about a loss").hasValue(0);
+            assertThat(model.lostLiveStarts).as("the live starts lost by the open the pause took the place of").isEmpty();
+            assertThat(model.canResumeFrom(HELD_AT)).as("whether the checkpoint the gap lost can be resumed from").isFalse();
+        } finally {
+            delegate.shutdown();
+        }
+    }
+
+    /**
+     * Two reports that the position a start resumed at is gone, made at the same time, tell the listeners once.
+     */
+    @Test
+    @Timeout(60)
+    void two_simultaneous_reports_that_the_position_a_start_resumed_at_is_gone_ask_the_listeners_once() throws Exception {
+        // Given a start that resumed the subscription held paused at that position, and a listener that blocks while it is asked
+        AtomicInteger asked = new AtomicInteger();
+        CountDownLatch firstAsked = new CountDownLatch(1);
+        CountDownLatch firstMayAnswer = new CountDownLatch(1);
+        whenAsked = () -> {
+            if (asked.incrementAndGet() == 1) {
+                firstAsked.countDown();
+                await().atMost(15, TimeUnit.SECONDS).until(() -> firstMayAnswer.getCount() == 0);
+            }
+        };
+        liveModel.startResumingWhereItWasHeldOnceThisReturns(() -> {
+        });
+        liveModel.start(true);
+
+        // When the loss is reported from a second thread while the first report asks the listeners
+        Thread first = Thread.ofVirtual().start(() -> liveModel.losesWhatAStartResumedAt(HELD_AT));
+        try {
+            assertThat(firstAsked.await(15, TimeUnit.SECONDS)).as("whether the first report asked the listeners").isTrue();
+            Thread second = Thread.ofVirtual().start(() -> liveModel.losesWhatAStartResumedAt(HELD_AT));
+            second.join(Duration.ofSeconds(15));
+        } finally {
+            firstMayAnswer.countDown();
+        }
+        first.join(Duration.ofSeconds(15));
+
+        // Then the listeners were asked once
+        assertThat(asked).as("how often the listeners were asked about the loss").hasValue(1);
+    }
+
+    /**
      * The next open at a checkpoint a pause kept the earlier open from reporting as lost loses its live start and asks the
      * listeners about it.
      */
@@ -668,6 +741,40 @@ class LiveStartLosingSubscriptionModelTest {
             assertThat(openEnded.await(15, TimeUnit.SECONDS)).as("whether the open ended").isTrue();
 
             // Then the second listener was told that the restart is no longer current
+            assertThat(stillCurrent.get()).as("what the second listener was told about whether the restart is still current").isFalse();
+        } finally {
+            delegate.shutdown();
+        }
+    }
+
+    /**
+     * A cancel made while the listeners are asked about the loss doesn't keep a listener from being told of the restart,
+     * as ChangeStreamSubscriptions tells every listener, and the answer it gets is that the restart is no longer current.
+     */
+    @Test
+    @Timeout(60)
+    void a_listener_is_told_of_a_restart_a_cancel_took_the_place_of_while_the_loss_was_asked_about_and_is_told_it_is_no_longer_current() throws Exception {
+        // Given a model of its own that restarts after the loss, whose first listener cancels the subscription when asked about the loss
+        String restartedId = "restarted-subscription";
+        InMemorySubscriptionModel delegate = new InMemorySubscriptionModel();
+        AtomicReference<@Nullable Boolean> stillCurrent = new AtomicReference<>();
+        LiveStartLosingSubscriptionModel model = new LiveStartLosingSubscriptionModel(delegate, true, false, () -> {
+        });
+        try {
+            model.addHistoryLossListener(new Answering(() -> {
+                model.cancelSubscription(restartedId);
+                return HistoryLossHandling.leaveToSubscriptionModel();
+            }));
+            model.addHistoryLossListener(new RestartListener(() -> {
+            }, stillCurrentAnswer -> stillCurrent.set(stillCurrentAnswer.getAsBoolean())));
+
+            // When the subscription is opened at a checkpoint whose live start is lost
+            CountDownLatch openEnded = new CountDownLatch(1);
+            model.afterTheNextOpenEnds(openEnded::countDown);
+            model.subscribe(restartedId, null, StartAt.checkpoint(HELD_AT), action());
+            assertThat(openEnded.await(15, TimeUnit.SECONDS)).as("whether the open ended").isTrue();
+
+            // Then the second listener was told of the restart, and that it is no longer current
             assertThat(stillCurrent.get()).as("what the second listener was told about whether the restart is still current").isFalse();
         } finally {
             delegate.shutdown();
