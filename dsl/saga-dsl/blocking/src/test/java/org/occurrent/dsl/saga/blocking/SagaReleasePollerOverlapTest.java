@@ -21,6 +21,7 @@ import io.cloudevents.CloudEvent;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.occurrent.application.converter.CloudEventConverter;
 import org.occurrent.application.converter.jackson.JacksonCloudEventConverter;
@@ -32,6 +33,7 @@ import org.occurrent.dsl.saga.SagaStatus;
 import org.occurrent.dsl.saga.blocking.SagaSubscription.ReleaseResult;
 import org.occurrent.dsl.saga.internal.SagaEnvelopes;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
+import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
 
 import java.net.URI;
 import java.time.Duration;
@@ -130,8 +132,8 @@ class SagaReleasePollerOverlapTest {
     }
 
     private CloudEvent append(OrderEvent event) {
-        eventStore.write(ORDER, converter.toCloudEvents(List.of(event)));
-        return eventStore.read(ORDER).eventList().getLast();
+        eventStore.write(event.orderId(), converter.toCloudEvents(List.of(event)));
+        return eventStore.read(event.orderId()).eventList().getLast();
     }
 
     private String nextEventId() {
@@ -156,6 +158,99 @@ class SagaReleasePollerOverlapTest {
         execution.onCloudEvent(append(new ItemAdded(nextEventId(), ORDER, "a")));
         execution.onCloudEvent(append(new ItemAdded(nextEventId(), ORDER, "b")));
         return execution;
+    }
+
+    // Releasing and stopped on "a", with the given inputs after "a" still recorded
+    private void releaseStoppedOnA(SagaExecution<OrderEvent, Order, Object> execution, String orderId, String... skippedAfterA) {
+        execution.onCloudEvent(append(new OrderPlaced(nextEventId(), orderId)));
+        poisonFails = true;
+        CloudEvent poison = append(new ItemAdded(nextEventId(), orderId, "poison"));
+        catchThrowable(() -> execution.onCloudEvent(poison));
+        now.set(now.get().plus(BUDGET));
+        catchThrowable(() -> execution.onCloudEvent(poison));
+        poisonFails = false;
+        execution.onCloudEvent(append(new ItemAdded(nextEventId(), orderId, "a")));
+        for (String item : skippedAfterA) {
+            execution.onCloudEvent(append(new ItemAdded(nextEventId(), orderId, item)));
+        }
+        aFails = true;
+        assertThat(execution.release(orderId)).isEqualTo(ReleaseResult.STILL_RELEASING);
+        aFails = false;
+    }
+
+    // Returns once the poll thread has ended, so whatever the poll was going to replay has been replayed
+    private void closeWhileThePollIsDispatchingAOfTheFirstOrder() throws InterruptedException {
+        AtomicReference<Thread> pollThread = new AtomicReference<>();
+        InMemorySubscriptionModel subscriptionModel = new InMemorySubscriptionModel();
+        dispatched.clear();
+        SagaSubscription sagaSubscription = SagaRunner.<OrderEvent, Object>agnostic(subscriptionModel, converter)
+                .run("orders", saga(), store, command -> {
+                    dispatched.add(command);
+                    if (command.equals(new Pack(ORDER, "a")) && pollThread.compareAndSet(null, Thread.currentThread())) {
+                        dispatchingA.countDown();
+                        SagaSubscriptionCloseTest.awaitUninterruptibly(mayFinishA);
+                    }
+                }, null, CONFIG.withTimerPollInterval(Duration.ofMillis(20)));
+        Thread closer = new Thread(sagaSubscription::close);
+        try {
+            assertThat(dispatchingA.await(10, TimeUnit.SECONDS)).as("the poll is replaying 'a'").isTrue();
+            closer.start();
+            SagaSubscriptionCloseTest.awaitTimedWaitingOrTerminated(closer);
+            mayFinishA.countDown();
+            assertThat(closer.join(Duration.ofSeconds(30))).as("close returned").isTrue();
+            assertThat(pollThread.get().join(Duration.ofSeconds(10))).as("poll ended").isTrue();
+        } finally {
+            mayFinishA.countDown();
+            sagaSubscription.close();
+            subscriptionModel.shutdown();
+        }
+    }
+
+    @Nested
+    class When_the_subscription_is_closed_while_the_poll_is_replaying_a_record {
+
+        @Test
+        void the_poll_replays_no_further_record_of_the_instance() throws InterruptedException {
+            // Given
+            SagaExecution<OrderEvent, Order, Object> execution = execution();
+            releaseStoppedOnA(execution, ORDER, "b");
+
+            // When
+            closeWhileThePollIsDispatchingAOfTheFirstOrder();
+            List<Object> dispatchedByThePoll = List.copyOf(dispatched);
+            List<String> itemsAfterClose = instance().state().items();
+            boolean releasingAfterClose = instance().isReleasing();
+            ReleaseResult resumed = execution.release(ORDER);
+
+            // Then
+            assertAll(
+                    () -> assertThat(dispatchedByThePoll).containsExactly(new Pack(ORDER, "a")),
+                    () -> assertThat(itemsAfterClose).as("the record in flight was applied").containsExactly("poison", "a"),
+                    () -> assertThat(releasingAfterClose).isTrue(),
+                    () -> assertThat(resumed).as("the record left behind can still be replayed").isEqualTo(ReleaseResult.RELEASED),
+                    () -> assertThat(instance().state().items()).containsExactly("poison", "a", "b")
+            );
+        }
+
+        @Test
+        void the_poll_goes_on_with_no_further_releasing_instance() throws InterruptedException {
+            // Given
+            String secondOrder = "o2";
+            SagaExecution<OrderEvent, Order, Object> execution = execution();
+            releaseStoppedOnA(execution, ORDER);
+            releaseStoppedOnA(execution, secondOrder);
+
+            // When
+            closeWhileThePollIsDispatchingAOfTheFirstOrder();
+
+            // Then
+            SagaEnvelope<Order> second = envelopes.find(secondOrder).orElseThrow();
+            assertAll(
+                    () -> assertThat(dispatched).containsExactly(new Pack(ORDER, "a")),
+                    () -> assertThat(second.isReleasing()).isTrue(),
+                    () -> assertThat(second.state().items()).containsExactly("poison")
+            );
+        }
     }
 
     private static void await(CountDownLatch latch) {

@@ -45,6 +45,7 @@ import org.slf4j.LoggerFactory;
 import java.time.Duration;
 import java.time.temporal.ChronoUnit;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.time.Instant;
@@ -595,6 +596,12 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
     }
 
     void pollTimers() {
+        pollTimers(() -> false);
+    }
+
+    // Once stopped, a running poll finishes what it is on and starts no further timer, releasing instance or record.
+    // Those stay in the store for the next poll, here or on the node that takes the timer lease over
+    void pollTimers(BooleanSupplier stopped) {
         // Catch Throwable so a failure never lets the scheduled task die and stop all future polling. The schedule stays
         // alive and the next tick recovers.
         try {
@@ -608,6 +615,9 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
                         .filter(timer -> timer.dueAtEpochMilli() <= nowMillis)
                         .toList();
                 for (TimerEntry timer : dueTimers) {
+                    if (stopped.getAsBoolean()) {
+                        return;
+                    }
                     String timerName = timer.name();
                     try {
                         process(envelope.sagaId(), SagaInput.timeout(envelope.sagaId(), TimerName.parse(timerName)), EventMeta.NONE, null, timerName);
@@ -627,7 +637,7 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
         } catch (Throwable t) {
             log.warn("Saga timer poll failed", t);
         }
-        continueReleases();
+        continueReleases(stopped);
     }
 
     /**
@@ -664,9 +674,9 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
      * the poll after it starts from the first again, and every releasing instance gets a turn however many sit at the
      * front.
      */
-    private void continueReleases() {
+    private void continueReleases(BooleanSupplier stopped) {
         SagaStateStoreSkippedInputs records = skippedInputs;
-        if (records == null) {
+        if (records == null || stopped.getAsBoolean()) {
             return;
         }
         if (cannotRecordSkips) {
@@ -686,7 +696,7 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
         int share = releasing.isEmpty() ? 0 : Math.max(1, config.timerBatchLimit() / releasing.size());
         for (String sagaId : releasing) {
             try {
-                continueRelease(sagaId, records, share, clock.get().minus(config.timerPollInterval()));
+                continueRelease(sagaId, records, share, clock.get().minus(config.timerPollInterval()), stopped);
             } catch (Throwable t) {
                 log.warn("Saga '{}' could not go on with the release of instance '{}'. The next poll tries again.", subscriptionId, sagaId, t);
                 if (!SagaExecutionSupport.isAttributableToTheInstance(t)) {
@@ -847,7 +857,7 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
     }
 
     private SagaSubscription.ReleaseResult continueReleaseToTheEnd(String sagaId, SagaStateStoreSkippedInputs records) {
-        return Objects.requireNonNull(continueRelease(sagaId, records, Integer.MAX_VALUE, null));
+        return Objects.requireNonNull(continueRelease(sagaId, records, Integer.MAX_VALUE, null, () -> false));
     }
 
     /**
@@ -897,12 +907,15 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
      * {@link #recordReadFailure}.
      */
     private SagaSubscription.@Nullable ReleaseResult continueRelease(String sagaId, SagaStateStoreSkippedInputs records, int maxRecords,
-                                                                     @Nullable Instant leaveIfWrittenSince) {
+                                                                     @Nullable Instant leaveIfWrittenSince, BooleanSupplier stopped) {
         int lostInARow = 0;
         int replayed = 0;
         boolean firstRead = true;
         ReleaseDispatches dispatches = new ReleaseDispatches();
         while (true) {
+            if (stopped.getAsBoolean()) {
+                return null;
+            }
             SagaEnvelopes.WithFirstSkippedInput<S> read;
             try {
                 read = envelopes.findWithFirstSkippedInput(records, sagaId).orElse(null);
@@ -984,10 +997,10 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
                 return writesNothing(records, sagaId, record.key(), "the instance with the record deleted", dispatches.said(RecordKey.of(record)));
             }
             if (tooLarge != null) {
-                SagaSubscription.ReleaseResult stopped = quarantineAgainTooLarge(records, sagaId, record.key(), meta, current, tooLarge, "the instance with the event applied", null, now,
+                SagaSubscription.ReleaseResult quarantinedAgain = quarantineAgainTooLarge(records, sagaId, record.key(), meta, current, tooLarge, "the instance with the event applied", null, now,
                         dispatches.said(RecordKey.of(record)));
-                if (stopped != null) {
-                    return stopped;
+                if (quarantinedAgain != null) {
+                    return quarantinedAgain;
                 }
                 lostInARow = lostAgain(sagaId, lostInARow);
                 continue;

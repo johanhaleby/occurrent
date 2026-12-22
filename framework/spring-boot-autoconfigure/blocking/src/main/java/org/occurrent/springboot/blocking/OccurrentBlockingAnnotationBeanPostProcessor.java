@@ -47,8 +47,12 @@ import org.springframework.beans.factory.config.BeanPostProcessor;
 import org.springframework.beans.factory.config.ConfigurableListableBeanFactory;
 import org.springframework.context.ApplicationContext;
 import org.springframework.context.ApplicationContextAware;
+import org.springframework.context.ApplicationListener;
 import org.springframework.context.ConfigurableApplicationContext;
+import org.springframework.context.event.ContextClosedEvent;
+import org.springframework.core.Ordered;
 import org.springframework.core.annotation.AnnotationUtils;
+import org.springframework.core.annotation.Order;
 import org.springframework.util.ClassUtils;
 
 import java.lang.annotation.Annotation;
@@ -77,7 +81,9 @@ import java.util.function.Supplier;
  * registrars ({@link SubscriptionAnnotationRegistrar}, {@link ProjectionAnnotationRegistrar},
  * {@link SnapshotAnnotationRegistrar}, {@link SagaAnnotationRegistrar}) built on top of {@link StartPositionSupport}.
  */
-class OccurrentBlockingAnnotationBeanPostProcessor implements BeanPostProcessor, ApplicationContextAware, SmartInitializingSingleton, DisposableBean, StartupGap {
+@Order(Ordered.HIGHEST_PRECEDENCE)
+class OccurrentBlockingAnnotationBeanPostProcessor implements BeanPostProcessor, ApplicationContextAware, SmartInitializingSingleton,
+        ApplicationListener<ContextClosedEvent>, DisposableBean, StartupGap {
 
     private ApplicationContext applicationContext;
     // Every id a registration holds, added by this class and by nothing else. All subscription ids are collected
@@ -1058,6 +1064,20 @@ class OccurrentBlockingAnnotationBeanPostProcessor implements BeanPostProcessor,
         return projectionRegistrar;
     }
 
+    @Override
+    public void onApplicationEvent(ContextClosedEvent event) {
+        if (event.getApplicationContext() == applicationContext) {
+            sagaRegistrar.stopTimerPollers();
+        }
+    }
+
+    // Wait for the pollers even when the application dispatches events on another thread.
+    @Override
+    public boolean supportsAsyncExecution() {
+        return false;
+    }
+
+    // A failed refresh destroys the beans without publishing a ContextClosedEvent.
     @Override
     public void destroy() {
         // In a finally so a saga that fails to close still leaves no projection replay running.
