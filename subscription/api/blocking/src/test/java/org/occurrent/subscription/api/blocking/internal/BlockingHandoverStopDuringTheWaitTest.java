@@ -38,6 +38,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
@@ -61,6 +62,11 @@ class BlockingHandoverStopDuringTheWaitTest {
     private final CountDownLatch deliveringHeld = new CountDownLatch(1);
     private final CountDownLatch releaseHeld = new CountDownLatch(1);
     private final AtomicInteger heldAttempts = new AtomicInteger();
+    // A delivery of this payload runs until releaseLater is counted down
+    private static final String LATER = "later";
+
+    private final CountDownLatch deliveringLater = new CountDownLatch(1);
+    private final CountDownLatch releaseLater = new CountDownLatch(1);
     private final List<Thread> threads = new CopyOnWriteArrayList<>();
     private volatile RuntimeException heldFailure;
     private volatile Runnable whileDeliveringAsking = () -> {
@@ -71,6 +77,7 @@ class BlockingHandoverStopDuringTheWaitTest {
     @AfterEach
     void endEveryThread() throws InterruptedException {
         releaseHeld.countDown();
+        releaseLater.countDown();
         for (Thread thread : threads) {
             thread.interrupt();
         }
@@ -200,6 +207,104 @@ class BlockingHandoverStopDuringTheWaitTest {
             releaseHeld.countDown();
             assertThat(second.result()).succeedsWithin(WAIT).isEqualTo(CatchUpOutcome.CAUGHT_UP);
             assertThat(applied).containsExactly(HELD, "r2");
+        }
+    }
+
+    @Nested
+    class When_live_traffic_continues_while_a_second_catch_up_waits {
+
+        @Test
+        void it_replays_once_the_deliveries_from_before_its_wait_ended_after_the_first_is_stopped() {
+            assertTheSecondReplaysAfterTheFirstGaveUp((source, first) -> {
+                stop(source);
+                assertThat(first.result()).as("the stopped catch-up").succeedsWithin(WAIT).isEqualTo(CatchUpOutcome.STOPPED);
+            });
+        }
+
+        @Test
+        void it_replays_once_the_deliveries_from_before_its_wait_ended_after_the_first_is_interrupted() {
+            assertTheSecondReplaysAfterTheFirstGaveUp((source, first) -> {
+                first.thread().interrupt();
+                assertThat(first.result()).as("the interrupted catch-up").succeedsWithin(WAIT).isEqualTo(CatchUpOutcome.INTERRUPTED);
+            });
+        }
+
+        @Test
+        void it_replays_after_the_first_finished_its_replay_and_drain() {
+            TestSource nothingToReplay = new TestSource();
+            nothingToReplay.alreadyCaughtUp = true;
+            assertThat(handover.catchUp(nothingToReplay)).isTrue();
+            CountDownLatch replaying = new CountDownLatch(1);
+            CountDownLatch releaseReplay = new CountDownLatch(1);
+            CountDownLatch marking = new CountDownLatch(1);
+            CountDownLatch releaseMarker = new CountDownLatch(1);
+            TestSource firstSource = new TestSource("r1");
+            firstSource.whileReplaying = () -> {
+                replaying.countDown();
+                awaitLatch(releaseReplay);
+            };
+            firstSource.whileMarkingCaughtUp = () -> {
+                marking.countDown();
+                awaitLatch(releaseMarker);
+            };
+            TestSource secondSource = new TestSource("r2");
+            Call<CatchUpOutcome> first = start(() -> handover.catchUpReportingOutcome(firstSource));
+            awaitLatch(replaying);
+            Call<CatchUpOutcome> second = waitingCatchUp(secondSource);
+            assertThat(handover.acceptReportingDelivery("during")).isTrue();
+
+            // The first has drained and still holds the replay turn while it writes its marker
+            releaseReplay.countDown();
+            awaitLatch(marking);
+            Call<?> later = feedLater();
+            releaseMarker.countDown();
+
+            assertThat(first.result()).as("the first catch-up").succeedsWithin(WAIT).isEqualTo(CatchUpOutcome.CAUGHT_UP);
+            awaitUntil("the second catch-up replays while the later delivery has not ended",
+                    () -> secondSource.replays.get() == 1);
+            releaseLater.countDown();
+            assertThat(second.result()).as("the second catch-up").succeedsWithin(WAIT).isEqualTo(CatchUpOutcome.CAUGHT_UP);
+            assertThat(later.result()).succeedsWithin(WAIT);
+            assertSoftly(softly -> {
+                softly.assertThat(secondSource.markedCaughtUp).isTrue();
+                softly.assertThat(handover.isReadyForLiveDelivery()).as("live once both catch-ups ended").isTrue();
+                softly.assertThat(applied).containsExactlyInAnyOrder("r1", "during", "r2", LATER);
+            });
+        }
+
+        private void assertTheSecondReplaysAfterTheFirstGaveUp(BiConsumer<TestSource, Call<CatchUpOutcome>> giveUp) {
+            Call<?> live = liveDeliveryOfHeld();
+            TestSource firstSource = new TestSource("r1");
+            TestSource secondSource = new TestSource("r2");
+            Call<CatchUpOutcome> first = waitingCatchUp(firstSource);
+            Call<CatchUpOutcome> second = waitingCatchUp(secondSource);
+            assertThat(handover.acceptReportingDelivery("during")).isTrue();
+
+            giveUp.accept(firstSource, first);
+            Call<?> later = feedLater();
+            releaseHeld.countDown();
+
+            assertThat(live.result()).succeedsWithin(WAIT);
+            awaitUntil("the second catch-up replays while the later delivery has not ended",
+                    () -> secondSource.replays.get() == 1);
+            releaseLater.countDown();
+            assertThat(second.result()).as("the second catch-up").succeedsWithin(WAIT).isEqualTo(CatchUpOutcome.CAUGHT_UP);
+            assertThat(later.result()).succeedsWithin(WAIT);
+            assertSoftly(softly -> {
+                softly.assertThat(secondSource.markedCaughtUp).isTrue();
+                softly.assertThat(handover.isReadyForLiveDelivery()).as("live once both catch-ups ended").isTrue();
+                softly.assertThat(applied).containsExactlyInAnyOrder(HELD, "during", "r2", LATER);
+            });
+        }
+
+        // Returns once the payload is either being delivered on the returned call's thread or left in the buffer
+        private Call<?> feedLater() {
+            Call<?> later = start(() -> {
+                assertThat(handover.acceptReportingDelivery(LATER)).isTrue();
+            });
+            awaitUntil("the later payload is being delivered or buffered",
+                    () -> later.result().isDone() || deliveringLater.getCount() == 0);
+            return later;
         }
     }
 
@@ -491,6 +596,10 @@ class BlockingHandoverStopDuringTheWaitTest {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("interrupted delivery");
         }
+        if (payload.equals(LATER)) {
+            deliveringLater.countDown();
+            awaitLatch(releaseLater);
+        }
         applied.add(payload);
         if (payload.equals("asking")) {
             whileDeliveringAsking.run();
@@ -582,6 +691,10 @@ class BlockingHandoverStopDuringTheWaitTest {
         private final AtomicBoolean markedCaughtUp = new AtomicBoolean();
         private volatile boolean alreadyCaughtUp;
         private volatile BooleanSupplier keepReplaying = () -> true;
+        private volatile Runnable whileReplaying = () -> {
+        };
+        private volatile Runnable whileMarkingCaughtUp = () -> {
+        };
 
         private TestSource(String... history) {
             this.history = List.of(history);
@@ -595,6 +708,7 @@ class BlockingHandoverStopDuringTheWaitTest {
         @Override
         public Stream<String> replay() {
             replays.incrementAndGet();
+            whileReplaying.run();
             return history.stream();
         }
 
@@ -611,6 +725,7 @@ class BlockingHandoverStopDuringTheWaitTest {
 
         @Override
         public void markCaughtUp() {
+            whileMarkingCaughtUp.run();
             markedCaughtUp.set(true);
         }
     }
