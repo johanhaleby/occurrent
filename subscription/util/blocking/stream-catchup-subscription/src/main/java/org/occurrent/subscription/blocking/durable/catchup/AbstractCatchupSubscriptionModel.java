@@ -2151,8 +2151,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * Runs each resume on its own thread so each subscription can resume while another waits for its checkpoint.
      * A resume whose thread can't be started runs on the calling thread after a thread has been tried for every
      * resume, so two such resumes run one after the other. Waits for every resume and reports failures of the resumes
-     * in list order as {@link #runEach} does. A failure to start a thread is logged at WARN and isn't
-     * thrown.
+     * in list order as {@link #runEach} does. A failure to start a thread isn't thrown. It is logged at WARN once the
+     * resumes without a thread have returned.
      */
     private static void runResumesAtOnce(List<Runnable> resumeCalls) {
         runResumesAtOnce(resumeCalls, START_RESUME_THREADS);
@@ -2161,6 +2161,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     static void runResumesAtOnce(List<Runnable> resumeCalls, ThreadFactory threads) {
         List<CompletableFuture<@Nullable Throwable>> resumes = new ArrayList<>();
         List<Runnable> withoutThread = new ArrayList<>();
+        List<Throwable> threadStartFailures = new ArrayList<>();
         for (Runnable resume : resumeCalls) {
             CompletableFuture<@Nullable Throwable> resumed = new CompletableFuture<>();
             Runnable run = () -> {
@@ -2177,15 +2178,17 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             } catch (Throwable e) {
                 // Such as an OutOfMemoryError for a native thread. The resume still runs, below
                 withoutThread.add(run);
-                try {
-                    log.warn("Couldn't start a thread for a catch-up resume, so it runs on the calling thread", e);
-                } catch (Throwable ignored) {
-                    // Logging can fail too when memory is out, and the other resumes must still run
-                }
+                threadStartFailures.add(e);
             }
             resumes.add(resumed);
         }
         withoutThread.forEach(Runnable::run);
+        // After every resume has been started or run, so that a log call that doesn't return holds up none of them
+        try {
+            threadStartFailures.forEach(e -> log.warn("Couldn't start a thread for a catch-up resume, so it ran on the calling thread", e));
+        } catch (Throwable ignored) {
+            // Logging can fail too when memory is out, and the resumes' own failures must still reach the caller
+        }
         runEach(resumes, resumed -> {
             awaitUninterruptibly(resumed.thenAccept(failed -> {
             }));

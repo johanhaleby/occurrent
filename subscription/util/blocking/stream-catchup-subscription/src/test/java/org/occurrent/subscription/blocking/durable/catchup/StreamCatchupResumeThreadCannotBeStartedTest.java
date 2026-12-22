@@ -20,6 +20,7 @@ import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.classic.spi.ThrowableProxy;
+import ch.qos.logback.core.UnsynchronizedAppenderBase;
 import ch.qos.logback.core.read.ListAppender;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
@@ -43,7 +44,7 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 
 /**
  * Each resume that a start runs gets its own thread. A thread that cannot be started costs no resume its run, and the
- * call still waits for every resume.
+ * call still waits for every resume. A log call about that failure that does not return keeps no resume from running.
  */
 @DisplayName("StreamCatchupResumeThreadCannotBeStarted")
 @DisplayNameGeneration(ReplaceUnderscores.class)
@@ -57,6 +58,15 @@ class StreamCatchupResumeThreadCannotBeStartedTest {
     private final OutOfMemoryError threadStartFailure = new OutOfMemoryError("unable to create native thread");
     private final Logger catchupLog = (Logger) LoggerFactory.getLogger(AbstractCatchupSubscriptionModel.class);
     private final ListAppender<ILoggingEvent> logged = new ListAppender<>();
+    private final CountDownLatch logEntered = new CountDownLatch(1);
+    private final CountDownLatch logMayReturn = new CountDownLatch(1);
+    private final UnsynchronizedAppenderBase<ILoggingEvent> heldLog = new UnsynchronizedAppenderBase<>() {
+        @Override
+        protected void append(ILoggingEvent event) {
+            logEntered.countDown();
+            HookedSubscriptionModel.awaitLatch(logMayReturn);
+        }
+    };
 
     @BeforeEach
     void capture_the_log() {
@@ -65,10 +75,12 @@ class StreamCatchupResumeThreadCannotBeStartedTest {
     }
 
     @AfterEach
-    void release_the_held_resume() throws InterruptedException {
+    void release_the_held_resume_and_log_call() throws InterruptedException {
         firstResumeMayReturn.countDown();
+        logMayReturn.countDown();
         callEnded.await(5, TimeUnit.SECONDS);
         catchupLog.detachAppender(logged);
+        catchupLog.detachAppender(heldLog);
     }
 
     @Test
@@ -150,6 +162,59 @@ class StreamCatchupResumeThreadCannotBeStartedTest {
                 () -> assertThat(firstRanOn.get()).as("thread the first resume ran on").isSameAs(caller),
                 () -> assertThat(threadsAskedForWhenFirstRan).as("threads asked for when the first resume ran").hasValue(3),
                 () -> assertThat(callThrew.get()).as("thrown by the call").isSameAs(firstFailure),
+                () -> assertThat(secondRuns).as("runs of the second resume").hasValue(1),
+                () -> assertThat(thirdRuns).as("runs of the third resume").hasValue(1)
+        );
+    }
+
+    @Test
+    @Timeout(30)
+    void every_resume_runs_once_while_the_log_call_for_a_thread_that_cannot_be_started_has_not_returned() throws InterruptedException {
+        // Given
+        AtomicInteger firstRuns = new AtomicInteger();
+        AtomicInteger secondRuns = new AtomicInteger();
+        AtomicInteger thirdRuns = new AtomicInteger();
+        CountDownLatch everyResumeRan = new CountDownLatch(3);
+        List<Runnable> resumeCalls = List.of(
+                () -> {
+                    firstRuns.incrementAndGet();
+                    everyResumeRan.countDown();
+                },
+                () -> {
+                    secondRuns.incrementAndGet();
+                    everyResumeRan.countDown();
+                },
+                () -> {
+                    thirdRuns.incrementAndGet();
+                    everyResumeRan.countDown();
+                });
+        ThreadFactory threads = threadCannotBeStarted(2, new AtomicInteger());
+        heldLog.start();
+        catchupLog.addAppender(heldLog);
+
+        // When
+        runResumesAtOnceOnACallerThread(resumeCalls, threads);
+        boolean logCalled = logEntered.await(5, TimeUnit.SECONDS);
+        boolean allRan = everyResumeRan.await(5, TimeUnit.SECONDS);
+
+        // Then
+        assertAll(
+                () -> assertThat(logCalled).as("log call made").isTrue(),
+                () -> assertThat(allRan).as("every resume ran while the log call was held").isTrue(),
+                () -> assertThat(firstRuns).as("runs of the first resume").hasValue(1),
+                () -> assertThat(secondRuns).as("runs of the second resume").hasValue(1),
+                () -> assertThat(thirdRuns).as("runs of the third resume").hasValue(1)
+        );
+
+        // When
+        logMayReturn.countDown();
+        boolean ended = callEnded.await(5, TimeUnit.SECONDS);
+
+        // Then
+        assertAll(
+                () -> assertThat(ended).as("call ended once the log call was released").isTrue(),
+                () -> assertThat(callThrew.get()).as("thrown by the call").isNull(),
+                () -> assertThat(firstRuns).as("runs of the first resume").hasValue(1),
                 () -> assertThat(secondRuns).as("runs of the second resume").hasValue(1),
                 () -> assertThat(thirdRuns).as("runs of the third resume").hasValue(1)
         );
