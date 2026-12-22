@@ -419,6 +419,46 @@ class StreamCatchupResumeAtAPositionWhileAReplayAsksWhetherToStoreTest {
         );
     }
 
+    @Test
+    void replays_from_the_beginning_again_when_the_live_model_loses_the_live_start_the_parked_replay_handed_over_to_and_no_position_is_stored() throws Exception {
+        // Given
+        List<Integer> delivered = new CopyOnWriteArrayList<>();
+        HistoryLossReportingLiveModel live = new HistoryLossReportingLiveModel(inMemory, storage);
+        aReplayThatStoresNoPositionAndThatAResumeAtAPositionLeftParked(live, event -> delivered.add(positionOf(event)));
+        startUntilTheParkedReplayHasRunAgain();
+        delivered.clear();
+
+        // When
+        live.losesTheHistoryOfAndCannotRestartThere(ID, LIVE_START);
+
+        // Then
+        await("the subscription is taken over and replays again").atMost(WAIT).untilAsserted(() -> assertAll(
+                () -> assertThat(delivered).as("positions of the events delivered after the history loss").containsExactlyElementsOf(IntStream.rangeClosed(1, EVENTS).boxed().toList()),
+                () -> assertThat(inMemory.isPaused(ID)).as("left paused").isFalse(),
+                () -> assertThat(inMemory.isRunning(ID)).as("running").isTrue()
+        ));
+    }
+
+    // Held in the action, since a model with no checkpoint storage asks no predicate about storing
+    private void aReplayThatStoresNoPositionAndThatAResumeAtAPositionLeftParked(RestartableLiveModel restartable, Consumer<CloudEvent> action) throws Exception {
+        inMemoryLive = restartable;
+        inMemoryLive.subscribe(ID, null, StartAt.now(), event -> {
+        });
+        inMemoryLive.pauseSubscription(ID);
+        catchup = new StreamCatchupSubscriptionModel(inMemoryLive, eventStore, new CatchupSubscriptionModelConfig(100));
+        catchup.subscribe(ID, Replay.POSITION.origin, event -> {
+            action.accept(event);
+            holdUpTheReplayAt(event);
+        });
+        assertThat(inThePredicate.await(WAIT.toSeconds(), TimeUnit.SECONDS)).as("the replay is in the action for position " + ASKED_ABOUT).isTrue();
+        catchup.stop();
+        catchup.start(false);
+        CompletableFuture<Subscription> resume = resumeAtUntilItReturnsOrWaitsForTheReplay(2);
+        releaseThePredicateAndAwaitTheEndOfTheReplay();
+        assertThat(resume).as("the resume").succeedsWithin(WAIT);
+        inMemory.cancelSubscription(ID);
+    }
+
     private void aSubscribeReplayInThePredicate() throws Exception {
         catchup = catchupOver(new RestartableLiveModel(inMemory, storage));
         subscribeUntilTheReplayIsInThePredicate();
@@ -511,11 +551,15 @@ class StreamCatchupResumeAtAPositionWhileAReplayAsksWhetherToStoreTest {
     }
 
     private boolean storesThePositionOf(CloudEvent event) {
+        holdUpTheReplayAt(event);
+        return true;
+    }
+
+    private void holdUpTheReplayAt(CloudEvent event) {
         if (positionOf(event) == ASKED_ABOUT && replayThread.compareAndSet(null, Thread.currentThread())) {
             inThePredicate.countDown();
             HookedSubscriptionModel.awaitLatch(releaseThePredicate);
         }
-        return true;
     }
 
     private boolean theReplayIsInThePredicate() {
@@ -620,9 +664,26 @@ class StreamCatchupResumeAtAPositionWhileAReplayAsksWhetherToStoreTest {
     // take the subscription over
     private static final class HistoryLossReportingLiveModel extends RestartableLiveModel implements HistoryLossReportingSubscriptions {
         private final List<HistoryLossListener> listeners = new CopyOnWriteArrayList<>();
+        private final AtomicReference<@Nullable Checkpoint> goneFrom = new AtomicReference<>();
 
         private HistoryLossReportingLiveModel(InMemorySubscriptionModel delegate, InMemoryCheckpointStorage storage) {
             super(delegate, storage);
+        }
+
+        @Override
+        public boolean canResumeFrom(Checkpoint checkpoint) {
+            return !checkpoint.equals(goneFrom.get());
+        }
+
+        @Override
+        public @Nullable Checkpoint globalCheckpoint() {
+            return goneFrom.get() == null ? super.globalCheckpoint() : new StringBasedCheckpoint("position-after-the-loss");
+        }
+
+        // As a MongoDB model whose resume token left the oplog, so a catch-up can only replay up to the present again
+        private void losesTheHistoryOfAndCannotRestartThere(String subscriptionId, Checkpoint lostFrom) {
+            goneFrom.set(lostFrom);
+            losesTheHistoryOf(subscriptionId, lostFrom);
         }
 
         @Override
