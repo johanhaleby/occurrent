@@ -266,6 +266,158 @@ class ReactorCatchupHandOverWokenByAStartTest {
     }
 
     @Test
+    void a_start_returns_while_the_handover_that_waited_for_it_to_end_blocks_in_the_wrapped_subscribe() throws InterruptedException {
+        // Given a paused replay that finishes inside a wrapped start that waits, so the start holds its pause
+        OneSubscription given = new OneSubscription();
+        CountDownLatch startInside = new CountDownLatch(1);
+        CountDownLatch releaseStart = new CountDownLatch(1);
+        given.wrapped.beforeTheNextStart = () -> {
+            given.reads.tryEmitEmpty();
+            startInside.countDown();
+            awaitInside(releaseStart, "the start was never released");
+        };
+        AtomicReference<@Nullable Throwable> startFailure = new AtomicReference<>();
+        Thread start = new Thread(() -> run(() -> given.catchup.start(true), startFailure), "start");
+
+        // And a wrapped subscribe that blocks
+        CountDownLatch subscribeBlocked = new CountDownLatch(1);
+        CountDownLatch releaseSubscribe = new CountDownLatch(1);
+        AtomicReference<@Nullable Thread> subscribeThread = new AtomicReference<>();
+        AtomicBoolean subscribeReturned = new AtomicBoolean();
+        AtomicReference<@Nullable Throwable> pauseFailure = new AtomicReference<>();
+        Thread pause = new Thread(() -> run(() -> given.catchup.pauseSubscription(HELD), pauseFailure), "pause");
+
+        // And the handover the start wakes as it ends subscribes before the start goes on
+        CountDownLatch handoverWaitsForTheStartToEnd = new CountDownLatch(1);
+        AtomicBoolean runsTheNextTaskOfTheStart = new AtomicBoolean(true);
+        AtomicReference<@Nullable Thread> wokenByTheEndOfTheStart = new AtomicReference<>();
+        Schedulers.onScheduleHook(HOOK, task -> {
+            if (Thread.currentThread() == pause) {
+                return () -> {
+                    task.run();
+                    handoverWaitsForTheStartToEnd.countDown();
+                };
+            }
+            if (Thread.currentThread() != start || handoverWaitsForTheStartToEnd.getCount() != 0 || !runsTheNextTaskOfTheStart.compareAndSet(true, false)) {
+                return task;
+            }
+            Thread handover = new Thread(task, "boundedElastic-woken-by-the-end-of-the-start");
+            wokenByTheEndOfTheStart.set(handover);
+            handover.start();
+            awaitInside(subscribeBlocked, "the handover of " + HELD + " never subscribed");
+            return () -> {
+            };
+        });
+        try {
+            start.start();
+            awaitLatch(startInside, "the start never reached the wrapped start");
+            given.wrapped.beforeTheNextSubscribe = () -> {
+                subscribeThread.set(Thread.currentThread());
+                subscribeBlocked.countDown();
+                awaitInside(releaseSubscribe, "the wrapped subscribe was never released");
+                subscribeReturned.set(true);
+            };
+
+            // And a pause of the held pause woke the handover, which now waits for the start to end
+            pause.start();
+            awaitLatch(handoverWaitsForTheStartToEnd, "the pause never woke the handover of " + HELD);
+
+            // When the start ends
+            releaseStart.countDown();
+            awaitLatch(subscribeBlocked, "the handover of " + HELD + " never subscribed");
+            start.join(DEADLINE.toMillis());
+
+            // Then the start returns while the wrapped subscribe of the handover still blocks
+            assertAll(
+                    () -> assertThat(start.isAlive()).as("start still running while the wrapped subscribe of the handover blocks").isFalse(),
+                    () -> assertThat(subscribeThread.get()).as("the thread the handover of " + HELD + " subscribes on")
+                            .isNotNull().isSameAs(wokenByTheEndOfTheStart.get()),
+                    () -> assertThat(subscribeReturned.get()).as("the wrapped subscribe returned").isFalse()
+            );
+        } finally {
+            releaseSubscribe.countDown();
+            releaseStart.countDown();
+            pause.join(BLOCKED_DEADLINE.toMillis());
+            start.join(BLOCKED_DEADLINE.toMillis());
+            Schedulers.resetOnScheduleHook(HOOK);
+            Thread handover = wokenByTheEndOfTheStart.get();
+            if (handover != null) {
+                handover.join(BLOCKED_DEADLINE.toMillis());
+            }
+            given.catchup.shutdown();
+        }
+        assertAll(
+                () -> assertThat(start.isAlive()).as("start still running once released").isFalse(),
+                () -> assertThat(startFailure.get()).as("failure of the start").isNull(),
+                () -> assertThat(pauseFailure.get()).as("failure of the pause").isNull()
+        );
+    }
+
+    @Test
+    void a_start_returns_while_the_handover_an_overlapping_start_let_through_blocks_in_the_wrapped_subscribe() throws InterruptedException {
+        // Given a paused replay that finishes inside the wrapped start of a first start, so that start holds its pause
+        OneSubscription given = new OneSubscription();
+        CountDownLatch firstStartInside = new CountDownLatch(1);
+        CountDownLatch releaseFirstStart = new CountDownLatch(1);
+        CountDownLatch releaseSecondStart = new CountDownLatch(1);
+        given.wrapped.beforeTheNextStart = () -> {
+            given.wrapped.beforeTheNextStart = () -> awaitInside(releaseSecondStart, "the second start was never released");
+            given.reads.tryEmitEmpty();
+            firstStartInside.countDown();
+            awaitInside(releaseFirstStart, "the first start was never released");
+        };
+        AtomicReference<@Nullable Throwable> firstFailure = new AtomicReference<>();
+        AtomicReference<@Nullable Throwable> secondFailure = new AtomicReference<>();
+        Thread first = new Thread(() -> run(() -> given.catchup.start(true), firstFailure), "first start");
+        Thread second = new Thread(() -> run(() -> given.catchup.start(true), secondFailure), "second start");
+
+        // And a wrapped subscribe that blocks
+        CountDownLatch subscribeBlocked = new CountDownLatch(1);
+        CountDownLatch releaseSubscribe = new CountDownLatch(1);
+        AtomicBoolean subscribeReturned = new AtomicBoolean();
+        try {
+            first.start();
+            awaitLatch(firstStartInside, "the first start never reached the wrapped start");
+            given.wrapped.beforeTheNextSubscribe = () -> {
+                subscribeBlocked.countDown();
+                awaitInside(releaseSubscribe, "the wrapped subscribe was never released");
+                subscribeReturned.set(true);
+            };
+
+            // And a second start that holds the same pause and waits for the first one to leave the wrapped start
+            second.start();
+            await().atMost(DEADLINE).until(() -> second.getState() == Thread.State.BLOCKED);
+
+            // When the first start lets the handover through and the second start goes on while the handover subscribes
+            releaseFirstStart.countDown();
+            awaitLatch(subscribeBlocked, "the handover of " + HELD + " never subscribed");
+            releaseSecondStart.countDown();
+            second.join(DEADLINE.toMillis());
+            first.join(DEADLINE.toMillis());
+
+            // Then both starts return while the wrapped subscribe still blocks
+            assertAll(
+                    () -> assertThat(second.isAlive()).as("second start still running while the wrapped subscribe of the handover blocks").isFalse(),
+                    () -> assertThat(first.isAlive()).as("first start still running while the wrapped subscribe of the handover blocks").isFalse(),
+                    () -> assertThat(subscribeReturned.get()).as("the wrapped subscribe returned").isFalse()
+            );
+        } finally {
+            releaseSubscribe.countDown();
+            releaseFirstStart.countDown();
+            releaseSecondStart.countDown();
+            first.join(BLOCKED_DEADLINE.toMillis());
+            second.join(BLOCKED_DEADLINE.toMillis());
+            given.catchup.shutdown();
+        }
+        assertAll(
+                () -> assertThat(first.isAlive()).as("first start still running once released").isFalse(),
+                () -> assertThat(second.isAlive()).as("second start still running once released").isFalse(),
+                () -> assertThat(firstFailure.get()).as("failure of the first start").isNull(),
+                () -> assertThat(secondFailure.get()).as("failure of the second start").isNull()
+        );
+    }
+
+    @Test
     void a_handover_a_start_woke_that_runs_on_bounded_elastic_only_after_shutdown_hands_over_nothing() throws InterruptedException {
         // Given a paused replay that finishes inside the wrapped start, so the start holds its pause and wakes its handover
         OneSubscription given = new OneSubscription();

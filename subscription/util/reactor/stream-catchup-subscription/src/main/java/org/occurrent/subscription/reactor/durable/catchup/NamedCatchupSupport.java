@@ -1815,17 +1815,16 @@ final class NamedCatchupSupport {
 
     // Once the wrapped start returned, clears each pause the start held that no pause or resume changed since, and adds
     // each replay it unpaused to unpaused. A handover that waited on a pause this start cleared is added to woken, even
-    // while another start still holds a pause it found before a pause or a resume changed it.
+    // while another start still holds a pause it found before a pause or a resume changed it. Takes no monitor of a
+    // state, see releaseHeldPauses.
     private void clearHeldPauses(List<HeldPause> held, Set<CatchupState> unpaused, List<Sinks.Empty<Void>> woken) {
         for (HeldPause pause : held) {
             CatchupState state = pause.state();
             if (state != null) {
-                synchronized (state) {
-                    if (state.pendingPause.clearIfHeld(pause.hold())) {
-                        unpaused.add(state);
-                    }
-                    addWake(woken, state.pendingPause);
+                if (state.pendingPause.clearIfHeld(pause.hold())) {
+                    unpaused.add(state);
                 }
+                addWake(woken, state.pendingPause);
             } else {
                 PendingPause asked = requireNonNull(pause.record()).pauseAsked;
                 underIdLock(pause.subscriptionId(), () -> {
@@ -1837,16 +1836,16 @@ final class NamedCatchupSupport {
         }
     }
 
-    // Adds to woken, once no start holds the pause set now, the handovers that waited on it
+    // Adds to woken, once no start holds the pause set now, the handovers that waited on it. Takes no monitor of a
+    // state, since a handover can already hold it across the wrapped subscribe or resume, and the start would wait for
+    // that call to return. PendingPause synchronizes itself.
     private void releaseHeldPauses(List<HeldPause> held, List<Sinks.Empty<Void>> woken) {
         for (HeldPause pause : held) {
             CatchupState state = pause.state();
             Owned record = pause.record();
             if (state != null) {
-                synchronized (state) {
-                    state.pendingPause.release(pause.hold());
-                    addWake(woken, state.pendingPause);
-                }
+                state.pendingPause.release(pause.hold());
+                addWake(woken, state.pendingPause);
             } else {
                 underIdLock(pause.subscriptionId(), () -> {
                     releasePauseAsked(pause.subscriptionId(), requireNonNull(record), pause.hold(), woken);
