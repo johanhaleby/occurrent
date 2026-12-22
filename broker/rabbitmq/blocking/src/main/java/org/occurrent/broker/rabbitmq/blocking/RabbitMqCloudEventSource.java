@@ -198,9 +198,11 @@ import static java.util.Objects.requireNonNull;
  * <p>
  * With {@link DeliveryFailurePolicy#PARK}, a delivery whose park failed with no copy parked, or was refused with a
  * nack, is held too, but each retry only publishes to the parking destination and doesn't offer the delivery to the
- * model. Later deliveries wait until a park succeeds. The source then acknowledges the original without applying it,
- * so applying it takes a replay from the parking destination. A delivery that goes back to the broker before that is
- * delivered again and offered to the model.
+ * model. Later deliveries wait behind it. Once a park succeeds, the source acknowledges the original without applying
+ * it, so applying it takes a replay from the parking destination. A publish that was nacked may already have reached
+ * some of the queues bound there, so deduplicate when you replay, or make sure that applying an event twice is safe.
+ * A delivery that goes back to the broker before a park succeeds can be delivered again and offered to the model. The
+ * next paragraph says what the delivery limit does to it.
  * <p>
  * <strong>Stop before the delivery limit.</strong> A quorum queue counts each return of a delivery in its
  * {@code x-delivery-count} header and deletes or dead-letters it once the count passes the queue's delivery limit. When
@@ -1325,8 +1327,9 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
          * the model answers {@link RoutingOutcome#DEFERRED} or {@link RoutingOutcome#UNAVAILABLE}. The retry of a
          * failed park only publishes to the parking destination. It doesn't offer the delivery to the model, and a park
          * that succeeds acknowledges the original without applying it, so applying it takes a replay from the parking
-         * destination. RabbitMQ can close the channel of a delivery left unacknowledged longer than its
-         * {@code consumer_timeout}, 30 minutes by default, and this source stops for good when it does. Keep this
+         * destination. That replay can meet more than one copy of a delivery, so deduplicate, or make sure that
+         * applying an event twice is safe. RabbitMQ can close the channel of a delivery left unacknowledged longer than
+         * its {@code consumer_timeout}, 30 minutes by default, and this source stops for good when it does. Keep this
          * window, plus the longest handler call and one {@link #pollInterval(Duration)}, below the timeout your broker
          * is configured with. Each return counts once against a quorum queue's delivery limit for every delivery in it,
          * and the broker delivers them again in order with a new window.
