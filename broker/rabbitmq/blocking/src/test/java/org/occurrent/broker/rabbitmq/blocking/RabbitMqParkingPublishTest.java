@@ -43,7 +43,9 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
@@ -51,6 +53,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.params.provider.Arguments.arguments;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
 
 class RabbitMqParkingPublishTest extends RabbitMqTestSupport {
     private static final Duration TIMEOUT = Duration.ofSeconds(10);
@@ -113,6 +118,75 @@ class RabbitMqParkingPublishTest extends RabbitMqTestSupport {
                 () -> assertThat(logged.list).extracting(ILoggingEvent::getFormattedMessage)
                         .anyMatch(message -> message.contains("may or may not be parked"))
                         .noneMatch(message -> message.contains("no copy was parked")));
+    }
+
+    @Test
+    @Timeout(30)
+    void a_parking_channel_that_cannot_be_replaced_is_retried_until_the_original_is_parked_once_and_acknowledged() throws Exception {
+        String sourceQueue = "test-source-" + UUID.randomUUID();
+        adminChannel.queueDeclare(sourceQueue, false, false, false, null);
+        adminChannel.queueBind(sourceQueue, exchange, "original");
+        String parkingQueue = adminChannel.queueDeclare().getQueue();
+        adminChannel.queueBind(parkingQueue, exchange, "parked");
+
+        PushSubscriptionModel model = new PushSubscriptionModel(DataFieldReader.refusing());
+        model.subscribe("sub", event -> {
+            throw new IllegalStateException("handler failed");
+        });
+        ConnectionFactory factory = new ConnectionFactory();
+        factory.setUri(amqpUrl());
+        // A source refuses a Connection wrapper whose channels can recover
+        factory.setAutomaticRecoveryEnabled(false);
+
+        RabbitMqSourceStatus status;
+        var noChannelNumberLeft = new AtomicBoolean();
+        var refusedReplacements = new AtomicInteger();
+        RabbitMqInstrumentedConnection instrumented;
+        try (Connection sourceConnection = factory.newConnection()) {
+            instrumented = RabbitMqInstrumentedConnection.around(sourceConnection);
+            Connection opening = instrumented.connection();
+            Connection wrapped = mock(Connection.class, delegatesTo(opening));
+            doAnswer(call -> {
+                if (noChannelNumberLeft.compareAndSet(true, false)) {
+                    refusedReplacements.incrementAndGet();
+                    return Optional.empty();
+                }
+                return opening.openChannel();
+            }).when(wrapped).openChannel();
+
+            try (RabbitMqCloudEventSource source = RabbitMqCloudEventSource.builder(wrapped, model, sourceQueue)
+                    .declareTopology(false)
+                    .onDeliveryFailure(DeliveryFailurePolicy.PARK)
+                    .parkingDestination(RabbitMqDestination.of(exchange, "parked"))
+                    .pollInterval(Duration.ofMillis(50))
+                    .build()) {
+                assertThat(instrumented.channels()).hasSize(2);
+                assertThat(instrumented.channel(1).calls("confirmSelect")).isEqualTo(1);
+                instrumented.channel(1).channel().close();
+                noChannelNumberLeft.set(true);
+
+                var original = CloudEventBuilder.v1().withId("original").withSource(URI.create("urn:test"))
+                        .withType("test").build();
+                adminChannel.basicPublish(exchange, "original", RabbitMqCloudEventMapper.toBasicProperties(original, Map.of()),
+                        RabbitMqCloudEventMapper.toBody(original));
+
+                await().atMost(TIMEOUT).until(() -> source.status() == RabbitMqSourceStatus.STOPPED
+                        || !instrumented.channel(0).acknowledgedTags().isEmpty());
+                status = source.status();
+            }
+        }
+
+        long parkPublishes = instrumented.channels().stream().mapToLong(channel -> channel.calls("basicPublish")).sum();
+        int parkedCopies = adminChannel.queueDeclarePassive(parkingQueue).getMessageCount();
+        int originalsLeft = adminChannel.queueDeclarePassive(sourceQueue).getMessageCount();
+
+        assertAll(
+                () -> assertThat(refusedReplacements).as("failed replacements of the parking channel").hasValue(1),
+                () -> assertThat(status).as("source status").isNotEqualTo(RabbitMqSourceStatus.STOPPED),
+                () -> assertThat(parkPublishes).as("basicPublish calls").isEqualTo(1),
+                () -> assertThat(parkedCopies).as("parked copies").isEqualTo(1),
+                () -> assertThat(instrumented.channel(0).acknowledgedTags()).as("acknowledged originals").hasSize(1),
+                () -> assertThat(originalsLeft).as("originals left on the source queue").isZero());
     }
 
     @ParameterizedTest(name = "{0}")

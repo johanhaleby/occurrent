@@ -212,12 +212,13 @@ public final class RabbitMqConfirmPublisher implements AutoCloseable {
                 return new RetryableParkFailure(new RabbitMqPublishException("Cannot publish to exchange \"" + exchange +
                         "\" with routing key \"" + routingKey + "\", this publisher is closed"), false);
             }
-            // A retirement whose reopen failed leaves the closed channel in place, so this replaces it.
-            if (!channel.isOpen()) {
-                retireChannel();
-            }
+            // Nothing is sent before basicPublish, so an exception in this block is safe to retry
             BasicProperties correlated;
             try {
+                // A retirement whose reopen failed leaves the closed channel in place, so this replaces it.
+                if (!channel.isOpen()) {
+                    retireChannel();
+                }
                 correlated = encodeBeforePublishing(exchange, routingKey, properties, token, body);
             } catch (IOException e) {
                 return new RetryableParkFailure(publishException(exchange, routingKey, e), false);
