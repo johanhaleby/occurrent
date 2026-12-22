@@ -50,8 +50,11 @@ reality by up to one refresh interval (half the lease time), so during a failove
 That is the same window the subscription model already tolerates and is safe under the existing CAS plus idempotency
 contract.
 
-**The lease is released on close.** `SagaSubscription.close` unregisters the competing consumer before stopping the
-poller, so another instance takes over within roughly one lease period rather than waiting for the lease to expire.
+**The lease is released on close.** `SagaSubscription.close` stops the poller and unregisters the competing consumer
+once no poll is running, so another instance takes over within roughly one lease period rather than waiting for the
+lease to expire. Releasing first would let the next holder poll while a running poll still dispatches. A poll that
+outlasts the wait in `close` is followed by the release from a daemon thread, since the strategy would otherwise keep
+renewing the lease for as long as the application runs.
 
 **The Spring Boot starter gates by default.** The starter already builds a single
 `SpringMongoLeaseCompetingConsumerStrategy` bean for the subscription model. The saga post-processor resolves that same

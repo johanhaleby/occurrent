@@ -68,9 +68,10 @@ import static java.util.Objects.requireNonNull;
  * multiplies the query load. Set a {@link CompetingConsumerStrategy} with
  * {@link #competingConsumerStrategy(CompetingConsumerStrategy)} and only the instance holding the saga's timer lease
  * polls. The others wake on their interval and do nothing without
- * touching the store. The lease uses its own key, separate from the event subscription's lease, and is released on
- * {@link SagaSubscription#close()} so another instance takes over within roughly one lease period. Without a strategy
- * the poller runs on every instance (still correct through compare-and-set, just not coordinated).
+ * touching the store. The lease uses its own key, separate from the event subscription's lease.
+ * {@link SagaSubscription#close()} releases it once no poll is running, so another instance takes over within roughly
+ * one lease period. Without a strategy the poller runs on every instance (still correct through compare-and-set, just
+ * not coordinated).
  *
  * <h2>Failure handling differs between the two input paths</h2>
  * A failed input is handled differently on the event path and the timer path, and the difference matters when a
@@ -203,9 +204,9 @@ public final class SagaRunner<E, C> {
     /**
      * Returns a copy of this runner whose saga timer poller is coordinated by {@code strategy}. Only the instance that
      * currently holds the saga's timer lease polls the store for due timers, the others wake on their interval and do
-     * nothing without querying it. Without a strategy (the default) every instance polls. The lease is released on
-     * {@link SagaSubscription#close()}. The poller also goes on with the release of every instance that is releasing,
-     * so with a strategy only the lease holder does that too.
+     * nothing without querying it. Without a strategy (the default) every instance polls.
+     * {@link SagaSubscription#close()} releases the lease once no poll is running. The poller also goes on with the
+     * release of every instance that is releasing, so with a strategy only the lease holder does that too.
      */
     public SagaRunner<E, C> competingConsumerStrategy(CompetingConsumerStrategy strategy) {
         return new SagaRunner<>(subscriptionModel, cloudEventConverter, toSubscriptionFilter,
@@ -232,7 +233,8 @@ public final class SagaRunner<E, C> {
      * state in {@code stateStore}, dispatches issued commands through {@code commandDispatcher}, and starts a timer
      * poller. If a {@link #competingConsumerStrategy(CompetingConsumerStrategy) competing-consumer strategy} was set on
      * this runner, only the instance holding the saga's timer lease polls the store, otherwise every instance polls.
-     * The returned {@link SagaSubscription} is already started, and releases the lease on {@link SagaSubscription#close()}.
+     * The returned {@link SagaSubscription} is already started, and {@link SagaSubscription#close()} stops its poller and
+     * then releases the lease.
      */
     public <S extends @Nullable Object> SagaSubscription run(String subscriptionId, Saga<E, S, C> saga,
                                                              SagaStateStore<S> stateStore, CommandDispatcher<C> commandDispatcher,

@@ -210,21 +210,37 @@ public final class SagaSubscription implements AutoCloseable {
         return subscription.waitUntilStarted(timeout);
     }
 
-    /** Release the timer lease (if gated) and stop the poller, letting an in-flight poll finish before interrupting. */
+    /**
+     * Stop the poller and then release the timer lease (if gated), so no other instance takes the lease while a poll is
+     * running here. A running poll gets 5 seconds to finish before it is interrupted. If it is still running when this
+     * method returns, the lease is released from a daemon thread once the poll ends.
+     */
     @Override
     public void close() {
+        ExecutorShutdown.shutdownSafely(timerPoller, 5, TimeUnit.SECONDS);
+        if (timerPoller.isTerminated()) {
+            releaseTimerLease();
+        } else {
+            Thread.ofPlatform().daemon().name("occurrent-saga-timer-lease-release-" + subscription.id()).start(() -> {
+                // ExecutorService.close() returns only when the executor has terminated, also if this thread is interrupted
+                timerPoller.close();
+                releaseTimerLease();
+            });
+        }
+    }
+
+    private void releaseTimerLease() {
         if (competingConsumerStrategy != null && leaseKey != null && holderId != null) {
             // Best-effort release so another instance takes over promptly. A failure here only delays the handover until
-            // the lease expires on its own, so it must not stop the poller from shutting down.
+            // the lease expires on its own, so it is logged rather than thrown.
             try {
                 competingConsumerStrategy.unregisterCompetingConsumer(leaseKey, holderId);
             } catch (Exception e) {
                 // Exception rather than RuntimeException because a RetryStrategy configured with mapError can map a
-                // failure to a checked exception, which the retry loop rethrows unwrapped. One of those escaping here
-                // would skip the poller shutdown below, which is the whole thing this catch exists to prevent.
+                // failure to a checked exception, which the retry loop rethrows unwrapped. One of those escaping would
+                // fail close(), which this catch exists to prevent.
                 log.warn("Failed to release the timer lease '{}' for saga subscription '{}'", leaseKey, subscription.id(), e);
             }
         }
-        ExecutorShutdown.shutdownSafely(timerPoller, 5, TimeUnit.SECONDS);
     }
 }
