@@ -89,7 +89,9 @@ public interface CompetingConsumerStrategy {
      * through or withdraws it. Answer from what this strategy keeps in memory rather than by asking a database, and
      * answer {@code false} once the lock could have expired. A strategy answers {@code false} while it still owes its
      * listeners an {@code onConsumeProhibited} for a lock the subscriber lost, also when the subscriber holds the lock
-     * again by then.
+     * again by then. Return without waiting for another call to this strategy to finish, such as
+     * {@link #unregisterCompetingConsumer(String, String)}, since a status read can call this while the model gives up
+     * a consumer's registration.
      * <p>
      * The MongoDB lease strategies answer {@code false} three quarters of the lease time after the request that last
      * set the lease was sent, timed by this node's monotonic clock, while MongoDB expires the lease by its own clock.

@@ -2136,6 +2136,10 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
      * <p>
      * The status is what this model saw while the call ran. A change made during the call, such as a give-up that frees
      * the id, can make it out of date by the time the call returns.
+     * <p>
+     * A call that asks {@code hasLock} does so outside this model's monitor, and returns as fast as {@code hasLock}
+     * does. A lease strategy that keeps the contract of {@link CompetingConsumerStrategy#hasLock(String, String)} never
+     * holds the call behind an unregister.
      *
      * @param subscriptionId The id of the subscription.
      * @return The status, or empty for an id this model doesn't know, a subscription that doesn't compete, and once this

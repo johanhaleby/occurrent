@@ -406,6 +406,9 @@ other sections compile fine and behave differently, so read them first.
 - [The MongoDB starter adds two health contributors for competing consumers](#the-mongodb-starter-adds-two-health-contributors-for-competing-consumers).
   With Spring Boot Actuator, `/actuator/health` is down when a competing consumer subscription was given up or keeps
   failing, or when the lease refresh keeps failing. Compiles unchanged.
+- [`CompetingConsumerStrategy.hasLock` returns without waiting for other strategy calls](#competingconsumerstrategyhaslock-returns-without-waiting-for-other-strategy-calls).
+  A strategy of your own whose `hasLock` waits for another call to the strategy delays a status read and the health
+  response. Compiles unchanged.
 - [A second push registration on a feed a parent context holds fails at startup](#a-second-push-registration-on-a-feed-a-parent-context-holds-fails-at-startup).
   A child context that registers a second `@Projection` or `@Saga` on a `PushSubscriptionModel` bean of its parent
   fails its refresh, where 0.34.0 refused it only within one context. Compiles unchanged.
@@ -5725,6 +5728,23 @@ change what one reports, declare your own `HealthContributor` bean named `compet
 to code of your own. The
 code compiles unchanged, there is no OpenRewrite recipe, and nothing stored changes. See
 [ADR 183](../architecture/decisions/0183-a-competing-consumer-reports-its-status-and-the-mongodb-starter-turns-it-into-health.md).
+
+## `CompetingConsumerStrategy.hasLock` returns without waiting for other strategy calls
+
+A competing consumer status read can call `hasLock` while `unregisterCompetingConsumer` runs for the same consumer.
+The `hasLock` javadoc asks a strategy to return without waiting for another call to the strategy to finish.
+
+### Who is affected
+
+An application with its own `CompetingConsumerStrategy` whose `hasLock` waits for another call to the strategy, for
+example because both take the same lock. The MongoDB lease strategies need no change.
+
+### What to do
+
+Answer `hasLock` from memory without waiting, as the MongoDB lease strategies do. If you keep the wait, a status read
+and the health response wait as long as `hasLock` does.
+
+The code compiles unchanged, there is no OpenRewrite recipe, and nothing stored changes.
 
 ## The snapshot stores and PositionBackfill retry a failing MongoDB call
 
