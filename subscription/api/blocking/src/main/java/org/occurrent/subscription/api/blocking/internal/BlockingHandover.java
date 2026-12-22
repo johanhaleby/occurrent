@@ -1687,13 +1687,31 @@ public final class BlockingHandover<T, K> {
 
     // Runs the drain releaseAwaitingPlaceUnderLock(..) claimed, on a thread that has left this handover's code. The
     // drain records its failure the way any drain does, and it is logged rather than thrown, since the code that asked
-    // for the catch-up was told true and the call this runs in can be one that fed a payload.
+    // for the catch-up was told true and the call this runs in can be one that fed a payload. No catch-up runs around
+    // this drain to answer the callers waiting in the buffer when it fails, so it answers them itself, see
+    // endFailedDrainForReleasedPlace().
     private void drainForReleasedPlace() {
         try {
             deliverBufferAndGoLive();
         } catch (Throwable e) {
+            endFailedDrainForReleasedPlace();
             log.error("The {} could not deliver what it buffered behind a catch-up its own code asked for and that "
                     + "was let go of.", describe(), e);
+        }
+    }
+
+    // The end a failed catch-up gives what its drain left, for the drain drainForReleasedPlace() ran. A recorded
+    // failure refuses every payload a caller waits on, as in catchUpNow(..). The asks let go of before this drain were
+    // not its to answer, so they keep their replay. A drain that recorded nothing was interrupted, and with no catch-up
+    // left to drain the buffer and no drain running, the handover stops, which answers those callers, the way the last
+    // waiting catch-up to give up stops it. A catch-up still in progress drains the buffer instead.
+    private void endFailedDrainForReleasedPlace() {
+        synchronized (lock) {
+            if (catchUpFailure != null) {
+                answerAwaitedInBuffer(Answer.REFUSED, catchUpFailure);
+            } else if (!draining && !live && catchUpsInProgress == 0) {
+                stopUnderLock();
+            }
         }
     }
 

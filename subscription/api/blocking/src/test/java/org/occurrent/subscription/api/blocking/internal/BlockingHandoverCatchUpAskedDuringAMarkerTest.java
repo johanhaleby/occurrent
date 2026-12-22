@@ -25,6 +25,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.occurrent.subscription.CatchupThenLiveOptions;
 import org.occurrent.subscription.api.blocking.internal.BlockingHandover.PreDispatchRefusalException;
+import org.occurrent.subscription.internal.HandoverMessages;
 
 import java.time.Duration;
 import java.util.List;
@@ -39,8 +40,10 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
 
@@ -65,7 +68,8 @@ class BlockingHandoverCatchUpAskedDuringAMarkerTest {
     private final List<Thread> threads = new CopyOnWriteArrayList<>();
     private final List<Thread> askedCatchUpThreads = new CopyOnWriteArrayList<>();
     private volatile Consumer<Thread> startAskedCatchUpThread = Thread::start;
-    private final BlockingHandover<String, String> handover = new BlockingHandover<>(this::deliver, payload -> payload,
+    private volatile Function<String, String> dedupId = payload -> payload;
+    private final BlockingHandover<String, String> handover = new BlockingHandover<>(this::deliver, payload -> dedupId.apply(payload),
             CatchupThenLiveOptions.defaults(), NOUN, null, thread -> {
         askedCatchUpThreads.add(thread);
         startAskedCatchUpThread.accept(thread);
@@ -451,6 +455,74 @@ class BlockingHandoverCatchUpAskedDuringAMarkerTest {
                 softly.assertThat(handover.acceptIfLive("later")).as("live after the marking catch-up").isTrue();
             });
         }
+
+        @Test
+        void a_payload_fed_after_the_marker_is_refused_when_the_drain_the_failed_start_runs_cannot_take_its_dedup_key() {
+            // Given
+            IllegalStateException startFailure = new IllegalStateException("no thread for you");
+            TestSource asked = new TestSource("r2");
+            folds.put("p", () -> handover.catchUp(asked));
+            TestSource marking = new TestSource("r1");
+            HeldStartFailure start = failTheStartOnceTheMarkerReturned(marking, "p", startFailure);
+            assertThat(start(() -> handover.catchUp(marking)).result()).as("the catch-up whose marker fed p")
+                    .succeedsWithin(WAIT.multipliedBy(2)).isEqualTo(true);
+            Call<?> after = feedUntilAppliedOrWaiting("after");
+            assertThat(after.result()).as("the accept(..) of the payload fed after the marker, buffered").isNotDone();
+            IllegalStateException dedupFailure = new IllegalStateException("no key for you");
+            dedupId = payload -> {
+                if (payload.equals("after")) {
+                    throw dedupFailure;
+                }
+                return payload;
+            };
+
+            // When
+            start.fail().countDown();
+
+            // Then
+            assertThat(after.result()).as("the accept(..) of the payload fed after the marker")
+                    .failsWithin(WAIT).withThrowableThat().isInstanceOf(ExecutionException.class)
+                    .havingCause().isInstanceOf(PreDispatchRefusalException.class).withMessage(HandoverMessages.catchUpFailed(NOUN))
+                    .havingRootCause().isSameAs(dedupFailure);
+            assertSoftly(softly -> {
+                softly.assertThat(start.accept().result()).as("the accept(..) the marker fed")
+                        .failsWithin(WAIT).withThrowableThat().havingCause().isSameAs(startFailure);
+                softly.assertThat(applied).containsExactly("r1", "p");
+            });
+        }
+
+        @Test
+        void a_payload_buffered_behind_the_one_the_drain_the_failed_start_runs_is_interrupted_in_is_refused_as_stopped() {
+            // Given
+            TestSource asked = new TestSource("r2");
+            folds.put("p", () -> handover.catchUp(asked));
+            TestSource marking = new TestSource("r1");
+            HeldStartFailure start = failTheStartOnceTheMarkerReturned(marking, "p", new IllegalStateException("no thread for you"));
+            assertThat(start(() -> handover.catchUp(marking)).result()).as("the catch-up whose marker fed p")
+                    .succeedsWithin(WAIT.multipliedBy(2)).isEqualTo(true);
+            CountDownLatch delivering = new CountDownLatch(1);
+            folds.put("after", () -> {
+                delivering.countDown();
+                awaitLatch(new CountDownLatch(1));
+            });
+            feedUntilAppliedOrWaiting("after");
+            Call<?> afterThat = feedUntilAppliedOrWaiting("after that");
+            assertThat(afterThat.result()).as("the accept(..) of the second payload fed after the marker, buffered").isNotDone();
+            start.fail().countDown();
+            awaitLatch(delivering);
+
+            // When
+            start.accept().thread().interrupt();
+
+            // Then
+            assertThat(afterThat.result()).as("the accept(..) of the payload buffered behind the interrupted delivery")
+                    .failsWithin(WAIT).withThrowableThat().isInstanceOf(ExecutionException.class)
+                    .havingCause().isInstanceOf(PreDispatchRefusalException.class).withMessage(HandoverMessages.stoppedBeforeApplied(NOUN));
+            assertSoftly(softly -> {
+                softly.assertThat(applied).containsExactly("r1", "p", "after");
+                softly.assertThat(handover.isReadyForLiveDelivery()).as("live after the stop").isFalse();
+            });
+        }
     }
 
     @Nested
@@ -542,6 +614,30 @@ class BlockingHandoverCatchUpAskedDuringAMarkerTest {
             marker.afterTheAccepts.run();
         };
         return marker;
+    }
+
+    private record HeldStartFailure(AtomicReference<Call<?>> fed, CountDownLatch fail) {
+        private Call<?> accept() {
+            return fed.get();
+        }
+    }
+
+    // The marker of marking feeds payload and returns once the accept(..) tries to start the thread its asks go to.
+    // That start throws startFailure when fail is counted down, after the marking catch-up has returned.
+    private HeldStartFailure failTheStartOnceTheMarkerReturned(TestSource marking, String payload, RuntimeException startFailure) {
+        CountDownLatch attempted = new CountDownLatch(1);
+        CountDownLatch fail = new CountDownLatch(1);
+        startAskedCatchUpThread = thread -> {
+            attempted.countDown();
+            awaitLatch(fail);
+            throw startFailure;
+        };
+        AtomicReference<Call<?>> accept = new AtomicReference<>();
+        marking.whileMarkingCaughtUp = () -> {
+            accept.set(start(() -> handover.accept(payload)));
+            awaitLatch(attempted);
+        };
+        return new HeldStartFailure(accept, fail);
     }
 
     private Supplier<Call<?>> feeding(String payload) {
