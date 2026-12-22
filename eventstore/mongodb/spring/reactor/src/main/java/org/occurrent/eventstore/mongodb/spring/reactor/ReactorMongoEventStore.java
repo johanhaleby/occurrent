@@ -108,7 +108,6 @@ import reactor.util.retry.Retry;
 import reactor.util.retry.RetryBackoffSpec;
 
 import java.lang.reflect.Field;
-import java.math.BigInteger;
 import java.net.URI;
 import java.time.Duration;
 import java.util.*;
@@ -121,6 +120,7 @@ import static org.occurrent.cloudevents.OccurrentCloudEventExtension.STREAM_VERS
 import static org.occurrent.eventstore.api.EventStoreCapability.DCB;
 import static org.occurrent.eventstore.api.EventStoreCapability.STREAM;
 import static org.occurrent.eventstore.api.SortBy.SortDirection.ASCENDING;
+import static org.occurrent.eventstore.mongodb.dcb.internal.UpdateEventDamage.STRING_POSITION_OVERFLOW;
 import static org.occurrent.eventstore.mongodb.internal.MongoExceptionTranslator.isDuplicateKeyErrorOnStreamVersionIndex;
 import static org.occurrent.eventstore.mongodb.internal.MongoExceptionTranslator.translateException;
 import static org.occurrent.mongodb.spring.sortconversion.internal.SortConverter.convertToSpringSort;
@@ -1611,7 +1611,7 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
                                     : UpdateEventDamage.counterValue(counterDocument.get(DcbMarkerModel.COUNTER_POSITION));
                             if (counterValue == null || (position instanceof Number number && number.doubleValue() == Double.POSITIVE_INFINITY)
                                     || UpdateEventDamage.wrongCounter(highestPositioned, counterDocument)
-                                    || highestPositions.getT2().compareTo(BigInteger.valueOf(counterValue)) > 0) {
+                                    || highestPositions.getT2() == STRING_POSITION_OVERFLOW || highestPositions.getT2() > counterValue) {
                                 throw requireRepairedEvents
                                         ? UpdateEventRepairValidator.damagedEventsExist(eventStoreCollectionName)
                                         : UpdateEventRepairValidator.counterBehindEvents(eventStoreCollectionName);
@@ -1621,22 +1621,15 @@ public class ReactorMongoEventStore implements EventStore, EventStoreOperations,
     }
 
     // The position index finds the strings. Parse them as integers because the index orders them as text.
-    private static Mono<BigInteger> highestStringPosition(String eventStoreCollectionName, ReactiveMongoTemplate mongoTemplate,
-                                                          ReadConcern readConcern) {
+    private static Mono<Long> highestStringPosition(String eventStoreCollectionName, ReactiveMongoTemplate mongoTemplate,
+                                                    ReadConcern readConcern) {
         return mongoTemplate.execute(eventStoreCollectionName, collection ->
                         collection.withReadConcern(readConcern).withReadPreference(ReadPreference.primary())
                                 .find(UpdateEventDamage.positionStoredAsString())
                                 .projection(Projections.include(OccurrentCloudEventExtension.POSITION)))
-                .reduce(BigInteger.ZERO, (highest, event) -> {
-                    if (event.get(OccurrentCloudEventExtension.POSITION) instanceof String position) {
-                        try {
-                            return highest.max(new BigInteger(position));
-                        } catch (NumberFormatException ignored) {
-                            // The damaged-event check handles strings that hold no integer position.
-                        }
-                    }
-                    return highest;
-                });
+                .map(event -> UpdateEventDamage.stringPositionForCounter(event.get(OccurrentCloudEventExtension.POSITION)))
+                .takeUntil(position -> position == STRING_POSITION_OVERFLOW)
+                .reduce(0L, (highest, position) -> position == STRING_POSITION_OVERFLOW ? position : Math.max(highest, position));
     }
 
     private static Mono<String> createIndex(String eventStoreCollectionName, ReactiveMongoTemplate mongoTemplate, Bson index, IndexOptions indexOptions) {

@@ -38,6 +38,8 @@ import org.bson.Document;
 import org.bson.conversions.Bson;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.occurrent.cloudevents.OccurrentCloudEventExtension;
 import org.occurrent.eventstore.mongodb.dcb.internal.DcbMarkerModel;
@@ -48,9 +50,12 @@ import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Proxy;
 import java.net.URI;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiFunction;
 import java.util.function.Function;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatNoException;
@@ -59,6 +64,8 @@ import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.occurrent.eventstore.api.EventStoreCapability.STREAM;
 
 class MongoEventStorePositionCounterTest {
+
+    private static final String OVERSIZED_POSITION = "9".repeat(1_000_000);
 
     @Test
     void startup_rejects_a_counter_raise_that_is_only_visible_with_local_reads() {
@@ -92,6 +99,37 @@ class MongoEventStorePositionCounterTest {
         }, creation -> {
             throw new AssertionError("Startup must not create the counter");
         })).isInstanceOf(IllegalStateException.class).hasMessageContaining("below the highest position");
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("stringPositionsBeforeOverflow")
+    void startup_stops_reading_string_positions_after_a_valid_integer_overflows(String scenario, List<String> positions,
+                                                                                int expectedReads) {
+        AtomicInteger positionsRead = new AtomicInteger();
+
+        assertThatThrownBy(() -> storeWithStringPositions(positions, Long.MAX_VALUE, positionsRead))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("below the highest position");
+
+        assertThat(positionsRead.get()).isEqualTo(expectedReads);
+    }
+
+    private static Stream<Arguments> stringPositionsBeforeOverflow() {
+        return Stream.of(
+                Arguments.of("oversized decimal", List.of(OVERSIZED_POSITION, "1"), 1),
+                Arguments.of("leading zeros", List.of("0".repeat(1_000_000) + Long.MAX_VALUE, OVERSIZED_POSITION, "1"), 2),
+                Arguments.of("trailing non-digit", List.of(OVERSIZED_POSITION + "x", OVERSIZED_POSITION, "1"), 2)
+        );
+    }
+
+    @Test
+    void startup_accepts_a_counter_covering_padded_and_signed_integer_strings_and_skips_malformed_strings() {
+        List<String> positions = List.of("0".repeat(1_000_000) + Long.MAX_VALUE, OVERSIZED_POSITION + "x",
+                "-" + OVERSIZED_POSITION, "+\u0660\u0661", "", "+", " 1", "1+2");
+        AtomicInteger positionsRead = new AtomicInteger();
+
+        assertThatNoException().isThrownBy(() -> storeWithStringPositions(positions, Long.MAX_VALUE, positionsRead));
+
+        assertThat(positionsRead.get()).isEqualTo(2 * positions.size());
     }
 
     @ParameterizedTest
@@ -194,10 +232,34 @@ class MongoEventStorePositionCounterTest {
     private static MongoEventStore store(BiFunction<String, ReadConcern, Document> read,
                                          BiFunction<BsonDocument, FindOneAndUpdateOptions, Document> reserve,
                                          Function<CounterCreation, UpdateResult> createCounter) {
+        return store(read, concern -> {
+            Document document = read.apply("events", concern);
+            return (document != null && document.get(OccurrentCloudEventExtension.POSITION) instanceof String
+                    ? List.of(document) : List.<Document>of()).iterator();
+        }, reserve, createCounter);
+    }
+
+    private static MongoEventStore storeWithStringPositions(List<String> positions, long counter, AtomicInteger positionsRead) {
+        String counterName = DcbMarkerModel.positionCollectionName("events");
+        return store((name, concern) -> name.equals(counterName) ? new Document(DcbMarkerModel.COUNTER_POSITION, counter) : null,
+                concern -> positions.stream().map(position -> {
+                    positionsRead.incrementAndGet();
+                    return new Document(OccurrentCloudEventExtension.POSITION, position);
+                }).iterator(), (filter, options) -> {
+                    throw new AssertionError("Startup must not reserve a position");
+                }, creation -> {
+                    throw new AssertionError("Startup must not create the counter");
+                });
+    }
+
+    private static MongoEventStore store(BiFunction<String, ReadConcern, Document> read,
+                                         Function<ReadConcern, Iterator<Document>> readStringPositions,
+                                         BiFunction<BsonDocument, FindOneAndUpdateOptions, Document> reserve,
+                                         Function<CounterCreation, UpdateResult> createCounter) {
         String eventsName = "events";
         String counterName = DcbMarkerModel.positionCollectionName(eventsName);
-        MongoCollection<Document> events = collection(eventsName, ReadConcern.LOCAL, read, reserve, createCounter);
-        MongoCollection<Document> counter = collection(counterName, ReadConcern.LOCAL, read, reserve, createCounter);
+        MongoCollection<Document> events = collection(eventsName, ReadConcern.LOCAL, read, readStringPositions, reserve, createCounter);
+        MongoCollection<Document> counter = collection(counterName, ReadConcern.LOCAL, read, readStringPositions, reserve, createCounter);
         MongoClient client = proxy(MongoClient.class, (self, method, args) -> {
             throw new AssertionError("Unexpected client call " + method.getName());
         });
@@ -219,6 +281,7 @@ class MongoEventStorePositionCounterTest {
     @SuppressWarnings("unchecked")
     private static MongoCollection<Document> collection(String name, ReadConcern readConcern,
                                                          BiFunction<String, ReadConcern, Document> read,
+                                                         Function<ReadConcern, Iterator<Document>> readStringPositions,
                                                          BiFunction<BsonDocument, FindOneAndUpdateOptions, Document> reserve,
                                                          Function<CounterCreation, UpdateResult> createCounter) {
         return proxy(MongoCollection.class, (self, method, args) -> switch (method.getName()) {
@@ -234,10 +297,7 @@ class MongoEventStorePositionCounterTest {
                                 && document.get(OccurrentCloudEventExtension.POSITION) instanceof String ? null : document;
                     }
                     case "iterator" -> {
-                        Document document = read.apply(name, readConcern);
-                        var matches = (stringPositions && document != null
-                                && document.get(OccurrentCloudEventExtension.POSITION) instanceof String
-                                ? List.of(document) : List.<Document>of()).iterator();
+                        var matches = stringPositions ? readStringPositions.apply(readConcern) : List.<Document>of().iterator();
                         yield proxy(MongoCursor.class, (cursor, next, ignored) -> switch (next.getName()) {
                             case "hasNext" -> matches.hasNext();
                             case "next" -> matches.next();
@@ -252,7 +312,7 @@ class MongoEventStorePositionCounterTest {
             case "estimatedDocumentCount" -> 0L;
             case "getWriteConcern" -> WriteConcern.MAJORITY;
             case "getTimeout" -> null;
-            case "withReadConcern" -> collection(name, (ReadConcern) args[0], read, reserve, createCounter);
+            case "withReadConcern" -> collection(name, (ReadConcern) args[0], read, readStringPositions, reserve, createCounter);
             case "withReadPreference", "withWriteConcern" -> self;
             case "findOneAndUpdate" -> reserve.apply(((Bson) args[0]).toBsonDocument(), (FindOneAndUpdateOptions) args[2]);
             case "updateOne" -> createCounter.apply(new CounterCreation(((Bson) args[0]).toBsonDocument(),

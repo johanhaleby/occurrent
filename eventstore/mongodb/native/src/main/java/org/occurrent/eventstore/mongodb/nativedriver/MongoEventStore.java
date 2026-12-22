@@ -69,7 +69,6 @@ import org.occurrent.retry.RetryStrategy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.math.BigInteger;
 import java.net.URI;
 import java.time.Duration;
 import java.util.*;
@@ -93,6 +92,7 @@ import static org.occurrent.eventstore.api.SortBy.*;
 import static org.occurrent.eventstore.api.SortBy.SortDirection.ASCENDING;
 import static org.occurrent.eventstore.api.WriteCondition.StreamVersionWriteCondition;
 import static org.occurrent.eventstore.api.WriteCondition.anyStreamVersion;
+import static org.occurrent.eventstore.mongodb.dcb.internal.UpdateEventDamage.STRING_POSITION_OVERFLOW;
 import static org.occurrent.eventstore.mongodb.internal.MongoExceptionTranslator.isDuplicateKeyErrorOnStreamVersionIndex;
 import static org.occurrent.eventstore.mongodb.internal.MongoExceptionTranslator.translateException;
 import static org.occurrent.eventstore.mongodb.internal.OccurrentCloudEventMongoDocumentMapper.convertToDocument;
@@ -1529,7 +1529,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
                 .limit(1)
                 .projection(Projections.include(OccurrentCloudEventExtension.POSITION))
                 .first();
-        BigInteger highestStringPosition = highestStringPosition(events);
+        long highestStringPosition = highestStringPosition(events);
         Document counter = positionCollection.withReadConcern(readConcern).withReadPreference(ReadPreference.primary())
                 .find(eq(ID, DcbMarkerModel.POSITION_DOCUMENT_ID)).first();
         if (!requireRepairedEvents && UpdateEventDamage.negativeCounter(counter)) {
@@ -1540,7 +1540,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
         Long counterValue = counter == null ? Long.valueOf(0) : UpdateEventDamage.counterValue(counter.get(DcbMarkerModel.COUNTER_POSITION));
         if (counterValue == null || (position instanceof Number number && number.doubleValue() == Double.POSITIVE_INFINITY)
                 || UpdateEventDamage.wrongCounter(highestPositioned, counter)
-                || highestStringPosition.compareTo(BigInteger.valueOf(counterValue)) > 0) {
+                || highestStringPosition == STRING_POSITION_OVERFLOW || highestStringPosition > counterValue) {
             throw requireRepairedEvents
                     ? UpdateEventRepairValidator.damagedEventsExist(eventCollection.getNamespace().getCollectionName())
                     : UpdateEventRepairValidator.counterBehindEvents(eventCollection.getNamespace().getCollectionName());
@@ -1549,18 +1549,16 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     }
 
     // The position index finds the strings. Parse them as integers because the index orders them as text.
-    private static BigInteger highestStringPosition(MongoCollection<Document> events) {
-        BigInteger highest = BigInteger.ZERO;
+    private static long highestStringPosition(MongoCollection<Document> events) {
+        long highest = 0;
         try (MongoCursor<Document> cursor = events.find(UpdateEventDamage.positionStoredAsString())
                 .projection(Projections.include(OccurrentCloudEventExtension.POSITION)).iterator()) {
             while (cursor.hasNext()) {
-                if (cursor.next().get(OccurrentCloudEventExtension.POSITION) instanceof String position) {
-                    try {
-                        highest = highest.max(new BigInteger(position));
-                    } catch (NumberFormatException ignored) {
-                        // The damaged-event check handles strings that hold no integer position.
-                    }
+                long position = UpdateEventDamage.stringPositionForCounter(cursor.next().get(OccurrentCloudEventExtension.POSITION));
+                if (position == STRING_POSITION_OVERFLOW) {
+                    return STRING_POSITION_OVERFLOW;
                 }
+                highest = Math.max(highest, position);
             }
         }
         return highest;
