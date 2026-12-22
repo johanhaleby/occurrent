@@ -379,7 +379,8 @@ public final class RabbitMqDeliveryFailureAction implements AutoCloseable {
      */
     public void redeliverFailure(long deliveryTag) {
         redeliver(deliveryTag);
-        log.warn("Sent a negative acknowledgement with requeue for delivery tag {} after it failed.", deliveryTag);
+        log.warn("Handed a negative acknowledgement with requeue for delivery tag {} to the client after it failed. " +
+                "The client drops it if a connection recovery replaced the delivery's channel.", deliveryTag);
         listener.redelivered();
     }
 

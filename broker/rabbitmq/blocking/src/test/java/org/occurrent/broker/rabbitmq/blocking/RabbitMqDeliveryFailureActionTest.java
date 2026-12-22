@@ -188,11 +188,12 @@ class RabbitMqDeliveryFailureActionTest {
     }
 
     /**
-     * A failed delivery that is put back says that a negative acknowledgement with requeue was sent for it. It does
-     * not claim the delivery was redelivered or that nothing consumed it, since the broker decides that.
+     * A failed delivery that is put back says that a negative acknowledgement with requeue was handed to the client,
+     * which drops it when a connection recovery replaced the delivery's channel. It does not claim the negative
+     * acknowledgement was sent, that the delivery was redelivered or that nothing consumed it.
      */
     @Test
-    void redeliverFailure_logs_that_a_negative_acknowledgement_with_requeue_was_sent_without_claiming_a_redelivery() {
+    void redeliverFailure_logs_that_a_negative_acknowledgement_with_requeue_was_handed_to_the_client_without_claiming_it_was_sent() {
         // Given
         Channel consumeChannel = mock(Channel.class);
         Logger log = LoggerFactory.getLogger("RabbitMqDeliveryFailureActionTest.redeliver");
@@ -207,8 +208,9 @@ class RabbitMqDeliveryFailureActionTest {
         assertThat(logged.list).singleElement().satisfies(event -> assertAll(
                 () -> assertThat(event.getLevel()).isEqualTo(Level.WARN),
                 () -> assertThat(event.getFormattedMessage())
-                        .contains("42", "negative acknowledgement with requeue")
-                        .doesNotContain("Redelivered", "nothing consumed")));
+                        .contains("Handed a negative acknowledgement with requeue for delivery tag 42 to the client",
+                                "drops it if a connection recovery replaced the delivery's channel")
+                        .doesNotContain("Sent a negative acknowledgement", "Redelivered", "nothing consumed")));
     }
 
     /**
