@@ -1855,12 +1855,8 @@ public final class BlockingHandover<T, K> {
         } finally {
             synchronized (lock) {
                 // A drain that ended in a round released draining there, and another drain can hold it by now. One
-                // that threw before a round decided on what it took, from historyDone(), dedupId or a full buffer say,
-                // ends here.
+                // that threw outside a round, from historyDone(), dedupId or a full buffer say, ends here.
                 if (drain == null || !drain.ended) {
-                    if (drain != null) {
-                        putBackUnansweredUnderLock(drain.undecided);
-                    }
                     draining = false;
                     recordFailureOfDrainUnderLock(failureOfDrain(failure, thrown));
                 }
@@ -1917,9 +1913,6 @@ public final class BlockingHandover<T, K> {
         private boolean stopped;
         // Set in the lock section that goes live or stops, which releases draining too.
         private boolean ended;
-        // The payloads the round took and has not decided on yet, since their keys are read outside the lock. They go
-        // back to the front of the buffer when reading one throws.
-        private List<Held<T>> undecided = List.of();
         // The failure of the replay this drain delivers after, recorded where the drain ends. Null for every other
         // drain.
         private final @Nullable Throwable failure;
@@ -1950,38 +1943,48 @@ public final class BlockingHandover<T, K> {
         // whether that delivery applied the key.
         List<Held<T>> repeats;
         List<K> repeatKeys;
-        // Every payload this round took, in buffer order.
+        // Every payload taken below that this drain still has to answer, in buffer order.
         List<Held<T>> taken;
         Source<T> replayedBy;
+        List<Held<T>> undecided;
         long stopsRequestedBefore;
         synchronized (lock) {
             throwIfBufferOverflowedUnderLock();
-            taken = new ArrayList<>(buffer);
-            drain.undecided = taken;
-            buffer.clear();
+            // Copied rather than taken, so a failure, an overflow or a caller that gives up while the keys are read
+            // finds the payloads in the buffer.
+            undecided = new ArrayList<>(buffer);
             stopsRequestedBefore = stopsRequested;
         }
-        if (taken.isEmpty()) {
+        if (undecided.isEmpty()) {
             return goLiveOrStop(drain, stopsRequestedBefore);
         }
-        List<K> keys = new ArrayList<>(taken.size());
-        for (Held<T> buffered : taken) {
+        List<K> keys = new ArrayList<>(undecided.size());
+        for (Held<T> buffered : undecided) {
             keys.add(dedupKeyToDecideWith(buffered.payload));
         }
         synchronized (lock) {
+            throwIfBufferOverflowedUnderLock();
             replayedBy = this.source;
-            toDeliver = new ArrayList<>(taken.size());
-            keysToDeliver = new ArrayList<>(taken.size());
+            taken = new ArrayList<>(undecided.size());
+            toDeliver = new ArrayList<>(undecided.size());
+            keysToDeliver = new ArrayList<>(undecided.size());
             alreadyReplayed = new ArrayList<>();
             repeats = new ArrayList<>();
             repeatKeys = new ArrayList<>();
-            for (int i = 0; i < taken.size(); i++) {
-                Held<T> buffered = taken.get(i);
+            for (int i = 0; i < undecided.size(); i++) {
+                Held<T> buffered = undecided.get(i);
+                // The copied payloads still in the buffer are at its front, in the same order. One that is not next
+                // was answered or given up on while the keys were read.
+                if (buffer.peek() != buffered) {
+                    continue;
+                }
+                buffer.remove();
                 K key = keys.get(i);
                 if (deliveredIds.contains(key)) {
                     buffered.answer(Answer.APPLIED, null);
                     continue;
                 }
+                taken.add(buffered);
                 if (replayedIds.contains(key)) {
                     // Applied by the replay already, so delivering it again would apply it twice. Collected instead,
                     // for the call the source is owed once this lock is released (ADR 137).
@@ -2002,7 +2005,6 @@ public final class BlockingHandover<T, K> {
             // Counted under the lock that took them, so a catch-up that starts once this drain ends waits for these
             // calls rather than replaying while the previous replay's source is still being told about them.
             replayCallbacksRunning += alreadyReplayed.size();
-            drain.undecided = List.of();
             lock.notifyAll();
         }
         try {

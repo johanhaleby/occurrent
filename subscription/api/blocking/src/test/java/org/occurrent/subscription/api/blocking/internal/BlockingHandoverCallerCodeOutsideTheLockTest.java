@@ -33,6 +33,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -372,6 +373,124 @@ class BlockingHandoverCallerCodeOutsideTheLockTest {
         assertThat(delivered).containsExactly("p1", "p2", "late");
     }
 
+    @Test
+    void a_waiting_caller_is_refused_when_a_catch_up_fails_while_the_drain_reads_the_key_of_its_payload() {
+        Hold extracting = new Hold();
+        Hold replaying = new Hold();
+        AtomicBoolean extractorReturned = new AtomicBoolean();
+        BlockingHandover<String, String> handover = handover(holdingOn("h", replaying),
+                marking(extracting.firstTimeFor("k"), extractorReturned));
+        Future<Boolean> catchUp = executor.submit(() -> handover.catchUp(new Source(List.of("h"), false)));
+        replaying.awaitEntered();
+        Caller caller = startCaller(() -> handover.accept("k"));
+        awaitWaiting(new AtomicReference<>(caller.thread()));
+        replaying.release();
+        extracting.awaitEntered();
+        IllegalStateException failure = new IllegalStateException("caught up check failed");
+        Source failing = new Source(List.of(), false);
+        failing.caughtUpCheckFailure = failure;
+
+        assertThat(executor.submit(() -> handover.catchUp(failing))).failsWithin(WAIT)
+                .withThrowableOfType(ExecutionException.class)
+                .havingCause()
+                .isSameAs(failure);
+        assertThat(caller.outcome()).failsWithin(WAIT)
+                .withThrowableOfType(ExecutionException.class)
+                .havingCause()
+                .isInstanceOf(BlockingHandover.PreDispatchRefusalException.class)
+                .withMessage(HandoverMessages.catchUpFailed(NOUN))
+                .withCause(failure);
+        assertThat(extractorReturned).isFalse();
+
+        extracting.release();
+        assertThat(catchUp).succeedsWithin(WAIT);
+        assertThat(delivered).containsExactly("h");
+    }
+
+    @Test
+    void a_waiting_caller_interrupted_while_the_drain_reads_the_key_of_its_payload_is_refused_and_the_payload_is_not_applied() {
+        Hold extracting = new Hold();
+        Hold replaying = new Hold();
+        AtomicBoolean extractorReturned = new AtomicBoolean();
+        BlockingHandover<String, String> handover = handover(holdingOn("h", replaying),
+                marking(extracting.firstTimeFor("k"), extractorReturned));
+        Future<Boolean> catchUp = executor.submit(() -> handover.catchUp(new Source(List.of("h"), false)));
+        replaying.awaitEntered();
+        Caller caller = startCaller(() -> handover.accept("k"));
+        awaitWaiting(new AtomicReference<>(caller.thread()));
+        replaying.release();
+        extracting.awaitEntered();
+
+        caller.thread().interrupt();
+
+        assertThat(caller.outcome()).failsWithin(WAIT)
+                .withThrowableOfType(ExecutionException.class)
+                .havingCause()
+                .isInstanceOf(BlockingHandover.PreDispatchRefusalException.class)
+                .withMessage(HandoverMessages.interruptedBeforeApplied(NOUN));
+        assertThat(extractorReturned).isFalse();
+        extracting.release();
+        assertThat(catchUp).succeedsWithin(WAIT).isEqualTo(true);
+        assertThat(delivered).containsExactly("h");
+    }
+
+    @Test
+    void a_payload_whose_key_the_drain_is_reading_counts_towards_the_live_buffer_cap() {
+        Hold extracting = new Hold();
+        Hold replaying = new Hold();
+        AtomicBoolean extractorReturned = new AtomicBoolean();
+        BlockingHandover<String, String> handover = BlockingHandover.create(holdingOn("h", replaying),
+                marking(extracting.firstTimeFor("k"), extractorReturned),
+                new CatchupThenLiveOptions(CatchupThenLiveOptions.DEFAULT_DEDUP_CACHE_SIZE, 1), NOUN);
+        BlockingHandover<String, String> other = feederOf(handover);
+        Future<Boolean> catchUp = executor.submit(() -> handover.catchUp(new Source(List.of("h"), false)));
+        replaying.awaitEntered();
+        Caller caller = startCaller(() -> handover.accept("k"));
+        awaitWaiting(new AtomicReference<>(caller.thread()));
+        replaying.release();
+        extracting.awaitEntered();
+
+        assertThat(executor.submit(() -> other.accept("extra"))).failsWithin(WAIT)
+                .withThrowableOfType(ExecutionException.class)
+                .havingCause()
+                .isInstanceOf(BlockingHandover.PreDispatchRefusalException.class)
+                .withMessage(HandoverMessages.bufferOverflow(1));
+        assertThat(extractorReturned).isFalse();
+        extracting.release();
+
+        assertThat(catchUp).failsWithin(WAIT)
+                .withThrowableOfType(ExecutionException.class)
+                .havingCause()
+                .isInstanceOf(BlockingHandover.PreDispatchRefusalException.class)
+                .withMessage(HandoverMessages.catchUpFailed(NOUN));
+        assertThat(caller.outcome()).failsWithin(WAIT)
+                .withThrowableOfType(ExecutionException.class)
+                .havingCause()
+                .isInstanceOf(BlockingHandover.PreDispatchRefusalException.class)
+                .withMessage(HandoverMessages.catchUpFailed(NOUN));
+        assertThat(delivered).containsExactly("h");
+    }
+
+    private record Caller(Thread thread, Future<?> outcome) {
+    }
+
+    // A thread of its own, so a test can interrupt it and still see what the call threw
+    private static Caller startCaller(Runnable call) {
+        FutureTask<Void> outcome = new FutureTask<>(call, null);
+        Thread thread = Thread.ofPlatform().daemon().name("caller-code-test-caller").start(outcome);
+        return new Caller(thread, outcome);
+    }
+
+    private static Function<String, String> marking(Function<String, String> extractor, AtomicBoolean returnedForK) {
+        return payload -> {
+            String key = extractor.apply(payload);
+            if (payload.equals("k")) {
+                returnedForK.set(true);
+            }
+            return key;
+        };
+    }
+
     private static BlockingHandover<String, String> handover(Consumer<String> deliver, Function<String, String> dedupId) {
         return BlockingHandover.create(deliver, dedupId, CatchupThenLiveOptions.defaults(), NOUN);
     }
@@ -492,6 +611,7 @@ class BlockingHandoverCallerCodeOutsideTheLockTest {
         private final List<String> alreadyDeliveredByReplay = new CopyOnWriteArrayList<>();
         private volatile BooleanSupplier keepReplaying = () -> true;
         private volatile RuntimeException replayFailure;
+        private volatile RuntimeException caughtUpCheckFailure;
         private volatile boolean markedCaughtUp;
 
         private Source(List<String> history, boolean alreadyCaughtUp) {
@@ -501,6 +621,9 @@ class BlockingHandoverCallerCodeOutsideTheLockTest {
 
         @Override
         public boolean isAlreadyCaughtUp() {
+            if (caughtUpCheckFailure != null) {
+                throw caughtUpCheckFailure;
+            }
             return alreadyCaughtUp;
         }
 
