@@ -2103,9 +2103,8 @@ The insert of a new instance writes an `instanceId` field, an `ObjectId` that ev
 and `delete` matches the instance it read by that field. A validator on the saga collection that refuses fields it
 doesn't list has to allow `instanceId`.
 
-A document 0.34.0 wrote has no `instanceId`. The first time 0.35.0 replaces such a document, it writes an `instanceId`
-of all zeros, the same value for every such document, so the document grows by 24 bytes. `delete` matches such a
-document on its `createdAt` instead.
+A document 0.34.0 wrote has no `instanceId`, and keeps none when 0.35.0 replaces it, so the field adds no bytes to it. `delete`
+matches such a document on its `createdAt` instead.
 
 `find` and `findWithoutState` read an instance they don't find at `majority` again at read concern `linearizable`,
 with a `maxTimeMS` of 10 seconds. MongoDB documents that such a read returns every write a majority acknowledged before

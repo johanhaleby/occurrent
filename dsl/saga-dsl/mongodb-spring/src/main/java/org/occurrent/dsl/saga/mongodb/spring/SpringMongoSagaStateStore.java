@@ -239,8 +239,8 @@ import static org.springframework.data.mongodb.core.query.Criteria.where;
  * {@code QUARANTINED}, and both read back as {@link SagaStatus#QUARANTINED}. In the same way an active instance that holds
  * stream marks is stored with the status {@value #ACTIVE_MARKED}, and reads back as {@link SagaStatus#ACTIVE}. A document
  * written before 0.35.0 has none of the fields a release adds, and reads back as not releasing, with no quarantine id
- * and no count. It has no {@code instanceId} either until the store replaces it, and a {@link #delete} matches it on
- * its {@code createdAt}.
+ * and no count. It has no {@code instanceId} either, keeps none when the store replaces it, and a {@link #delete}
+ * matches it on its {@code createdAt}.
  *
  * @param <S> the user state type
  */
@@ -297,9 +297,6 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
     // Written by the insert of an instance and kept by every later write, so a delete can tell the instance it read from
     // one inserted under the same saga id after it
     private static final String INSTANCE_ID = "instanceId";
-    // The instance id a replacement gives a document from before 0.35.0, which holds none. It takes as many bytes as one
-    // an insert writes, and no insert writes it, since an ObjectId the driver generates starts with the time it was made
-    private static final ObjectId LEGACY_INSTANCE_ID = new ObjectId(new byte[12]);
 
     /** The status of an instance quarantined with a quarantine id, see {@link SagaCodec#QUARANTINED_RECORDING}. */
     public static final String QUARANTINED_RECORDING = SagaCodec.QUARANTINED_RECORDING;
@@ -1334,14 +1331,26 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
      * filter together with the replacement or the update, takes at most {@link #MAX_STATEMENT_SIZE} bytes. The saga
      * replaces the instance whole or updates every field but the state, so this checks the document and both statements. The filter holds the saga
      * id, so an instance of exactly 16 MiB fits only when its id takes less than about 16 KiB. The check encodes the
-     * writes the way the driver does and reads nothing from the database.
+     * writes the way the driver does. It measures the instance with the 24 bytes of the {@code instanceId} that an
+     * insert writes and a replacement keeps. A document written before 0.35.0 has no {@code instanceId}, and a
+     * replacement keeps it without one, so a candidate that fits only without those 24 bytes fits when the stored
+     * document has none. Only for such a candidate does the check read the database, on the primary.
+     * <p>
+     * The stored document can change between that read and the write. When it was deleted since and an instance
+     * inserted under the same saga id has reached the version the write expects, MongoDB refuses the write as too large.
+     * A later check of the same candidate reads that instance's {@code instanceId} and answers {@code false}.
      */
     @Override
     public boolean fits(StoredSaga candidate) {
         Objects.requireNonNull(candidate, "candidate cannot be null");
-        // Measured with an instance id, which an insert adds and a replacement keeps or, for a document from before
-        // 0.35.0, adds as LEGACY_INSTANCE_ID of the same size
-        return fitsDocument(toDocument(candidate).append(INSTANCE_ID, new ObjectId()));
+        Document document = toDocument(candidate);
+        return fitsDocument(new Document(document).append(INSTANCE_ID, new ObjectId()))
+               || fitsDocument(document) && joiningCallersTransaction(() -> storedWithoutInstanceId(candidate.sagaId()));
+    }
+
+    // A document from before 0.35.0, which a replacement keeps without an instance id
+    private boolean storedWithoutInstanceId(String sagaId) {
+        return findOnPrimary(Filters.and(Filters.eq(ID, sagaId), Filters.exists(INSTANCE_ID, false))) != null;
     }
 
     private boolean fitsDocument(Document candidate) {
@@ -1612,12 +1621,11 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
 
     // Replaces the instance whole with replacement, as replaceOne does, and keeps the instance id the stored document
     // holds. The replacement is a literal, so a value in it that starts with $ is not read as a field path. A document
-    // from before 0.35.0 holds no instance id and gets LEGACY_INSTANCE_ID, so every replacement stores the field fits
-    // measures
+    // from before 0.35.0 holds no instance id and keeps none, since a field path to a missing field adds no field, so
+    // the replacement stores no more than the document it is given
     private static List<Bson> replacing(Document replacement) {
         return List.of(new Document("$replaceWith", new Document("$mergeObjects",
-                List.of(new Document("$literal", replacement),
-                        new Document(INSTANCE_ID, new Document("$ifNull", List.of("$" + INSTANCE_ID, LEGACY_INSTANCE_ID)))))));
+                List.of(new Document("$literal", replacement), new Document(INSTANCE_ID, "$" + INSTANCE_ID)))));
     }
 
     private static int encodedSize(BsonDocument document, CodecRegistry codecs) {
@@ -1806,10 +1814,10 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
      * <p>
      * The store reads the instance before its first delete, and each attempt matches the {@code instanceId} from that
      * read. An instance inserted under the same saga id after the read has another {@code instanceId}, so a retry doesn't
-     * delete it. A document written before 0.35.0 has no {@code instanceId} until the store replaces it, and the
-     * replacement writes one that is the same for every such document. Each attempt matches such a document on its
-     * creation time instead, so a replacement made after the read doesn't stop the delete. A retry then also deletes an
-     * instance that 0.34.0 inserted under the same saga id after the read, when it has the same stored creation time.
+     * delete it. A document written before 0.35.0 has no {@code instanceId}, and keeps none when the store replaces it.
+     * Each attempt matches such a document on its creation time instead, so a replacement made after the read doesn't
+     * stop the delete. A retry then also deletes an instance that 0.34.0 inserted under the same saga id after the read,
+     * when it has the same stored creation time.
      * If the read finds no instance, the store still sends a majority write that matches nothing.
      * <p>
      * For an instance with a quarantine id, the store logs a warning that names the instance, the quarantine id and the
@@ -1823,7 +1831,7 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
         joiningCallersTransaction(() -> {
             Objects.requireNonNull(sagaId, "sagaId cannot be null");
             Bson byId = Filters.eq(ID, sagaId);
-            Document selected = findForDelete(byId);
+            Document selected = findOnPrimary(byId);
             Bson selectedInstance = selected == null
                     ? Filters.and(byId, Filters.exists(ID, false))
                     : Filters.and(byId, instanceOf(selected));
@@ -1834,7 +1842,7 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
             if (retried(() -> writeDurably(collectionName, collection -> collection.deleteOne(withoutQuarantineId)).getDeletedCount()) > 0) {
                 return null;
             }
-            if (selected == null || findForDelete(selectedInstance) == null) {
+            if (selected == null || findOnPrimary(selectedInstance) == null) {
                 return null;
             }
             FindOneAndDeleteOptions quarantineIdOnly = new FindOneAndDeleteOptions().projection(Projections.include(FAILURE_QUARANTINE_ID));
@@ -1858,22 +1866,21 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
         });
     }
 
-    private @Nullable Document findForDelete(Bson filter) {
-        // Read at local concern so an insert that only the primary has can still be deleted.
+    private @Nullable Document findOnPrimary(Bson filter) {
+        // Read at local concern so an insert that only the primary has can still be deleted, and fits sees it too.
         return retried(() -> mongoOperations.execute(database -> instances(database)
                 .withReadPreference(ReadPreference.primary()).withReadConcern(ReadConcern.LOCAL)
                 .find(filter).projection(Projections.include(INSTANCE_ID, CREATED_AT)).first()));
     }
 
     // Every write after the insert keeps the instance id, so an update made after the read still matches, and an
-    // instance inserted under the same saga id after a delete does not. A document from before 0.35.0 holds none, or
-    // LEGACY_INSTANCE_ID once 0.35.0 replaced it, and is matched on its creation time with either, so a replacement made
-    // after the read still matches. An instance 0.35.0 inserted holds another instance id, so it doesn't match
+    // instance inserted under the same saga id after a delete does not. A document from before 0.35.0 holds none, keeps
+    // none when 0.35.0 replaces it, and is matched on its creation time, so a replacement made after the read still
+    // matches. An instance 0.35.0 inserted holds an instance id, so it doesn't match
     private static Bson instanceOf(Document selected) {
         Object instanceId = selected.get(INSTANCE_ID);
-        return instanceId == null || LEGACY_INSTANCE_ID.equals(instanceId)
-                ? Filters.and(Filters.or(Filters.exists(INSTANCE_ID, false), Filters.eq(INSTANCE_ID, LEGACY_INSTANCE_ID)),
-                              creationTimeOf(selected))
+        return instanceId == null
+                ? Filters.and(Filters.exists(INSTANCE_ID, false), creationTimeOf(selected))
                 : Filters.eq(INSTANCE_ID, instanceId);
     }
 

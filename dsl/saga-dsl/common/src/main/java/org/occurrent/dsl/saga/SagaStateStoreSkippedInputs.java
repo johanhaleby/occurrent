@@ -249,8 +249,10 @@ public interface SagaStateStoreSkippedInputs {
      * A store whose writes have a size limit answers {@code false} for an instance whose write would go over it. A store
      * with no limit answers {@code true} to every instance, as {@link InMemorySagaStateStore} does. A store with a limit
      * that answers {@code true} anyway makes a live input or a release dispatch the commands of an input whose write the
-     * store then refuses, on every attempt. A release calls this outside a transaction, and the answer must not depend
-     * on a read of the database.
+     * store then refuses, on every attempt. A release calls this outside a transaction, so an answer that depends on a
+     * read of the database can be out of date when the write runs. A store that reads has to answer {@code false} to
+     * every later call once the write would go over its limit, so an out of date answer dispatches the commands of a
+     * write the store refuses once, not on every attempt.
      */
     boolean fits(StoredSaga candidate);
 
@@ -271,9 +273,8 @@ public interface SagaStateStoreSkippedInputs {
      * not hold, or holds with another version than {@code expectedVersion}, fits, since the compare-and-set refuses the
      * write anyway.
      * <p>
-     * Unlike {@link #fits(StoredSaga)}, the answer depends on a read of the database, which a release makes outside a
-     * transaction. A
-     * store with no size limit answers {@code true} without reading, as {@link InMemorySagaStateStore} does.
+     * The answer depends on a read of the database, which a release makes outside a transaction. A store with no size
+     * limit answers {@code true} without reading, as {@link InMemorySagaStateStore} does.
      *
      * @param saga            the instance without its state, as the write would be given it
      * @param expectedVersion the version the write expects
