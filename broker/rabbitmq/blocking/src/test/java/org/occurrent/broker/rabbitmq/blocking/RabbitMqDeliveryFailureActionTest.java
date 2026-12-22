@@ -36,6 +36,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.occurrent.broker.api.blocking.DeliveryFailurePolicy;
 import org.slf4j.Logger;
@@ -158,10 +159,12 @@ class RabbitMqDeliveryFailureActionTest {
 
     /**
      * A confirmed park says what was done. A copy went to the parking destination and the acknowledgement for the
-     * original was sent. It does not claim anything about what the broker did with that acknowledgement.
+     * original was handed to the client. It does not claim the acknowledgement was sent, since the client drops it
+     * when a connection recovery replaced the delivery's channel, which {@code acknowledgementSent} reports as false.
      */
-    @Test
-    void apply_logs_that_a_copy_was_parked_and_the_acknowledgement_sent_without_claiming_nothing_consumed_it() {
+    @ParameterizedTest(name = "acknowledgement sent: {0}")
+    @ValueSource(booleans = {true, false})
+    void apply_logs_that_a_copy_was_parked_and_the_acknowledgement_handed_to_the_client_without_claiming_it_was_sent(boolean acknowledgementSent) {
         // Given
         Channel consumeChannel = mock(Channel.class);
         RabbitMqConfirmPublisher parkingPublisher = mock(RabbitMqConfirmPublisher.class);
@@ -172,14 +175,16 @@ class RabbitMqDeliveryFailureActionTest {
                 parkingPublisher, parkingDestination, log);
 
         // When
-        action.apply(42L, new BasicProperties(), new byte[0], () -> true);
+        action.apply(42L, new BasicProperties(), new byte[0], () -> acknowledgementSent);
 
         // Then
         assertThat(logged.list).singleElement().satisfies(event -> assertAll(
                 () -> assertThat(event.getLevel()).isEqualTo(Level.WARN),
                 () -> assertThat(event.getFormattedMessage())
-                        .contains("42", "\"exchange\"", "\"routingKey\"", "sent the acknowledgement for the original")
-                        .doesNotContain("nothing consumed")));
+                        .contains("42", "\"exchange\"", "\"routingKey\"",
+                                "handed the acknowledgement for the original to the client",
+                                "drops it if a connection recovery replaced the delivery's channel")
+                        .doesNotContain("sent the acknowledgement", "nothing consumed")));
     }
 
     /**

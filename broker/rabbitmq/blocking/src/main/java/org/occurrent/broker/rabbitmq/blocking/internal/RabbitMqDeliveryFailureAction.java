@@ -226,8 +226,9 @@ public final class RabbitMqDeliveryFailureAction implements AutoCloseable {
             return RabbitMqHeldWindow.Outcome.UNCERTAIN;
         }
         ack(deliveryTag);
-        log.warn("Parked a copy of delivery tag {} to exchange \"{}\" routing key \"{}\" and sent the acknowledgement " +
-                "for the original.", deliveryTag, destination.exchange(), destination.routingKey());
+        log.warn("Parked a copy of delivery tag {} to exchange \"{}\" routing key \"{}\" and handed the acknowledgement " +
+                "for the original to the client, which drops it if a connection recovery replaced the delivery's channel.",
+                deliveryTag, destination.exchange(), destination.routingKey());
         if (acknowledgementSent.getAsBoolean()) {
             listener.parked();
         }
