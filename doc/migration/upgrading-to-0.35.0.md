@@ -3356,15 +3356,10 @@ a store. A DCB event store always writes positions.
 
 ### What to do
 
-Under `resumeBehavior = SAME_AS_START_AT` there is nothing to do. The subscription keeps no checkpoint, and replays the
-whole history the next time it starts.
-
-Under the default `resumeBehavior`, a subscription that went live this way before 0.35 stored a checkpoint as it handled
-events, and resumes from that checkpoint in 0.35, so it still never gets the history. To get it, stop every instance of
-the application, delete the checkpoint stored for the subscription, and start them all again with the same start, as
-[Changing a checkpoint or marker that several instances share](#changing-a-checkpoint-or-marker-that-several-instances-share) describes.
-The subscription then replays the whole history, including the events it already handled after it went live, so rebuild the read
-model it feeds first, or make sure its handler can take an event it already handled.
+With `resumeBehavior = SAME_AS_START_AT` and no `SubscriptionResumePoints` answer, the subscription replays from
+its configured start on restart. With the default `resumeBehavior`, it can resume from its saved checkpoint and still
+miss its earlier history. To rebuild the read model from the full history, follow the
+[rebuild procedure for a new subscription id](../runbooks/mongodb-subscription-refused-rewind.md#fresh-state-under-a-new-subscription-id).
 
 For a start above position 0 in your own code, start from `StartAtTime.beginningOfTime()` or from a time instead.
 
@@ -3705,17 +3700,13 @@ To keep the old read model and checkpoint until you switch over, follow the
 
 #### Replay under the same subscription id
 
-To replay from the beginning under the same id, first verify that the event store still holds the full history you
-need and that the handler can safely repeat any effects outside the read model. Complete the recovery prerequisites
-before following these steps. [Recovery prerequisites](../runbooks/mongodb-subscription-refused-rewind.md#recovery-prerequisites)
-
-1. If the read model can't handle the same event twice, delete its data while the application is stopped.
-2. Delete the saved checkpoint for the old id. Stopping the application keeps the checkpoint.
-3. Set `startAt = BEGINNING` on the annotation, or subscribe from the beginning in code, for example with
-   `DcbStartAt.beginning()` for a DCB subscription. A start at `NOW` or `DEFAULT` with no checkpoint skips events
-   since the lost token.
-4. Use the same start on every instance. If several instances write to the same read model, start one and wait for
-   it to save a live checkpoint before starting the others.
+1. Complete the [recovery prerequisites](../runbooks/mongodb-subscription-refused-rewind.md#recovery-prerequisites)
+   and [replay start checks](../runbooks/mongodb-subscription-refused-rewind.md#replay-start-checks) for the id you
+   are keeping. Confirm that removing its checkpoint will leave the start at the beginning.
+2. While all instances are stopped, save a copy of the checkpoint, remove it and verify that storage has no
+   checkpoint for that id. Keep the old read model and configure the handler to write to separate, empty storage.
+3. Use one instance for the rebuild and follow the
+   [replay verification steps](../runbooks/mongodb-subscription-refused-rewind.md#replay-verification).
 
 #### Resume from a saved live token
 
@@ -3738,16 +3729,18 @@ id needs:
   Instances that consume one queue or group share its events, and each event goes to one of them. The application
   names the queue or the group when it builds the source, and a new subscription id doesn't change it.
 
-When every instance writes to one store, delete or replace it like this instead of cancelling the subscription on one
-instance:
+For a MongoDB rebuild, follow [Replay under the same subscription id](#replay-under-the-same-subscription-id) before
+removing a checkpoint. To change a shared checkpoint or marker while keeping the read model, use these steps:
 
 1. Stop every instance of the application that can write the checkpoint or marker.
 2. Save a copy of the stored checkpoint or marker. Spring Boot stores both in the collection
    `occurrent.subscription.mongodb.collection` names, `subscriptions` by default, as the document whose `_id` is the
    subscription id. When the change turns out to skip events, stop every instance again and put the copy back.
-3. Delete the stored checkpoint or marker, or replace the checkpoint with the one to start from.
-4. Start every instance again with the same start. In Spring Boot that is the same start attribute on the annotation.
-   For a marker, start one instance first, and start the others once it has stored the marker again.
+3. Verify where the subscription will start after the change. In Spring Boot, a non-null `SubscriptionResumePoints`
+   answer for that id takes precedence over the checkpoint and start attribute.
+4. Delete the stored checkpoint or marker, or replace the checkpoint with the one to start from.
+5. Start the application again. For a marker, start one instance first and start the others once it has stored the
+   marker again.
 
 The instance that starts first runs the subscription from that start, and what it writes to the store is there for
 every instance. An instance that starts once the first one has stored its checkpoint or marker finds it, and resumes
@@ -3834,15 +3827,14 @@ again before the instance you recover subscribes again:
   is done. When it does that after your cancel deleted the marker, the subscribe on the instance you recover finds the
   marker and skips its replay on the blocking stack, or replays only the events after it on the reactive stack.
 
-A new subscription id has nothing stored under it, so the subscription starts from its start, and the catch-up of a
-subscription with `source = PUSH` replays the whole history. Use one for a rebuild or a changed filter or handler. Once
-no instance runs the old id, delete what is stored under it.
+A subscription id that has never been used has no stored checkpoint or marker. For a MongoDB rebuild, verify the
+effective start under the new id and keep the old state until the switch.
+[Rebuild procedure for a new subscription id](../runbooks/mongodb-subscription-refused-rewind.md#fresh-state-under-a-new-subscription-id)
 
 A new id keeps the new subscription apart from the checkpoint and the marker of the old one, but not from the store
 the old one writes to, or from the queue or consumer group it consumes. Under the new id the subscription repeats
 everything its handler does for every event from its start, the records it writes, the commands it dispatches and the
-messages it sends. For a rebuild that is the whole history. Stop every instance on the old id before the first
-instance on the new id starts. Stopping them doesn't prevent the repeats.
+messages it sends. Stop every instance on the old id before the first instance on the new id starts.
 
 When the subscription under the new id starts at the present, as it does for `NOW` or `DEFAULT`, it gets no event
 committed before it starts. The events committed while no instance runs, after the last instance on the old id stops
@@ -3852,7 +3844,7 @@ changed filter matches.
 What else a new id takes depends on the deployment:
 
 - When every instance writes to one store, give every instance the same new id. For `source = PUSH`, start one
-  instance on it first, and start the others once it has stored the marker, as step 4 above says.
+  instance on it first, and start the others once it has stored the marker.
 - When each instance keeps what it builds for itself, a new id that every instance shares has the same problem as the
   old one, since every instance that starts after the first finds what the first one stored under it. Give each
   instance a new id of its own, and for `source = PUSH` keep each instance on a queue or consumer group of its own.
@@ -6192,15 +6184,15 @@ application. The steps below are for a catch-up that isn't paired with its event
 To get back the events stored since the catch-up read the event store, do this in order, and start the application
 last. The queue of a refused RabbitMQ source has only what was published after it was bound.
 
-1. Stop every instance.
+1. Stop every instance and verify that any work the old handlers handed off has finished or can no longer run.
+   [Recovery prerequisites](../runbooks/mongodb-subscription-refused-rewind.md#recovery-prerequisites)
 2. Change the application so that every source is built before its catch-up starts.
-3. When the read model can't take an event twice, delete its data as described in
-   [Replay under the same subscription id](#replay-under-the-same-subscription-id).
-4. When the catch-up has stored its marker, delete the marker, as
-   [Changing a checkpoint or marker that several instances share](#changing-a-checkpoint-or-marker-that-several-instances-share)
-   describes.
-5. Start the application. The catch-up replays its matching history, so the handler gets events it already handled
-   again.
+3. Rebuild under an unused subscription id in separate, empty storage. Keep the old data and marker. Verify that
+   catch-up is enabled, the event store holds the full history, and the new id has no catch-up marker. A stored
+   marker can skip all or part of the replay. Check that the handler can safely repeat any effects outside the
+   read model. [Broker and storage setup for a new id](#changing-a-checkpoint-or-marker-that-several-instances-share)
+4. Use one instance for the rebuild and follow the
+   [replay verification steps](../runbooks/mongodb-subscription-refused-rewind.md#replay-verification).
 
 Replaying only the events the late source missed is [#1634](https://github.com/johanhaleby/occurrent/issues/1634).
 

@@ -1,52 +1,60 @@
 # MongoDB subscription recovery after a refused rewind
 
-This applies to `NativeMongoSubscriptionModel` and `SpringMongoSubscriptionModel`. When `resumeSubscription(id)`
-retries a pending rewind and its checkpoint has no MongoDB operation time or resume token,
-`waitUntilStarted(..)` throws `UnsupportedStartAtException` on that resume's handle. The rewind ends and the
-subscription stays paused.
+On `NativeMongoSubscriptionModel` and `SpringMongoSubscriptionModel`, a plain resume that retries a rewind can
+fail with `UnsupportedStartAtException` from `waitUntilStarted(..)`. If the checkpoint has neither operation time
+nor a resume token, the rewind ends and the subscription stays paused.
 
 ## Recovery prerequisites
 
-1. Prevent the old registration from starting again. Stop every application instance that ran it, even if there
-   was only one, and verify that every old process has exited.
-2. If a handler handed work to another process or service, verify there that all of that work has finished or
-   can no longer run. Include queued jobs, scheduled retries and requests already in flight. If you can't verify
-   this, stop here.
+Before recovering, disable the old registration and verify that every instance that ran it has exited. Verify
+that work the handlers handed off has finished or can no longer run. Check queues, scheduled retries and requests
+in flight with the services that run them. Stop if you can't account for that work.
 
-Complete both steps before you resume, replay or rebuild. `pauseSubscription(id)` waits at most 1 second for the
-current handler, which can still enqueue work after the pause returns.
+`pauseSubscription(id)` can return while the handler still runs. Before resuming from a checkpoint, verify that
+all work through that checkpoint finished.
 
-A subscription checkpoint can be ahead of work that a handler handed off. Before resuming from a checkpoint, verify
-that all work for every matching event through that checkpoint finished.
+## Replay start checks
+
+Before deleting data or checkpoints, verify the start for the id you will rebuild.
+
+1. Verify that the event store still holds the full history and the catch-up can read it. Set `startAt = BEGINNING`
+   (`BEGINNING_OF_TIME` on `@StreamSubscription`) and clear explicit positions and times. For a subscription
+   registered in code, check that the catch-up is given a start at the beginning.
+2. Check the `SubscriptionResumePoints` bean in the rebuild configuration. If present, verify that
+   `resumePointFor(id)` returns `null` throughout the rebuild. Spring uses a non-null answer ahead of the stored
+   checkpoint and the annotation's start.
+3. Check the checkpoint storage for that id. With the default `resumeBehavior`, Spring uses a stored checkpoint
+   ahead of `BEGINNING`. Confirm that the storage will be empty for that id when the replay starts.
+
+Stop if any check fails or the handler's effects outside the read model can't be safely repeated.
 
 ## Fresh state under a new subscription id
 
-1. Complete the [recovery prerequisites](#recovery-prerequisites).
-2. Verify that the event store still holds the full history the read model needs. If the handler also sends messages
-   or makes other changes outside the read model, account for those effects and make repeating them safe before replay.
-3. Register a catch-up subscription under a new id. Replay from the beginning of the event store into separate,
-   empty storage. Keep the old read model and checkpoint until you switch over.
-4. Verify that the new read model has applied every matching event through the point you need for the switch.
-   Then switch readers to it.
+Complete the [recovery prerequisites](#recovery-prerequisites) and [replay start checks](#replay-start-checks)
+for an unused subscription id. Keep the old read model and checkpoint. With one instance writing to separate,
+empty storage, follow the [replay verification steps](#replay-verification).
+
+## Replay verification
+
+Arrange to record the CloudEvent `source` and `id` of the first event the handler applies, then start the replay.
+Compare them with the first matching event in the event store using the subscription's filter and replay order.
+Switch readers only after they match and you have verified that the rebuilt model applied every matching event
+through the switch point.
 
 ## Outcomes when the checkpoint has expired
 
-A history-loss listener can take over. When all listeners asked about the loss return normally without
-taking over or none is asked, the model uses `restartSubscriptionsOnChangeStreamHistoryLost`.
+If no listener takes over and none throws, `restartSubscriptionsOnChangeStreamHistoryLost` decides what happens.
 
 * With restarts on, the model tries to restart at the present. If it opens there, it skips the events between the
   last handled checkpoint and the new start position.
-* With restarts off, `waitUntilStarted(..)` on the original subscription handle and the new resume handle throws
-  `UnsupportedStartAtException` with the lost checkpoint. The model frees the subscription id. Before you
-  subscribe again, complete the [recovery prerequisites](#recovery-prerequisites).
+* With restarts off, the model frees the id. `waitUntilStarted(..)` on the original handle and the resume handle
+  throws `UnsupportedStartAtException` with the lost checkpoint.
 
 ## Listener retries that give up
 
-If a listener throws before taking over, look for the warning `a listener failed when asked what to do about it`.
-When the retry strategy gives up, look for `Gave up restarting subscription` for the same id.
-A `CheckpointWriteConditionNotFulfilledException` can stop the worker with only the listener warning.
+If a listener throws before taking over, look for `a listener failed when asked what to do about it`.
+When retries give up, look for `Gave up restarting subscription` for the same id. A
+`CheckpointWriteConditionNotFulfilledException` can stop the worker with only the listener warning.
 
-The model still lists the id in `subscriptionIds()` and can report it running without delivering events.
-This failure records no history-loss refusal for `waitUntilStarted(..)` to throw.
-
-Before resuming or replacing the registration, complete the [recovery prerequisites](#recovery-prerequisites).
+The model keeps the id and can report it running without delivering events. It records no history-loss refusal
+for `waitUntilStarted(..)` to throw.
