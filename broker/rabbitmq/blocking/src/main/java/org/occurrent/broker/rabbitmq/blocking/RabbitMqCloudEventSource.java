@@ -201,10 +201,8 @@ import static java.util.Objects.requireNonNull;
  * nack, is held too, but each retry only publishes to the parking destination and doesn't offer the delivery to the
  * model. Later deliveries wait behind it. Once a park succeeds, the source acknowledges the original without applying
  * it, so applying it takes a replay from the parking destination. A publish that was nacked may already have reached
- * some of the queues bound there. If the delivery then goes back to the broker before a park succeeds, it can be
- * delivered again, offered to the model and applied, and replaying the parked copy applies the event a second time.
- * Deduplicating the parked copies doesn't prevent that, since there may be only one of them, so make sure that applying
- * an event twice is safe. The next paragraph says what the delivery limit does to a delivery that goes back.
+ * some of the queues bound there. A parked copy may also have been applied through its original, by this source
+ * or by another consumer, so replay is safe only if applying an event twice is safe.
  * <p>
  * <strong>Stop before the delivery limit.</strong> A quorum queue counts each return of a delivery in its
  * {@code x-delivery-count} header and deletes or dead-letters it once the count passes the queue's delivery limit. When
@@ -1329,9 +1327,9 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
          * the model answers {@link RoutingOutcome#DEFERRED} or {@link RoutingOutcome#UNAVAILABLE}. The retry of a
          * failed park only publishes to the parking destination. It doesn't offer the delivery to the model, and a park
          * that succeeds acknowledges the original without applying it, so applying it takes a replay from the parking
-         * destination. A park that RabbitMQ refuses with a nack can still leave a copy there while this source returns
-         * the original, which can then be delivered again and applied. Replaying that copy applies the event a second
-         * time. Deduplicating the parked copies doesn't prevent that, so make sure that applying an event twice is safe.
+         * destination. A park that RabbitMQ refuses with a nack can still leave a copy there. A parked copy may also
+         * have been applied through its original, by this source or by another consumer, so replay is
+         * safe only if applying an event twice is safe.
          * <p>
          * RabbitMQ can close the channel of a delivery left unacknowledged longer than its {@code consumer_timeout},
          * 30 minutes by default, and this source stops for good when it does. Keep this window, plus the longest handler
