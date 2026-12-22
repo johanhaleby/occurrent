@@ -48,10 +48,8 @@ import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyLong;
-import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.mockingDetails;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -98,16 +96,14 @@ class KafkaCloudEventSourceOutcomeRoutingTest {
 
         processBatch(source, batch(record(PARTITION_0, OFFSET)));
 
+        List<Call> expectedCalls = new ArrayList<>();
         if (expected.committed()) {
-            verify(consumer).commitSync(Map.of(PARTITION_0, new OffsetAndMetadata(OFFSET + 1)));
-        } else {
-            verify(consumer, never()).commitSync(anyMap());
+            expectedCalls.add(Call.of("commitSync", Map.of(PARTITION_0, new OffsetAndMetadata(OFFSET + 1))));
         }
         if (expected.redelivered()) {
-            verify(consumer).seek(PARTITION_0, OFFSET);
-        } else {
-            verify(consumer, never()).seek(any(TopicPartition.class), anyLong());
+            expectedCalls.add(Call.of("seek", PARTITION_0, OFFSET));
         }
+        assertThat(commitsAndSeeks(consumer)).as("commit and seek calls").containsExactlyInAnyOrderElementsOf(expectedCalls);
         assertThat(flag(source, "permanentlyStopped")).as("permanently stopped").isEqualTo(expected.stopped());
         assertThat(flag(source, "running")).as("running").isEqualTo(!expected.stopped());
         verify(failureAction, times(expected.failurePolicyConsulted() ? 1 : 0)).apply(any());
@@ -122,9 +118,23 @@ class KafkaCloudEventSourceOutcomeRoutingTest {
         processBatch(source, batch(record(PARTITION_0, OFFSET), record(PARTITION_0, OFFSET + 1), record(PARTITION_1, 10L)));
 
         verify(model, times(1)).acceptOrDefer(any(CloudEvent.class));
-        verify(consumer, never()).commitSync(anyMap());
-        verify(consumer).seek(PARTITION_0, OFFSET);
-        verify(consumer).seek(PARTITION_1, 10L);
+        assertThat(commitsAndSeeks(consumer)).as("commit and seek calls")
+                .containsExactlyInAnyOrder(Call.of("seek", PARTITION_0, OFFSET), Call.of("seek", PARTITION_1, 10L));
+    }
+
+    private record Call(String method, List<Object> arguments) {
+        static Call of(String method, Object... arguments) {
+            return new Call(method, Arrays.asList(arguments));
+        }
+    }
+
+    // Read from the recorded invocations, so that a call through any commit or seek overload is seen
+    private static List<Call> commitsAndSeeks(KafkaConsumer<?, ?> consumer) {
+        return mockingDetails(consumer).getInvocations().stream()
+                .filter(invocation -> invocation.getMethod().getName().startsWith("commit")
+                        || invocation.getMethod().getName().startsWith("seek"))
+                .map(invocation -> Call.of(invocation.getMethod().getName(), invocation.getArguments()))
+                .toList();
     }
 
     private static PushSubscriptionModel modelReturning(RoutingOutcome outcome) {
