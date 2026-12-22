@@ -68,7 +68,8 @@ class CompetingConsumerOverACatchupThatReportsNoRefusalsTest {
     private static final String NODE = "node";
     private static final String ID = "subscription";
     private static final Duration LONG_TIMEOUT = Duration.ofMinutes(5);
-    private static final Duration SHORT_BOUND = Duration.ofSeconds(5);
+    // Below the two seconds after which a handle waiting for a report gives up by itself
+    private static final Duration SHORT_BOUND = Duration.ofMillis(1500);
 
     private CompetingConsumerSubscriptionModel competing;
 

@@ -88,10 +88,14 @@ public class CompetingConsumerSubscription implements Subscription {
     // the model acted on ends the wait of every handle, so after one it acted on without forgetting the consumer, a
     // handle whose wrapped handle a later refusal throws from no longer waits, and can throw before the id is free. That
     // includes a handle a resume returns. A wait per refusal could not tell which report a handle's refusal is, since
-    // the wrapped model can throw before it reports, and waiting for the wrong one would hold the handle for its whole
-    // timeout. A hold can be told apart. The wrapped model gives each copy of a held refusal, the one a handle throws and
+    // the wrapped model can throw before it reports, and waiting for the wrong one would hold the handle until the wait
+    // runs out. A hold can be told apart. The wrapped model gives each copy of a held refusal, the one a handle throws and
     // the one each listener gets, the same cause, so a handle waits for the report of its own hold.
     static final class StartRefusal {
+        // The longest a handle waits for the model to act. A report can fail to come, and the caller's timeout can be
+        // endless.
+        private static final long LONGEST_WAIT_NANOS = TimeUnit.SECONDS.toNanos(2);
+
         // Reported by the wrapped model, until the competing consumer model has acted on it
         final AtomicReference<@Nullable UnsupportedStartAtException> reported = new AtomicReference<>();
         // When the wrapped model reported the refusal, set before reported
@@ -141,12 +145,15 @@ public class CompetingConsumerSubscription implements Subscription {
             if (!reportedByTheWrappedModel) {
                 return;
             }
-            long timeoutNanos = timeout.compareTo(Duration.ofNanos(Long.MAX_VALUE)) >= 0 ? Long.MAX_VALUE : timeout.toNanos();
+            long failed = System.nanoTime();
+            // A negative timeout counts as zero, so that the subtraction below can't overflow
+            long timeoutNanos = timeout.isNegative() ? 0 : timeout.compareTo(Duration.ofNanos(Long.MAX_VALUE)) >= 0 ? Long.MAX_VALUE : timeout.toNanos();
             Throwable hold = heldBy(thrown);
             synchronized (monitor) {
                 try {
                     while (!actedOn && !settledHolds.contains(hold)) {
-                        long left = timeoutNanos - (System.nanoTime() - started);
+                        long now = System.nanoTime();
+                        long left = Math.min(timeoutNanos - (now - started), LONGEST_WAIT_NANOS - (now - failed));
                         if (left <= 0) {
                             return;
                         }

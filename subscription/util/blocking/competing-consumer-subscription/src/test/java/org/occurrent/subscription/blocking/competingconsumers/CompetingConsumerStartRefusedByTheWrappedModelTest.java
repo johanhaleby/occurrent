@@ -70,6 +70,8 @@ class CompetingConsumerStartRefusedByTheWrappedModelTest {
     private static final String NODE = "node";
     private static final String ID = "subscription";
     private static final Duration EVENTUALLY = Duration.ofSeconds(10);
+    // Below the two seconds after which a waiting handle gives up by itself, so the action has to end the wait
+    private static final Duration RELEASED_BY_AN_ACTION = Duration.ofSeconds(1);
 
     private final Logger modelLogger = (Logger) LoggerFactory.getLogger(CompetingConsumerSubscriptionModel.class);
     private final LoggedEvents logged = new LoggedEvents();
@@ -224,7 +226,7 @@ class CompetingConsumerStartRefusedByTheWrappedModelTest {
         wrapped.report(ID);
 
         // Then
-        caller.join(EVENTUALLY.toMillis());
+        caller.join(RELEASED_BY_AN_ACTION);
         assertThat(thrown.get()).as("thrown by the handle").isInstanceOf(UnsupportedStartAtException.class);
         Snapshot snapshot = requireNonNull(atTheThrow.get());
         assertAll(
@@ -283,7 +285,7 @@ class CompetingConsumerStartRefusedByTheWrappedModelTest {
         model.shutdown();
 
         // Then
-        assertThat(waiting).as("call waiting for the refusal").failsWithin(Duration.ofSeconds(5))
+        assertThat(waiting).as("call waiting for the refusal").failsWithin(RELEASED_BY_AN_ACTION)
                 .withThrowableOfType(ExecutionException.class).havingCause().isInstanceOf(UnsupportedStartAtException.class).isSameAs(wrapped.thrownByAHandle.get());
     }
 
@@ -307,11 +309,36 @@ class CompetingConsumerStartRefusedByTheWrappedModelTest {
         wrapped.report(ID);
 
         // Then
-        caller.join(EVENTUALLY.toMillis());
+        caller.join(RELEASED_BY_AN_ACTION);
         assertAll(
                 () -> assertThat(caller.isAlive()).as("call waiting without a timeout is released").isFalse(),
                 () -> assertThat(thrown.get()).as("thrown by the handle").isInstanceOf(UnsupportedStartAtException.class),
                 () -> assertThat(model.subscriptionIds()).as("subscription ids").doesNotContain(ID)
+        );
+    }
+
+    @Test
+    void a_handle_waiting_without_a_timeout_throws_the_refusal_even_when_no_report_ever_comes() throws Exception {
+        // Given the wrapped handle throws and nothing reports the refusal
+        strategy.grantOnRegister = true;
+        Subscription subscription = subscribe();
+        wrapped.dropAndThrowFromTheHandle(ID);
+        AtomicReference<@Nullable Throwable> thrown = new AtomicReference<>();
+
+        // When
+        Thread caller = startThread(() -> {
+            try {
+                subscription.waitUntilStarted();
+            } catch (Throwable e) {
+                thrown.set(e);
+            }
+        });
+        caller.join(EVENTUALLY.toMillis());
+
+        // Then
+        assertAll(
+                () -> assertThat(caller.isAlive()).as("call still waiting for a report that never comes").isFalse(),
+                () -> assertThat(thrown.get()).as("thrown by the handle").isInstanceOf(UnsupportedStartAtException.class).isSameAs(wrapped.thrownByAHandle.get())
         );
     }
 
@@ -335,7 +362,7 @@ class CompetingConsumerStartRefusedByTheWrappedModelTest {
         model.cancelSubscription(ID);
 
         // Then
-        caller.join(EVENTUALLY.toMillis());
+        caller.join(RELEASED_BY_AN_ACTION);
         assertAll(
                 () -> assertThat(thrown.get()).as("thrown by the handle well before its timeout").isInstanceOf(UnsupportedStartAtException.class),
                 () -> assertThat(model.subscriptionIds()).as("subscription ids").doesNotContain(ID),
@@ -367,7 +394,7 @@ class CompetingConsumerStartRefusedByTheWrappedModelTest {
         wrapped.report(ID);
 
         // Then
-        caller.join(EVENTUALLY.toMillis());
+        caller.join(RELEASED_BY_AN_ACTION);
         assertThat(thrown.get()).as("thrown by the resume handle").isInstanceOf(UnsupportedStartAtException.class);
         Snapshot snapshot = requireNonNull(atTheThrow.get());
         assertAll(
@@ -400,7 +427,7 @@ class CompetingConsumerStartRefusedByTheWrappedModelTest {
         caller.interrupt();
 
         // Then
-        caller.join(EVENTUALLY.toMillis());
+        caller.join(RELEASED_BY_AN_ACTION);
         assertAll(
                 () -> assertThat(thrown.get()).as("thrown by the handle well before its timeout").isInstanceOf(UnsupportedStartAtException.class),
                 () -> assertThat(interruptedWhenThrown.get()).as("interrupt flag of the caller's thread when the handle threw").isTrue()
@@ -471,7 +498,7 @@ class CompetingConsumerStartRefusedByTheWrappedModelTest {
         wrapped.report(ID);
 
         // Then the handle throws the refusal well before its timeout, with the failure to unregister added to it
-        caller.join(EVENTUALLY.toMillis());
+        caller.join(RELEASED_BY_AN_ACTION);
         assertAll(
                 () -> assertThat(caller.isAlive()).as("handle still waiting").isFalse(),
                 () -> assertThat(thrown.get()).as("thrown by the handle").isInstanceOf(UnsupportedStartAtException.class).hasCauseInstanceOf(UnsupportedStartAtException.class),
@@ -508,7 +535,8 @@ class CompetingConsumerStartRefusedByTheWrappedModelTest {
         });
 
         // When
-        caller.join(Duration.ofSeconds(3));
+        // Below the two second limit, so the caller's own shorter timeout must be what ends the wait
+        caller.join(Duration.ofMillis(1500));
 
         // Then
         assertAll(
