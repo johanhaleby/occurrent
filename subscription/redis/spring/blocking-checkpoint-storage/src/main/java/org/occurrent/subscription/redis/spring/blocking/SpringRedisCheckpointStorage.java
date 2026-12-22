@@ -77,6 +77,11 @@ import static org.occurrent.retry.internal.RetryExecution.executeWithRetry;
  * runs one Lua script too, and stores the version alone when a checkpoint is stored and the stored version isn't
  * newer.
  * <p>
+ * A version key can hold something that isn't a version, for example a checkpoint that 0.32.0 or earlier stored for a
+ * subscription id equal to that key. A call that reads the version then throws an {@link IllegalStateException}
+ * naming the subscription id and the key, writes nothing and isn't retried. A checkpoint stored as a whole number
+ * from 0 to 9223372036854775807 without leading zeros reads as a version, so it isn't reported.
+ * <p>
  * <strong>Redis Cluster.</strong> The version key carries a hash tag built from whatever the checkpoint key itself
  * hashes on, so Cluster places both keys in the same slot and the scripts above are never refused for crossing
  * slots. The two-key {@code DEL} in {@link #delete(String)} is not covered by that same guarantee. It still refuses
@@ -164,23 +169,30 @@ public class SpringRedisCheckpointStorage implements CheckpointStorage {
 
     private static final String VERSION_KEY_PREFIX = "occurrent:checkpoint-version:";
 
-    /**
-     * Returned by the write scripts below when the write went through.
-     */
-    private static final long WRITE_SUCCEEDED = -1L;
-
-    /**
-     * Returned by the write and read scripts below, as a string, when no version is stored for the subscription id, which is
-     * distinct from {@link #WRITE_SUCCEEDED} and from every version this storage ever writes, since a write version
-     * is always the non-negative fencing token a competing-consumer strategy hands the caller.
-     */
-    private static final long NO_VERSION_STORED = -2L;
+    // Every script below answers with one of these status bytes first, and any stored value it hands back comes after
+    // the status, so no stored value can be read as an answer
+    private static final byte WRITTEN = 'w';
+    // Followed by the stored version, or by nothing when IF_ABSENT_SCRIPT refused and no version is stored
+    private static final byte REFUSED = 'r';
+    // Another checkpoint is stored
+    private static final byte ALREADY_STORED = 's';
+    // No checkpoint is stored, or no version when READ_VERSION_SCRIPT answers it
+    private static final byte NOTHING_STORED = 'n';
+    // Followed by the stored version
+    private static final byte VERSION_STORED = 'v';
+    // The version key holds something that isn't a version, see isVersion
+    private static final byte UNREADABLE_VERSION = 'u';
 
     // Lua's tonumber turns a version into a double, which holds every integer only up to 2^53, so two versions above
     // that can compare equal. Every version this storage writes is a non-negative long in plain decimal digits
     // without leading zeros, so the longer string is the greater version, and two of the same length compare digit by
     // digit. The digits are compared as bytes, since Lua compares strings with the server's collation locale.
-    private static final String VERSION_IS_GREATER = """
+    // A version is what this storage writes and nothing else, up to the largest long. Every script checks the stored
+    // one before it compares or writes, so a key that holds something else is left as it is. A key of another Redis
+    // type answers GET with WRONGTYPE, which counts as something else. readVersion hands every other error back for
+    // the script to return, so that it is retried. Only the leading error code is matched, since the rest of a message
+    // can quote a name that contains WRONGTYPE
+    private static final String VERSION_FUNCTIONS = """
             local function versionIsGreater(a, b)
                 if #a ~= #b then
                     return #a > #b
@@ -193,51 +205,102 @@ public class SpringRedisCheckpointStorage implements CheckpointStorage {
                 end
                 return false
             end
+            local function isVersion(v)
+                if type(v) ~= 'string' then
+                    return false
+                end
+                if v ~= '0' and not string.find(v, '^[1-9][0-9]*$') then
+                    return false
+                end
+                return not versionIsGreater(v, '9223372036854775807')
+            end
+            local function readVersion(key)
+                local v = redis.pcall('GET', key)
+                if type(v) == 'table' and not string.find(v.err, '^%-?WRONGTYPE') then
+                    return false, v
+                end
+                return v
+            end
             """;
 
     // KEYS[1] = checkpoint key, KEYS[2] = version key. ARGV[1] = checkpoint value, ARGV[2] = write version as
     // plain decimal digits. Nothing is stored is accepted, since that is a checkpoint written before this
     // condition existed. Otherwise the write is accepted when the stored version is not greater than the one
-    // offered, and refused with the stored version otherwise. Returns a string, see READ_VERSION_SCRIPT.
-    private static final RedisScript<String> NOT_OLDER_THAN_SCRIPT = RedisScript.of(VERSION_IS_GREATER + """
-            local storedVersion = redis.call('GET', KEYS[2])
+    // offered, and refused with the stored version otherwise.
+    // Returns 'w' when it wrote, 'r' followed by the stored version, or 'u'
+    private static final RedisScript<byte[]> NOT_OLDER_THAN_SCRIPT = RedisScript.of(VERSION_FUNCTIONS + """
+            local storedVersion, failure = readVersion(KEYS[2])
+            if failure then
+                return failure
+            end
+            if storedVersion and not isVersion(storedVersion) then
+                return 'u'
+            end
             if storedVersion and versionIsGreater(storedVersion, ARGV[2]) then
-                return storedVersion
+                return 'r' .. storedVersion
             end
             redis.call('SET', KEYS[1], ARGV[1])
             redis.call('SET', KEYS[2], ARGV[2])
-            return '-1'
-            """, String.class);
+            return 'w'
+            """, byte[].class);
 
     // KEYS[1] = checkpoint key, KEYS[2] = version key. ARGV[1] = checkpoint value. Accepted only when the
     // checkpoint key does not exist yet, whatever version would be stored. The version key is left untouched
     // either way, since ifAbsent is about whether a checkpoint is stored, not a version. A stored checkpoint equal to
     // ARGV[1] counts as written, since a retry whose first attempt wrote and lost its reply finds it, and the MongoDB
-    // storages answer the same. Returns a string, see READ_VERSION_SCRIPT.
-    private static final RedisScript<String> IF_ABSENT_SCRIPT = RedisScript.of("""
+    // storages answer the same.
+    // Returns 'w' when the checkpoint is stored as asked, 'r' followed by the stored version if there is one, or 'u'
+    private static final RedisScript<byte[]> IF_ABSENT_SCRIPT = RedisScript.of(VERSION_FUNCTIONS + """
             if redis.call('EXISTS', KEYS[1]) == 1 then
                 if redis.call('GET', KEYS[1]) == ARGV[1] then
-                    return '-1'
+                    return 'w'
                 end
-                return redis.call('GET', KEYS[2]) or '-2'
+                local storedVersion, failure = readVersion(KEYS[2])
+                if failure then
+                    return failure
+                end
+                if not storedVersion then
+                    return 'r'
+                end
+                if not isVersion(storedVersion) then
+                    return 'u'
+                end
+                return 'r' .. storedVersion
             end
             redis.call('SET', KEYS[1], ARGV[1])
-            return '-1'
-            """, String.class);
+            return 'w'
+            """, byte[].class);
 
-    // KEYS[1] = version key. No ARGV. Returns the stored version as the string it is stored as, since an integer
-    // reply would go through a Lua number and lose precision above 2^53.
-    private static final RedisScript<String> READ_VERSION_SCRIPT = RedisScript.of("""
-            return redis.call('GET', KEYS[1]) or '-2'
-            """, String.class);
+    // KEYS[1] = version key. No ARGV. The version comes back as the string it is stored as, since an integer reply
+    // would go through a Lua number and lose precision above 2^53.
+    // Returns 'v' followed by the stored version, 'n' when none is stored, or 'u'
+    private static final RedisScript<byte[]> READ_VERSION_SCRIPT = RedisScript.of(VERSION_FUNCTIONS + """
+            local storedVersion, failure = readVersion(KEYS[1])
+            if failure then
+                return failure
+            end
+            if not storedVersion then
+                return 'n'
+            end
+            if not isVersion(storedVersion) then
+                return 'u'
+            end
+            return 'v' .. storedVersion
+            """, byte[].class);
 
     // KEYS[1] = checkpoint key, KEYS[2] = version key. ARGV[1] = candidate checkpoint value, ARGV[2] = write version as
     // plain decimal digits. A stored version greater than the one offered refuses the call and nothing is written,
     // whatever checkpoint is stored. Otherwise the candidate and the version are stored when no checkpoint is, the
     // version alone when the candidate is the checkpoint stored, and any other checkpoint stored is left as it is.
-    // Returns 'r' followed by the stored version, 's' when another checkpoint is stored, or 'w' when it wrote
-    private static final RedisScript<byte[]> FIRST_CHECKPOINT_RACE_SCRIPT = RedisScript.of(VERSION_IS_GREATER + """
-            local storedVersion = redis.call('GET', KEYS[2])
+    // Returns 'r' followed by the stored version, 's' when another checkpoint is stored, 'w' when it wrote, or 'u'
+    private static final RedisScript<byte[]> FIRST_CHECKPOINT_RACE_SCRIPT = RedisScript.of(VERSION_FUNCTIONS + """
+            local storedVersion, failure = readVersion(KEYS[2])
+            if failure then
+                return failure
+            end
+            if storedVersion and not isVersion(storedVersion) then
+                return 'u'
+            end
             if storedVersion and versionIsGreater(storedVersion, ARGV[2]) then
                 return 'r' .. storedVersion
             end
@@ -253,10 +316,16 @@ public class SpringRedisCheckpointStorage implements CheckpointStorage {
             """, byte[].class);
 
     // FIRST_CHECKPOINT_RACE_SCRIPT without the write when no checkpoint is stored. KEYS and ARGV are the same. Returns
-    // 'r' followed by the stored version, 'n' when no checkpoint is stored, 's' when another checkpoint is stored, or
-    // 'w' when it stored the version with the candidate
-    private static final RedisScript<byte[]> FIRST_CHECKPOINT_RACE_OVER_A_STORED_CHECKPOINT_SCRIPT = RedisScript.of(VERSION_IS_GREATER + """
-            local storedVersion = redis.call('GET', KEYS[2])
+    // 'r' followed by the stored version, 'n' when no checkpoint is stored, 's' when another checkpoint is stored,
+    // 'w' when it stored the version with the candidate, or 'u'
+    private static final RedisScript<byte[]> FIRST_CHECKPOINT_RACE_OVER_A_STORED_CHECKPOINT_SCRIPT = RedisScript.of(VERSION_FUNCTIONS + """
+            local storedVersion, failure = readVersion(KEYS[2])
+            if failure then
+                return failure
+            end
+            if storedVersion and not isVersion(storedVersion) then
+                return 'u'
+            end
             if storedVersion and versionIsGreater(storedVersion, ARGV[2]) then
                 return 'r' .. storedVersion
             end
@@ -271,18 +340,19 @@ public class SpringRedisCheckpointStorage implements CheckpointStorage {
             return 'w'
             """, byte[].class);
 
-    // The first byte FIRST_CHECKPOINT_RACE_SCRIPT returns when a newer stored version refused the call
-    private static final byte REFUSED = 'r';
-    // The first byte FIRST_CHECKPOINT_RACE_SCRIPT returns when another checkpoint is stored and it wrote nothing
-    private static final byte ALREADY_STORED = 's';
-
     // KEYS[1] = checkpoint key, KEYS[2] = version key. ARGV[1] = write version as plain decimal digits. A stored
     // version greater than the one offered refuses the call and nothing is written. Otherwise the version is stored
     // when a checkpoint is, and nothing is written when none is.
-    // Returns 'r' followed by the stored version, 'n' when no checkpoint is stored, or 'w' followed by the stored
-    // checkpoint value when it wrote
-    private static final RedisScript<byte[]> STORE_WRITE_VERSION_SCRIPT = RedisScript.of(VERSION_IS_GREATER + """
-            local storedVersion = redis.call('GET', KEYS[2])
+    // Returns 'r' followed by the stored version, 'n' when no checkpoint is stored, 'w' followed by the stored
+    // checkpoint value when it wrote, or 'u'
+    private static final RedisScript<byte[]> STORE_WRITE_VERSION_SCRIPT = RedisScript.of(VERSION_FUNCTIONS + """
+            local storedVersion, failure = readVersion(KEYS[2])
+            if failure then
+                return failure
+            end
+            if storedVersion and not isVersion(storedVersion) then
+                return 'u'
+            end
             if storedVersion and versionIsGreater(storedVersion, ARGV[1]) then
                 return 'r' .. storedVersion
             end
@@ -293,10 +363,6 @@ public class SpringRedisCheckpointStorage implements CheckpointStorage {
             redis.call('SET', KEYS[2], ARGV[1])
             return 'w' .. storedCheckpoint
             """, byte[].class);
-
-    // The first byte STORE_WRITE_VERSION_SCRIPT and FIRST_CHECKPOINT_RACE_OVER_A_STORED_CHECKPOINT_SCRIPT return when no
-    // checkpoint is stored and they wrote nothing
-    private static final byte NOTHING_STORED = 'n';
 
     private final RedisOperations<String, String> redis;
     private final RetryStrategy retryStrategy;
@@ -426,6 +492,11 @@ public class SpringRedisCheckpointStorage implements CheckpointStorage {
      *                                  for. Neither is part of the {@link CheckpointStorage} contract, since no
      *                                  other storage this library ships has an analogous reserved namespace or
      *                                  unsupported shape.
+     * @throws IllegalStateException    if the version key holds something that isn't a version and the condition has
+     *                                  to read it. Nothing is written and the call isn't retried.
+     *                                  {@link CheckpointWriteCondition#notOlderThan(long)} always reads it,
+     *                                  {@link CheckpointWriteCondition#ifAbsent()} only when another checkpoint is
+     *                                  stored, and {@link CheckpointWriteCondition#any()} never does.
      */
     @Override
     public Checkpoint save(String subscriptionId, Checkpoint checkpoint, CheckpointWriteCondition condition) {
@@ -450,17 +521,17 @@ public class SpringRedisCheckpointStorage implements CheckpointStorage {
     }
 
     /**
-     * Runs a write script and turns its return code into either the saved checkpoint or a refusal.
+     * Runs a write script and turns its reply into either the saved checkpoint, a refusal or an unreadable version.
      * <p>
-     * The refusal, and a Cluster {@code CROSSSLOT} failure, are both excluded from the retry strategy's own
-     * predicate, not merely allowed to exhaust it. This storage's default {@link RetryStrategy} is
-     * {@code exponentialBackoff}, whose default max attempts is infinite, so either one left inside the ordinary
+     * The refusal, an unreadable version and a Cluster {@code CROSSSLOT} failure are all excluded from the retry
+     * strategy's own predicate, not merely allowed to exhaust it. This storage's default {@link RetryStrategy} is
+     * {@code exponentialBackoff}, whose default max attempts is infinite, so any of them left inside the ordinary
      * retry path would retry a write that can never succeed and hang the delivery thread forever. Excluding the
      * refusal is what {@link CheckpointWriteConditionNotFulfilledException}'s javadoc means by "must never be
      * retried on the path that threw it", and a slot mismatch is the same kind of failure, just reported by Cluster
      * instead of by this class.
      */
-    private Checkpoint saveConditionally(String subscriptionId, Checkpoint checkpoint, CheckpointWriteCondition condition, RedisScript<String> script, byte[]... extraArgs) {
+    private Checkpoint saveConditionally(String subscriptionId, Checkpoint checkpoint, CheckpointWriteCondition condition, RedisScript<byte[]> script, byte[]... extraArgs) {
         // Standalone mode has no slot to protect, so it skips this restriction entirely rather than narrowing it.
         if (!standalone) {
             requireClusterSlotAlignable(subscriptionId);
@@ -470,17 +541,36 @@ public class SpringRedisCheckpointStorage implements CheckpointStorage {
             args[0] = checkpoint.asString();
             System.arraycopy(extraArgs, 0, args, 1, extraArgs.length);
 
-            long outcome = Long.parseLong(requireNonNull(redis.execute(script, conditionArgsSerializer, RedisSerializer.string(),
-                    List.of(subscriptionId, versionKey(subscriptionId)), args)));
-            if (outcome == WRITE_SUCCEEDED) {
+            byte[] reply = requireNonNull(redis.execute(script, conditionArgsSerializer, RedisSerializer.byteArray(),
+                    List.of(subscriptionId, versionKey(subscriptionId)), args));
+            if (reply[0] == WRITTEN) {
                 return checkpoint;
             }
-            OptionalLong storedVersion = outcome == NO_VERSION_STORED ? OptionalLong.empty() : OptionalLong.of(outcome);
-            throw new CheckpointWriteConditionNotFulfilledException(subscriptionId, storedVersion, condition);
+            requireReadableVersion(reply, subscriptionId);
+            throw new CheckpointWriteConditionNotFulfilledException(subscriptionId, versionIn(reply), condition);
         };
 
-        Predicate<Throwable> retryUnlessShutdownOrRefused = e -> !shutdown && !(e instanceof CheckpointWriteConditionNotFulfilledException) && !isClusterSlotMismatch(e);
-        return requireNonNull(executeWithRetry(save, retryUnlessShutdownOrRefused, retryStrategy).get());
+        Predicate<Throwable> retryUnlessShutdownOrFinal = e -> !shutdown && !(e instanceof CheckpointWriteConditionNotFulfilledException)
+                && !(e instanceof UnreadableVersionException) && !isClusterSlotMismatch(e);
+        return requireNonNull(executeWithRetry(save, retryUnlessShutdownOrFinal, retryStrategy).get());
+    }
+
+    private void requireReadableVersion(byte[] reply, String subscriptionId) {
+        if (reply[0] == UNREADABLE_VERSION) {
+            throw new UnreadableVersionException(subscriptionId, versionKey(subscriptionId));
+        }
+    }
+
+    // The version that follows the status byte, empty when nothing follows it
+    private static OptionalLong versionIn(byte[] reply) {
+        return reply.length == 1 ? OptionalLong.empty() : OptionalLong.of(Long.parseLong(new String(reply, 1, reply.length - 1, StandardCharsets.UTF_8)));
+    }
+
+    // A type of its own only so that the retry predicate can tell it from an IllegalStateException that may pass
+    private static final class UnreadableVersionException extends IllegalStateException {
+        private UnreadableVersionException(String subscriptionId, String versionKey) {
+            super("Cannot read the write version of subscription \"" + subscriptionId + "\", since what the key \"" + versionKey + "\" holds isn't a version. Nothing was written.");
+        }
     }
 
     /**
@@ -499,6 +589,8 @@ public class SpringRedisCheckpointStorage implements CheckpointStorage {
      * @throws IllegalArgumentException if {@code subscriptionId} starts with the prefix this storage reserves for
      *                                  its own version keys, see the class javadoc, or if {@code writeVersion} is
      *                                  negative. The prefix isn't part of the {@link CheckpointStorage} contract.
+     * @throws IllegalStateException    if the version key holds something that isn't a version. Nothing is written
+     *                                  and the call isn't retried.
      */
     @Override
     public Optional<Checkpoint> resolveFirstCheckpointRace(String subscriptionId, Checkpoint candidate, long writeVersion) {
@@ -518,9 +610,9 @@ public class SpringRedisCheckpointStorage implements CheckpointStorage {
                 List.of(subscriptionId, versionKey(subscriptionId)), candidate.asString(), Long.toString(writeVersion).getBytes(StandardCharsets.UTF_8));
         // Interpreted outside the retried supplier, so a refusal is thrown once and never retried
         byte[] reply = requireNonNull(executeWithRetry(resolve, e -> !shutdown && !isClusterSlotMismatch(e), retryStrategy).get());
+        requireReadableVersion(reply, subscriptionId);
         if (reply[0] == REFUSED) {
-            long storedVersion = Long.parseLong(new String(reply, 1, reply.length - 1, StandardCharsets.UTF_8));
-            throw new CheckpointWriteConditionNotFulfilledException(subscriptionId, OptionalLong.of(storedVersion), condition);
+            throw new CheckpointWriteConditionNotFulfilledException(subscriptionId, versionIn(reply), condition);
         }
         return reply[0] == ALREADY_STORED ? Optional.empty() : Optional.of(candidate);
     }
@@ -539,6 +631,8 @@ public class SpringRedisCheckpointStorage implements CheckpointStorage {
      * @throws IllegalArgumentException if {@code subscriptionId} starts with the prefix this storage reserves for
      *                                  its own version keys, see the class javadoc, or if {@code writeVersion} is
      *                                  negative. The prefix isn't part of the {@link CheckpointStorage} contract.
+     * @throws IllegalStateException    if the version key holds something that isn't a version. Nothing is written
+     *                                  and the call isn't retried.
      */
     @Override
     public Optional<Checkpoint> resolveFirstCheckpointRaceWithoutCreatingACheckpoint(String subscriptionId, Checkpoint candidate, long writeVersion) {
@@ -558,9 +652,9 @@ public class SpringRedisCheckpointStorage implements CheckpointStorage {
                 List.of(subscriptionId, versionKey(subscriptionId)), candidate.asString(), Long.toString(writeVersion).getBytes(StandardCharsets.UTF_8));
         // Interpreted outside the retried supplier, so a refusal is thrown once and never retried
         byte[] reply = requireNonNull(executeWithRetry(resolve, e -> !shutdown && !isClusterSlotMismatch(e), retryStrategy).get());
+        requireReadableVersion(reply, subscriptionId);
         if (reply[0] == REFUSED) {
-            long storedVersion = Long.parseLong(new String(reply, 1, reply.length - 1, StandardCharsets.UTF_8));
-            throw new CheckpointWriteConditionNotFulfilledException(subscriptionId, OptionalLong.of(storedVersion), condition);
+            throw new CheckpointWriteConditionNotFulfilledException(subscriptionId, versionIn(reply), condition);
         }
         return reply[0] == ALREADY_STORED || reply[0] == NOTHING_STORED ? Optional.empty() : Optional.of(candidate);
     }
@@ -582,6 +676,8 @@ public class SpringRedisCheckpointStorage implements CheckpointStorage {
      *                                                       javadoc, or if {@code writeVersion} is negative. The
      *                                                       prefix isn't part of the {@link CheckpointStorage}
      *                                                       contract.
+     * @throws IllegalStateException                         if the version key holds something that isn't a version,
+     *                                                       and then nothing is written and the call isn't retried
      */
     @Override
     public Optional<Checkpoint> storeWriteVersion(String subscriptionId, long writeVersion) {
@@ -600,9 +696,9 @@ public class SpringRedisCheckpointStorage implements CheckpointStorage {
                 List.of(subscriptionId, versionKey(subscriptionId)), Long.toString(writeVersion).getBytes(StandardCharsets.UTF_8));
         // Interpreted outside the retried supplier, so a refusal is thrown once and never retried
         byte[] reply = requireNonNull(executeWithRetry(store, e -> !shutdown && !isClusterSlotMismatch(e), retryStrategy).get());
+        requireReadableVersion(reply, subscriptionId);
         if (reply[0] == REFUSED) {
-            long storedVersion = Long.parseLong(new String(reply, 1, reply.length - 1, StandardCharsets.UTF_8));
-            throw new CheckpointWriteConditionNotFulfilledException(subscriptionId, OptionalLong.of(storedVersion), condition);
+            throw new CheckpointWriteConditionNotFulfilledException(subscriptionId, versionIn(reply), condition);
         }
         if (reply[0] == NOTHING_STORED) {
             return Optional.empty();
@@ -684,14 +780,19 @@ public class SpringRedisCheckpointStorage implements CheckpointStorage {
         return standalone || isClusterSlotAlignable(subscriptionId);
     }
 
+    /**
+     * {@inheritDoc}
+     *
+     * @throws IllegalStateException if the version key holds something that isn't a version. The call isn't retried.
+     */
     @Override
     public OptionalLong writeVersion(String subscriptionId) {
         requireNonNull(subscriptionId, "Subscription id cannot be null");
-        Supplier<@Nullable String> read = () -> redis.execute(READ_VERSION_SCRIPT, RedisSerializer.string(), RedisSerializer.string(),
+        Supplier<byte @Nullable []> read = () -> redis.execute(READ_VERSION_SCRIPT, RedisSerializer.string(), RedisSerializer.byteArray(),
                 List.of(versionKey(subscriptionId)));
-        String reply = executeWithRetry(read, __ -> !shutdown, retryStrategy).get();
-        long storedVersion = reply == null ? NO_VERSION_STORED : Long.parseLong(reply);
-        return storedVersion == NO_VERSION_STORED ? OptionalLong.empty() : OptionalLong.of(storedVersion);
+        byte[] reply = requireNonNull(executeWithRetry(read, __ -> !shutdown, retryStrategy).get());
+        requireReadableVersion(reply, subscriptionId);
+        return reply[0] == VERSION_STORED ? versionIn(reply) : OptionalLong.empty();
     }
 
     /**

@@ -251,6 +251,14 @@ that exact shape worked there like any other, and this is a behaviour change for
 
 If a read model uses such an id, rebuild it under an unused id outside the reserved prefix before upgrading.
 Follow the [recovery runbook](../runbooks/mongodb-subscription-refused-rewind.md) and leave the old key in place.
+Disable the old id on every instance before the first instance on 0.33.0 or later starts, and don't use it again. A
+save or delete from 0.32.0 or earlier could otherwise change another subscription's stored version. If you have
+already upgraded, disable the old id on every instance and do the same rebuild.
+
+From 0.35.0, a call that reads a subscription's stored version throws an `IllegalStateException` if the version key
+holds something that isn't a version. The message contains the subscription id and the key. In 0.33.0 and 0.34.0, a
+`notOlderThan` save can be retried forever instead. In both cases, leave the key in place and rebuild that
+subscription's read model under an unused id in the same way. The new id gets a version key of its own.
 
 ## 5. Five subscription-capability interfaces are renamed
 
