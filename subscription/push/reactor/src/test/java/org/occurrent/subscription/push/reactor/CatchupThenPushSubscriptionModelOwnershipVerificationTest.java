@@ -58,7 +58,7 @@ class CatchupThenPushSubscriptionModelOwnershipVerificationTest {
     @Test
     void an_old_replays_late_completion_does_not_evict_the_new_replays_bookkeeping_or_write_its_marker() throws Exception {
         InMemoryCheckpointStorage marker = new InMemoryCheckpointStorage();
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         PositionOrderedReader reader = reader(() -> Flux.just(
                 cloudEvent("1", "Created"), cloudEvent("2", "Updated"), cloudEvent("3", "Updated")), 3);
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, marker);

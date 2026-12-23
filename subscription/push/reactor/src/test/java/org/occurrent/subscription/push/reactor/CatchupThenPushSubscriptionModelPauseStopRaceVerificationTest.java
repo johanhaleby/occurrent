@@ -73,7 +73,7 @@ class CatchupThenPushSubscriptionModelPauseStopRaceVerificationTest {
         CheckpointStorage marker = blockingOnSaveCheckpointStorage(markEntered, releaseMark);
 
         PositionOrderedReader reader = reader(() -> Flux.just(event1), 1);
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, marker);
 
         Subscription subscription = model.subscribe("sub", null, StartAt.subscriptionModelDefault(),

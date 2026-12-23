@@ -177,7 +177,9 @@ class ProjectionAnnotationJdkProxyTest {
                     return true;
                 }
             };
-            return new DomainEventFeed<>(emptyReader, converter, event -> "k");
+            var feed = new DomainEventFeed<>(emptyReader, converter, event -> "k");
+            feed.liveFeedReady();
+            return feed;
         }
 
         @Bean

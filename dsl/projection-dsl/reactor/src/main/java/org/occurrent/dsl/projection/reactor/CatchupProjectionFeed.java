@@ -32,9 +32,12 @@ import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.RoutingOutcome;
 import org.occurrent.subscription.api.reactor.CheckpointStorage;
+import org.occurrent.subscription.api.reactor.internal.LiveFeedFence;
 import org.occurrent.subscription.api.reactor.internal.ReactiveHandover;
 import org.occurrent.subscription.internal.CatchupMarkers;
 import org.occurrent.subscription.internal.HandoverMessages;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
@@ -42,6 +45,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiFunction;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
 /**
@@ -90,6 +94,8 @@ import java.util.function.Function;
 @NullMarked
 public final class CatchupProjectionFeed<E> {
 
+    private static final Logger log = LoggerFactory.getLogger(CatchupProjectionFeed.class);
+
     private final BiFunction<EventMetadata, E, Mono<Void>> fold;
     private final Filter replayFilter;
     private final PositionOrderedReader reader;
@@ -102,11 +108,15 @@ public final class CatchupProjectionFeed<E> {
     // Counts stopCatchUp() calls. Read by the replay once per event, so a stop takes effect at the next event rather
     // than at the end.
     private final AtomicLong stops = new AtomicLong();
+    // Its own, or the one the DomainEventFeed that registered this feed shares, so a call on either counts for both
+    private final LiveFeedFence liveFeedFence;
 
     private CatchupProjectionFeed(String id, BiFunction<EventMetadata, E, Mono<Void>> fold, Filter replayFilter, PositionOrderedReader reader,
                                         CloudEventConverter<E> converter, Function<E, String> eventId,
-                                        @Nullable CheckpointStorage catchupMarker, CatchupThenLiveOptions options) {
+                                        @Nullable CheckpointStorage catchupMarker, CatchupThenLiveOptions options,
+                                        LiveFeedFence liveFeedFence) {
         this.id = id;
+        this.liveFeedFence = liveFeedFence;
         this.fold = fold;
         this.replayFilter = replayFilter;
         this.reader = reader;
@@ -204,7 +214,23 @@ public final class CatchupProjectionFeed<E> {
         Objects.requireNonNull(converter, "converter cannot be null");
         Objects.requireNonNull(eventId, "eventId cannot be null");
         Objects.requireNonNull(options, "options cannot be null");
-        return new CatchupProjectionFeed<>(id, fold, replayFilter, reader, converter, eventId, catchupMarker, options);
+        return create(id, fold, replayFilter, reader, converter, eventId, catchupMarker, options, new LiveFeedFence());
+    }
+
+    // Package-private, so the feed a DomainEventFeed registers waits on the fence the DomainEventFeed's feeders open
+    static <E> CatchupProjectionFeed<E> create(
+            String id, BiFunction<EventMetadata, E, Mono<Void>> fold, Filter replayFilter,
+            PositionOrderedReader reader, CloudEventConverter<E> converter, Function<E, String> eventId,
+            @Nullable CheckpointStorage catchupMarker, CatchupThenLiveOptions options, LiveFeedFence liveFeedFence) {
+        Objects.requireNonNull(id, "id cannot be null");
+        Objects.requireNonNull(fold, "fold cannot be null");
+        Objects.requireNonNull(replayFilter, "replayFilter cannot be null");
+        Objects.requireNonNull(reader, "reader cannot be null");
+        Objects.requireNonNull(converter, "converter cannot be null");
+        Objects.requireNonNull(eventId, "eventId cannot be null");
+        Objects.requireNonNull(options, "options cannot be null");
+        Objects.requireNonNull(liveFeedFence, "liveFeedFence cannot be null");
+        return new CatchupProjectionFeed<>(id, fold, replayFilter, reader, converter, eventId, catchupMarker, options, liveFeedFence);
     }
 
     /**
@@ -418,12 +444,25 @@ public final class CatchupProjectionFeed<E> {
         // this call is made, so deferring would let a re-subscription of the returned Mono start a second catch-up
         // over the same one-subscriber live sink, which fails it permanently.
         long stopsWhenAsked = stops.get();
+        // A catch-up asked for once this feed refused for good still gets its replay, so only a failure that starts
+        // during the wait ends it
+        boolean refusedWhenAsked = handover.refusesPermanently();
         // then() drops whether the catch-up finished or was stopped. A stop here is always one this feed's own owner
         // asked for, so it already knows.
         return handover.catchUp(new ReactiveHandover.Source<>() {
             // Set in isAlreadyCaughtUp(), which the handover calls before replayStarted() and replay(). Volatile
             // because a live delivery's thread reads it when it reports a duplicate (ADR 179).
             private volatile ReplayStart start = ReplayStart.FROM_BEGINNING_UNMARKED;
+
+            @Override
+            public boolean passLiveFeedNow() {
+                return liveFeedFence.passIfOpen();
+            }
+
+            @Override
+            public Mono<Boolean> awaitLiveFeed() {
+                return awaitLiveFeedReady(() -> stops.get() == stopsWhenAsked, refusedWhenAsked);
+            }
 
             @Override
             public Mono<Boolean> isAlreadyCaughtUp() {
@@ -578,6 +617,49 @@ public final class CatchupProjectionFeed<E> {
     // Package-private: lets DomainEventFeed check the id it was given and name the projection it already has.
     String id() {
         return id;
+    }
+
+    /**
+     * Records that whatever feeds this feed is in place, so every event published from now on reaches it. A feeder you
+     * write yourself, such as a broker listener or an HTTP endpoint, calls it once, as soon as it is ready to receive
+     * events. Calling it again does nothing, until a {@link #catchUp()} has been let through to read the store. From
+     * then on every call throws an {@link IllegalStateException}, because an event stored after that read and fed only
+     * by the feeder making the call would reach neither the catch-up nor this feed. So every feeder makes its call
+     * before the catch-up starts. A feed that a {@link DomainEventFeed} registers shares that
+     * {@link DomainEventFeed}'s readiness, so a {@link DomainEventFeed#liveFeedReady()} call counts for it.
+     * <p>
+     * {@link #catchUp()} doesn't read the store, not even the marker, until this call, so an event published before
+     * the feeder was in place is still in the history the replay reads. The wait parks no thread. It logs a warning
+     * every 10 seconds that names this method, and a {@link #stopCatchUp()} made after the {@link #catchUp()} ends it
+     * with no replay and no marker. Meanwhile {@link #acceptAndWait(Object)} buffers the events for the catch-up, and
+     * once they fill the live buffer the next one fails the catch-up without a read. {@link #goLive()} doesn't wait
+     * for this call.
+     */
+    public void liveFeedReady() {
+        liveFeedFence.open();
+    }
+
+    /**
+     * @return {@code true} once {@link #liveFeedReady()} has been called successfully. It stays {@code true}.
+     */
+    public boolean isLiveFeedReady() {
+        return liveFeedFence.isOpen();
+    }
+
+    // False when a stop made after this catch-up was asked for ends the wait. Errors when this feed starts refusing for
+    // good during the wait, which a full live buffer does, unless it already refused when the catch-up was asked for.
+    // Either is noticed within LiveFeedFence.CHECK_INTERVAL_MILLIS.
+    private Mono<Boolean> awaitLiveFeedReady(BooleanSupplier notStopped, boolean refusedWhenAsked) {
+        BooleanSupplier failedMeanwhile = () -> !refusedWhenAsked && handover.refusesPermanently();
+        return liveFeedFence.awaitPass(() -> notStopped.getAsBoolean() && !failedMeanwhile.getAsBoolean(),
+                        LiveFeedFence.WARNING_INTERVAL,
+                        () -> log.warn("The catch-up of projection feed {} is still waiting for liveFeedReady(), and replays "
+                                + "nothing until it is called. A feeder calls it once whatever feeds this feed is in place.", id))
+                .flatMap(passed -> !passed && failedMeanwhile.getAsBoolean()
+                        ? Mono.<Boolean>error(new IllegalStateException("The catch-up of projection feed " + id
+                        + " failed while it waited for liveFeedReady(), because the events accepted meanwhile filled its "
+                        + "live buffer."))
+                        : Mono.just(passed));
     }
 
     // A null id would collapse every such event to one de-dup key and silently drop deliveries, so fail loud instead.

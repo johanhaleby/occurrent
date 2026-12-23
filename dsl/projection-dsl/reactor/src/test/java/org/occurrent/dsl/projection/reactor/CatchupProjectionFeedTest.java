@@ -99,7 +99,7 @@ class CatchupProjectionFeedTest {
                 .id((metadata, event) -> metadata.getStreamId())
                 .on(Counted.class, (state, metadata, event) -> metadata.getPosition())
                 .build();
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create(
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create(
                 "positions", projection, repository, metadataReader("1", "2"), converter, Counted::eventId, null);
 
         feed.catchUp().block();
@@ -121,7 +121,7 @@ class CatchupProjectionFeedTest {
                 .id((metadata, event) -> metadata.getStreamId())
                 .on(Counted.class, (state, metadata, event) -> metadata.getPosition())
                 .build();
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create(
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create(
                 "positions", projection, repository, metadataReader("1", "2"), converter, Counted::eventId, null);
         feed.catchUp().block();
 
@@ -142,7 +142,7 @@ class CatchupProjectionFeedTest {
                 .id((metadata, event) -> metadata.getPosition())
                 .on(Counted.class, (state, event) -> state + 1)
                 .build();
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create(
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create(
                 "positions-key", projection, repository, metadataReader("1"), converter, Counted::eventId, null);
         feed.catchUp().block();
 
@@ -163,7 +163,7 @@ class CatchupProjectionFeedTest {
                 .id((metadata, event) -> event.eventId())
                 .on(Counted.class, (state, event) -> state + 1)
                 .build();
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create(
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create(
                 "ignoring-metadata", projection, repository, reader(), converter, Counted::eventId, null);
         feed.catchUp().block();
 
@@ -183,7 +183,7 @@ class CatchupProjectionFeedTest {
                 .id(event -> event.eventId().equals("skip-me") ? null : "counter")
                 .on(Counted.class, (state, event) -> state + 1)
                 .build();
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create(
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create(
                 "skip-null-id", projection, repository, reader(), converter, Counted::eventId, null);
         feed.catchUp().block();
 
@@ -198,7 +198,7 @@ class CatchupProjectionFeedTest {
         List<String> folded = new CopyOnWriteArrayList<>();
         CountDownLatch replaying = new CountDownLatch(1);
         CountDownLatch releaseReplay = new CountDownLatch(1);
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create("counter", holdingTheReplayAt("1", folded, replaying, releaseReplay, null),
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create("counter", holdingTheReplayAt("1", folded, replaying, releaseReplay, null),
                 Filter.all(), reader("1"), countedConverter(), Counted::eventId, null);
         try {
             CompletableFuture<Void> catchUp = Mono.defer(feed::catchUp).subscribeOn(Schedulers.boundedElastic()).toFuture();
@@ -222,7 +222,7 @@ class CatchupProjectionFeedTest {
         List<String> folded = new CopyOnWriteArrayList<>();
         CountDownLatch replaying = new CountDownLatch(1);
         CountDownLatch releaseReplay = new CountDownLatch(1);
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create("counter", holdingTheReplayAt("1", folded, replaying, releaseReplay, null),
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create("counter", holdingTheReplayAt("1", folded, replaying, releaseReplay, null),
                 Filter.all(), reader("1", "2"), countedConverter(), Counted::eventId, null);
         try {
             CompletableFuture<Void> catchUp = Mono.defer(feed::catchUp).subscribeOn(Schedulers.boundedElastic()).toFuture();
@@ -249,7 +249,7 @@ class CatchupProjectionFeedTest {
         CountDownLatch replaying = new CountDownLatch(1);
         CountDownLatch releaseReplay = new CountDownLatch(1);
         IllegalStateException foldFailure = new IllegalStateException("fold failed");
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create("counter", holdingTheReplayAt("1", folded, replaying, releaseReplay, foldFailure),
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create("counter", holdingTheReplayAt("1", folded, replaying, releaseReplay, foldFailure),
                 Filter.all(), reader("1"), countedConverter(), Counted::eventId, null);
         try {
             CompletableFuture<Void> catchUp = Mono.defer(feed::catchUp).subscribeOn(Schedulers.boundedElastic()).toFuture();
@@ -273,7 +273,7 @@ class CatchupProjectionFeedTest {
     @Test
     void stopping_a_feed_whose_catch_up_never_started_errors_a_waiting_accept_and_wait_and_every_accept_and_wait_after_it() throws Exception {
         List<String> folded = new CopyOnWriteArrayList<>();
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create("counter",
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create("counter",
                 (Counted e) -> Mono.fromRunnable(() -> folded.add(e.eventId())),
                 Filter.all(), reader("1"), countedConverter(), Counted::eventId, null);
         CompletableFuture<Void> accepted = feed.acceptAndWait(new Counted("live")).toFuture();
@@ -295,7 +295,7 @@ class CatchupProjectionFeedTest {
     @Test
     void a_catch_up_after_a_stop_before_any_catch_up_takes_the_feed_live() {
         List<String> folded = new CopyOnWriteArrayList<>();
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create("counter",
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create("counter",
                 (Counted e) -> Mono.fromRunnable(() -> folded.add(e.eventId())),
                 Filter.all(), reader("1"), countedConverter(), Counted::eventId, null);
         feed.stopCatchUp();
@@ -327,7 +327,7 @@ class CatchupProjectionFeedTest {
         CountDownLatch asking = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
         List<String> folded = new CopyOnWriteArrayList<>();
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create("counter",
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create("counter",
                 (Counted e) -> Mono.fromRunnable(() -> folded.add(e.eventId())),
                 Filter.all(), reader("1"), countedConverter(), Counted::eventId, markerWhoseReadsThrow(List.of(asking), List.of(release)));
         CompletableFuture<Void> accepted = feed.acceptAndWait(new Counted("live")).toFuture();
@@ -355,7 +355,7 @@ class CatchupProjectionFeedTest {
     void a_stop_during_a_catch_up_whose_marker_read_throws_errors_a_waiting_accept_and_wait_on_the_thread_whose_catch_up_threw() throws Exception {
         CountDownLatch asking = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create("counter", (Counted e) -> Mono.<Void>empty(),
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create("counter", (Counted e) -> Mono.<Void>empty(),
                 Filter.all(), reader("1"), countedConverter(), Counted::eventId, markerWhoseReadsThrow(List.of(asking), List.of(release)));
         CompletableFuture<String> erroredOn = new CompletableFuture<>();
         feed.acceptAndWait(new Counted("live")).subscribe(null, error -> erroredOn.complete(Thread.currentThread().getName()));
@@ -381,7 +381,7 @@ class CatchupProjectionFeedTest {
         List<String> folded = new CopyOnWriteArrayList<>();
         CountDownLatch replaying = new CountDownLatch(1);
         CountDownLatch releaseReplay = new CountDownLatch(1);
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create("counter", holdingTheReplayAt("1", folded, replaying, releaseReplay, null),
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create("counter", holdingTheReplayAt("1", folded, replaying, releaseReplay, null),
                 Filter.all(), reader("1", "2"), countedConverter(), Counted::eventId, null);
         try {
             CompletableFuture<Void> catchUp = Mono.defer(feed::catchUp).subscribeOn(Schedulers.boundedElastic()).toFuture();
@@ -439,7 +439,7 @@ class CatchupProjectionFeedTest {
             }
         }
         AtomicInteger reads = new AtomicInteger();
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create("counter", new ViewHeldWhenAbandoned(),
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create("counter", new ViewHeldWhenAbandoned(),
                 Filter.all(), reader("1", "2"), countedConverter(), Counted::eventId,
                 markerReadAs(() -> {
                     if (reads.getAndIncrement() == 0) {
@@ -475,7 +475,7 @@ class CatchupProjectionFeedTest {
         CountDownLatch askingSecond = new CountDownLatch(1);
         CountDownLatch releaseSecond = new CountDownLatch(1);
         List<String> folded = new CopyOnWriteArrayList<>();
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create("counter",
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create("counter",
                 (Counted e) -> Mono.fromRunnable(() -> folded.add(e.eventId())),
                 Filter.all(), reader("1"), countedConverter(), Counted::eventId,
                 markerWhoseReadsThrow(List.of(askingFirst, askingSecond), List.of(releaseFirst, releaseSecond)));
@@ -559,7 +559,7 @@ class CatchupProjectionFeedTest {
         List<String> folded = new CopyOnWriteArrayList<>();
         CountDownLatch replaying = new CountDownLatch(1);
         CountDownLatch releaseReplay = new CountDownLatch(1);
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create("counter", holdingTheReplayAt("1", folded, replaying, releaseReplay, null),
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create("counter", holdingTheReplayAt("1", folded, replaying, releaseReplay, null),
                 Filter.all(), reader("1"), countedConverter(), Counted::eventId, null);
         try {
             CompletableFuture<Void> catchUp = Mono.defer(feed::catchUp).subscribeOn(Schedulers.boundedElastic()).toFuture();
@@ -584,7 +584,7 @@ class CatchupProjectionFeedTest {
         CountDownLatch replaying = new CountDownLatch(1);
         CountDownLatch releaseReplay = new CountDownLatch(1);
         IllegalStateException foldFailure = new IllegalStateException("fold failed");
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create("counter", holdingTheReplayAt("1", folded, replaying, releaseReplay, foldFailure),
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create("counter", holdingTheReplayAt("1", folded, replaying, releaseReplay, foldFailure),
                 Filter.all(), reader("1"), countedConverter(), Counted::eventId, null);
         try {
             CompletableFuture<Void> catchUp = Mono.defer(feed::catchUp).subscribeOn(Schedulers.boundedElastic()).toFuture();
@@ -619,7 +619,7 @@ class CatchupProjectionFeedTest {
         List<RoutingOutcome> outcomes = new CopyOnWriteArrayList<>();
         List<Throwable> errors = new CopyOnWriteArrayList<>();
         AtomicReference<CatchupProjectionFeed<Counted>> feedRef = new AtomicReference<>();
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create("counter",
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create("counter",
                 feedingBackOn(live ? "2" : "1", feedRef, folded, self -> acceptOrDefer.apply(self)
                         .doOnNext(outcomes::add).doOnError(errors::add).onErrorComplete().then()),
                 Filter.all(), live ? reader("1") : reader("1", "2"), countedConverter(), Counted::eventId, null);
@@ -705,7 +705,7 @@ class CatchupProjectionFeedTest {
         AppendId appendId = new AppendId(UUID.randomUUID());
         AppliedAppendStore appliedAppends = AppliedAppendStore.inMemory();
         ViewStateRepository<Integer, String> repository = ViewStateRepository.create(repo::get, repo::put);
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create(
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create(
                 "counter",
                 Projections.recordingAppliedAppends(
                         Projections.reactiveUpdateWithMetadata(projection(), repository, "counter"), "counter", appliedAppends),
@@ -732,7 +732,7 @@ class CatchupProjectionFeedTest {
         AppendId appendId = new AppendId(UUID.randomUUID());
         AppliedAppendStore appliedAppends = AppliedAppendStore.inMemory();
         ViewStateRepository<Integer, String> repository = ViewStateRepository.create(repo::get, repo::put);
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create(
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create(
                 "counter",
                 Projections.recordingAppliedAppends(
                         Projections.reactiveUpdateWithMetadata(skippingEveryEvent(), repository, "counter"), "counter", appliedAppends),
@@ -760,7 +760,7 @@ class CatchupProjectionFeedTest {
         ViewStateRepository<Integer, String> repository = ViewStateRepository.create(repo::get, repo::put);
         AtomicReference<CatchupProjectionFeed<Counted>> feedRef = new AtomicReference<>();
         // A batch larger than the history, so the view writes nothing before the stop discards what it buffered.
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create(
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create(
                 "counter",
                 Projections.recordingAppliedAppends(
                         Projections.reactiveUpdateWithMetadata(stoppingTheReplayAtTheFirstEvent(feedRef), repository, new MaterializedViewOptions(100)),
@@ -789,7 +789,7 @@ class CatchupProjectionFeedTest {
         AppendId appendId = new AppendId(UUID.randomUUID());
         AppliedAppendStore appliedAppends = AppliedAppendStore.inMemory();
         ViewStateRepository<Integer, String> repository = ViewStateRepository.create(repo::get, repo::put);
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create(
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create(
                 "counter",
                 Projections.recordingAppliedAppends(
                         Projections.reactiveUpdateWithMetadata(projection(), repository, "counter"), "counter", appliedAppends),
@@ -821,7 +821,7 @@ class CatchupProjectionFeedTest {
         ViewStateRepository<Integer, String> repository = ViewStateRepository.create(repo::get, repo::put);
         AtomicReference<CatchupProjectionFeed<Counted>> feedRef = new AtomicReference<>();
         // A batch larger than the history, so the view writes nothing before the stop discards what it buffered.
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create(
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create(
                 "counter",
                 Projections.reactiveUpdateWithMetadata(receivingLiveEventsThenStoppingTheReplayAtTheSecondEvent(feedRef), repository, new MaterializedViewOptions(100)),
                 Filter.all(), reader("1", "2", "3"), converter, Counted::eventId, null);
@@ -872,7 +872,7 @@ class CatchupProjectionFeedTest {
         CloudEventConverter<Counted> converter = countedConverter();
         Map<String, Integer> repo = new ConcurrentHashMap<>();
         ViewStateRepository<Integer, String> repository = ViewStateRepository.create(repo::get, repo::put);
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create(
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create(
                 "counter", projection(), repository, reader(), converter, Counted::eventId, null, new CatchupThenLiveOptions(10, 2));
 
         feed.acceptAndWait(new Counted("l1")).subscribe();
@@ -884,7 +884,7 @@ class CatchupProjectionFeedTest {
     @Test
     void accept_or_defer_completes_with_deferred_before_the_feed_is_live_and_never_folds_the_event_afterwards() {
         List<String> folded = new CopyOnWriteArrayList<>();
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create("counter",
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create("counter",
                 (Counted e) -> Mono.fromRunnable(() -> folded.add(e.eventId())),
                 Filter.all(), reader("1"), countedConverter(), Counted::eventId, null);
 
@@ -903,7 +903,7 @@ class CatchupProjectionFeedTest {
     @Test
     void accept_or_defer_completes_with_delivered_once_the_feed_is_live_and_the_event_is_folded() {
         List<String> folded = new CopyOnWriteArrayList<>();
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create("counter",
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create("counter",
                 (Counted e) -> Mono.fromRunnable(() -> folded.add(e.eventId())),
                 Filter.all(), reader("1"), countedConverter(), Counted::eventId, null);
         feed.catchUp().block(ofSeconds(5));
@@ -918,7 +918,7 @@ class CatchupProjectionFeedTest {
     void accept_or_defer_with_metadata_hands_the_metadata_to_the_fold_and_completes_with_delivered_once_live() {
         List<String> streamIds = new CopyOnWriteArrayList<>();
         BiFunction<EventMetadata, Counted, Mono<Void>> fold = (metadata, event) -> Mono.fromRunnable(() -> streamIds.add(metadata.getStreamId()));
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create("counter", fold,
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create("counter", fold,
                 Filter.all(), metadataReader("1"), countedConverter(), Counted::eventId, null);
         feed.catchUp().block(ofSeconds(5));
 
@@ -931,7 +931,7 @@ class CatchupProjectionFeedTest {
     @Test
     void accept_or_defer_completes_with_deferred_after_the_catch_up_was_stopped_before_the_feed_went_live() {
         List<String> folded = new CopyOnWriteArrayList<>();
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create("counter",
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create("counter",
                 (Counted e) -> Mono.fromRunnable(() -> folded.add(e.eventId())),
                 Filter.all(), reader("1"), countedConverter(), Counted::eventId, null);
 
@@ -968,7 +968,7 @@ class CatchupProjectionFeedTest {
                     return Mono.fromFuture(release);
                 })
                 : Mono.fromRunnable(() -> folded.add(event.eventId()));
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create("counter", fold,
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create("counter", fold,
                 Filter.all(), reader(), countedConverter(), Counted::eventId, null, new CatchupThenLiveOptions(10, 1));
         feed.catchUp().block(ofSeconds(5));
         // A listener that acknowledges its message only when it is handed an outcome.
@@ -1016,7 +1016,7 @@ class CatchupProjectionFeedTest {
             }
             folded.add(event.eventId());
         });
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create("counter", fold,
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create("counter", fold,
                 Filter.all(), reader("1"), countedConverter(), Counted::eventId, null);
         feed.catchUp().block(ofSeconds(5));
         try {
@@ -1082,7 +1082,7 @@ class CatchupProjectionFeedTest {
         // The parity overload: drive an existing reactive fold plus a replay filter, instead of a projection and
         // repository. This is what the reactor DomainEventFeed uses to back a MaterializedView store.
         Function<Counted, Mono<Void>> fold = event -> Mono.fromRunnable(() -> repo.merge("counter", 1, Integer::sum));
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create(
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create(
                 "counter", fold, Filter.all(), reader("1", "2"), converter, Counted::eventId, null);
 
         feed.catchUp().block();
@@ -1098,7 +1098,7 @@ class CatchupProjectionFeedTest {
     void accept_and_wait_from_the_feeds_own_live_fold_completes_once_queued_and_the_event_is_folded_after_that_fold() {
         List<String> folded = new CopyOnWriteArrayList<>();
         AtomicReference<CatchupProjectionFeed<Counted>> feedRef = new AtomicReference<>();
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create("counter",
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create("counter",
                 feedingBackOn("2", feedRef, folded, self -> self.acceptAndWait(new Counted("n"))),
                 Filter.all(), reader("1"), countedConverter(), Counted::eventId, null);
         feedRef.set(feed);
@@ -1114,7 +1114,7 @@ class CatchupProjectionFeedTest {
     void accept_and_wait_the_feeds_own_live_fold_subscribes_and_leaves_has_its_event_folded_after_that_fold() {
         List<String> folded = new CopyOnWriteArrayList<>();
         AtomicReference<CatchupProjectionFeed<Counted>> feedRef = new AtomicReference<>();
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create("counter",
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create("counter",
                 feedingBackOn("2", feedRef, folded, self -> Mono.fromRunnable(() -> self.acceptAndWait(new Counted("n")).subscribe())),
                 Filter.all(), reader("1"), countedConverter(), Counted::eventId, null);
         feedRef.set(feed);
@@ -1136,7 +1136,7 @@ class CatchupProjectionFeedTest {
             case "n" -> Mono.delay(ofMillis(100)).then(Mono.fromRunnable(() -> folded.add("n")));
             default -> Mono.fromRunnable(() -> folded.add(event.eventId()));
         };
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create("counter", fold,
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create("counter", fold,
                 Filter.all(), reader("1"), countedConverter(), Counted::eventId, null);
         feedRef.set(feed);
         StepVerifier.create(feed.catchUp()).expectComplete().verify(ofSeconds(5));
@@ -1157,7 +1157,7 @@ class CatchupProjectionFeedTest {
             case "n" -> Mono.delay(ofMillis(100)).then(Mono.fromRunnable(() -> folded.add("n")));
             default -> Mono.fromRunnable(() -> folded.add(event.eventId()));
         };
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create("counter", fold,
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create("counter", fold,
                 Filter.all(), reader("1"), countedConverter(), Counted::eventId, null);
         feedRef.set(feed);
         StepVerifier.create(feed.catchUp()).expectComplete().verify(ofSeconds(5));
@@ -1179,7 +1179,7 @@ class CatchupProjectionFeedTest {
             case PROBE -> Mono.empty();
             default -> Mono.fromRunnable(() -> folded.add(event.eventId()));
         };
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create("counter", fold,
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create("counter", fold,
                 Filter.all(), reader("1"), countedConverter(), Counted::eventId, null);
         feedRef.set(feed);
         StepVerifier.create(feed.catchUp()).expectComplete().verify(ofSeconds(5));
@@ -1204,7 +1204,7 @@ class CatchupProjectionFeedTest {
                 ? Flux.just("n1", "n2").concatMap(next -> feedRef.get().acceptAndWait(new Counted(next)).onErrorComplete())
                 .then(Mono.fromRunnable(() -> folded.add("2")))
                 : Mono.fromRunnable(() -> folded.add(event.eventId()));
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create("counter", fold,
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create("counter", fold,
                 Filter.all(), reader("1"), countedConverter(), Counted::eventId, null, new CatchupThenLiveOptions(10, 2));
         feedRef.set(feed);
         StepVerifier.create(feed.catchUp()).expectComplete().verify(ofSeconds(5));
@@ -1233,7 +1233,7 @@ class CatchupProjectionFeedTest {
             int next = id.startsWith("n") ? Integer.parseInt(id.substring(1)) + 1 : 0;
             return next == 0 || next > 100 ? Mono.<Void>empty() : feedRef.get().acceptAndWait(new Counted("n" + next));
         };
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create("counter", fold,
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create("counter", fold,
                 Filter.all(), reader("1"), countedConverter(), Counted::eventId, null, new CatchupThenLiveOptions(10, 3));
         feedRef.set(feed);
         StepVerifier.create(feed.catchUp()).expectComplete().verify(ofSeconds(5));
@@ -1296,7 +1296,7 @@ class CatchupProjectionFeedTest {
         try {
             scenario.answerTwoDeferredAndFailC();
             List<String> rebuilt = new CopyOnWriteArrayList<>();
-            CatchupProjectionFeed<Counted> replacement = CatchupProjectionFeed.create("counter-rebuilt",
+            CatchupProjectionFeed<Counted> replacement = ReadyFeeds.create("counter-rebuilt",
                     event -> Mono.fromRunnable(() -> rebuilt.add(event.eventId())), Filter.all(), readerOf(scenario.store),
                     countedConverter(), Counted::eventId, scenario.marker);
 
@@ -1314,7 +1314,7 @@ class CatchupProjectionFeedTest {
         try {
             scenario.answerTwoDeferredAndFailC();
             List<String> rebuilt = new CopyOnWriteArrayList<>();
-            CatchupProjectionFeed<Counted> replacement = CatchupProjectionFeed.create("counter",
+            CatchupProjectionFeed<Counted> replacement = ReadyFeeds.create("counter",
                     event -> Mono.fromRunnable(() -> rebuilt.add(event.eventId())), Filter.all(), readerOf(scenario.store),
                     countedConverter(), Counted::eventId, null);
 
@@ -1359,7 +1359,7 @@ class CatchupProjectionFeedTest {
             case "c" -> Mono.error(new IllegalStateException("fold failed for c"));
             default -> Mono.fromRunnable(() -> folded.add(event.eventId()));
         };
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create("counter", fold, Filter.all(), reader("1"), countedConverter(), Counted::eventId, marker);
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create("counter", fold, Filter.all(), reader("1"), countedConverter(), Counted::eventId, marker);
         feedRef.set(feed);
         StepVerifier.create(feed.catchUp()).expectComplete().verify(ofSeconds(5));
         try {
@@ -1388,7 +1388,7 @@ class CatchupProjectionFeedTest {
             case "c" -> Mono.error(new IllegalStateException("fold failed for c"));
             default -> Mono.fromRunnable(() -> folded.add(event.eventId()));
         };
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create("counter", fold, Filter.all(), reader("1"), countedConverter(), Counted::eventId, new InMemoryCheckpointStorage());
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create("counter", fold, Filter.all(), reader("1"), countedConverter(), Counted::eventId, new InMemoryCheckpointStorage());
         feedRef.set(feed);
         StepVerifier.create(feed.catchUp())
                 .expectErrorSatisfies(error -> assertThat(error).hasMessage("fold failed for c"))
@@ -1440,7 +1440,7 @@ class CatchupProjectionFeedTest {
                 case PROBE -> Mono.empty();
                 default -> Mono.fromRunnable(() -> folded.add(event.eventId()));
             };
-            feed = CatchupProjectionFeed.create("counter", fold, Filter.all(), reader("1"), countedConverter(), Counted::eventId, marker);
+            feed = ReadyFeeds.create("counter", fold, Filter.all(), reader("1"), countedConverter(), Counted::eventId, marker);
             feedRef.set(feed);
         }
 
@@ -1542,7 +1542,7 @@ class CatchupProjectionFeedTest {
     void accept_and_wait_from_the_feeds_own_replayed_fold_completes_once_queued_and_the_event_is_folded_after_the_replay() {
         List<String> folded = new CopyOnWriteArrayList<>();
         AtomicReference<CatchupProjectionFeed<Counted>> feedRef = new AtomicReference<>();
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create("counter",
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create("counter",
                 feedingBackOn("1", feedRef, folded, self -> self.acceptAndWait(new Counted("n"))),
                 Filter.all(), reader("1", "2"), countedConverter(), Counted::eventId, null);
         feedRef.set(feed);
@@ -1570,7 +1570,7 @@ class CatchupProjectionFeedTest {
     @Test
     void accept_and_wait_waits_for_the_feed_to_go_live_and_folds_the_event_instead_of_deferring_it() throws Exception {
         List<String> folded = new CopyOnWriteArrayList<>();
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create("counter",
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create("counter",
                 (Counted e) -> Mono.fromRunnable(() -> folded.add(e.eventId())),
                 Filter.all(), reader("1"), countedConverter(), Counted::eventId, null);
         CompletableFuture<Void> plain = feed.acceptAndWait(new Counted("early")).toFuture();
@@ -1591,7 +1591,7 @@ class CatchupProjectionFeedTest {
     void catch_up_from_the_feeds_own_live_fold_completes_without_waiting_and_replays_after_that_fold() {
         List<String> folded = new CopyOnWriteArrayList<>();
         AtomicReference<CatchupProjectionFeed<Counted>> feedRef = new AtomicReference<>();
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create("counter",
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create("counter",
                 feedingBackOn("2", feedRef, folded, CatchupProjectionFeed::catchUp),
                 Filter.all(), reader("1"), countedConverter(), Counted::eventId, null);
         feedRef.set(feed);
@@ -1609,7 +1609,7 @@ class CatchupProjectionFeedTest {
     void two_catch_ups_from_the_feeds_own_live_fold_replay_once() {
         List<String> folded = new CopyOnWriteArrayList<>();
         AtomicReference<CatchupProjectionFeed<Counted>> feedRef = new AtomicReference<>();
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create("counter",
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create("counter",
                 feedingBackOn("2", feedRef, folded, self -> self.catchUp().then(self.catchUp())),
                 Filter.all(), reader("1"), countedConverter(), Counted::eventId, null);
         feedRef.set(feed);
@@ -1636,7 +1636,7 @@ class CatchupProjectionFeedTest {
                 })
                 : Mono.<Void>empty())
                 .then(Mono.fromRunnable(() -> folded.add(event.eventId())));
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create("counter", fold, Filter.all(),
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create("counter", fold, Filter.all(),
                 reader("1", "2"), countedConverter(), Counted::eventId, marker);
         feedRef.set(feed);
 
@@ -1674,7 +1674,7 @@ class CatchupProjectionFeedTest {
                 return true;
             }
         };
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create("counter",
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create("counter",
                 event -> Mono.fromRunnable(() -> folded.add(event.eventId())), Filter.all(), stoppingOnRead,
                 countedConverter(), Counted::eventId, marker);
         feedRef.set(feed);
@@ -1697,7 +1697,7 @@ class CatchupProjectionFeedTest {
             feedRef.get().stopCatchUp();
             repo.put(id, state);
         });
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create("counter",
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create("counter",
                 Projections.reactiveUpdateWithMetadata(projection(), repository, new MaterializedViewOptions(100)),
                 Filter.all(), reader("1", "2"), countedConverter(), Counted::eventId, marker);
         feedRef.set(feed);
@@ -1725,7 +1725,7 @@ class CatchupProjectionFeedTest {
                     : Mono.fromRunnable(() -> folded.add("bad"));
             default -> Mono.fromRunnable(() -> folded.add(event.eventId()));
         };
-        CatchupProjectionFeed<Counted> failed = CatchupProjectionFeed.create(
+        CatchupProjectionFeed<Counted> failed = ReadyFeeds.create(
                 "counter", fold, Filter.all(), reader("1", "2"), countedConverter(), Counted::eventId, marker);
         feedRef.set(failed);
         StepVerifier.create(failed.catchUp())
@@ -1738,7 +1738,7 @@ class CatchupProjectionFeedTest {
         assertThat(marker.read("counter").blockOptional()).isEmpty();
 
         folded.clear();
-        CatchupProjectionFeed<Counted> rebuilt = CatchupProjectionFeed.create(
+        CatchupProjectionFeed<Counted> rebuilt = ReadyFeeds.create(
                 "counter", fold, Filter.all(), reader("1", "2"), countedConverter(), Counted::eventId, marker);
         feedRef.set(rebuilt);
         StepVerifier.create(rebuilt.catchUp()).expectComplete().verify(ofSeconds(5));
@@ -1776,7 +1776,7 @@ class CatchupProjectionFeedTest {
             public void replayAbandoned() {
             }
         }
-        CatchupProjectionFeed<Counted> failed = CatchupProjectionFeed.create(
+        CatchupProjectionFeed<Counted> failed = ReadyFeeds.create(
                 "counter", new FeedsFromReplayCompleted(), Filter.all(), reader("1", "2"), countedConverter(), Counted::eventId, marker);
         feedRef.set(failed);
         StepVerifier.create(failed.catchUp())
@@ -1786,7 +1786,7 @@ class CatchupProjectionFeedTest {
         assertThat(marker.read("counter").blockOptional()).isEmpty();
 
         folded.clear();
-        CatchupProjectionFeed<Counted> rebuilt = CatchupProjectionFeed.create(
+        CatchupProjectionFeed<Counted> rebuilt = ReadyFeeds.create(
                 "counter", new FeedsFromReplayCompleted(), Filter.all(), reader("1", "2"), countedConverter(), Counted::eventId, marker);
         feedRef.set(rebuilt);
         StepVerifier.create(rebuilt.catchUp()).expectComplete().verify(ofSeconds(5));
@@ -1802,7 +1802,7 @@ class CatchupProjectionFeedTest {
         ViewStateRepository<Integer, String> repository = ViewStateRepository.create(repo::get, repo::put);
 
         assertThatThrownBy(() ->
-                CatchupProjectionFeed.create("counter", projection(), repository, positionlessReader(), converter, Counted::eventId, null))
+                ReadyFeeds.create("counter", projection(), repository, positionlessReader(), converter, Counted::eventId, null))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("writesPosition");
     }
@@ -1871,7 +1871,7 @@ class CatchupProjectionFeedTest {
         CloudEventConverter<Counted> converter = countedConverter();
         Map<String, Integer> repo = new ConcurrentHashMap<>();
         ViewStateRepository<Integer, String> repository = ViewStateRepository.create(repo::get, repo::put);
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create(
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create(
                 "counter", projection(), repository, reader("1"), converter, event -> null, null);
 
         StepVerifier.create(feed.catchUp())
@@ -1902,7 +1902,7 @@ class CatchupProjectionFeedTest {
     private static CatchupProjectionFeed<Counted> feed(String id, PositionOrderedReader reader, CloudEventConverter<Counted> converter,
                                                              Map<String, Integer> repo, CheckpointStorage marker) {
         ViewStateRepository<Integer, String> repository = ViewStateRepository.create(repo::get, repo::put);
-        return CatchupProjectionFeed.create(id, projection(), repository, reader, converter, Counted::eventId, marker);
+        return ReadyFeeds.create(id, projection(), repository, reader, converter, Counted::eventId, marker);
     }
 
     private static Projection<Integer, Counted, String> projection() {

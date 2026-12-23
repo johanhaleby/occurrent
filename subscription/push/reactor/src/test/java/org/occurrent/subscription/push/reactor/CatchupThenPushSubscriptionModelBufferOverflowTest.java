@@ -71,7 +71,7 @@ class CatchupThenPushSubscriptionModelBufferOverflowTest {
     private static final Runnable NOTHING = () -> {
     };
 
-    private final PushSubscriptionModel feed = new PushSubscriptionModel();
+    private final PushSubscriptionModel feed = ReadyFeeds.pushModel();
     private final InMemoryEventStore store = new InMemoryEventStore(events -> feed.accept(events).block());
     private final InMemoryCheckpointStorage marker = new InMemoryCheckpointStorage();
     // Writes that wait for their delivery run here, so the test thread can write while they wait

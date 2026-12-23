@@ -35,7 +35,7 @@ class CatchupThenPushSubscriptionModelMarkerDeleteFailureTest {
     void a_subscribe_after_a_cancel_whose_marker_delete_failed_replays_the_whole_history_again() {
         // Given
         MarkerWhoseDeleteFails marker = new MarkerWhoseDeleteFails(1);
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         InMemoryReactivePositionOrderedReader reader = historyOf("1", "2");
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, marker);
         caughtUp(model, marker);
@@ -55,7 +55,7 @@ class CatchupThenPushSubscriptionModelMarkerDeleteFailureTest {
     void a_subscribe_after_a_cancel_replays_the_whole_history_and_tries_the_marker_delete_again_while_it_keeps_failing() {
         // Given
         MarkerWhoseDeleteFails marker = new MarkerWhoseDeleteFails(Integer.MAX_VALUE);
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         InMemoryReactivePositionOrderedReader reader = historyOf("1", "2");
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, marker);
         caughtUp(model, marker);
@@ -77,7 +77,7 @@ class CatchupThenPushSubscriptionModelMarkerDeleteFailureTest {
         // Given
         MarkerWhoseDeleteFails marker = new MarkerWhoseDeleteFails(Integer.MAX_VALUE);
         marker.failTheFirstSaveAfterStoringIt();
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         InMemoryReactivePositionOrderedReader store = historyOf("1", "X");
         AtomicBoolean firstReplay = new AtomicBoolean(true);
         // The head already covers X while the first replay does not read it, as if X committed after the head was read.

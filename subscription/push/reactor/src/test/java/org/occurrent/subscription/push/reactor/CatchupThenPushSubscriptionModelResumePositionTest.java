@@ -80,7 +80,7 @@ class CatchupThenPushSubscriptionModelResumePositionTest {
         append("1", "2");
         start(store);
 
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         List<String> delivered = new CopyOnWriteArrayList<>();
         subscribe(store, feed, delivered);
         feed.accept(event("3")).block(Duration.ofSeconds(5));
@@ -114,7 +114,7 @@ class CatchupThenPushSubscriptionModelResumePositionTest {
         append("3", "4");
         PositionOrderedReader failingAfterTheReplay = decorated(store, replay -> replay.concatWith(Flux.error(new IllegalStateException("replay boom"))));
 
-        Throwable failure = catchThrowable(() -> new CatchupThenPushSubscriptionModel(failingAfterTheReplay, new PushSubscriptionModel(), marker)
+        Throwable failure = catchThrowable(() -> new CatchupThenPushSubscriptionModel(failingAfterTheReplay, ReadyFeeds.pushModel(), marker)
                 .subscribe("proj", null, StartAt.subscriptionModelDefault(), e -> Mono.empty())
                 .waitUntilStarted().block(Duration.ofSeconds(5)));
 
@@ -129,7 +129,7 @@ class CatchupThenPushSubscriptionModelResumePositionTest {
         append("1", "2");
         start(store);
         append("3", "4");
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         PositionOrderedReader overlapping = decorated(store, replay -> replay.doOnNext(e -> {
             if (e.getId().equals("4")) {
                 feed.accept(e).subscribe();
@@ -145,7 +145,7 @@ class CatchupThenPushSubscriptionModelResumePositionTest {
     @Test
     void an_event_committed_after_the_head_the_replay_read_is_delivered_by_the_live_path_and_the_marker_stores_that_head() {
         append("1", "2");
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         boolean[] committed = {false};
         // Committed and offered to the live feed while the replay reads, which is after the head was read
         PositionOrderedReader committingWhileReading = decorated(store, replay -> replay.doOnNext(e -> {
@@ -167,7 +167,7 @@ class CatchupThenPushSubscriptionModelResumePositionTest {
     @Test
     void cancelling_deletes_the_marker_so_the_next_subscribe_replays_from_the_beginning() {
         append("1", "2");
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         CatchupThenPushSubscriptionModel model = subscribe(store, feed, new CopyOnWriteArrayList<>());
         assertThat(storedPosition()).isEqualTo(2L);
 
@@ -206,7 +206,7 @@ class CatchupThenPushSubscriptionModelResumePositionTest {
         appendingOnRead.save("proj", GlobalCheckpoint.of(2)).block(Duration.ofSeconds(5));
         List<String> delivered = new CopyOnWriteArrayList<>();
 
-        new CatchupThenPushSubscriptionModel(store, new PushSubscriptionModel(), appendingOnRead)
+        new CatchupThenPushSubscriptionModel(store, ReadyFeeds.pushModel(), appendingOnRead)
                 .subscribe("proj", null, StartAt.subscriptionModelDefault(), e -> Mono.fromRunnable(() -> delivered.add(e.getId())))
                 .waitUntilStarted().block(Duration.ofSeconds(5));
 
@@ -220,7 +220,7 @@ class CatchupThenPushSubscriptionModelResumePositionTest {
         append("1");
         marker.save("proj", new StringBasedCheckpoint("resume-token-xyz")).block(Duration.ofSeconds(5));
 
-        Throwable failure = catchThrowable(() -> new CatchupThenPushSubscriptionModel(store, new PushSubscriptionModel(), marker)
+        Throwable failure = catchThrowable(() -> new CatchupThenPushSubscriptionModel(store, ReadyFeeds.pushModel(), marker)
                 .subscribe("proj", null, StartAt.subscriptionModelDefault(), e -> Mono.empty())
                 .waitUntilStarted().block(Duration.ofSeconds(5)));
 
@@ -235,7 +235,7 @@ class CatchupThenPushSubscriptionModelResumePositionTest {
         marker.save("proj", foreign).block(Duration.ofSeconds(5));
 
         // The failure is reported after the forget attempts have run, so nothing is left in flight to wait for.
-        assertThat(catchThrowable(() -> new CatchupThenPushSubscriptionModel(store, new PushSubscriptionModel(), marker)
+        assertThat(catchThrowable(() -> new CatchupThenPushSubscriptionModel(store, ReadyFeeds.pushModel(), marker)
                 .subscribe("proj", null, StartAt.subscriptionModelDefault(), e -> Mono.empty())
                 .waitUntilStarted().block(Duration.ofSeconds(5)))).as("the refused start").isNotNull();
 
@@ -245,7 +245,7 @@ class CatchupThenPushSubscriptionModelResumePositionTest {
     @Test
     void a_handler_that_feeds_back_an_event_while_the_catch_up_replays_has_its_marker_stored_when_the_start_completes() {
         append("1", "2");
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         List<String> handled = new CopyOnWriteArrayList<>();
         new CatchupThenPushSubscriptionModel(store, feed, marker)
                 .subscribe("proj", null, StartAt.subscriptionModelDefault(), e -> Mono.defer(() -> {
@@ -268,7 +268,7 @@ class CatchupThenPushSubscriptionModelResumePositionTest {
 
     private List<String> start(PositionOrderedReader reader) {
         List<String> delivered = new CopyOnWriteArrayList<>();
-        subscribe(reader, new PushSubscriptionModel(), delivered);
+        subscribe(reader, ReadyFeeds.pushModel(), delivered);
         return delivered;
     }
 

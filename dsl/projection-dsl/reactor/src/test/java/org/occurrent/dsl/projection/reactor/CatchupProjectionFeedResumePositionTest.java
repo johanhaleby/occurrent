@@ -297,7 +297,7 @@ class CatchupProjectionFeedResumePositionTest {
         BiFunction<EventMetadata, Counted, Mono<Void>> fold = (metadata, event) -> event.eventId().equals("3")
                 ? Mono.fromRunnable(foldingThree::countDown).then(Mono.fromFuture(failTheFold)).then(Mono.error(new IllegalStateException("fold boom")))
                 : Mono.empty();
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create("counter", fold, Filter.all(), log, converter, Counted::eventId, ordered);
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create("counter", fold, Filter.all(), log, converter, Counted::eventId, ordered);
         // Reads no marker, stores one and goes live, so it is the catch-up that delivers live when the next one fails.
         feed.catchUp().block(TIMEOUT);
         log.append("3");
@@ -403,7 +403,7 @@ class CatchupProjectionFeedResumePositionTest {
             }
             return Mono.empty();
         });
-        feed.set(CatchupProjectionFeed.create("counter", fold, Filter.all(), lateCommit, converter, Counted::eventId, undeletable));
+        feed.set(ReadyFeeds.create("counter", fold, Filter.all(), lateCommit, converter, Counted::eventId, undeletable));
         feed.get().catchUp().block(TIMEOUT);
         log.append("W");
         feed.get().acceptOrDefer(new Counted("W")).subscribeOn(Schedulers.boundedElastic()).subscribe(outcome -> { }, error -> { });
@@ -416,7 +416,7 @@ class CatchupProjectionFeedResumePositionTest {
         secondCatchUp.set(false);
 
         RecordingReplayAwareView next = new RecordingReplayAwareView();
-        CatchupProjectionFeed.create("counter", next, Filter.all(), log, converter, Counted::eventId, undeletable).catchUp().block(TIMEOUT);
+        ReadyFeeds.create("counter", next, Filter.all(), log, converter, Counted::eventId, undeletable).catchUp().block(TIMEOUT);
 
         assertThat(next.updates()).as("delivered by the next start of the same id").contains("X");
     }
@@ -443,7 +443,7 @@ class CatchupProjectionFeedResumePositionTest {
             folds.add(event.eventId());
             return event.eventId().equals(eventId) ? feed.get().catchUp() : Mono.empty();
         });
-        feed.set(CatchupProjectionFeed.create("counter", fold, Filter.all(), log, converter, Counted::eventId, marker));
+        feed.set(ReadyFeeds.create("counter", fold, Filter.all(), log, converter, Counted::eventId, marker));
 
         feed.get().catchUp().block(TIMEOUT);
         feed.get().catchUp().block(TIMEOUT);
@@ -475,6 +475,6 @@ class CatchupProjectionFeedResumePositionTest {
     }
 
     private CatchupProjectionFeed<Counted> feed(RecordingReplayAwareView view, InMemoryCheckpointStorage markerStorage) {
-        return CatchupProjectionFeed.create("counter", view, Filter.all(), log, converter, Counted::eventId, markerStorage);
+        return ReadyFeeds.create("counter", view, Filter.all(), log, converter, Counted::eventId, markerStorage);
     }
 }

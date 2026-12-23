@@ -49,7 +49,7 @@ class CatchupThenPushSubscriptionModelDeadlockTest {
     @Test
     void a_completing_replay_and_a_concurrent_cancel_plus_resubscribe_never_deadlock() throws Exception {
         InMemoryCheckpointStorage marker = new InMemoryCheckpointStorage();
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         PositionOrderedReader reader = reader(() -> Flux.just(cloudEvent("1")), 1);
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, marker);
 
@@ -109,7 +109,7 @@ class CatchupThenPushSubscriptionModelDeadlockTest {
     @Test
     void a_completing_replay_and_a_concurrent_pause_never_deadlock() throws Exception {
         InMemoryCheckpointStorage marker = new InMemoryCheckpointStorage();
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         PositionOrderedReader reader = reader(() -> Flux.just(cloudEvent("1")), 1);
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, marker);
 

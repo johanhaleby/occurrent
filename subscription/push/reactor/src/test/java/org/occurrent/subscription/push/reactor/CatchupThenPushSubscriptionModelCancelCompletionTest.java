@@ -54,7 +54,7 @@ class CatchupThenPushSubscriptionModelCancelCompletionTest {
     void the_cancel_takes_effect_before_anything_subscribes_to_what_it_returns() {
         // Given
         MarkerStorage marker = new MarkerStorage();
-        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(historyOf("1", "2"), new PushSubscriptionModel(), marker);
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(historyOf("1", "2"), ReadyFeeds.pushModel(), marker);
         caughtUp(model, marker);
 
         // When
@@ -75,7 +75,7 @@ class CatchupThenPushSubscriptionModelCancelCompletionTest {
             deleteEntered.countDown();
             awaitLatch(releaseDelete);
         }).subscribeOn(Schedulers.boundedElastic());
-        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(historyOf("1", "2"), new PushSubscriptionModel(), marker);
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(historyOf("1", "2"), ReadyFeeds.pushModel(), marker);
         caughtUp(model, marker);
 
         try {
@@ -108,7 +108,7 @@ class CatchupThenPushSubscriptionModelCancelCompletionTest {
             saveEntered.countDown();
             awaitLatch(releaseSave);
         });
-        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(historyOf("1", "2"), new PushSubscriptionModel(), marker);
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(historyOf("1", "2"), ReadyFeeds.pushModel(), marker);
         model.subscribe("sub", null, StartAt.subscriptionModelDefault(), e -> Mono.empty());
         assertThat(saveEntered.await(5, TimeUnit.SECONDS)).as("the catch-up has read its history and is writing the marker").isTrue();
 
@@ -133,7 +133,7 @@ class CatchupThenPushSubscriptionModelCancelCompletionTest {
         AtomicInteger failuresLeft = new AtomicInteger(1);
         MarkerStorage marker = new MarkerStorage();
         marker.beforeDelete = Mono.defer(() -> failuresLeft.getAndDecrement() > 0 ? Mono.error(new RuntimeException("The marker store is unavailable")) : Mono.empty());
-        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(historyOf("1", "2"), new PushSubscriptionModel(), marker);
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(historyOf("1", "2"), ReadyFeeds.pushModel(), marker);
         caughtUp(model, marker);
 
         // When
@@ -165,7 +165,7 @@ class CatchupThenPushSubscriptionModelCancelCompletionTest {
         CountDownLatch deleteEntered = new CountDownLatch(1);
         MarkerStorage dyingProcessStorage = new MarkerStorage(durable);
         dyingProcessStorage.beforeDelete = Mono.<Void>fromRunnable(deleteEntered::countDown).then(Mono.never());
-        CatchupThenPushSubscriptionModel dyingProcess = new CatchupThenPushSubscriptionModel(history, new PushSubscriptionModel(), dyingProcessStorage);
+        CatchupThenPushSubscriptionModel dyingProcess = new CatchupThenPushSubscriptionModel(history, ReadyFeeds.pushModel(), dyingProcessStorage);
         caughtUp(dyingProcess, durable);
 
         // When
@@ -177,7 +177,7 @@ class CatchupThenPushSubscriptionModelCancelCompletionTest {
         assertThat(hasMarker(durable)).as("catch-up marker in the durable storage left by the crash").isTrue();
 
         // When
-        PushSubscriptionModel restartedFeed = new PushSubscriptionModel();
+        PushSubscriptionModel restartedFeed = ReadyFeeds.pushModel();
         CatchupThenPushSubscriptionModel restartedProcess = new CatchupThenPushSubscriptionModel(history, restartedFeed, durable);
         restartedProcess.cancelSubscription("sub").toFuture().get(5, TimeUnit.SECONDS);
 

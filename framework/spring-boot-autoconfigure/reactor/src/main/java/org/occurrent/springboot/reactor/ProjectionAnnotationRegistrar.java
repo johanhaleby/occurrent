@@ -381,7 +381,8 @@ class ProjectionAnnotationRegistrar {
         // Poll until empty, never iterate then clear, since an entry added between those two is dropped.
         while ((polled = domainFeedsToCatchUp.poll()) != null) {
             DomainFeedCatchUp pending = polled;
-            if (mayBlock && pending.waitUntilStarted()) {
+            if (mayBlock && pending.waitUntilStarted()
+                    && BackgroundStartup.waitsForCatchUp("@Projection", pending.id(), pending.feed().isLiveFeedReady())) {
                 trackedCatchUp(pending.feed(), recordingProgress(pending.id(), pending.feed().catchUpAll())).block();
             } else {
                 // startupMode = BACKGROUND, or a caller that may not block. No thread of our own here, unlike the
@@ -677,7 +678,8 @@ class ProjectionAnnotationRegistrar {
                 if (stopIfClosing(pushCatchupModel, subscribable, id)) {
                     return;
                 }
-                if (mayBlock && SubscriptionAnnotations.pushCatchUpShouldWaitUntilStarted(annotation.startupMode())) {
+                if (mayBlock && SubscriptionAnnotations.pushCatchUpShouldWaitUntilStarted(annotation.startupMode())
+                        && (pushCatchupModel == null || BackgroundStartup.waitsForCatchUp("@Projection", id, pushCatchupModel.isLiveFeedReady()))) {
                     subscription.waitUntilStarted().block();
                 } else {
                     subscription.waitUntilStarted().subscribe(ignored -> {
