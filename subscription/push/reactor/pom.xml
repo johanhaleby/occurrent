@@ -116,6 +116,13 @@
             <version>${project.version}</version>
             <scope>test</scope>
         </dependency>
+        <!-- The write path of a running in-memory event store feeding the live feed, for the buffer-cap tests. -->
+        <dependency>
+            <groupId>org.occurrent</groupId>
+            <artifactId>occurrent-eventstore-inmemory</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 
 </project>

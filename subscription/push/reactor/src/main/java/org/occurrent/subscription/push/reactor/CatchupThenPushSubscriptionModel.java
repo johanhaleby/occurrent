@@ -54,6 +54,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -250,6 +251,12 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     // only duplicates, and resuming can skip an event whose delivery failed. Cleared by a delete or a marker write that
     // succeeds.
     private final Set<String> markersNotYetDeleted = ConcurrentHashMap.newKeySet();
+    // Numbers each catch-up attempt in the order it registers, so a later attempt has a higher number
+    private final AtomicLong catchupAttempts = new AtomicLong();
+    // The newest attempt that may have written each id's stored marker, by its catchupAttempts number. Recorded
+    // before the save is called, so a save that errors after storing the marker counts too. Read and written only by
+    // marker operations, which run one at a time per id. Cleared by a delete that succeeds.
+    private final ConcurrentMap<String, Long> newestMarkerWriteAttempts = new ConcurrentHashMap<>();
     // Runs at the start of a successful catch-up's completion, where the replaying entry is already released and
     // the launcher is not yet. Exists so a test can stand in that window, which nothing else can reach.
     private volatile Runnable beforeCompletingCatchup = () -> {
@@ -338,10 +345,13 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         // rather than from whenever that pipeline happens to get scheduled.
         Sinks.One<Boolean> replayDone = Sinks.one();
         // Both maps in one step under the monitor cancelSubscription also takes, so a cancel and a fresh subscribe
-        // cannot slip between them.
+        // cannot slip between them. Numbered in the same step, so the attempt that owns the id last has the highest
+        // number.
+        long attempt;
         synchronized (this) {
             replayingSubscriptions.put(subscriptionId, replayDone);
             catchupOwners.put(subscriptionId, replayDone);
+            attempt = catchupAttempts.incrementAndGet();
         }
 
         // Set in isAlreadyCaughtUp(), which the handover calls before replay() and markCaughtUp() (ADR 179)
@@ -392,7 +402,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
             public Mono<Void> markCaughtUp() {
                 // Asked here rather than upstream, so an attempt that lost the id, or a model that was stopped,
                 // between the last replayed event and this step writes nothing at all.
-                return Mono.defer(() -> markCaughtUpIfStillOwned(subscriptionId, replayDone, attemptStart.get().head()));
+                return Mono.defer(() -> markCaughtUpIfStillOwned(subscriptionId, replayDone, attempt, attemptStart.get().head()));
             }
 
             @Override
@@ -402,8 +412,9 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
                 // Queued behind the last marker operation for the id, as a cancel's delete is, so a marker write
                 // still running cannot put the marker back after it
                 // Does not delete a checkpoint the last read refused, since it is not this model's to delete.
+                // Deletes nothing once a replacement under the same id may have written its own marker.
                 CheckpointStorage marker = catchupMarker;
-                return marker == null ? Mono.empty() : Mono.defer(() -> storedIsNotAMarker.get() ? Mono.<Void>empty() : deleteMarker(subscriptionId, marker))
+                return marker == null ? Mono.empty() : Mono.defer(() -> storedIsNotAMarker.get() ? Mono.<Void>empty() : deleteMarkerUnlessReplaced(subscriptionId, marker, attempt))
                         .onErrorMap(error -> new IllegalStateException("Could not delete the catch-up marker of "
                                 + "subscription " + subscriptionId + ".", error));
             }
@@ -583,8 +594,8 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
 
     // The ownership check and queueing the write as one step under the monitor cancelSubscription takes, so a cancel
     // either comes first and nothing is written, or comes after and its delete runs once the write ends
-    private synchronized Mono<Void> markCaughtUpIfStillOwned(String subscriptionId, Sinks.One<Boolean> replay, long head) {
-        return mayStillMarkCaughtUp(subscriptionId, replay) ? afterTheLastMarkerOperation(subscriptionId, markCaughtUp(subscriptionId, head)) : Mono.empty();
+    private synchronized Mono<Void> markCaughtUpIfStillOwned(String subscriptionId, Sinks.One<Boolean> replay, long attempt, long head) {
+        return mayStillMarkCaughtUp(subscriptionId, replay) ? afterTheLastMarkerOperation(subscriptionId, markCaughtUp(subscriptionId, attempt, head)) : Mono.empty();
     }
 
     private synchronized Mono<Void> afterTheLastMarkerOperation(String subscriptionId, Mono<Void> operation) {
@@ -960,16 +971,36 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     // Queued behind the last marker operation for the id. The marker counts as not deleted from the moment the delete
     // starts until it succeeds.
     private Mono<Void> deleteMarker(String subscriptionId, CheckpointStorage marker) {
+        return afterTheLastMarkerOperation(subscriptionId, Mono.defer(() -> deleteMarkerNow(subscriptionId, marker)));
+    }
+
+    // Deletes nothing once an attempt started after the given attempt may have written the marker, such as the one a
+    // cancelSubscription(id) plus subscribe(id, ..) started. Read when this delete's turn in the queue comes, so a
+    // marker write queued before it has ended by then, whether it succeeded or not.
+    private Mono<Void> deleteMarkerUnlessReplaced(String subscriptionId, CheckpointStorage marker, long attempt) {
         return afterTheLastMarkerOperation(subscriptionId, Mono.defer(() -> {
-            markersNotYetDeleted.add(subscriptionId);
-            return marker.delete(subscriptionId).then(Mono.fromRunnable(() -> markersNotYetDeleted.remove(subscriptionId)));
+            Long newestWriter = newestMarkerWriteAttempts.get(subscriptionId);
+            return newestWriter != null && newestWriter > attempt ? Mono.<Void>empty() : deleteMarkerNow(subscriptionId, marker);
         }));
     }
 
-    // Stores the head read before this attempt's replay, not the head now (ADR 179)
-    private Mono<Void> markCaughtUp(String subscriptionId, long head) {
+    // Run only as a queued marker operation
+    private Mono<Void> deleteMarkerNow(String subscriptionId, CheckpointStorage marker) {
+        markersNotYetDeleted.add(subscriptionId);
+        return marker.delete(subscriptionId).then(Mono.fromRunnable(() -> {
+            markersNotYetDeleted.remove(subscriptionId);
+            newestMarkerWriteAttempts.remove(subscriptionId);
+        }));
+    }
+
+    // Stores the head read before this attempt's replay, not the head now (ADR 179). Run only as a queued marker
+    // operation. Records the attempt before the save, since a save that errors may still have stored the marker.
+    private Mono<Void> markCaughtUp(String subscriptionId, long attempt, long head) {
         CheckpointStorage marker = catchupMarker;
-        return marker == null ? Mono.empty() : marker.save(subscriptionId, GlobalCheckpoint.of(head))
+        return marker == null ? Mono.empty() : Mono.defer(() -> {
+                    newestMarkerWriteAttempts.merge(subscriptionId, attempt, Math::max);
+                    return marker.save(subscriptionId, GlobalCheckpoint.of(head));
+                })
                 .then(Mono.fromRunnable(() -> markersNotYetDeleted.remove(subscriptionId)));
     }
 

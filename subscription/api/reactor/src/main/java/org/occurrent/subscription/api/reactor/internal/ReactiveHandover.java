@@ -613,7 +613,7 @@ public final class ReactiveHandover<T, K> {
     public Mono<Void> accept(T payload) {
         Objects.requireNonNull(payload, "payload cannot be null");
         Object calledFrom = foldRunningHere();
-        return Mono.deferContextual(context -> offer(payload, ownCode(context), calledFrom))
+        return Mono.deferContextual(context -> offer(payload, ownCode(context), calledFrom, false))
                 .flatMap(outcome -> switch (outcome) {
                     case APPLIED -> Mono.<Void>empty();
                     case STOPPED -> Mono.error(new PreDispatchRefusalException(this, HandoverMessages.stoppedBeforeApplied(noun)));
@@ -658,6 +658,12 @@ public final class ReactiveHandover<T, K> {
      * and the marker can stay stored. ADR 179's "What a reactor catch-up start replays" says what a start replays then.
      * A payload that no replay can bring back and nobody waits for is lost when its delivery fails, or when the process
      * stops before it is delivered.
+     * <p>
+     * Its caller doesn't offer the payload again, so a payload that finds {@code maxBufferedEvents} already taken in,
+     * before this handover is live or after, makes this handover start failing the same way before it is refused. A
+     * catch-up still running fails without writing its marker, and a marker already written is forgotten, so a
+     * replacement replays the payload from the store. {@link #accept(Object)} and {@link #acceptIfLive(Object)} refuse
+     * only that payload.
      *
      * @return A {@link Mono} that completes with {@code true} once the payload has been folded, live or by the drain,
      *         and every payload its fold fed with it, including a de-duplicated repeat of an already-delivered
@@ -669,14 +675,16 @@ public final class ReactiveHandover<T, K> {
     public Mono<Boolean> acceptReportingDelivery(T payload) {
         Objects.requireNonNull(payload, "payload cannot be null");
         Object calledFrom = foldRunningHere();
-        return Mono.deferContextual(context -> offer(payload, ownCode(context), calledFrom))
+        return Mono.deferContextual(context -> offer(payload, ownCode(context), calledFrom, true))
                 .map(outcome -> outcome == Outcome.APPLIED);
     }
 
-    private Mono<Outcome> offer(T payload, @Nullable Object owner, @Nullable Object calledFrom) {
+    // nobodyOffersAgain is true for acceptReportingDelivery(..), whose caller, the in-memory event store's write path,
+    // has kept the payload already and does not offer it again, so a full buffer fails this handover rather than drop it
+    private Mono<Outcome> offer(T payload, @Nullable Object owner, @Nullable Object calledFrom, boolean nobodyOffersAgain) {
         return Mono.create(ackSink -> {
             if (owner != null) {
-                bufferOrDeliverLive(payload, ackSink, owner, waitingParent(owner), false);
+                bufferOrDeliverLive(payload, ackSink, owner, waitingParent(owner), false, nobodyOffersAgain);
                 return;
             }
             // Made where a fold runs and subscribed elsewhere, so fed from that fold while the answer it holds back
@@ -684,7 +692,7 @@ public final class ReactiveHandover<T, K> {
             if (calledFrom instanceof ReplayFold fold) {
                 ReplayFold entered = fold.feed().enter(fold.depth());
                 try {
-                    bufferOrDeliverLive(payload, ackSink, entered, null, false);
+                    bufferOrDeliverLive(payload, ackSink, entered, null, false, nobodyOffersAgain);
                 } finally {
                     if (entered != null) {
                         entered.decided();
@@ -693,7 +701,7 @@ public final class ReactiveHandover<T, K> {
                 return;
             }
             LiveAck parent = waitingParent(calledFrom);
-            bufferOrDeliverLive(payload, ackSink, parent != null ? calledFrom : null, parent, false);
+            bufferOrDeliverLive(payload, ackSink, parent != null ? calledFrom : null, parent, false, nobodyOffersAgain);
         });
     }
 
@@ -841,7 +849,7 @@ public final class ReactiveHandover<T, K> {
                 ackSink.success(Outcome.NOT_LIVE);
                 return;
             }
-            bufferOrDeliverLive(payload, ackSink, null, null, true);
+            bufferOrDeliverLive(payload, ackSink, null, null, true, false);
         }).map(outcome -> outcome == Outcome.APPLIED);
     }
 
@@ -850,9 +858,9 @@ public final class ReactiveHandover<T, K> {
     // guard, then reserves the dedup key and hands the item to liveSink for the concatMap pipeline to drain. A payload
     // with an owner comes from this handover's own code and is answered once queued.
     private void bufferOrDeliverLive(T payload, MonoSink<Outcome> ackSink, @Nullable Object owner, @Nullable LiveAck parent,
-                                     boolean neverWaitsForReplay) {
+                                     boolean neverWaitsForReplay, boolean nobodyOffersAgain) {
         boolean answerOnceQueued = owner != null;
-        LiveAck ack = new LiveAck(ackSink, answerOnceQueued, neverWaitsForReplay, parent);
+        LiveAck ack = new LiveAck(ackSink, answerOnceQueued, neverWaitsForReplay, nobodyOffersAgain, parent);
         ackSink.onDispose(() -> pendingLiveAcks.remove(ack));
         int depth = owner instanceof ReplayFold fold ? fold.depth() + 1 : ack.depth();
         if (depth > maxBufferedEvents) {
@@ -993,7 +1001,7 @@ public final class ReactiveHandover<T, K> {
         if (bufferFull) {
             // Refused for a full buffer, and answered once admission is released, since the answer runs the caller's
             // own code, which can call back into this handover.
-            refuse(ack, new PreDispatchRefusalException(this, HandoverMessages.bufferOverflow(maxBufferedEvents)));
+            refuseForOverflow(ack, new PreDispatchRefusalException(this, HandoverMessages.bufferOverflow(maxBufferedEvents)));
             return false;
         }
         drainPendingOffers();
@@ -1079,7 +1087,7 @@ public final class ReactiveHandover<T, K> {
                 default -> {
                     pendingOffers.poll();
                     dropFromBacklogAndDrains(pending.item());
-                    refuse(pending.ack(), new PreDispatchRefusalException(this, HandoverMessages.bufferOverflow(maxBufferedEvents, result)));
+                    refuseForOverflow(pending.ack(), new PreDispatchRefusalException(this, HandoverMessages.bufferOverflow(maxBufferedEvents, result)));
                 }
             }
         }
@@ -2069,6 +2077,14 @@ public final class ReactiveHandover<T, K> {
         liveAck.sink().error(refusal);
     }
 
+    // A payload that nobody offers again starts this handover failing before it is refused, see failingOnOverflow(..)
+    private void refuseForOverflow(LiveAck liveAck, PreDispatchRefusalException overflow) {
+        if (liveAck.nobodyOffersAgain()) {
+            failingOnOverflow(overflow);
+        }
+        refuse(liveAck, overflow);
+    }
+
     // A refusal of a payload a replayed fold fed fails that replay's catch-up too, since the fold can swallow it
     private void refuse(LiveAck liveAck, Throwable refusal, @Nullable Object owner) {
         if (owner instanceof ReplayFold fold) {
@@ -2206,6 +2222,44 @@ public final class ReactiveHandover<T, K> {
                     startFailing(cause);
                     endIfDrained();
                 }));
+    }
+
+    // A payload from acceptReportingDelivery(..) found the buffer full. Nobody offers it again, the in-memory event
+    // store's write path being the caller, so going on without it would lose it, before the handover is live and after.
+    // This handover starts failing instead, the way a failed catch-up makes it, so a catch-up still running fails
+    // without writing its marker, and a marker a catch-up already wrote is forgotten. A replacement then replays the
+    // payload from the store. Payloads from other code still waiting are refused too, and the ones its own code fed
+    // are delivered. Mirrors what BlockingHandover does with a payload fed without waiting that finds its buffer full.
+    // Called before the payload is refused, so its caller sees the refusal once this handover refuses every other
+    // payload too.
+    private void failingOnOverflow(PreDispatchRefusalException overflow) {
+        Failing cause = new Failing(overflow, false);
+        synchronized (admission) {
+            // Under admission, so an offer from other code is either admitted before this failure or refused after it
+            queuedDeliveryFailure.compareAndSet(null, overflow);
+        }
+        if (!failureStarted.compareAndSet(null, cause)) {
+            // Already failing, which refuses every later payload from other code, so nothing more to start
+            return;
+        }
+        log.error("This {} refused an event fed from the event store's write path because {} events were already "
+                + "buffered. Nobody offers that event again, so the {} refuses every event that does not come from its "
+                + "own handler from now on, delivers the events its handler fed it, forgets its catch-up marker, and "
+                + "then fails for good. Replace it, a "
+                + "subscription by cancelling it and subscribing again, and its catch-up replays the event from the "
+                + "store. Raise maxBufferedEvents, or speed up the handler, if this happens again. "
+                + SharedStorageMessages.MARKER_WHEN_SEVERAL_INSTANCES_RUN_IT + " "
+                + SharedStorageMessages.NEW_ID_WHEN_SEVERAL_INSTANCES_RUN_IT, noun, maxBufferedEvents, noun, overflow);
+        Source<T> source = liveSource.get();
+        forgetCaughtUp(source == null ? List.of() : List.of(source))
+                .then(Mono.fromRunnable(() -> {
+                    startFailing(cause);
+                    // Before the handover is live nothing takes from the live sink yet, so the payloads its own code
+                    // fed are delivered from here. Once live this does nothing.
+                    deliverWhatWasTakenIn();
+                    endIfDrained();
+                }))
+                .subscribe(null, error -> log.error("This {} could not finish starting to fail after a full buffer.", noun, error));
     }
 
     // Every failure of a catch-up ends here, the replay, the marker read, the marker write and the live pipeline
@@ -2582,6 +2636,8 @@ public final class ReactiveHandover<T, K> {
         private final boolean answeredOnceQueued;
         // From acceptIfLive(..), whose caller is answered not live rather than made to wait for a replay
         private final boolean neverWaitsForReplay;
+        // From acceptReportingDelivery(..), whose caller does not offer it again, so a full buffer fails this handover
+        private final boolean nobodyOffersAgain;
         private final java.util.concurrent.atomic.AtomicInteger state = new java.util.concurrent.atomic.AtomicInteger(OPEN);
         // Written and read under the admission guard only.
         private long turn = NOT_ADMITTED;
@@ -2601,10 +2657,12 @@ public final class ReactiveHandover<T, K> {
         // Taken by whichever path answers it once its delivery has started, so only one of them does
         private final AtomicBoolean answerClaimed = new AtomicBoolean();
 
-        private LiveAck(MonoSink<Outcome> sink, boolean answeredOnceQueued, boolean neverWaitsForReplay, @Nullable LiveAck parent) {
+        private LiveAck(MonoSink<Outcome> sink, boolean answeredOnceQueued, boolean neverWaitsForReplay, boolean nobodyOffersAgain,
+                        @Nullable LiveAck parent) {
             this.sink = sink;
             this.answeredOnceQueued = answeredOnceQueued;
             this.neverWaitsForReplay = neverWaitsForReplay;
+            this.nobodyOffersAgain = nobodyOffersAgain;
             this.parent = parent;
             this.depth = parent == null ? 0 : parent.depth + 1;
         }
@@ -2683,6 +2741,10 @@ public final class ReactiveHandover<T, K> {
 
         private boolean neverWaitsForReplay() {
             return neverWaitsForReplay;
+        }
+
+        private boolean nobodyOffersAgain() {
+            return nobodyOffersAgain;
         }
 
         private MonoSink<Outcome> sink() {

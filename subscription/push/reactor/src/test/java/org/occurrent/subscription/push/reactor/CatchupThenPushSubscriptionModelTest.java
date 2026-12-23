@@ -457,11 +457,15 @@ class CatchupThenPushSubscriptionModelTest {
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, null, new CatchupThenLiveOptions(10, 2));
         // The three live pushes above run inline on the replay thread while the first replayed element is folded, so
         // joining the catch-up guarantees they have already landed (or failed to land) by the time it returns.
-        model.subscribe("proj", null, StartAt.subscriptionModelDefault(), ce -> Mono.empty()).waitUntilStarted().block();
+        Throwable catchUp = catchThrowable(() -> model.subscribe("proj", null, StartAt.subscriptionModelDefault(), ce -> Mono.empty()).waitUntilStarted().block());
 
+        // Nobody offers the overflowing event again, so the catch-up ends without writing its marker
+        assertThat(catchUp).as("what the catch-up ended with").isInstanceOf(IllegalStateException.class);
         // The event that overflowed the buffer reports the failure to its caller (the listener), which can nack it.
-        assertThat(ackErrors).hasSize(1);
-        assertThat(ackErrors.get(0)).isInstanceOf(IllegalStateException.class).hasMessageContaining("buffer overflowed");
+        // The two buffered before it are refused once the catch-up ends rather than left waiting.
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(ackErrors).hasSize(3));
+        assertThat(ackErrors).allSatisfy(error -> assertThat(error).isInstanceOf(IllegalStateException.class))
+                .anySatisfy(error -> assertThat(error).hasMessageContaining("buffer overflowed"));
     }
 
     @Test
