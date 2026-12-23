@@ -33,6 +33,8 @@ import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.StartAt;
@@ -67,8 +69,8 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.occurrent.subscription.blocking.durable.catchup.CheckpointStorageConfig.useCheckpointStorage;
 
 /**
- * A {@code start(true)} that can't start a thread for a resume still resumes each paused subscription, and a resume
- * whose checkpoint read doesn't answer holds up no other one.
+ * A {@code start(true)} that can't start a platform thread for a resume runs that resume on a virtual thread, so each
+ * paused subscription is still resumed, and a resume whose checkpoint read doesn't answer holds up no other one.
  * <p>
  * A resume gets a thread only when the start puts it off until after its turn. It does so at once for a subscription whose
  * claim another thread holds during the turn, which these tests do from the test thread, and after ten seconds for one
@@ -117,7 +119,7 @@ class StreamCatchupStartWhoseResumeThreadCannotBeStartedTest {
 
     @AfterEach
     void release_the_held_threads_and_shut_down() throws Exception {
-        storage.release.countDown();
+        storage.answerAllReads();
         heldThreadsMayRun.countDown();
         try {
             CompletableFuture.runAsync(() -> {
@@ -187,7 +189,7 @@ class StreamCatchupStartWhoseResumeThreadCannotBeStartedTest {
             // Given the read of x does not answer, and none of w, x and y gets a thread
             givenPaused(W, X, Y);
             givenTheActionOfAStartsTheModelAndThenPausesZ();
-            storage.holdsReadsOfX = true;
+            storage.holdReadsOf(X);
             ThreadsThatCannotAllBeStarted threads = new ThreadsThatCannotAllBeStarted(Set.of(1, 2, 3), 3);
             model.handedPerIdCallThreads = threads;
 
@@ -209,7 +211,7 @@ class StreamCatchupStartWhoseResumeThreadCannotBeStartedTest {
             );
 
             // When
-            storage.release.countDown();
+            storage.answerReadsOf(X);
             boolean xRunning = becomes(() -> inMemory.isRunning(X));
             String writtenAfterwards = write();
             boolean xDelivered = becomes(() -> got(X, writtenAfterwards));
@@ -219,6 +221,39 @@ class StreamCatchupStartWhoseResumeThreadCannotBeStartedTest {
                     () -> assertThat(xRunning).as("x runs once its read answered").isTrue(),
                     () -> assertThat(xDelivered).as("x got an event written once it ran").isTrue(),
                     () -> assertThat(wrapped.resumed).as("resumes in the live delegate").containsExactlyInAnyOrder(W, X, Y)
+            );
+        }
+
+        /**
+         * A virtual thread needs no native thread, so a resume without a thread still runs on one. A resume that does not
+         * return then keeps its own thread only, and not the lifecycle thread that runs the later handed over calls.
+         */
+        @Test
+        void a_resume_without_a_thread_that_does_not_return_holds_up_no_later_handed_call() throws InterruptedException {
+            // Given the read of x answers, x gets no thread, and the live delegate does not return from resuming x
+            givenPaused(X);
+            givenTheActionOfAStartsTheModelAndThenPausesZ();
+            CountDownLatch resumeMayReturn = new CountDownLatch(1);
+            wrapped.beforeResume = () -> HookedSubscriptionModel.awaitLatch(resumeMayReturn);
+            ThreadsThatCannotAllBeStarted threads = new ThreadsThatCannotAllBeStarted(Set.of(1), 1);
+            model.handedPerIdCallThreads = threads;
+
+            // When
+            boolean threadAskedForTheResume = whileClaimed(Duration.ofSeconds(5), () -> write(), threads, X);
+            // Shorter than the 30 seconds the live delegate holds the resume for
+            boolean pausedWhileHeld = zPaused.await(BOUND.toSeconds(), TimeUnit.SECONDS);
+            boolean resumeReachedTheDelegate = becomes(() -> wrapped.resumed.contains(X), Duration.ofSeconds(5));
+            boolean xPausedWhileHeld = inMemory.isPaused(X);
+            resumeMayReturn.countDown();
+            boolean xRunning = becomes(() -> inMemory.isRunning(X));
+
+            // Then
+            assertAll(
+                    () -> assertThat(threadAskedForTheResume).as("a thread was asked for the resume").isTrue(),
+                    () -> assertThat(pausedWhileHeld).as("z paused by the call handed over after the start, with the resume of x not returned").isTrue(),
+                    () -> assertThat(resumeReachedTheDelegate).as("the resume of x reached the live delegate").isTrue(),
+                    () -> assertThat(xPausedWhileHeld).as("x paused while the live delegate has not returned").isTrue(),
+                    () -> assertThat(xRunning).as("x runs once the live delegate returned").isTrue()
             );
         }
     }
@@ -231,7 +266,7 @@ class StreamCatchupStartWhoseResumeThreadCannotBeStartedTest {
         void resumes_whose_reads_answered_do_not_wait_for_one_whose_read_hangs_when_none_gets_a_thread() throws InterruptedException {
             // Given the read of x does not answer, and none of w, x and y gets a thread
             givenPaused(W, X, Y);
-            storage.holdsReadsOfX = true;
+            storage.holdReadsOf(X);
             ThreadsThatCannotAllBeStarted threads = new ThreadsThatCannotAllBeStarted(Set.of(1, 2, 3), 3);
             model.startResumeThreads = threads;
             AtomicReference<CompletableFuture<Void>> startMade = new AtomicReference<>();
@@ -256,7 +291,7 @@ class StreamCatchupStartWhoseResumeThreadCannotBeStartedTest {
             );
 
             // When
-            storage.release.countDown();
+            storage.answerReadsOf(X);
 
             // Then
             assertThat(start).as("the start once the read of x answered").succeedsWithin(BOUND);
@@ -266,6 +301,55 @@ class StreamCatchupStartWhoseResumeThreadCannotBeStartedTest {
                     () -> assertThat(xDelivered).as("x got an event written once the start returned").isTrue(),
                     () -> assertThat(wrapped.resumed).as("resumes in the live delegate").containsExactlyInAnyOrder(W, X, Y),
                     () -> assertThat(levelsTheThreadStartFailureWasLoggedAt()).as("levels the thread failures were logged at").containsExactly(Level.WARN, Level.WARN, Level.WARN)
+            );
+        }
+
+        /**
+         * A resume without a thread runs on a virtual thread of its own, which needs no native thread. It waits for its
+         * read there, so a pending read holds up no other resume, and the start still returns only once every resume has.
+         */
+        // Run once with each read answering first, since the order the start resumes x and y in is not fixed
+        @ParameterizedTest(name = "when the read of {0} answers first")
+        @ValueSource(strings = {X, Y})
+        void a_resume_without_a_thread_does_not_wait_for_another_whose_read_is_pending(String answeredFirst) throws InterruptedException {
+            // Given neither read answers, and neither x nor y gets a thread
+            String stillReading = answeredFirst.equals(X) ? Y : X;
+            givenPaused(X, Y);
+            storage.holdReadsOf(X);
+            storage.holdReadsOf(Y);
+            ThreadsThatCannotAllBeStarted threads = new ThreadsThatCannotAllBeStarted(Set.of(1, 2), 2);
+            model.startResumeThreads = threads;
+
+            // When
+            CompletableFuture<Void> start = CompletableFuture.runAsync(() -> model.start(true), daemonExecutor("start-of-the-model"));
+            boolean threadAskedForEachResume = threads.allAskedFor.await(BOUND.toSeconds(), TimeUnit.SECONDS);
+            storage.answerReadsOf(answeredFirst);
+            boolean answeredRunningWhileHeld = becomes(() -> inMemory.isRunning(answeredFirst), Duration.ofSeconds(5));
+            boolean otherPausedWhileHeld = inMemory.isPaused(stillReading);
+            boolean startDoneWhileHeld = start.isDone();
+            String writtenWhileHeld = write();
+            boolean answeredDelivered = becomes(() -> got(answeredFirst, writtenWhileHeld), Duration.ofSeconds(5));
+
+            // Then
+            assertAll(
+                    () -> assertThat(threadAskedForEachResume).as("a thread was asked for each of the two resumes").isTrue(),
+                    () -> assertThat(answeredRunningWhileHeld).as("%s runs while %s is still reading", answeredFirst, stillReading).isTrue(),
+                    () -> assertThat(answeredDelivered).as("%s got an event written while %s is still reading", answeredFirst, stillReading).isTrue(),
+                    () -> assertThat(otherPausedWhileHeld).as("%s paused while its read has not answered", stillReading).isTrue(),
+                    () -> assertThat(startDoneWhileHeld).as("start returned while %s is still reading", stillReading).isFalse()
+            );
+
+            // When
+            storage.answerReadsOf(stillReading);
+
+            // Then
+            assertThat(start).as("the start once both reads answered").succeedsWithin(BOUND);
+            String writtenAfterwards = write();
+            boolean otherDelivered = becomes(() -> got(stillReading, writtenAfterwards));
+            assertAll(
+                    () -> assertThat(otherDelivered).as("%s got an event written once the start returned", stillReading).isTrue(),
+                    () -> assertThat(wrapped.resumed).as("resumes in the live delegate").containsExactlyInAnyOrder(X, Y),
+                    () -> assertThat(levelsTheThreadStartFailureWasLoggedAt()).as("levels the thread failures were logged at").containsExactly(Level.WARN, Level.WARN)
             );
         }
     }
@@ -389,14 +473,26 @@ class StreamCatchupStartWhoseResumeThreadCannotBeStartedTest {
     }
 
     private static final class Storage extends InMemoryCheckpointStorage {
-        private final CountDownLatch release = new CountDownLatch(1);
-        private volatile boolean holdsReadsOfX;
+        private final Map<String, CountDownLatch> heldReads = new ConcurrentHashMap<>();
+
+        private void holdReadsOf(String subscriptionId) {
+            heldReads.put(subscriptionId, new CountDownLatch(1));
+        }
+
+        private void answerReadsOf(String subscriptionId) {
+            heldReads.get(subscriptionId).countDown();
+        }
+
+        private void answerAllReads() {
+            heldReads.values().forEach(CountDownLatch::countDown);
+        }
 
         @Override
         public @Nullable Checkpoint read(String subscriptionId) {
-            if (holdsReadsOfX && X.equals(subscriptionId)) {
+            CountDownLatch held = heldReads.get(subscriptionId);
+            if (held != null) {
                 try {
-                    release.await(60, TimeUnit.SECONDS);
+                    held.await(60, TimeUnit.SECONDS);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                 }
