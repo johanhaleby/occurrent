@@ -436,6 +436,158 @@ class CatchupProjectionFeedResumePositionTest {
         assertThat(foldsWhenFoldingAskedForACatchUpOn("2")).containsExactly("2", "3");
     }
 
+    @Test
+    void a_late_event_held_during_a_replay_is_delivered_by_the_next_start_when_its_fold_fails_and_the_marker_cannot_be_deleted() throws Exception {
+        log.append("1", "X");
+        InMemoryCheckpointStorage undeletable = new UndeletableMarker();
+        CountDownLatch replaying = new CountDownLatch(1);
+        CountDownLatch xHeld = new CountDownLatch(1);
+        CountDownLatch xFailed = new CountDownLatch(1);
+        BiFunction<EventMetadata, Counted, Mono<Void>> fold = (metadata, event) -> Mono.fromRunnable(() -> {
+            if (event.eventId().equals("1")) {
+                replaying.countDown();
+                awaitBounded(xHeld);
+            } else if (event.eventId().equals("X")) {
+                xFailed.countDown();
+                throw new IllegalStateException("fold failed for X");
+            }
+        });
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create("counter", fold, Filter.all(), hiding("X"), converter, Counted::eventId, undeletable);
+        CompletableFuture<Void> catchUp = Mono.defer(feed::catchUp).subscribeOn(Schedulers.boundedElastic()).toFuture();
+        assertThat(replaying.await(5, TimeUnit.SECONDS)).as("the replay is folding 1").isTrue();
+        CompletableFuture<Void> x = feed.acceptAndWait(new Counted("X")).toFuture();
+        xHeld.countDown();
+        assertThat(xFailed.await(5, TimeUnit.SECONDS)).as("X was folded live and failed").isTrue();
+        catchThrowable(() -> x.get(5, TimeUnit.SECONDS));
+        catchThrowable(() -> catchUp.get(5, TimeUnit.SECONDS));
+
+        RecordingReplayAwareView next = new RecordingReplayAwareView();
+        ReadyFeeds.create("counter", next, Filter.all(), log, converter, Counted::eventId, undeletable).catchUp().block(TIMEOUT);
+
+        assertThat(next.updates()).as("delivered by the next start of the same id").contains("X");
+    }
+
+    @Test
+    void an_event_the_replay_skipped_is_delivered_by_the_next_start_when_the_marker_save_stores_and_then_fails_and_the_marker_cannot_be_deleted() {
+        log.append("1", "X");
+        AtomicBoolean firstSave = new AtomicBoolean(true);
+        InMemoryCheckpointStorage storesThenFails = new UndeletableMarker() {
+            @Override
+            public Mono<Checkpoint> save(String subscriptionId, Checkpoint checkpoint, org.occurrent.subscription.CheckpointWriteCondition condition) {
+                Mono<Checkpoint> save = super.save(subscriptionId, checkpoint, condition);
+                return firstSave.compareAndSet(true, false) ? save.then(Mono.error(new IllegalStateException("marker save failed after storing"))) : save;
+            }
+        };
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create("counter", new RecordingReplayAwareView(), Filter.all(), hiding("X"), converter, Counted::eventId, storesThenFails);
+        catchThrowable(() -> feed.catchUp().block(TIMEOUT));
+        assertThat(storesThenFails.read("counter").blockOptional(TIMEOUT)).as("what the failed save left stored").isPresent();
+
+        RecordingReplayAwareView next = new RecordingReplayAwareView();
+        ReadyFeeds.create("counter", next, Filter.all(), log, converter, Counted::eventId, storesThenFails).catchUp().block(TIMEOUT);
+
+        assertThat(next.updates()).as("delivered by the next start of the same id").contains("X");
+    }
+
+    @Test
+    void a_marker_the_feed_forgot_after_an_event_a_live_fold_fed_back_failed_is_not_stored_again_by_a_confirm_that_completes_later() throws Exception {
+        log.append("1");
+        AtomicInteger saves = new AtomicInteger();
+        CompletableFuture<Void> confirmStarted = new CompletableFuture<>();
+        CompletableFuture<Void> confirmGate = new CompletableFuture<>();
+        CompletableFuture<Void> confirmSettled = new CompletableFuture<>();
+        CompletableFuture<Void> forgetSettled = new CompletableFuture<>();
+        InMemoryCheckpointStorage gated = new InMemoryCheckpointStorage() {
+            @Override
+            public Mono<Checkpoint> save(String subscriptionId, Checkpoint checkpoint, org.occurrent.subscription.CheckpointWriteCondition condition) {
+                if (saves.incrementAndGet() != 2) {
+                    return super.save(subscriptionId, checkpoint, condition);
+                }
+                confirmStarted.complete(null);
+                return Mono.fromFuture(confirmGate)
+                        .then(Mono.defer(() -> super.save(subscriptionId, checkpoint, condition)))
+                        .doFinally(signal -> confirmSettled.complete(null));
+            }
+
+            @Override
+            public Mono<Void> delete(String subscriptionId) {
+                return super.delete(subscriptionId).doFinally(signal -> forgetSettled.complete(null));
+            }
+        };
+        CountDownLatch xFailed = new CountDownLatch(1);
+        AtomicReference<CatchupProjectionFeed<Counted>> feed = new AtomicReference<>();
+        BiFunction<EventMetadata, Counted, Mono<Void>> fold = (metadata, event) -> Mono.defer(() -> {
+            if (event.eventId().equals("X")) {
+                xFailed.countDown();
+                return Mono.error(new IllegalStateException("fold failed for X"));
+            }
+            if (event.eventId().equals("Y")) {
+                return feed.get().acceptAndWait(new Counted("X"));
+            }
+            return Mono.empty();
+        });
+        feed.set(ReadyFeeds.create("counter", fold, Filter.all(), log, converter, Counted::eventId, gated));
+        CompletableFuture<Void> catchUp = Mono.defer(feed.get()::catchUp).subscribeOn(Schedulers.boundedElastic()).toFuture();
+        confirmStarted.get(5, TimeUnit.SECONDS);
+        CompletableFuture<Void> y = feed.get().acceptAndWait(new Counted("Y")).toFuture();
+        boolean xFailedWhileConfirming = xFailed.await(5, TimeUnit.SECONDS);
+        Throwable yAnswer = catchThrowable(() -> y.get(5, TimeUnit.SECONDS));
+        Throwable zAnswer = catchThrowable(() -> feed.get().acceptAndWait(new Counted("Z")).block(TIMEOUT));
+        // Gives the forget a second to delete the marker while the confirm save is held. With the marker operations in
+        // order the delete waits for that save, so this wait runs out. Without the order the delete ends first and the
+        // confirm stores the marker again.
+        catchThrowable(() -> forgetSettled.get(1, TimeUnit.SECONDS));
+        boolean confirmStillGated = !confirmSettled.isDone();
+        confirmGate.complete(null);
+        assertThat(xFailedWhileConfirming && confirmStillGated).as("X, fed back by the fold of Y, failed while the confirm save was still running").isTrue();
+        assertThat(yAnswer).as("what Y was answered with while the confirm save was still running").hasRootCauseMessage("fold failed for X");
+        assertThat(zAnswer).as("what the failing feed answered Z with while the confirm save was still running").hasMessageContaining("refuses live events");
+
+        confirmSettled.get(5, TimeUnit.SECONDS);
+        forgetSettled.get(5, TimeUnit.SECONDS);
+        catchThrowable(() -> catchUp.get(5, TimeUnit.SECONDS));
+
+        assertThat(gated.read("counter").blockOptional(TIMEOUT)).as("the stored marker").isEmpty();
+    }
+
+    private PositionOrderedReader hiding(String eventId) {
+        return new PositionOrderedReader() {
+            @Override
+            public Flux<CloudEvent> readInPositionOrder(org.occurrent.filter.Filter filter, PositionRange range) {
+                return log.readInPositionOrder(filter, range).filter(e -> !e.getId().equals(eventId));
+            }
+
+            @Override
+            public Mono<Long> currentPosition() {
+                return log.currentPosition();
+            }
+
+            @Override
+            public boolean writesPosition() {
+                return true;
+            }
+        };
+    }
+
+    private static void awaitBounded(CountDownLatch latch) {
+        try {
+            latch.await(5, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static class UndeletableMarker extends InMemoryCheckpointStorage {
+        @Override
+        public Mono<Void> delete(String subscriptionId) {
+            return Mono.error(new IllegalStateException("marker delete failed"));
+        }
+
+        @Override
+        public Mono<Void> delete(String subscriptionId, org.occurrent.subscription.CheckpointWriteCondition condition) {
+            return Mono.error(new IllegalStateException("marker delete failed"));
+        }
+    }
+
     private List<String> foldsWhenFoldingAskedForACatchUpOn(String eventId) {
         List<String> folds = new CopyOnWriteArrayList<>();
         AtomicReference<CatchupProjectionFeed<Counted>> feed = new AtomicReference<>();
