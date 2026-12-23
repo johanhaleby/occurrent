@@ -510,8 +510,10 @@ public class StreamCatchupSubscriptionModel extends AbstractCatchupSubscriptionM
         StartAt delegatedStartAt = startAt.get(new SubscriptionModelContext(delegatedSubscriptionModelType));
 
         // Page through the position sequence from the resume position to the head seen at the start, in windows so a
-        // large rebuild does not load the whole matched set at once, then reconcile until the head stops advancing.
-        // Re-reads of overlapping windows are deduped by the cache (delivery is at-least-once).
+        // large rebuild does not load the whole matched set at once, then reconcile once, up to a head read when
+        // reconcile starts, so writes during the replay can't keep it from ending. A resume with a stored replay end
+        // stops there and skips reconcile. The cache keeps live delivery from repeating reconciled events (delivery is
+        // at-least-once).
         BoundedIdCache<CatchupEventKey> catchupPhaseCache = new BoundedIdCache<>(config.cacheSize);
         Predicate<CloudEvent> persistDuringCatchup = persistDuringCatchupForOneAttempt();
         PositionReplayStart handoverStart = replayUntilLiveStartHolds(subscriptionId, this::openScope, storedLiveStart(checkpoint),

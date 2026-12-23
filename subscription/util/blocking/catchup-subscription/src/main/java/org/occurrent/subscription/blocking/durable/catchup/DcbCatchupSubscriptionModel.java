@@ -204,9 +204,10 @@ class DcbCatchupSubscriptionModel extends AbstractCatchupSubscriptionModel {
         StartAt delegatedStartAt = startAt.get(new SubscriptionModelContext(delegatedSubscriptionModelType));
 
         // Page through the DCB sequence from the resume position to the head seen at start, in windows so a large
-        // rebuild does not load the whole matched set at once, then reconcile until the head stops advancing.
-        // Position is monotonic and server-assigned, so this needs no count and no time sort. Anything written
-        // after the reconciliation loop stabilises is newer than the live resume position and arrives live.
+        // rebuild does not load the whole matched set at once, then reconcile once, up to a head read when reconcile
+        // starts, so writes during the replay can't keep it from ending. A resume with a stored replay end stops
+        // there and skips reconcile. Position is monotonic and server-assigned, so this needs no count and no time
+        // sort. Anything written after the last head read is newer than the live resume position and arrives live.
         BoundedIdCache<CatchupEventKey> catchupPhaseCache = new BoundedIdCache<>(config.cacheSize);
         Predicate<CloudEvent> persistDuringCatchup = persistDuringCatchupForOneAttempt();
         PositionReplayStart handoverStart = replayUntilLiveStartHolds(subscriptionId, this::openScope, storedLiveStart(checkpoint),
