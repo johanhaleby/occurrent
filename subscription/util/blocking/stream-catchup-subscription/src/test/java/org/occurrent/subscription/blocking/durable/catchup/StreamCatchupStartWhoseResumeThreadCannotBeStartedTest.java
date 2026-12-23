@@ -64,6 +64,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.occurrent.subscription.blocking.durable.catchup.CheckpointStorageConfig.useCheckpointStorage;
@@ -261,6 +262,37 @@ class StreamCatchupStartWhoseResumeThreadCannotBeStartedTest {
     @Nested
     @DisplayName("when a thread that runs no action makes the start")
     class When_a_thread_that_runs_no_action_makes_the_start {
+
+        /**
+         * A resume that can be given neither a platform thread nor a virtual thread runs on the thread that makes the
+         * start, so the start does not return while its subscription is still paused.
+         */
+        @Test
+        void each_paused_subscription_is_resumed_when_start_returns_although_no_resume_gets_a_thread_of_either_kind() throws InterruptedException {
+            // Given neither w nor x gets a platform thread or a virtual thread
+            givenPaused(W, X);
+            ThreadsThatCannotAllBeStarted platformThreads = new ThreadsThatCannotAllBeStarted(Set.of(1, 2), 2);
+            ThreadsThatCannotAllBeStarted virtualThreads = new ThreadsThatCannotAllBeStarted(Set.of(1, 2), 2);
+            model.startResumeThreads = platformThreads;
+            model.resumeWithoutThreadThreads = virtualThreads;
+            AtomicReference<CompletableFuture<Void>> startMade = new AtomicReference<>();
+
+            // When, with both claimed until the threads are asked for, so neither is resumed before that
+            boolean threadAskedForEachResume = whileClaimed(BOUND,
+                    () -> startMade.set(CompletableFuture.runAsync(() -> model.start(true), daemonExecutor("start-of-the-model"))), platformThreads, W, X);
+            Throwable startFailure = catchThrowable(() -> startMade.get().get(BOUND.toSeconds(), TimeUnit.SECONDS));
+
+            // Then
+            assertAll(
+                    () -> assertThat(threadAskedForEachResume).as("a platform thread was asked for each of the two resumes").isTrue(),
+                    () -> assertThat(virtualThreads.allAskedFor.getCount()).as("resumes no virtual thread was asked for").isZero(),
+                    () -> assertThat(inMemory.isRunning(W)).as("w runs once start has returned").isTrue(),
+                    () -> assertThat(inMemory.isRunning(X)).as("x runs once start has returned").isTrue(),
+                    () -> assertThat(inMemory.isPaused(W)).as("w is paused once start has returned").isFalse(),
+                    () -> assertThat(inMemory.isPaused(X)).as("x is paused once start has returned").isFalse(),
+                    () -> assertThat(startFailure).as("what start threw").isNull()
+            );
+        }
 
         @Test
         void resumes_whose_reads_answered_do_not_wait_for_one_whose_read_hangs_when_none_gets_a_thread() throws InterruptedException {
