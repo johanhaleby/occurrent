@@ -18,12 +18,15 @@ package org.occurrent.subscription.internal;
 
 import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.GlobalCheckpoint;
+import org.occurrent.subscription.StringBasedCheckpoint;
 
 /**
  * Reads the position a catch-up resumes after out of the marker stored under its subscription id, for the reactor
  * projection feed and push subscription model. The blocking ones read a stored marker as done and skip the replay.
  */
 public final class CatchupMarkers {
+
+    private static final String UNCONFIRMED_PREFIX = "unconfirmed:";
 
     private CatchupMarkers() {
     }
@@ -42,6 +45,27 @@ public final class CatchupMarkers {
         } catch (IllegalArgumentException e) {
             throw new NotACatchupMarkerException(notACatchupMarker(subscriptionId, stored.asString()), e);
         }
+    }
+
+    /**
+     * A marker for {@code position} that no catch-up may resume after, written before the marker itself. A save that
+     * reports an error may still have stored what it was given, so only the save that follows a confirmed one stores
+     * a marker a catch-up resumes after. The string form is {@code "unconfirmed:position:<n>"}, which is not a
+     * {@link GlobalCheckpoint}, so {@link #positionOf(String, Checkpoint)} refuses it.
+     *
+     * @param position The position the marker that follows it will hold
+     */
+    public static Checkpoint unconfirmed(long position) {
+        return new StringBasedCheckpoint(UNCONFIRMED_PREFIX + GlobalCheckpoint.of(position).asString());
+    }
+
+    /**
+     * Whether {@code stored} is a marker written by {@link #unconfirmed(long)}, which a catch-up reads as no marker.
+     *
+     * @param stored The checkpoint stored under a subscription id
+     */
+    public static boolean isUnconfirmed(Checkpoint stored) {
+        return stored.asString().startsWith(UNCONFIRMED_PREFIX);
     }
 
     /**

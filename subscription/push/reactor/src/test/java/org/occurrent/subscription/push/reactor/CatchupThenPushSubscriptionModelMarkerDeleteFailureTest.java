@@ -115,6 +115,48 @@ class CatchupThenPushSubscriptionModelMarkerDeleteFailureTest {
         assertThat(delivered).as("events delivered to the subscription made after the failure whose marker delete failed").contains("X");
     }
 
+    @Test
+    void an_event_the_replay_did_not_read_is_delivered_after_a_restart_when_the_marker_write_failed_after_storing_the_head_and_the_marker_delete_failed_too() {
+        // Given
+        MarkerWhoseDeleteFails marker = new MarkerWhoseDeleteFails(Integer.MAX_VALUE);
+        marker.failTheFirstSaveAfterStoringIt();
+        InMemoryReactivePositionOrderedReader store = historyOf("1", "X");
+        AtomicBoolean firstReplay = new AtomicBoolean(true);
+        // The head already covers X while the first replay does not read it, as if X committed after the head was read.
+        PositionOrderedReader lateCommit = new PositionOrderedReader() {
+            @Override
+            public Flux<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
+                Flux<CloudEvent> read = store.readInPositionOrder(filter, range);
+                return firstReplay.compareAndSet(true, false) ? read.filter(e -> !e.getId().equals("X")) : read;
+            }
+
+            @Override
+            public Mono<Long> currentPosition() {
+                return store.currentPosition();
+            }
+
+            @Override
+            public boolean writesPosition() {
+                return true;
+            }
+        };
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(lateCommit, new PushSubscriptionModel(), marker);
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        Function<CloudEvent, Mono<Void>> handler = e -> Mono.fromRunnable(() -> delivered.add(e.getId()));
+
+        // When the catch-up fails after the marker was stored, so its failure forgets the marker and that delete fails
+        Throwable failure = catchThrowable(() -> model.subscribe("sub", null, StartAt.subscriptionModelDefault(), handler).waitUntilStarted().block(Duration.ofSeconds(5)));
+        assertThat(failure).as("failure of the first catch-up").hasMessageContaining("The marker store accepted the head and then failed");
+        assertThat(marker.deleteAttempts.get()).as("attempts to delete the marker by the failure").isGreaterThanOrEqualTo(1);
+        // A restart is a fresh model over the same marker storage, which has no memory of the failed delete
+        CatchupThenPushSubscriptionModel restarted = new CatchupThenPushSubscriptionModel(lateCommit, new PushSubscriptionModel(), marker);
+        delivered.clear();
+        restarted.subscribe("sub", null, StartAt.subscriptionModelDefault(), handler).waitUntilStarted().block(Duration.ofSeconds(5));
+
+        // Then
+        assertThat(delivered).as("events delivered to the subscription made after a restart following a failure whose marker delete failed").contains("X");
+    }
+
     private static void caughtUp(CatchupThenPushSubscriptionModel model, MarkerWhoseDeleteFails marker) {
         subscribe(model);
         await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(marker.read("sub").hasElement().block()).as("catch-up marker written").isTrue());

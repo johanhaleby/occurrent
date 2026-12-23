@@ -150,7 +150,10 @@ import java.util.function.Supplier;
  * again in this process deletes it once more and replays from the beginning. A catch-up that failed because the
  * checkpoint stored under the id is not a catch-up marker, such as a durable subscription's, does not delete that
  * checkpoint, but a cancel deletes it, even when something else still uses it. After a restart a catch-up that reads a
- * marker the store still holds resumes after it and does not replay a failed event at or below it. Deleting the marker
+ * marker the store still holds resumes after it and does not replay a failed event at or below it. The marker is
+ * written twice, first as unconfirmed, which a catch-up in any process reads as no marker and so replays the whole
+ * history, and then as the marker itself once the first write succeeded. An error from the first write fails the
+ * catch-up, and an error from the second is logged and does not. Deleting the marker
  * by hand is best effort, as a cancel's delete is, so only a subscription under a new id is sure to replay from the
  * beginning, see the "Cancel" section of
  * <a href="https://github.com/johanhaleby/occurrent/blob/main/doc/architecture/decisions/0179-a-catch-up-marker-means-done-on-blocking-and-a-resume-position-on-reactor.md">ADR 179</a>.
@@ -937,7 +940,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     // Waits for the last marker operation for the id, so a subscribe after a cancel reads the marker after the
     // cancel's delete. The head is read after the live feed was registered, which ADR 179 relies on. A marker whose
     // delete has not succeeded reads as absent, after the delete is tried again. One that fails once more keeps the
-    // marker untrusted, and the history is replayed anyway.
+    // marker untrusted, and the history is replayed anyway. An unconfirmed marker reads as absent too, in any process.
     private Mono<ReplayStart> readReplayStart(String subscriptionId, AtomicBoolean storedIsNotAMarker) {
         CheckpointStorage marker = catchupMarker;
         if (marker == null) {
@@ -953,7 +956,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
                         })
                         .then(Mono.just(Optional.<Long>empty()))
                         : marker.read(subscriptionId)
-                        .map(stored -> Optional.of(storedPosition(subscriptionId, stored, storedIsNotAMarker)))
+                        .map(stored -> CatchupMarkers.isUnconfirmed(stored) ? Optional.<Long>empty() : Optional.of(storedPosition(subscriptionId, stored, storedIsNotAMarker)))
                         .defaultIfEmpty(Optional.empty())))
                 .flatMap(storedPosition -> reader.currentPosition()
                         .map(head -> new ReplayStart(storedPosition.orElse(null), head)));
@@ -995,13 +998,22 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
 
     // Stores the head read before this attempt's replay, not the head now (ADR 179). Run only as a queued marker
     // operation. Records the attempt before the save, since a save that errors may still have stored the marker.
+    // Stores an unconfirmed marker first, which a catch-up reads as none, since a save that errors may still have
+    // stored it and the failed catch-up refuses the live events still waiting. An error from the save that follows
+    // does not fail the catch-up, since the marker it may have stored is true by then.
     private Mono<Void> markCaughtUp(String subscriptionId, long attempt, long head) {
         CheckpointStorage marker = catchupMarker;
         return marker == null ? Mono.empty() : Mono.defer(() -> {
                     newestMarkerWriteAttempts.merge(subscriptionId, attempt, Math::max);
-                    return marker.save(subscriptionId, GlobalCheckpoint.of(head));
+                    return marker.save(subscriptionId, CatchupMarkers.unconfirmed(head));
                 })
-                .then(Mono.fromRunnable(() -> markersNotYetDeleted.remove(subscriptionId)));
+                .then(Mono.fromRunnable(() -> markersNotYetDeleted.remove(subscriptionId)))
+                .then(Mono.defer(() -> marker.save(subscriptionId, GlobalCheckpoint.of(head)))
+                        .onErrorResume(error -> {
+                            log.warn("Could not confirm the catch-up marker of subscription {}, so the next catch-up of it may replay its whole history", subscriptionId, error);
+                            return Mono.empty();
+                        }))
+                .then();
     }
 
     // The stored position a catch-up resumes after, null when there is none, and the head read before its replay
