@@ -3584,7 +3584,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 return new CatchupSubscription(subscriptionId, attempt.replay.result, forgotten(subscriptionId, null));
             }
             attempt.replay.result.handedOver(attempt.replay.handle);
-            Subscription resumed = resumeTheLiveDelegate(subscriptionId, liveStart, attempt.replay.takesOver);
+            Subscription resumed = resumeTheLiveDelegate(subscriptionId, liveStart, attempt);
             if (currentAttempt.remove(subscriptionId, attempt)) {
                 runningCatchupSubscriptions.remove(subscriptionId);
             }
@@ -3669,13 +3669,13 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
 
     // Repositioned, since a live delegate that reads no stored position resumes from where it last read, which can lie
     // past the history the replay read
-    private Subscription resumeTheLiveDelegate(String subscriptionId, StartAt liveStart, boolean takesOver) {
+    private Subscription resumeTheLiveDelegate(String subscriptionId, StartAt liveStart, CatchupAttempt attempt) {
         SubscriptionModel liveDelegate = getWrappedSubscriptionModel();
         Subscription resumed;
         if (!(liveStart instanceof StartAtCheckpoint)) {
             resumed = liveDelegate.resumeSubscription(subscriptionId);
-        } else if (takesOver) {
-            resumed = resumeWhereTheTakeoverGoesLive(subscriptionId, liveStart);
+        } else if (attempt.replay.takesOver) {
+            resumed = resumeWhereTheTakeoverGoesLive(subscriptionId, liveStart, attempt);
         } else {
             resumed = repositionableLiveDelegate(subscriptionId).resumeSubscription(subscriptionId, liveStart);
         }
@@ -3692,9 +3692,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     }
 
     // A start(true) of the live delegate can resume the subscription where the live delegate lost the history until the
-    // resume here returns, and it is paused again each time. Throws when the resume is refused while the live delegate
-    // doesn't run the subscription.
-    private Subscription resumeWhereTheTakeoverGoesLive(String subscriptionId, StartAt liveStart) {
+    // resume here returns, and it is paused again each time. A refused resume is tried again while the live delegate
+    // runs the subscription or holds it paused. Throws the refusal when it does neither, and when it holds it paused
+    // once a shutdown began, the replay was cancelled or parked, or the thread was interrupted
+    private Subscription resumeWhereTheTakeoverGoesLive(String subscriptionId, StartAt liveStart, CatchupAttempt attempt) {
         SubscriptionModel liveDelegate = getWrappedSubscriptionModel();
         RepositionableSubscriptions repositionable = repositionableLiveDelegate(subscriptionId);
         SubscriptionAlreadyRunningException resumedMeanwhile = null;
@@ -3705,7 +3706,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 } catch (SubscriptionNotRunningException pausedOrEndedMeanwhile) {
                     // The resume below says which
                 }
-            } else if (resumedMeanwhile != null) {
+            } else if (resumedMeanwhile != null && (!liveDelegate.isPaused(subscriptionId) || askedToEnd(attempt))) {
                 throw resumedMeanwhile;
             }
             try {
@@ -3714,6 +3715,13 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 resumedMeanwhile = e;
             }
         }
+    }
+
+    // A stop isn't asked, since it waits up to LIFECYCLE_WAIT for the handover lock this holds before it stops the live
+    // delegate, so the retries end before that stop stops the live delegate, as the first resume does. A shutdown
+    // doesn't wait for the lock
+    private boolean askedToEnd(CatchupAttempt attempt) {
+        return shuttingDown || attempt.abandoned() || Thread.currentThread().isInterrupted();
     }
 
     /**

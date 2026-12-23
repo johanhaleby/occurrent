@@ -91,6 +91,8 @@ final class HistoryLosingLiveModel implements CheckpointAwareSubscriptionModel, 
     final List<String> subscribePausedCalls = new CopyOnWriteArrayList<>();
     final List<StartAt> subscribePausedStartAts = new CopyOnWriteArrayList<>();
     final List<String> resumeCalls = new CopyOnWriteArrayList<>();
+    // Every start a resume at a given position was asked for, also by a resume that then throws
+    final List<StartAt> resumeAtStartAts = new CopyOnWriteArrayList<>();
     final AtomicInteger startCalls = new AtomicInteger();
     final List<String> restartedFromNow = new CopyOnWriteArrayList<>();
     final List<Checkpoint> lossesReported = new CopyOnWriteArrayList<>();
@@ -278,6 +280,7 @@ final class HistoryLosingLiveModel implements CheckpointAwareSubscriptionModel, 
 
     @Override
     public Subscription resumeSubscription(String subscriptionId, StartAt startAt) {
+        resumeAtStartAts.add(startAt);
         Runnable beforeThisResume = beforeTheNextResumeAt;
         beforeTheNextResumeAt = () -> {
         };
