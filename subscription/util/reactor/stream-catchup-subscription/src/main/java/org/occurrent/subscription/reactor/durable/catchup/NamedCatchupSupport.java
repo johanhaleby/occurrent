@@ -1231,8 +1231,10 @@ final class NamedCatchupSupport {
             }
             // No replay of this model can take the loss over without skipping events, so the subscription stays paused.
             // Recorded in afterPause, which the wrapped model runs only for a run that is still current, so a late report
-            // never reaches a subscription made since. A resume before it is recorded reopens at the lost position and is
-            // paused again.
+            // never reaches a subscription made since. A resume whose wrapped resume ran before it is recorded reopens at
+            // the lost position and is paused again by the reopened run's own report. One that read no loss and whose
+            // wrapped resume ran after it, which reopens the run the record paused, is paused again and refused once it
+            // returned, see refuseIfHistoryLostDuringResume.
             return HistoryLossHandling.takeOver(() -> {
                 record.historyLost = new RecordedLoss(lostFrom, false);
                 String lost = lostFrom.asString();
@@ -2057,7 +2059,8 @@ final class NamedCatchupSupport {
     // as a start(true) of the composition takes them. The first route that holds a replay of the id, or registers the
     // takeover of a lost live start, runs it instead of the wrapped resume, and the routes before it end the resume
     // they counted. Otherwise every route counts the resume until the one wrapped resume returned, so a loss reported
-    // on any route meanwhile waits to see whether the resume replaced the run.
+    // on any route meanwhile waits to see whether the resume replaced the run, and a loss recorded for good meanwhile
+    // pauses the subscription again and refuses the resume.
     Subscription resumeSubscription(String subscriptionId, List<NamedCatchupSupport> routes) {
         // A cold-only composition knows no subscription by id, whether it is shut down or not
         if (!managesNamedSubscriptions()) {
@@ -2109,6 +2112,7 @@ final class NamedCatchupSupport {
                     wake(asked.pauseAsked);
                 }
             }
+            refuseIfHistoryLostDuringResume(subscriptionId, routes);
             return resumedInWrappedModel;
         }
         // No route resumed the wrapped model, so a route counted before the one with the replay asked for nothing. A
@@ -2150,11 +2154,41 @@ final class NamedCatchupSupport {
     }
 
     private void refuseIfHistoryLost(String subscriptionId) {
-        Owned record = owned.get(subscriptionId);
-        RecordedLoss historyLost = record == null ? null : record.historyLost;
+        RecordedLoss historyLost = recordedLoss(subscriptionId);
         if (historyLost != null) {
             throw HistoryLossMessages.resumeRefused(subscriptionId, historyLost.lostFrom(), historyLost.liveStart());
         }
+    }
+
+    private @Nullable RecordedLoss recordedLoss(String subscriptionId) {
+        Owned record = owned.get(subscriptionId);
+        return record == null ? null : record.historyLost;
+    }
+
+    // Once the wrapped resume returned. The wrapped model can pause the run and record a loss for good after the routes
+    // read none and before the wrapped resume ran, and that resume then reopens the subscription where the history is
+    // lost. So the wrapped model pauses it again and the resume is refused with the loss, as one that came after the
+    // record. A loss the reopened run reported itself is refused the same way, since it is lost for good too.
+    private void refuseIfHistoryLostDuringResume(String subscriptionId, List<NamedCatchupSupport> routes) {
+        RecordedLoss historyLost = null;
+        for (NamedCatchupSupport route : routes) {
+            historyLost = route.recordedLoss(subscriptionId);
+            if (historyLost != null) {
+                break;
+            }
+        }
+        if (historyLost == null) {
+            return;
+        }
+        RuntimeException refusal = HistoryLossMessages.resumeRefused(subscriptionId, historyLost.lostFrom(), historyLost.liveStart());
+        try {
+            requireNonNull(named).pauseSubscription(subscriptionId);
+        } catch (SubscriptionNotRunningException alreadyPaused) {
+            // The reopened run reported the loss and the wrapped model paused it already
+        } catch (RuntimeException | Error pauseFailure) {
+            refusal.addSuppressed(pauseFailure);
+        }
+        throw refusal;
     }
 
     // The replay a resume runs, with the launch it runs once the lock of the id is released. A resume that goes to the
