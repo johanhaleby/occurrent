@@ -53,6 +53,7 @@ import org.occurrent.subscription.internal.LongestReplay;
 import reactor.core.Disposable;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.core.publisher.Signal;
 import reactor.core.publisher.SignalType;
 import reactor.core.publisher.Sinks;
 import reactor.core.scheduler.Schedulers;
@@ -120,6 +121,14 @@ import static java.util.Objects.requireNonNull;
  * subscription never started and nothing will start it, and the blocking {@code CancelledSubscription} answers
  * {@code false} for the same cases. Model-wide calls forward to the wrapped model, so give each composition its own
  * wrapped model rather than sharing one.
+ * <p>
+ * The handle a subscribe returns, or a resume that runs a replay, follows a takeover. The wrapped model can lose the
+ * history from the live start a replay handed over, and another replay then takes the subscription over. From when that
+ * replay is registered, {@code waitUntilStarted()} answers how it ended instead of how the first start did, also when
+ * the first start had completed. It completes once the subscription that replay handed over to has started, and fails
+ * when that start fails, or when the replay fails, is cancelled or is shut down before it handed over. While a pause or
+ * a stop keeps the replay from running, it waits. A wait under way moves to the new replay, unless it had already
+ * completed or failed.
  * <p>
  * This class runs an action, a cancel hook and a {@code waitUntilStarted()} handler with none of its locks held, so that
  * code can subscribe, cancel, stop or shut down any subscription. A subscribe that goes straight to live runs the
@@ -439,7 +448,7 @@ final class NamedCatchupSupport {
             release(subscriptionId, record);
             throw e;
         }
-        return new NamedCatchupSubscription(subscriptionId, started);
+        return new NamedCatchupSubscription(subscriptionId, state.outcome(started));
     }
 
     // Runs the first launch of the replay, or parks the replay while this model is stopped. Run by subscribeWithCatchup
@@ -567,7 +576,7 @@ final class NamedCatchupSupport {
                             log.error("Subscription {} went live once its catch-up replay was done, but pausing it as asked for during the replay failed, so it may not be paused.",
                                     subscriptionId, throwable);
                         } else if (takenOverInFlight) {
-                            log.error("The catch-up of subscription {} failed, so its start fails, but the subscription model lost the history from its live start meanwhile and a takeover replay in flight takes the subscription over.",
+                            log.error("The catch-up of subscription {} failed, but the subscription model lost the history from its live start meanwhile and a takeover replay in flight takes the subscription over, so waiting for its start answers how that replay ends.",
                                     subscriptionId, throwable);
                         } else if (takenOver == null) {
                             // A failed replay is a dead subscription, reported to whoever waits AND logged: a caller
@@ -1581,6 +1590,8 @@ final class NamedCatchupSupport {
             // subscription in the wrapped model meanwhile, and the handover pauses it again before it resumes it at the
             // new live start.
             replay.live().close(state);
+            // Before the put, so no launch can have completed the takeover's start yet
+            made.handingOver().follow(state);
             return state;
         });
         if (inFlight != state) {
@@ -1591,6 +1602,9 @@ final class NamedCatchupSupport {
         // takeover that shutdown() cancels.
         if (shutdown) {
             catchingUp.remove(subscriptionId, state);
+            // The handles follow this takeover already and shutdown() may not have seen it. On another thread, since
+            // the lock of the id is held here
+            Schedulers.boundedElastic().schedule(() -> failStart(state, subscriptionId, new SubscriptionModelShutdownException()));
             return null;
         }
         synchronized (state) {
@@ -2053,7 +2067,7 @@ final class NamedCatchupSupport {
         if (resumed.launched() != null) {
             resumed.state().launcher.accept(resumed.launched());
         }
-        return new NamedCatchupSubscription(subscriptionId, started);
+        return new NamedCatchupSubscription(subscriptionId, resumed.state().outcome(started));
     }
 
     private void refuseIfHistoryLost(String subscriptionId) {
@@ -2366,6 +2380,34 @@ final class NamedCatchupSupport {
         // Replaced once a resume or a start(true) runs a replay again that was held because the wrapped model lost its live
         // start, since that hold failed the one before
         volatile Sinks.Empty<Void> started = Sinks.empty();
+        // The latest takeover of the live start this replay handed over, see outcome(..). follow(..) takes no state
+        // monitor, since it runs while the map of replays in flight is updated
+        private final Sinks.Many<CatchupState> takeovers = Sinks.many().replay().latest();
+        private volatile boolean takenOver;
+
+        // Called before the takeover is in catchingUp, so its start is still pending and no waiter's code runs here.
+        // takenOver is set before the emit, so a waiter that drops the result of own already finds the takeover
+        void follow(CatchupState takeover) {
+            synchronized (takeovers) {
+                takenOver = true;
+                takeovers.tryEmitNext(takeover);
+            }
+        }
+
+        // What a handle of this replay answers. It answers own, the start the handle was made with, until a takeover
+        // replays again after the wrapped model lost the live start, and from then on the start of that replay, or of
+        // the takeover that in turn replaces it. So a wait under way moves to the takeover's replay
+        Mono<Void> outcome(Mono<Void> own) {
+            return Mono.defer(() -> {
+                Flux<Signal<Void>> later = takeovers.asFlux().switchMap(takeover -> takeover.outcome(takeover.started.asMono()).materialize());
+                // own answers only if no takeover is registered when its result arrives, since own can have completed
+                // before the loss
+                Mono<Signal<Void>> ownUnlessTakenOver = own.materialize().filter(signal -> !takenOver);
+                return Flux.merge(ownUnlessTakenOver, later)
+                        .next()
+                        .flatMap(signal -> signal.isOnError() ? Mono.<Void>error(requireNonNull(signal.getThrowable())) : Mono.<Void>empty());
+            });
+        }
         // Set under the state monitor while the replay is held because the wrapped model lost the live start it would go
         // live from. resumeSkipsEvents says the replay started after the beginning, so it never runs again.
         volatile boolean heldForLostLiveStart;

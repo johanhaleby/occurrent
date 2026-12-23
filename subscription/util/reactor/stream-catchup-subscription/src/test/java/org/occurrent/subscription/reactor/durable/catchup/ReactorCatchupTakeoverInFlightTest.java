@@ -38,6 +38,7 @@ import java.lang.reflect.Field;
 import java.time.Duration;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -67,11 +68,12 @@ class ReactorCatchupTakeoverInFlightTest {
             wrapped.beforeTheNextSubscribe = () -> reads.set(reader.blockReads());
             wrapped.nextSubscribeThrows = new IllegalStateException("the wrapped subscribe throws after it reported the loss of its live start");
 
-            // When the subscribe's start fails, the takeover hands over, and the wrapped model then loses the history
-            // from the live start that takeover handed over at
+            // When the takeover hands over after the subscribe's handover threw, and the wrapped model then loses the
+            // history from the live start that takeover handed over at
             Subscription subscription = catchup.subscribe(ID, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)),
                     cloudEvent -> Mono.fromRunnable(() -> received.add(cloudEvent.getId())));
-            Throwable started = catchThrowable(() -> subscription.waitUntilStarted().block(Duration.ofSeconds(5)));
+            CompletableFuture<Void> started = subscription.waitUntilStarted().toFuture();
+            boolean pendingDuringTheTakeover = !started.isDone();
             reads.get().tryEmitEmpty();
             reader.readsAgain();
             awaitNoReplayInFlight(catchup);
@@ -80,7 +82,8 @@ class ReactorCatchupTakeoverInFlightTest {
 
             // Then the catch-up takes that loss over too, instead of leaving it to the wrapped model
             assertAll(
-                    () -> assertThat(started).as("what the subscribe's start fails with").hasMessage("the wrapped subscribe throws after it reported the loss of its live start"),
+                    () -> assertThat(pendingDuringTheTakeover).as("whether the start was pending during the takeover replay").isTrue(),
+                    () -> assertThat(started).as("the start, which the takeover answers").succeedsWithin(Duration.ofSeconds(5)),
                     () -> assertThat(wrapped.restartedFromThePresent).as("the positions the wrapped model restarted the subscription from on its own").isEmpty(),
                     () -> assertThat(wrapped.takeOversRun).as("how many losses the wrapped model let the catch-up take over").hasValue(2),
                     () -> assertThat(catchup.isRunning(ID)).as("whether the subscription runs").isTrue(),
@@ -106,7 +109,8 @@ class ReactorCatchupTakeoverInFlightTest {
             wrapped.nextSubscribeThrows = new IllegalStateException("the wrapped subscribe throws after it reported the loss of its live start");
             Subscription subscription = catchup.subscribe(ID, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)),
                     cloudEvent -> Mono.fromRunnable(() -> received.add(cloudEvent.getId())));
-            catchThrowable(() -> subscription.waitUntilStarted().block(Duration.ofSeconds(5)));
+            CompletableFuture<Void> started = subscription.waitUntilStarted().toFuture();
+            boolean pendingDuringTheTakeover = !started.isDone();
             Checkpoint lostLiveStart = wrapped.positionOf(ID);
 
             // When the takeover replay fails, and the subscription is resumed once the reader reads again
@@ -120,6 +124,9 @@ class ReactorCatchupTakeoverInFlightTest {
             // Then the catch-up replays again and resumes the subscription at a new live start, instead of resuming
             // the wrapped model where it lost the history
             assertAll(
+                    () -> assertThat(pendingDuringTheTakeover).as("whether the start was pending during the takeover replay").isTrue(),
+                    () -> assertThat(started).as("the start, which the takeover answers").failsWithin(Duration.ofSeconds(5))
+                            .withThrowableThat().havingRootCause().withMessage("the takeover's read fails"),
                     () -> assertThat(pausedAfterTheFailure).as("whether the subscription was paused once the takeover failed").isTrue(),
                     () -> assertThat(resume).as("what the resume throws").isNull(),
                     () -> assertThat(wrapped.resumedWhereItWasHeld).as("how many times the wrapped model resumed the subscription where it held it").hasValue(0),
