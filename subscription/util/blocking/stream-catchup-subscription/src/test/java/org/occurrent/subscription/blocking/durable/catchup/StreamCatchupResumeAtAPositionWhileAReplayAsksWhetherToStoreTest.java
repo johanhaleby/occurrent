@@ -87,6 +87,10 @@ class StreamCatchupResumeAtAPositionWhileAReplayAsksWhetherToStoreTest {
     private final CountDownLatch inThePredicate = new CountDownLatch(1);
     private final CountDownLatch releaseThePredicate = new CountDownLatch(1);
     private final AtomicReference<Thread> replayThread = new AtomicReference<>();
+    private final AtomicBoolean holdUpTheReplayTheResumeStarts = new AtomicBoolean();
+    private final CountDownLatch theResumedReplayInThePredicate = new CountDownLatch(1);
+    private final CountDownLatch releaseTheResumedReplay = new CountDownLatch(1);
+    private final AtomicReference<Integer> firstAskOfTheResumedReplay = new AtomicReference<>();
     private final InMemorySubscriptionModel inMemory = new InMemorySubscriptionModel();
     private final InMemorySubscriptionModel inMemoryOfTheRestart = new InMemorySubscriptionModel();
     private final InMemoryEventStore eventStore = new InMemoryEventStore(inMemory);
@@ -123,6 +127,7 @@ class StreamCatchupResumeAtAPositionWhileAReplayAsksWhetherToStoreTest {
     @AfterEach
     void shutdown() {
         releaseThePredicate.countDown();
+        releaseTheResumedReplay.countDown();
         if (catchup != null) {
             catchup.shutdown();
         }
@@ -174,6 +179,7 @@ class StreamCatchupResumeAtAPositionWhileAReplayAsksWhetherToStoreTest {
         // Given
         aSubscribeReplayInThePredicate();
         catchup.pauseSubscription(ID);
+        holdUpTheReplayTheResumeStarts.set(true);
 
         // When
         CompletableFuture<Subscription> resume = resumeAtUntilItReturnsOrWaitsForTheReplay(given);
@@ -182,6 +188,8 @@ class StreamCatchupResumeAtAPositionWhileAReplayAsksWhetherToStoreTest {
 
         // Then
         assertThat(resume).as("the resume").succeedsWithin(WAIT);
+        assertThat(theResumedReplayInThePredicate.await(WAIT.toSeconds(), TimeUnit.SECONDS)).as("the replay the resume started asks whether to store a position").isTrue();
+        assertThat(firstAskOfTheResumedReplay.get()).as("the first position the replay the resume started asks about").isEqualTo(given + 1);
         assertTheGivenPositionIsStoredAndARestartDeliversEveryEventAfterIt(given);
     }
 
@@ -603,7 +611,17 @@ class StreamCatchupResumeAtAPositionWhileAReplayAsksWhetherToStoreTest {
 
     private boolean storesThePositionOf(CloudEvent event) {
         holdUpTheReplayAt(event);
+        holdUpTheReplayTheResumeStartedAt(event);
         return true;
+    }
+
+    // The replay a resume starts in place of one a pause held stores each position it delivers, so it is held at its
+    // first ask until the test ends, as a crash there would leave it
+    private void holdUpTheReplayTheResumeStartedAt(CloudEvent event) {
+        if (holdUpTheReplayTheResumeStarts.get() && Thread.currentThread() != replayThread.get() && firstAskOfTheResumedReplay.compareAndSet(null, positionOf(event))) {
+            theResumedReplayInThePredicate.countDown();
+            HookedSubscriptionModel.awaitLatch(releaseTheResumedReplay);
+        }
     }
 
     private void holdUpTheReplayAt(CloudEvent event) {
