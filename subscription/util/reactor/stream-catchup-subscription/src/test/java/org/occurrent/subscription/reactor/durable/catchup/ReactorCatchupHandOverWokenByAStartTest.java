@@ -67,7 +67,6 @@ import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertAll;
-import static org.occurrent.subscription.reactor.durable.catchup.ReactorCatchupSubscriptionIdsThrowTest.awaitNoReplayInFlight;
 
 /**
  * A start(true) holds the pause of a replay that finishes inside the wrapped start, so that replay waits to hand over.
@@ -635,7 +634,7 @@ class ReactorCatchupHandOverWokenByAStartTest {
                 .waitUntilStarted().block(DEADLINE);
         catchup.subscribe(SECOND, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), new BlockingAction(cloudEvent -> false))
                 .waitUntilStarted().block(DEADLINE);
-        awaitNoReplayInFlight(catchup);
+        await().atMost(DEADLINE).until(() -> !catchup.isCatchingUp(FIRST) && !catchup.isCatchingUp(SECOND));
         HistoryLossHandling.TakeOver takeOver = report(wrapped, FIRST, wrapped.positionOf(FIRST), new Run());
         report(wrapped, SECOND, wrapped.positionOf(SECOND), new Run());
         wrapped.pauseSubscription(FIRST);
@@ -680,7 +679,7 @@ class ReactorCatchupHandOverWokenByAStartTest {
             }
             start.join(DEADLINE.toMillis());
             readsOfFirst.join(DEADLINE.toMillis());
-            awaitNoReplayInFlight(catchup);
+            await().atMost(DEADLINE).until(() -> !catchup.isCatchingUp(FIRST));
             // A handover pauses the wrapped subscription under the monitor of its replay
             synchronized (taking) {
                 assertThat(readFailure.get()).as("failure of the reads of " + FIRST).isNull();
@@ -836,7 +835,7 @@ class ReactorCatchupHandOverWokenByAStartTest {
             });
             catchup.subscribe(LOSING, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), losingAction)
                     .waitUntilStarted().block(DEADLINE);
-            awaitNoReplayInFlight(catchup);
+            await().atMost(DEADLINE).until(() -> !catchup.isCatchingUp(LOSING));
             losingCatchupsBeforeTheLoss = losingCatchupsStarted.size();
             takeOver = report(wrapped, LOSING, wrapped.positionOf(LOSING), new Run());
 
