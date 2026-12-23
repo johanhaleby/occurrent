@@ -19,6 +19,7 @@ package org.occurrent.subscription.blocking.durable;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.CheckpointWriteCondition;
@@ -38,6 +39,7 @@ import static org.occurrent.subscription.util.predicate.EveryN.everyEvent;
  * the carrier thread, these tests pass whether or not a monitor is held.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
+@Tag("one-carrier-thread")
 class DurableSubscriptionModelOnOneCarrierThreadTest {
 
     private static final Duration INTERVAL = Duration.ofMillis(200);
