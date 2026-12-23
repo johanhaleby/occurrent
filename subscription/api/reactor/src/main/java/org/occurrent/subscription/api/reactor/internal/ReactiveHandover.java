@@ -1396,11 +1396,17 @@ public final class ReactiveHandover<T, K> {
         // with nothing read. Set once this catch-up is let through, so code this handover runs that asks for it before
         // then isn't held up by the wait
         AtomicBoolean liveFeedAwaited = new AtomicBoolean(source.passLiveFeedNow());
+        // Set once the marker read starts, so a failure before it, the wait for the live feed included, forgets nothing.
+        // Before that read a source can't tell whether what is stored under its id is its own marker. A read that
+        // starts and fails still forgets, as before the wait was added
+        AtomicBoolean markerReadStarted = new AtomicBoolean();
         Mono<Boolean> alreadyDone = (liveFeedAwaited.get()
-                ? source.isAlreadyCaughtUp()
+                ? source.isAlreadyCaughtUp().doOnSubscribe(ignored -> markerReadStarted.set(true))
                 : Mono.defer(source::awaitLiveFeed)
                 .doOnNext(liveFeedAwaited::set)
-                .flatMap(ready -> ready ? source.isAlreadyCaughtUp() : Mono.<Boolean>error(CatchupStopped.INSTANCE)))
+                .flatMap(ready -> ready
+                        ? source.isAlreadyCaughtUp().doOnSubscribe(ignored -> markerReadStarted.set(true))
+                        : Mono.<Boolean>error(CatchupStopped.INSTANCE)))
                 .cache();
         // Tracks whether replayStarted() ran and replayCompleted() has not yet closed it out, so the error handler
         // below knows whether there is a replay lifecycle left open to abandon, rather than calling replayAbandoned()
@@ -1682,7 +1688,7 @@ public final class ReactiveHandover<T, K> {
                     }
                     try {
                         failed(error, source, catchupDone, replayOpen, pause, myDrain, holdsReplayTurn, deliversLive,
-                                refusedForAnotherFailure, markerMayBeWritten);
+                                refusedForAnotherFailure, markerReadStarted, markerMayBeWritten);
                     } finally {
                         // After failed(..) has marked this handover failing, so a stop that finds no catch-up running
                         // lets that failure answer the payloads.
@@ -2301,7 +2307,7 @@ public final class ReactiveHandover<T, K> {
     // payload its own code was told was queued still gets its delivery. A later one only tells its own caller.
     private void failed(Throwable error, Source<T> source, Sinks.One<Boolean> catchupDone, AtomicBoolean replayOpen,
                         Sinks.Empty<Void> pause, AtomicReference<Drain<T>> myDrain, AtomicBoolean holdsReplayTurn,
-                        AtomicBoolean deliversLive, AtomicBoolean refusedForAnotherFailure,
+                        AtomicBoolean deliversLive, AtomicBoolean refusedForAnotherFailure, AtomicBoolean markerReadStarted,
                         AtomicBoolean markerMayBeWritten) {
         abandonReplayWithoutMasking(source, replayOpen);
         // This catch-up's own drain goes with its failure, so a payload left in the live sink cannot count it down
@@ -2363,8 +2369,17 @@ public final class ReactiveHandover<T, K> {
                     + "\"Cancel\" section of ADR 179. " + SharedStorageMessages.MARKER_WHEN_SEVERAL_INSTANCES_RUN_IT + " "
                     + SharedStorageMessages.NEW_ID_WHEN_SEVERAL_INSTANCES_RUN_IT, noun, noun, error);
         }
+        // A catch-up that failed before its marker read started, in the wait for the live feed, can't know that what is
+        // stored under its id is its own marker, so it forgets nothing of its own. The live source read its marker
+        // before it went live.
         Source<T> live = liveSource.get();
-        List<Source<T>> sources = live == null || live == source ? List.of(source) : List.of(source, live);
+        List<Source<T>> sources = new ArrayList<>(2);
+        if (markerReadStarted.get()) {
+            sources.add(source);
+        }
+        if (live != null && live != source) {
+            sources.add(live);
+        }
         // The pause and the replay turn stay held until this handover is failing, so a catch-up waiting for either
         // sees the failure when it resumes. A replay that runs meanwhile without waiting for this failure checks for the
         // failure before and after it writes the marker, see recordMarker in catchUp(..).

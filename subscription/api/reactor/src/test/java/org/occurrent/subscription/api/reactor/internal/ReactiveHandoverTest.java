@@ -53,6 +53,7 @@ import java.util.Random;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.CountDownLatch;
@@ -1410,6 +1411,49 @@ class ReactiveHandoverTest {
         assertThat(catchUp.get(5, TimeUnit.SECONDS)).isTrue();
         accepted.get(5, TimeUnit.SECONDS);
         assertThat(delivered).containsExactly("L1");
+    }
+
+    @Test
+    void a_catch_up_whose_wait_for_the_live_feed_fails_before_it_read_its_marker_forgets_nothing() {
+        ReactiveHandover<String, String> handover = handover(new CopyOnWriteArrayList<>());
+        IllegalStateException waitFailed = new IllegalStateException("the wait for the live feed failed");
+        AtomicInteger forgotten = new AtomicInteger();
+        ReactiveHandover.Source<String> source = new ReactiveHandover.Source<>() {
+            @Override
+            public boolean passLiveFeedNow() {
+                return false;
+            }
+
+            @Override
+            public Mono<Boolean> awaitLiveFeed() {
+                return Mono.error(waitFailed);
+            }
+
+            @Override
+            public Mono<Boolean> isAlreadyCaughtUp() {
+                return Mono.just(false);
+            }
+
+            @Override
+            public Flux<String> replay() {
+                return Flux.empty();
+            }
+
+            @Override
+            public Mono<Void> markCaughtUp() {
+                return Mono.empty();
+            }
+
+            @Override
+            public Mono<Void> forgetCaughtUp() {
+                return Mono.fromRunnable(forgotten::incrementAndGet);
+            }
+        };
+
+        CompletableFuture<Boolean> catchUp = handover.catchUp(source).toFuture();
+
+        assertThat(catchThrowable(() -> catchUp.get(5, TimeUnit.SECONDS))).hasCause(waitFailed);
+        assertThat(forgotten).as("checkpoints forgotten").hasValue(0);
     }
 
     // The source is asked on the thread that called catchUp(..), before any pipeline exists, and asking it can take
