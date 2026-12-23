@@ -27,12 +27,18 @@ import org.occurrent.eventstore.api.reactor.PositionOrderedReader;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import org.occurrent.filter.Filter;
 import org.occurrent.subscription.CatchupThenLiveOptions;
+import org.occurrent.subscription.Checkpoint;
+import org.occurrent.subscription.CheckpointWriteCondition;
 import org.occurrent.subscription.RoutingOutcome;
 import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.api.reactor.CheckpointStorage;
 import org.occurrent.subscription.api.reactor.Subscription;
 import org.occurrent.subscription.inmemory.reactor.InMemoryCheckpointStorage;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Scheduler;
+import reactor.core.scheduler.Schedulers;
+import reactor.test.scheduler.VirtualTimeScheduler;
 
 import java.net.URI;
 import java.time.Duration;
@@ -42,7 +48,9 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -184,6 +192,34 @@ class CatchupThenPushSubscriptionModelBufferOverflowTest {
         assertThat(marker.read(ID).block()).as("catch-up marker").isNotNull();
     }
 
+    /** Retrying a failed delete keeps the catch-up marker that a new subscription stored under the same id. */
+    @Test
+    void a_retry_of_a_failed_marker_delete_leaves_the_marker_a_new_subscription_stored_under_the_same_id() {
+        // The retry is delayed on the parallel scheduler, so this clock holds it until the new subscription has its marker
+        VirtualTimeScheduler retryClock = VirtualTimeScheduler.create();
+        Schedulers.setFactory(new Schedulers.Factory() {
+            @Override
+            public Scheduler newParallel(int parallelism, ThreadFactory threadFactory) {
+                return retryClock;
+            }
+        });
+        try {
+            MarkerWhoseFirstDeleteFails storage = new MarkerWhoseFirstDeleteFails(marker);
+            CatchupThenPushSubscriptionModel model = overflowWhileLive(storage, new CopyOnWriteArrayList<>());
+            await().atMost(WAIT).untilAsserted(() -> assertThat(storage.deletes).as("deletes of the catch-up marker").hasValue(1));
+            model.cancelSubscription(ID);
+            model.subscribe(ID, null, StartAt.subscriptionModelDefault(), recordInto(new CopyOnWriteArrayList<>())).waitUntilStarted().block(WAIT);
+            Checkpoint newMarker = marker.read(ID).block();
+            assertThat(newMarker).as("catch-up marker of the new subscription").isNotNull();
+
+            retryClock.advanceTimeBy(Duration.ofSeconds(1));
+
+            assertThat(marker.read(ID).block()).as("catch-up marker of the new subscription after the retry").isEqualTo(newMarker);
+        } finally {
+            Schedulers.resetFactory();
+        }
+    }
+
     private void a_write_the_buffer_has_no_room_for_before_live_stops_later_writes(Hold hold) {
         List<String> delivered = new CopyOnWriteArrayList<>();
         String refused = overflowBeforeLive(hold, delivered).refused();
@@ -208,10 +244,14 @@ class CatchupThenPushSubscriptionModelBufferOverflowTest {
     // Live with h1 delivered and the marker written, then "refused" is written while the handler holds "slow", the one
     // event the buffer has room for. Returns once "slow" is delivered.
     private CatchupThenPushSubscriptionModel overflowWhileLive(List<String> delivered) {
+        return overflowWhileLive(marker, delivered);
+    }
+
+    private CatchupThenPushSubscriptionModel overflowWhileLive(CheckpointStorage markerStorage, List<String> delivered) {
         CountDownLatch slowEntered = new CountDownLatch(1);
         CountDownLatch releaseSlow = new CountDownLatch(1);
         write("h1");
-        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(readerOf(store, NOTHING, NOTHING), feed, marker, bufferOfOne());
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(readerOf(store, NOTHING, NOTHING), feed, markerStorage, bufferOfOne());
         model.subscribe(ID, null, StartAt.subscriptionModelDefault(), holdingOn("slow", slowEntered, releaseSlow, delivered)).waitUntilStarted().block(WAIT);
         await().atMost(WAIT).untilAsserted(() -> assertThat(marker.read(ID).block()).as("catch-up marker once live").isNotNull());
         CompletableFuture<Void> slow = writeAsync("slow");
@@ -356,6 +396,37 @@ class CatchupThenPushSubscriptionModelBufferOverflowTest {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("Interrupted while waiting for the latch", e);
+        }
+    }
+
+    private static final class MarkerWhoseFirstDeleteFails implements CheckpointStorage {
+        private final CheckpointStorage backing;
+        private final AtomicInteger deletes = new AtomicInteger();
+
+        private MarkerWhoseFirstDeleteFails(CheckpointStorage backing) {
+            this.backing = backing;
+        }
+
+        @Override
+        public Mono<Checkpoint> read(String subscriptionId) {
+            return backing.read(subscriptionId);
+        }
+
+        @Override
+        public Mono<Checkpoint> save(String subscriptionId, Checkpoint checkpoint, CheckpointWriteCondition writeCondition) {
+            return backing.save(subscriptionId, checkpoint, writeCondition);
+        }
+
+        @Override
+        public Mono<Long> writeVersion(String subscriptionId) {
+            return backing.writeVersion(subscriptionId);
+        }
+
+        @Override
+        public Mono<Void> delete(String subscriptionId) {
+            return Mono.defer(() -> deletes.incrementAndGet() == 1
+                    ? Mono.error(new RuntimeException("The marker store is unavailable"))
+                    : backing.delete(subscriptionId));
         }
     }
 }
