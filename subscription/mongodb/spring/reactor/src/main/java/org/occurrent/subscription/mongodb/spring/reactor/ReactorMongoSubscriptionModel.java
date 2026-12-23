@@ -1462,6 +1462,24 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         return shutdown || internalSubscription == null ? null : internalSubscription.latestRun;
     }
 
+    /**
+     * Internal, not part of the public API, see {@link NativeRuns#pauseRun(String, NativeRun)}. Pauses as
+     * {@link #pauseSubscription(String)} does, with the run checked under the same monitor.
+     */
+    @Override
+    public boolean pauseRun(String subscriptionId, NativeRun run) {
+        Run paused;
+        synchronized (this) {
+            InternalSubscription internalSubscription = runningSubscriptions.get(subscriptionId);
+            if (shutdown || internalSubscription == null || internalSubscription.latestRun != run) {
+                return false;
+            }
+            paused = pause(subscriptionId);
+        }
+        closeOutsideTheMonitor(paused);
+        return true;
+    }
+
     private boolean isKnown(String subscriptionId) {
         return runningSubscriptions.containsKey(subscriptionId) || pausedSubscriptions.containsKey(subscriptionId);
     }

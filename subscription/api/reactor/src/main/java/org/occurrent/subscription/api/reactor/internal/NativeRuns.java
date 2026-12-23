@@ -33,4 +33,13 @@ public interface NativeRuns {
      * holds no such subscription or has started no run for it.
      */
     @Nullable NativeRun latestRun(String subscriptionId);
+
+    /**
+     * Pauses {@code subscriptionId} as {@code pauseSubscription} does, but only while {@code run} is the run the model
+     * started last for it and is still open, checked and paused in one step, so a subscription made under the id since
+     * {@code run} was read keeps running.
+     *
+     * @return {@code true} when the model paused {@code run}, {@code false} when it paused nothing.
+     */
+    boolean pauseRun(String subscriptionId, NativeRun run);
 }

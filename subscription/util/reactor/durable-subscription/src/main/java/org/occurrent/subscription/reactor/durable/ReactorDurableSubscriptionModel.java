@@ -522,6 +522,27 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
     }
 
     /**
+     * Internal, not part of the public API, see {@link NativeRuns#pauseRun(String, NativeRun)}. Passes the pause to the
+     * wrapped model as {@link #pauseSubscription(String)} does, and pauses nothing when the wrapped model names no runs
+     * or this model is starting the subscription again there, which starts a run of its own.
+     */
+    @Override
+    public boolean pauseRun(String subscriptionId, NativeRun run) {
+        if (!(delegate instanceof NativeRuns runs)) {
+            return false;
+        }
+        final List<KeptLifecycle> passing = new ArrayList<>();
+        if (keepingOrCountPassing(subscriptionId, passing) != null) {
+            return false;
+        }
+        try {
+            return runs.pauseRun(subscriptionId, run);
+        } finally {
+            passEnded(subscriptionId, passing);
+        }
+    }
+
+    /**
      * The wrapped model's {@link HistoryLossReportingSubscriptions#subscribeFailingIfStartLost(SubscriptionFilter, StartAt)},
      * which stores no checkpoint, as {@link #subscribe(SubscriptionFilter, StartAt)} doesn't.
      *
@@ -2863,24 +2884,34 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
     // the wrapped model only once the call has returned. It is a call decided too, see wrappedCallDecided, so a cancel
     // of the id made meanwhile completes only once it has returned.
     private @Nullable Subscription passOrKeep(SubscriptionModel delegate, String subscriptionId, boolean pause) {
-        final @Nullable KeptLifecycle keeping;
         final List<KeptLifecycle> passing = new ArrayList<>();
-        synchronized (positionLock) {
-            keeping = keeping(subscriptionId);
-            if (keeping == null) {
-                countPassing(subscriptionId, passing);
-                wrappedCallDecided(subscriptionId);
-            }
-        }
+        final @Nullable KeptLifecycle keeping = keepingOrCountPassing(subscriptionId, passing);
         if (keeping != null) {
             return keep(delegate, subscriptionId, keeping, pause);
         }
         try {
             return pass(delegate, subscriptionId, pause);
         } finally {
-            wrappedCallEnded(subscriptionId);
-            passing.forEach(this::passed);
+            passEnded(subscriptionId, passing);
         }
+    }
+
+    // The state kept while startAgainInWrappedModel starts the subscription again, or null when a call passes to the
+    // wrapped model, counted against what passing gets, until passEnded
+    private @Nullable KeptLifecycle keepingOrCountPassing(String subscriptionId, List<KeptLifecycle> passing) {
+        synchronized (positionLock) {
+            @Nullable KeptLifecycle keeping = keeping(subscriptionId);
+            if (keeping == null) {
+                countPassing(subscriptionId, passing);
+                wrappedCallDecided(subscriptionId);
+            }
+            return keeping;
+        }
+    }
+
+    private void passEnded(String subscriptionId, List<KeptLifecycle> passing) {
+        wrappedCallEnded(subscriptionId);
+        passing.forEach(this::passed);
     }
 
     // Called under positionLock. Counts a call that passes to the wrapped model against each subscription of the id
