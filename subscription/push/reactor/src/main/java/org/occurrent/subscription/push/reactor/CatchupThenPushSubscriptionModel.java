@@ -423,6 +423,13 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
             }
 
             @Override
+            public Mono<Void> confirmCaughtUp() {
+                // Queued behind the marker write and ahead of any forget a later failure queues, so that forget
+                // deletes what this stores
+                return Mono.defer(() -> afterTheLastMarkerOperation(subscriptionId, confirmMarker(subscriptionId, attempt, attemptStart.get().head())));
+            }
+
+            @Override
             public void liveDrained() {
                 // Kept registered until here rather than dropped when the catch-up reports done, because the payloads
                 // buffered while the history was read are delivered after that and each of them exactly once. A
@@ -998,22 +1005,35 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
 
     // Stores the head read before this attempt's replay, not the head now (ADR 179). Run only as a queued marker
     // operation. Records the attempt before the save, since a save that errors may still have stored the marker.
-    // Stores an unconfirmed marker first, which a catch-up reads as none, since a save that errors may still have
-    // stored it and the failed catch-up refuses the live events still waiting. An error from the save that follows
-    // does not fail the catch-up, since the marker it may have stored is true by then.
+    // Stores it unconfirmed, which a catch-up reads as none, since the live events the catch-up still holds can be
+    // refused by a failure until each of them is delivered, and a forget after that failure can fail.
     private Mono<Void> markCaughtUp(String subscriptionId, long attempt, long head) {
         CheckpointStorage marker = catchupMarker;
         return marker == null ? Mono.empty() : Mono.defer(() -> {
                     newestMarkerWriteAttempts.merge(subscriptionId, attempt, Math::max);
                     return marker.save(subscriptionId, CatchupMarkers.unconfirmed(head));
                 })
-                .then(Mono.fromRunnable(() -> markersNotYetDeleted.remove(subscriptionId)))
-                .then(Mono.defer(() -> marker.save(subscriptionId, GlobalCheckpoint.of(head)))
-                        .onErrorResume(error -> {
-                            log.warn("Could not confirm the catch-up marker of subscription {}, so the next catch-up of it may replay its whole history", subscriptionId, error);
-                            return Mono.empty();
-                        }))
-                .then();
+                .then(Mono.fromRunnable(() -> markersNotYetDeleted.remove(subscriptionId)));
+    }
+
+    // Stores the head the attempt's unconfirmed marker holds as one a catch-up resumes after, once the handover
+    // delivered every live event it held for that attempt. Run only as a queued marker operation. Stores nothing when
+    // the attempt wrote no marker, when a later attempt wrote its own, or when a delete ran or is owed since, so a
+    // forget queued ahead of it is not undone. After an error the unconfirmed marker stays, so the next catch-up replays
+    // the whole history rather than skipping any of it.
+    private Mono<Void> confirmMarker(String subscriptionId, long attempt, long head) {
+        CheckpointStorage marker = catchupMarker;
+        return marker == null ? Mono.empty() : Mono.defer(() -> {
+                    Long newestWriter = newestMarkerWriteAttempts.get(subscriptionId);
+                    if (newestWriter == null || newestWriter != attempt || markersNotYetDeleted.contains(subscriptionId)) {
+                        return Mono.<Void>empty();
+                    }
+                    return marker.save(subscriptionId, GlobalCheckpoint.of(head)).then();
+                })
+                .onErrorResume(error -> {
+                    log.warn("Could not confirm the catch-up marker of subscription {}, so the next catch-up of it may replay its whole history", subscriptionId, error);
+                    return Mono.empty();
+                });
     }
 
     // The stored position a catch-up resumes after, null when there is none, and the head read before its replay

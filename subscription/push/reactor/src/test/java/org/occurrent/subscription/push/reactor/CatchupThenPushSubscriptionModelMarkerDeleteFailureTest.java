@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Test;
 import org.occurrent.eventstore.api.PositionRange;
 import org.occurrent.eventstore.api.reactor.PositionOrderedReader;
 import org.occurrent.filter.Filter;
+import org.occurrent.subscription.CatchupThenLiveOptions;
 import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.CheckpointWriteCondition;
 import org.occurrent.subscription.StartAt;
@@ -23,7 +24,9 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
@@ -157,6 +160,57 @@ class CatchupThenPushSubscriptionModelMarkerDeleteFailureTest {
         assertThat(delivered).as("events delivered to the subscription made after a restart following a failure whose marker delete failed").contains("X");
     }
 
+    @Test
+    void an_event_the_replay_did_not_read_is_delivered_after_a_restart_when_the_live_buffer_overflowed_while_the_marker_was_stored_and_the_marker_delete_failed() {
+        // Given
+        MarkerWhoseDeleteFails marker = new MarkerWhoseDeleteFails(Integer.MAX_VALUE);
+        PushSubscriptionModel feed = new PushSubscriptionModel();
+        InMemoryReactivePositionOrderedReader store = historyOf("1", "X");
+        AtomicBoolean firstReplay = new AtomicBoolean(true);
+        // The head already covers X while the first replay does not read it, as if X committed after the head was read.
+        PositionOrderedReader lateCommit = new PositionOrderedReader() {
+            @Override
+            public Flux<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
+                Flux<CloudEvent> read = store.readInPositionOrder(filter, range);
+                return firstReplay.compareAndSet(true, false) ? read.filter(e -> !e.getId().equals("X")) : read;
+            }
+
+            @Override
+            public Mono<Long> currentPosition() {
+                return store.currentPosition();
+            }
+
+            @Override
+            public boolean writesPosition() {
+                return true;
+            }
+        };
+        // X reaches the catch-up only live, and Y finds no room left in its buffer of one, while the marker is stored
+        AtomicReference<Throwable> overflow = new AtomicReference<>();
+        marker.whileTheFirstSaveRuns(() -> {
+            feed.accept(event("X")).subscribe(null, refused -> {
+            });
+            return feed.accept(event("Y")).doOnError(overflow::set).onErrorResume(refused -> Mono.empty());
+        });
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(lateCommit, feed, marker, new CatchupThenLiveOptions(CatchupThenLiveOptions.DEFAULT_DEDUP_CACHE_SIZE, 1));
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        Function<CloudEvent, Mono<Void>> handler = e -> Mono.fromRunnable(() -> delivered.add(e.getId()));
+
+        // When the overflow fails the catch-up after its marker was stored, so its failure forgets the marker and that delete fails
+        Throwable failure = catchThrowable(() -> model.subscribe("sub", null, StartAt.subscriptionModelDefault(), handler).waitUntilStarted().block(Duration.ofSeconds(5)));
+        assertThat(overflow.get()).as("the live event the buffer had no room for").hasMessageContaining("buffer overflowed");
+        assertThat(failure).as("failure of the first catch-up").isNotNull();
+        assertThat(delivered).as("events delivered by the failed catch-up").doesNotContain("X");
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(marker.deleteAttempts.get()).as("attempts to delete the marker by the failure").isGreaterThanOrEqualTo(1));
+        // A restart is a fresh model over the same marker storage, which has no memory of the failed delete
+        CatchupThenPushSubscriptionModel restarted = new CatchupThenPushSubscriptionModel(lateCommit, new PushSubscriptionModel(), marker);
+        delivered.clear();
+        restarted.subscribe("sub", null, StartAt.subscriptionModelDefault(), handler).waitUntilStarted().block(Duration.ofSeconds(5));
+
+        // Then
+        assertThat(delivered).as("events delivered to the subscription made after a restart following an overflow whose marker delete failed").contains("X");
+    }
+
     private static void caughtUp(CatchupThenPushSubscriptionModel model, MarkerWhoseDeleteFails marker) {
         subscribe(model);
         await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(marker.read("sub").hasElement().block()).as("catch-up marker written").isTrue());
@@ -183,6 +237,7 @@ class CatchupThenPushSubscriptionModelMarkerDeleteFailureTest {
         private final AtomicInteger failuresLeft;
         private final AtomicInteger deleteAttempts = new AtomicInteger();
         private final AtomicBoolean firstSaveFailsAfterStoring = new AtomicBoolean();
+        private final AtomicReference<Supplier<Mono<Void>>> whileFirstSaveRuns = new AtomicReference<>();
 
         private MarkerWhoseDeleteFails(int failures) {
             this.failuresLeft = new AtomicInteger(failures);
@@ -197,10 +252,16 @@ class CatchupThenPushSubscriptionModelMarkerDeleteFailureTest {
             firstSaveFailsAfterStoring.set(true);
         }
 
+        private void whileTheFirstSaveRuns(Supplier<Mono<Void>> action) {
+            whileFirstSaveRuns.set(action);
+        }
+
         @Override
         public Mono<Checkpoint> save(String subscriptionId, Checkpoint checkpoint, CheckpointWriteCondition writeCondition) {
-            return backing.save(subscriptionId, checkpoint, writeCondition).flatMap(saved -> firstSaveFailsAfterStoring.compareAndSet(true, false)
-                    ? Mono.error(new RuntimeException("The marker store accepted the head and then failed")) : Mono.just(saved));
+            Supplier<Mono<Void>> action = whileFirstSaveRuns.getAndSet(null);
+            Mono<Void> whileSaving = action == null ? Mono.empty() : Mono.defer(action);
+            return whileSaving.then(backing.save(subscriptionId, checkpoint, writeCondition).flatMap(saved -> firstSaveFailsAfterStoring.compareAndSet(true, false)
+                    ? Mono.error(new RuntimeException("The marker store accepted the head and then failed")) : Mono.just(saved)));
         }
 
         @Override
