@@ -15,6 +15,7 @@ import org.occurrent.subscription.api.reactor.Subscription;
 import org.occurrent.subscription.inmemory.reactor.InMemoryCheckpointStorage;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.core.publisher.Sinks;
 
 import java.net.URI;
 import java.time.Duration;
@@ -209,6 +210,61 @@ class CatchupThenPushSubscriptionModelMarkerDeleteFailureTest {
 
         // Then
         assertThat(delivered).as("events delivered to the subscription made after a restart following an overflow whose marker delete failed").contains("X");
+    }
+
+    @Test
+    void an_event_the_replay_did_not_read_is_delivered_after_a_restart_when_it_arrived_live_while_the_marker_was_stored_and_was_cancelled_before_its_delivery_completed_and_the_marker_delete_failed() {
+        // Given
+        MarkerWhoseDeleteFails marker = new MarkerWhoseDeleteFails(Integer.MAX_VALUE);
+        PushSubscriptionModel feed = new PushSubscriptionModel();
+        InMemoryReactivePositionOrderedReader store = historyOf("1", "X");
+        AtomicBoolean firstReplay = new AtomicBoolean(true);
+        // The head already covers X while the first replay does not read it, as if X committed after the head was read.
+        PositionOrderedReader lateCommit = new PositionOrderedReader() {
+            @Override
+            public Flux<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
+                Flux<CloudEvent> read = store.readInPositionOrder(filter, range);
+                return firstReplay.compareAndSet(true, false) ? read.filter(e -> !e.getId().equals("X")) : read;
+            }
+
+            @Override
+            public Mono<Long> currentPosition() {
+                return store.currentPosition();
+            }
+
+            @Override
+            public boolean writesPosition() {
+                return true;
+            }
+        };
+        // X reaches the catch-up only live, while the marker is stored
+        marker.whileTheFirstSaveRuns(() -> {
+            feed.accept(event("X")).subscribe(null, refused -> {
+            });
+            return Mono.empty();
+        });
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(lateCommit, feed, marker);
+        AtomicInteger deliveriesOfX = new AtomicInteger();
+        Sinks.Empty<Void> xHandled = Sinks.empty();
+        Function<CloudEvent, Mono<Void>> stuckOnX = e -> e.getId().equals("X")
+                ? Mono.defer(() -> {
+                    deliveriesOfX.incrementAndGet();
+                    return xHandled.asMono();
+                })
+                : Mono.empty();
+
+        // When the first live delivery of X never completes, and the cancel that ends it fails to delete the marker
+        catchThrowable(() -> model.subscribe("sub", null, StartAt.subscriptionModelDefault(), stuckOnX).waitUntilStarted().block(Duration.ofSeconds(5)));
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(deliveriesOfX.get()).as("deliveries of X to the handler").isEqualTo(1));
+        model.cancelSubscription("sub");
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(marker.deleteAttempts.get()).as("attempts to delete the marker by the cancel").isGreaterThanOrEqualTo(1));
+        // A restart is a fresh model over the same marker storage, which has no memory of the failed delete
+        CatchupThenPushSubscriptionModel restarted = new CatchupThenPushSubscriptionModel(lateCommit, new PushSubscriptionModel(), marker);
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        restarted.subscribe("sub", null, StartAt.subscriptionModelDefault(), e -> Mono.fromRunnable(() -> delivered.add(e.getId()))).waitUntilStarted().block(Duration.ofSeconds(5));
+
+        // Then
+        assertThat(delivered).as("events delivered to the subscription made after a restart following a cancel during the live delivery of X whose marker delete failed").contains("X");
     }
 
     private static void caughtUp(CatchupThenPushSubscriptionModel model, MarkerWhoseDeleteFails marker) {
