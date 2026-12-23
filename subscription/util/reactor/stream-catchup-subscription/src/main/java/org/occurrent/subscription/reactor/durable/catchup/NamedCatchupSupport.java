@@ -2020,6 +2020,17 @@ final class NamedCatchupSupport {
     }
 
     Subscription resumeSubscription(String subscriptionId) {
+        return resumeSubscription(subscriptionId, List.of(this));
+    }
+
+    // A resume through a composition whose routes have the supports in routes, this one first, all over one wrapped
+    // model. A subscribe of the id on any route can register and hand over after the composition picked this route,
+    // so every route answers the resume under its own lock of the id, one lock at a time and none held across routes,
+    // as a start(true) of the composition takes them. The first route that holds a replay of the id, or registers the
+    // takeover of a lost live start, runs it instead of the wrapped resume, and the routes before it end the resume
+    // they counted. Otherwise every route counts the resume until the one wrapped resume returned, so a loss reported
+    // on any route meanwhile waits to see whether the resume replaced the run.
+    Subscription resumeSubscription(String subscriptionId, List<NamedCatchupSupport> routes) {
         // A cold-only composition knows no subscription by id, whether it is shut down or not
         if (!managesNamedSubscriptions()) {
             throw new UnknownSubscriptionException(subscriptionId);
@@ -2030,44 +2041,84 @@ final class NamedCatchupSupport {
         if (record != null && record.cancelled) {
             throw new UnknownSubscriptionException(subscriptionId);
         }
-        refuseIfHistoryLost(subscriptionId);
+        routes.forEach(route -> route.refuseIfHistoryLost(subscriptionId));
         // Resuming one subscription starts a stopped model without resuming the others, as the life-cycle contract
         // says, whether its replay is parked or it has handed over. A start that throws resumes nothing.
         if (stopped && isPaused(subscriptionId) && !startUnlessShutdown(false, null)) {
             throw shutDownRefusal("resume", subscriptionId);
         }
-        Resumed resumed = underIdLock(subscriptionId, () -> resumeHoldingIdLock(subscriptionId));
+        List<CountedResume> counted = new ArrayList<>();
+        Resumed replay = null;
+        try {
+            for (NamedCatchupSupport route : routes) {
+                Resumed resumed = route.underIdLock(subscriptionId, () -> route.resumeHoldingIdLock(subscriptionId));
+                if (resumed.state() != null) {
+                    replay = resumed;
+                    break;
+                }
+                counted.add(new CountedResume(route, resumed));
+            }
+        } catch (RuntimeException | Error refusal) {
+            // The refusal stays the one it throws, with a failure of a decision suppressed on it
+            endResumes(subscriptionId, counted, true, refusal);
+            throw refusal;
+        }
         // The rest runs the caller's code, so it runs with no lock held
-        if (resumed.state() == null) {
+        if (replay == null) {
             Subscription resumedInWrappedModel;
             try {
                 resumedInWrappedModel = named.resumeSubscription(subscriptionId);
             } catch (RuntimeException | Error resumeFailure) {
-                // The resume's own failure stays the one it throws, with a failure of the decision suppressed on it
-                try {
-                    resumed.restorePauseAsked(subscriptionId, this);
-                    resumeEnded(subscriptionId);
-                } catch (RuntimeException | Error decisionFailure) {
-                    if (decisionFailure != resumeFailure) {
-                        resumeFailure.addSuppressed(decisionFailure);
-                    }
-                }
+                // The resume's own failure stays the one it throws, with a failure of a decision suppressed on it
+                endResumes(subscriptionId, counted, true, resumeFailure);
                 throw resumeFailure;
             }
-            resumeEnded(subscriptionId);
+            rethrow(endResumes(subscriptionId, counted, false, null));
             // Only once the wrapped resume returned, since one that throws puts the pause it cleared back
-            Owned asked = resumed.record();
-            if (asked != null) {
-                wake(asked.pauseAsked);
+            for (CountedResume resume : counted) {
+                Owned asked = resume.resumed().record();
+                if (asked != null) {
+                    wake(asked.pauseAsked);
+                }
             }
             return resumedInWrappedModel;
         }
+        // No route resumed the wrapped model, so a route counted before the one with the replay asked for nothing. A
+        // failure of its decision is thrown once the replay launched, which nothing else launches.
+        Throwable failure = endResumes(subscriptionId, counted, true, null);
+        CatchupState state = requireNonNull(replay.state());
         // Read before the launch, since a replay it holds and a resume after it give the state a sink of its own
-        Mono<Void> started = resumed.state().started.asMono();
-        if (resumed.launched() != null) {
-            resumed.state().launcher.accept(resumed.launched());
+        Mono<Void> started = state.started.asMono();
+        if (replay.launched() != null) {
+            state.launcher.accept(replay.launched());
         }
-        return new NamedCatchupSubscription(subscriptionId, resumed.state().outcome(started));
+        rethrow(failure);
+        return new NamedCatchupSubscription(subscriptionId, state.outcome(started));
+    }
+
+    // A resume that goes to the wrapped model, counted in route
+    private record CountedResume(NamedCatchupSupport route, Resumed resumed) {
+    }
+
+    // Ends every counted resume, and still ends the others when one throws, adding each failure to failure. A resume
+    // that asked for nothing, since it never reached the wrapped model or the wrapped model threw on it, puts the pause
+    // it cleared back first.
+    private static @Nullable Throwable endResumes(String subscriptionId, List<CountedResume> counted, boolean askedNothing, @Nullable Throwable failure) {
+        for (CountedResume resume : counted) {
+            if (askedNothing) {
+                try {
+                    resume.resumed().restorePauseAsked(subscriptionId, resume.route());
+                } catch (RuntimeException | Error e) {
+                    failure = withFailure(failure, e);
+                }
+            }
+            try {
+                resume.route().resumeEnded(subscriptionId);
+            } catch (RuntimeException | Error e) {
+                failure = withFailure(failure, e);
+            }
+        }
+        return failure;
     }
 
     private void refuseIfHistoryLost(String subscriptionId) {
