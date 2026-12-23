@@ -3694,7 +3694,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // A start(true) of the live delegate can resume the subscription where the live delegate lost the history until the
     // resume here returns, and it is paused again each time. A refused resume is tried again while the live delegate
     // runs the subscription or holds it paused. Throws the refusal when it does neither, and when it holds it paused
-    // once a shutdown began, the replay was cancelled or parked, or the thread was interrupted
+    // once a stop or a shutdown began, the replay was cancelled or parked, or the thread was interrupted
     private Subscription resumeWhereTheTakeoverGoesLive(String subscriptionId, StartAt liveStart, CatchupAttempt attempt) {
         SubscriptionModel liveDelegate = getWrappedSubscriptionModel();
         RepositionableSubscriptions repositionable = repositionableLiveDelegate(subscriptionId);
@@ -3707,6 +3707,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                     // The resume below says which
                 }
             } else if (resumedMeanwhile != null && (!liveDelegate.isPaused(subscriptionId) || askedToEnd(attempt))) {
+                // Recorded as unwanted once a stop began, so runAgainAfter parks the takeover and start(true) runs it again
+                if (!stillWanted(attempt)) {
+                    attempt.unwantedFailure = resumedMeanwhile;
+                }
                 throw resumedMeanwhile;
             }
             try {
@@ -3717,11 +3721,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         }
     }
 
-    // A stop isn't asked, since it waits up to LIFECYCLE_WAIT for the handover lock this holds before it stops the live
-    // delegate, so the retries end before that stop stops the live delegate, as the first resume does. A shutdown
-    // doesn't wait for the lock
+    // A stop that began ends the retries too, since it waits only up to LIFECYCLE_WAIT for the handover lock this holds,
+    // and once it gave up it stops the live delegate, which a later retry would resume after the stop returned. A
+    // shutdown doesn't wait for the lock
     private boolean askedToEnd(CatchupAttempt attempt) {
-        return shuttingDown || attempt.abandoned() || Thread.currentThread().isInterrupted();
+        return shuttingDown || stopped || attempt.owesAPark() || attempt.abandoned() || Thread.currentThread().isInterrupted();
     }
 
     /**

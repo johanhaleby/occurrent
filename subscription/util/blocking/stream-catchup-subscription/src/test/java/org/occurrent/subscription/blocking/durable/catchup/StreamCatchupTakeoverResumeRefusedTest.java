@@ -50,6 +50,7 @@ import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
 
@@ -73,6 +74,8 @@ class StreamCatchupTakeoverResumeRefusedTest {
 
     private static final String ID = "subscription";
     private static final Duration WAIT = Duration.ofSeconds(10);
+    // A stop that waits for the handover lock gives up only after LIFECYCLE_WAIT, 10 s
+    private static final Duration UNDER_THE_LIFECYCLE_WAIT = Duration.ofSeconds(5);
 
     private final Logger catchupLogger = (Logger) LoggerFactory.getLogger("org.occurrent.subscription.blocking.durable.catchup");
     private final ErrorsLogged errorsLogged = new ErrorsLogged();
@@ -154,6 +157,94 @@ class StreamCatchupTakeoverResumeRefusedTest {
                 () -> assertThat(liveModel.isRunning(ID)).as("running on the live model").isFalse(),
                 () -> assertThat(liveModel.isPaused(ID)).as("paused on the live model").isFalse()
         );
+    }
+
+    @Test
+    void a_takeover_whose_resume_the_live_model_keeps_refusing_while_it_holds_the_subscription_paused_keeps_it_paused_and_resumes_it_once_the_live_model_takes_the_resume() {
+        // Given a subscription handed over to the live model at its first live start
+        subscribeFromTheBeginningAndAwaitTheHandOver();
+        liveModel.failingEveryRepositioningResumeWith(new SubscriptionAlreadyRunningException(ID));
+
+        // When the live model loses the history from that live start, and refuses every resume of the takeover while it holds the subscription paused
+        liveModel.losesTheHistoryOf(ID, startOnTheLiveModel());
+
+        // Then the takeover keeps the subscription paused and tries again where it goes live, instead of ending with the refusal
+        awaitRepeatedResumesOrAnError();
+        List<Checkpoint> refusedAt = liveModel.resumeAtStartAts.stream().map(this::resolved).toList();
+        assertAll(
+                () -> assertThat(errorsLogged.messages).as("errors logged").isEmpty(),
+                () -> assertThat(refusedAt).as("positions of the refused resumes, each where the takeover goes live").hasSizeGreaterThan(2).containsOnly(refusedAt.get(0)),
+                () -> assertThat(liveModel.resumeCalls).as("resumes of the live model").isEmpty(),
+                () -> assertThat(liveModel.isPaused(ID)).as("paused on the live model").isTrue(),
+                () -> assertThat(liveModel.isRunning(ID)).as("running on the live model").isFalse()
+        );
+
+        // And once the live model takes the resume, the takeover resumes the subscription where it goes live
+        liveModel.stopsFailingRepositioningResumes();
+        await().atMost(WAIT).until(() -> liveModel.isRunning(ID) || !errorsLogged.messages.isEmpty());
+        assertAll(
+                () -> assertThat(errorsLogged.messages).as("errors logged").isEmpty(),
+                () -> assertThat(liveModel.resumeCalls).as("resumes of the live model").containsExactly(ID),
+                () -> assertThat(startOnTheLiveModel()).as("start the live model resumed the subscription at").isEqualTo(refusedAt.get(0))
+        );
+    }
+
+    @Test
+    void a_stop_while_the_live_model_keeps_refusing_the_resume_of_a_takeover_returns_and_a_start_that_resumes_subscriptions_delivers_an_event_written_in_the_gap() {
+        // Given a takeover whose every resume the live model refuses while it holds the subscription paused
+        subscribeFromTheBeginningAndAwaitTheHandOver();
+        Checkpoint lostLiveStart = startOnTheLiveModel();
+        liveModel.withoutHistoryBack(lostLiveStart);
+        liveModel.failingEveryRepositioningResumeWith(new SubscriptionAlreadyRunningException(ID));
+        liveModel.losesTheHistoryOf(ID, lostLiveStart);
+        awaitRepeatedResumesOrAnError();
+
+        // When the model is stopped
+        CompletableFuture<Void> stop = CompletableFuture.runAsync(catchup::stop);
+
+        // Then the stop returns without the takeover resuming the subscription
+        assertThat(stop).as("stop").succeedsWithin(UNDER_THE_LIFECYCLE_WAIT);
+        assertAll(
+                () -> assertThat(errorsLogged.messages).as("errors logged").isEmpty(),
+                () -> assertThat(liveModel.resumeCalls).as("resumes of the live model").isEmpty(),
+                () -> assertThat(liveModel.isRunning(ID)).as("running on the live model").isFalse()
+        );
+
+        // And once the live model takes the resume, a start that resumes subscriptions delivers an event written in the gap
+        liveModel.stopsFailingRepositioningResumes();
+        DomainEvent afterTheGap = nameDefined(LocalDateTime.now(), "after the gap");
+        eventStore.write(afterTheGap.eventId(), cloudEventConverter.toCloudEvents(List.of(afterTheGap)));
+        liveModel.commits(cloudEventOf(afterTheGap));
+        catchup.start(true);
+        await().atMost(WAIT).untilAsserted(() -> assertThat(received).as("events received").endsWith(afterTheGap));
+        assertAll(
+                () -> assertThat(errorsLogged.messages).as("errors logged").isEmpty(),
+                () -> assertThat(liveModel.isRunning(ID)).as("running on the live model").isTrue(),
+                () -> assertThat(catchup.isPaused(ID)).as("paused").isFalse()
+        );
+    }
+
+    @Test
+    void a_shutdown_while_the_live_model_keeps_refusing_the_resume_of_a_takeover_returns() {
+        // Given a takeover whose every resume the live model refuses while it holds the subscription paused
+        subscribeFromTheBeginningAndAwaitTheHandOver();
+        liveModel.failingEveryRepositioningResumeWith(new SubscriptionAlreadyRunningException(ID));
+        liveModel.losesTheHistoryOf(ID, startOnTheLiveModel());
+        awaitRepeatedResumesOrAnError();
+
+        // When the model is shut down
+        CompletableFuture<Void> shutdown = CompletableFuture.runAsync(catchup::shutdown);
+
+        // Then the shutdown returns without the takeover resuming the subscription
+        assertThat(shutdown).as("shutdown").succeedsWithin(UNDER_THE_LIFECYCLE_WAIT);
+        assertAll(
+                () -> assertThat(errorsLogged.messages).as("errors logged").isEmpty(),
+                () -> assertThat(liveModel.resumeCalls).as("resumes of the live model").isEmpty()
+        );
+    }
+
+    private void awaitRepeatedResumesOrAnError() {
+        await().atMost(WAIT).until(() -> liveModel.resumeAtStartAts.size() > 2 || !errorsLogged.messages.isEmpty());
     }
 
     private Subscription subscribeFromTheBeginningAndAwaitTheHandOver() {

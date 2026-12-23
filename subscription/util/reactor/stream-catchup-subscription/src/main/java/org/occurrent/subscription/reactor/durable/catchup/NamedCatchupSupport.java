@@ -1048,6 +1048,15 @@ final class NamedCatchupSupport {
                     }
                     throw e;
                 }
+                if (delegated == null) {
+                    // A takeover that gave way to a stop or a shutdown is parked as the stop above parks a replay, and
+                    // puts back the record it took over, so a resume, or a loss of that live start reported again,
+                    // replays again
+                    handedOver.compute(subscriptionId, (id, current) -> current == made ? takenOver : current);
+                    state.replaying.set(null);
+                    state.parked.set(true);
+                    return null;
+                }
                 state.handedOver.set(true);
                 if (state.pendingPause.get() && delegate.isRunning(subscriptionId)) {
                     delegate.pauseSubscription(subscriptionId);
@@ -1071,12 +1080,15 @@ final class NamedCatchupSupport {
 
     // Resumes the subscription the wrapped model holds paused at liveStartAt. A start(true) of the wrapped model, or of
     // the catch-up model, can resume it at the lost live start until the resume here returns, and it is paused again
-    // each time. A refused resume is tried again while the wrapped model runs the subscription or holds it paused, also
-    // once stop() began, since stop() waits for the monitor this holds before it stops the wrapped model. Throws the
-    // refusal when the wrapped model does neither, and when the pause finds the id gone.
-    private Subscription resumeAt(String subscriptionId, SubscriptionModel delegate, StartAt liveStartAt) {
+    // each time. A refused resume is tried again while the wrapped model runs the subscription or holds it paused. Throws
+    // the refusal when the wrapped model does neither, and when the pause finds the id gone. Returns null instead of
+    // trying again once stop() or shutdown() began, since both wait for the monitor this holds.
+    private @Nullable Subscription resumeAt(String subscriptionId, SubscriptionModel delegate, StartAt liveStartAt) {
         SubscriptionAlreadyRunningException resumedMeanwhile = null;
         while (true) {
+            if (resumedMeanwhile != null && (stopped || shutdown)) {
+                return null;
+            }
             if (delegate.isRunning(subscriptionId)) {
                 try {
                     delegate.pauseSubscription(subscriptionId);

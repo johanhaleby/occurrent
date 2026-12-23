@@ -70,6 +70,7 @@ final class HistoryLosingLiveModel implements CheckpointAwareSubscriptionModel, 
     private volatile @Nullable Checkpoint lossReportedInsideSubscribe;
     private volatile @Nullable Throwable nextSubscribeThrows;
     private volatile @Nullable RuntimeException nextRepositioningResumeThrows;
+    private volatile @Nullable RuntimeException everyRepositioningResumeThrows;
     private volatile Runnable betweenTheNextTakeOverPauseAndWhatFollows = () -> {
     };
     private volatile Runnable beforeTheNextResumeAt = () -> {
@@ -117,6 +118,16 @@ final class HistoryLosingLiveModel implements CheckpointAwareSubscriptionModel, 
     HistoryLosingLiveModel failingTheNextRepositioningResumeWith(RuntimeException failure) {
         nextRepositioningResumeThrows = failure;
         return this;
+    }
+
+    // Every repositioning resume throws this and leaves the subscription paused, until stopsFailingRepositioningResumes
+    HistoryLosingLiveModel failingEveryRepositioningResumeWith(RuntimeException failure) {
+        everyRepositioningResumeThrows = failure;
+        return this;
+    }
+
+    void stopsFailingRepositioningResumes() {
+        everyRepositioningResumeThrows = null;
     }
 
     // Runs once, after the next takeover has paused the subscription and before what follows the pause
@@ -289,6 +300,10 @@ final class HistoryLosingLiveModel implements CheckpointAwareSubscriptionModel, 
         if (failure != null) {
             nextRepositioningResumeThrows = null;
             throw failure;
+        }
+        RuntimeException everyFailure = everyRepositioningResumeThrows;
+        if (everyFailure != null) {
+            throw everyFailure;
         }
         Open held = paused.remove(subscriptionId);
         if (held == null) {

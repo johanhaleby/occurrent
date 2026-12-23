@@ -1560,6 +1560,9 @@ class ReactorStreamCatchupSubscriptionModelHistoryLossTest {
         volatile @Nullable RuntimeException nextCancelThrows;
         volatile Runnable beforeTheNextResumeAtAPosition = () -> {
         };
+        // While set, every resume at a position throws this before it resumes anything and leaves the subscription held
+        volatile @Nullable RuntimeException everyResumeAtAPositionThrows;
+        final AtomicInteger refusedResumesAtAPosition = new AtomicInteger();
         // Runs once, on the thread of the next resumeSubscription(id) before it resumes anything
         volatile Runnable beforeTheNextResume = () -> {
         };
@@ -1800,6 +1803,11 @@ class ReactorStreamCatchupSubscriptionModelHistoryLossTest {
             beforeTheNextResumeAtAPosition = () -> {
             };
             beforeThisResume.run();
+            RuntimeException refusal = everyResumeAtAPositionThrows;
+            if (refusal != null) {
+                refusedResumesAtAPosition.incrementAndGet();
+                throw refusal;
+            }
             Checkpoint position = ((StartAt.StartAtCheckpoint) startAt).checkpoint;
             resumedAt.add(position);
             Held current = held.get(subscriptionId);
