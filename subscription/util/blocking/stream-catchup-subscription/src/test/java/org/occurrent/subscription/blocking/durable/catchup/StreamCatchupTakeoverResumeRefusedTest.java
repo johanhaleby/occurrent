@@ -225,6 +225,48 @@ class StreamCatchupTakeoverResumeRefusedTest {
     }
 
     @Test
+    void a_stop_while_the_live_model_keeps_refusing_the_resume_of_a_takeover_as_the_subscription_runs_ends_the_retries_and_a_start_that_resumes_subscriptions_delivers_an_event_written_in_the_gap() {
+        // Given a takeover, on a thread of its own, whose every resume the live model refuses after it ran the subscription where it holds it
+        subscribeFromTheBeginningAndAwaitTheHandOver();
+        Checkpoint lostLiveStart = startOnTheLiveModel();
+        liveModel.withoutHistoryBack(lostLiveStart);
+        liveModel.runningTheSubscriptionAndFailingEveryRepositioningResumeWith(new SubscriptionAlreadyRunningException(ID));
+        CompletableFuture<Void> takeover = CompletableFuture.runAsync(() -> liveModel.losesTheHistoryOf(ID, lostLiveStart));
+        try {
+            awaitRepeatedResumesOrAnError();
+
+            // When the model is stopped
+            CompletableFuture<Void> stop = CompletableFuture.runAsync(catchup::stop);
+
+            // Then the stop and the takeover return, and the takeover asks the live model to resume the subscription no more
+            assertThat(stop).as("stop").succeedsWithin(UNDER_THE_LIFECYCLE_WAIT);
+            int resumesAskedForWhenTheStopReturned = liveModel.resumeAtStartAts.size();
+            assertThat(takeover).as("takeover").succeedsWithin(UNDER_THE_LIFECYCLE_WAIT);
+            assertAll(
+                    () -> assertThat(errorsLogged.messages).as("errors logged").isEmpty(),
+                    () -> assertThat(liveModel.resumeAtStartAts).as("resumes the takeover asked the live model for once the stop returned").hasSize(resumesAskedForWhenTheStopReturned),
+                    () -> assertThat(liveModel.resumeCalls).as("resumes of the live model").isEmpty(),
+                    () -> assertThat(liveModel.isRunning(ID)).as("running on the live model").isFalse()
+            );
+
+            // And once the live model takes the resume, a start that resumes subscriptions delivers an event written in the gap
+            liveModel.stopsFailingRepositioningResumes();
+            DomainEvent afterTheGap = nameDefined(LocalDateTime.now(), "after the gap");
+            eventStore.write(afterTheGap.eventId(), cloudEventConverter.toCloudEvents(List.of(afterTheGap)));
+            liveModel.commits(cloudEventOf(afterTheGap));
+            catchup.start(true);
+            await().atMost(WAIT).untilAsserted(() -> assertThat(received).as("events received").endsWith(afterTheGap));
+            assertAll(
+                    () -> assertThat(errorsLogged.messages).as("errors logged").isEmpty(),
+                    () -> assertThat(liveModel.isRunning(ID)).as("running on the live model").isTrue(),
+                    () -> assertThat(catchup.isPaused(ID)).as("paused").isFalse()
+            );
+        } finally {
+            liveModel.stopsFailingRepositioningResumes();
+        }
+    }
+
+    @Test
     void a_shutdown_while_the_live_model_keeps_refusing_the_resume_of_a_takeover_returns() {
         // Given a takeover whose every resume the live model refuses while it holds the subscription paused
         subscribeFromTheBeginningAndAwaitTheHandOver();

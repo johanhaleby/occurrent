@@ -159,7 +159,7 @@ import static java.util.Objects.requireNonNull;
 final class NamedCatchupSupport {
 
     private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(NamedCatchupSupport.class);
-    private static final Duration DECISION_RETRY_DELAY = Duration.ofMillis(100);
+    private static final Duration RETRY_DELAY = Duration.ofMillis(100);
 
     private final CheckpointAwareSubscriptionModel wrapped;
     private final @Nullable SubscriptionModel named;
@@ -976,7 +976,8 @@ final class NamedCatchupSupport {
     // immediately conflict with its own stop bookkeeping (the pre-fix behavior errored waitUntilStarted with "already
     // paused"). A replay that took over a lost live start resumes the subscription the wrapped model holds paused,
     // at the new live start, instead of subscribing it. A replay whose pause a start(true) under way holds hands over
-    // nothing, and answers what completes once no start holds it, see holdPause. Null once it handed over or never will.
+    // nothing, and answers what completes once no start holds it, see holdPause. A takeover whose resume the wrapped
+    // model refused answers a delay, so it hands over again off this thread. Null once it handed over or never will.
     private @Nullable Mono<Void> handOver(Replay replay, CatchupState state, Object launched, PositionCatchupPipeline.ReplayStart replayStart, int replaysAgain) {
         String subscriptionId = replay.subscriptionId();
         SubscriptionModel delegate = replay.delegate();
@@ -1038,7 +1039,8 @@ final class NamedCatchupSupport {
                     replay.live().close(state);
                 }
                 try {
-                    delegated = takenOver == null ? delegate.subscribe(subscriptionId, replay.liveSubscriptionFilter(), liveStartAt, replay.liveAction()) : resumeAt(subscriptionId, delegate, liveStartAt);
+                    delegated = takenOver == null ? delegate.subscribe(subscriptionId, replay.liveSubscriptionFilter(), liveStartAt, replay.liveAction())
+                            : shutdown ? null : resumeAt(subscriptionId, delegate, liveStartAt);
                 } catch (RuntimeException | Error e) {
                     // A takeover puts back the record it took over, so a resume, or a loss of that live start reported
                     // again, replays again. A subscribe keeps its own handover here, and release(..) removes it unless a
@@ -1049,13 +1051,19 @@ final class NamedCatchupSupport {
                     throw e;
                 }
                 if (delegated == null) {
-                    // A takeover that gave way to a stop or a shutdown is parked as the stop above parks a replay, and
-                    // puts back the record it took over, so a resume, or a loss of that live start reported again,
-                    // replays again
+                    // A takeover that gave way to a shutdown or whose resume was refused puts back the record it took
+                    // over, so a resume, or a loss of that live start reported again, replays again
                     handedOver.compute(subscriptionId, (id, current) -> current == made ? takenOver : current);
-                    state.replaying.set(null);
-                    state.parked.set(true);
-                    return null;
+                    if (stopped || shutdown) {
+                        // Parked as the stop above parks a replay
+                        state.replaying.set(null);
+                        state.parked.set(true);
+                        return null;
+                    }
+                    // A refused resume is handed over again after a delay, which checks again that this launch is
+                    // current and that no stop or shutdown began. The gate this takeover closed stays closed meanwhile.
+                    handing = false;
+                    return Mono.delay(RETRY_DELAY).then();
                 }
                 state.handedOver.set(true);
                 if (state.pendingPause.get() && delegate.isRunning(subscriptionId)) {
@@ -1080,28 +1088,29 @@ final class NamedCatchupSupport {
 
     // Resumes the subscription the wrapped model holds paused at liveStartAt. A start(true) of the wrapped model, or of
     // the catch-up model, can resume it at the lost live start until the resume here returns, and it is paused again
-    // each time. A refused resume is tried again while the wrapped model runs the subscription or holds it paused. Throws
-    // the refusal when the wrapped model does neither, and when the pause finds the id gone. Returns null instead of
-    // trying again once stop() or shutdown() began, since both wait for the monitor this holds.
+    // each time, also once a resume here was refused. Null when the resume was refused while the wrapped model runs the
+    // subscription or holds it paused, so the handover tries again after a delay, outside the monitor and off this
+    // thread, since the wrapped model may need work queued on this thread to end the refusal. Throws the refusal when
+    // the wrapped model does neither.
     private @Nullable Subscription resumeAt(String subscriptionId, SubscriptionModel delegate, StartAt liveStartAt) {
-        SubscriptionAlreadyRunningException resumedMeanwhile = null;
-        while (true) {
-            if (resumedMeanwhile != null && (stopped || shutdown)) {
+        pauseIfRunning(subscriptionId, delegate);
+        try {
+            return requireNonNull(repositionable).resumeSubscription(subscriptionId, liveStartAt);
+        } catch (SubscriptionAlreadyRunningException refused) {
+            pauseIfRunning(subscriptionId, delegate);
+            if (delegate.isRunning(subscriptionId) || delegate.isPaused(subscriptionId)) {
                 return null;
             }
-            if (delegate.isRunning(subscriptionId)) {
-                try {
-                    delegate.pauseSubscription(subscriptionId);
-                } catch (SubscriptionNotRunningException pausedOrEndedMeanwhile) {
-                    // The resume below says which
-                }
-            } else if (resumedMeanwhile != null && !delegate.isPaused(subscriptionId)) {
-                throw resumedMeanwhile;
-            }
+            throw refused;
+        }
+    }
+
+    private static void pauseIfRunning(String subscriptionId, SubscriptionModel delegate) {
+        if (delegate.isRunning(subscriptionId)) {
             try {
-                return requireNonNull(repositionable).resumeSubscription(subscriptionId, liveStartAt);
-            } catch (SubscriptionAlreadyRunningException e) {
-                resumedMeanwhile = e;
+                delegate.pauseSubscription(subscriptionId);
+            } catch (SubscriptionNotRunningException pausedOrEndedMeanwhile) {
+                // The caller's next step says which
             }
         }
     }
@@ -1499,12 +1508,12 @@ final class NamedCatchupSupport {
     // Off the calling thread, after a delay, so a lookup that keeps throwing retries without spinning. A retry that
     // throws again has scheduled the next one before it threw.
     private void retryDecisionAfterReopens(String subscriptionId, ProposedTakeOver proposal) {
-        Mono.delay(DECISION_RETRY_DELAY).subscribe(unused -> {
+        Mono.delay(RETRY_DELAY).subscribe(unused -> {
             try {
                 decideAfterReopens(subscriptionId, proposal);
             } catch (RuntimeException | Error e) {
                 log.warn("Could not tell whether the wrapped model {} replaced the run subscription {} lost its live start in, so the takeover of that loss is decided again in {} ms.",
-                        requireNonNull(named).getClass().getName(), subscriptionId, DECISION_RETRY_DELAY.toMillis(), e);
+                        requireNonNull(named).getClass().getName(), subscriptionId, RETRY_DELAY.toMillis(), e);
             }
         });
     }

@@ -32,12 +32,16 @@ import org.occurrent.subscription.api.reactor.Subscription;
 import org.occurrent.subscription.reactor.durable.catchup.ReactorStreamCatchupSubscriptionModelHistoryLossTest.LosingLiveStartModel;
 import org.occurrent.subscription.reactor.durable.catchup.ReactorStreamCatchupSubscriptionModelHistoryLossTest.ScriptedReader;
 import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Scheduler;
+import reactor.core.scheduler.Schedulers;
 
 import java.net.URI;
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
@@ -81,6 +85,7 @@ class ReactorCatchupTakeoverResumeRefusedTest {
             Throwable thrownByTheLoss = catchThrowable(wrapped::opensAndLosesTheLiveStart);
 
             // Then the takeover resumes the subscription again at the new live start
+            await().atMost(WAIT).until(() -> !wrapped.resumedAt.isEmpty());
             Throwable thrownWaitingForTheSubscription = catchThrowable(() -> subscribed.waitUntilStarted().block(WAIT));
             assertAll(
                     () -> assertThat(thrownByTheLoss).as("thrown by the loss of the live start").isNull(),
@@ -112,18 +117,18 @@ class ReactorCatchupTakeoverResumeRefusedTest {
             // When the wrapped model loses the live start as it opens at it, and refuses every resume of the takeover while it holds the subscription paused
             CompletableFuture<Void> takeover = losesTheLiveStartOnAThreadOfItsOwn(wrapped);
 
-            // Then the takeover keeps the subscription paused and tries again, instead of ending with the refusal
-            await().atMost(WAIT).until(() -> wrapped.refusedResumesAtAPosition.get() > 2 || takeover.isDone());
+            // Then the thread that reported the loss returns, and the takeover keeps the subscription paused and tries again, instead of ending with the refusal
+            await().atMost(WAIT).until(() -> wrapped.refusedResumesAtAPosition.get() > 2);
             assertAll(
                     () -> assertThat(wrapped.refusedResumesAtAPosition).as("resumes the wrapped model refused").hasValueGreaterThan(2),
-                    () -> assertThat(takeover).as("the takeover, still trying").isNotDone(),
+                    () -> assertThat(takeover).as("the thread that reported the loss").succeedsWithin(WAIT),
                     () -> assertThat(wrapped.isPaused(ID)).as("paused on the wrapped model").isTrue(),
                     () -> assertThat(wrapped.resumedAt).as("positions the wrapped model resumed the subscription at").isEmpty()
             );
 
             // And once the wrapped model takes the resume, the takeover resumes the subscription at the new live start
             wrapped.everyResumeAtAPositionThrows = null;
-            assertThat(takeover).as("the takeover").succeedsWithin(WAIT);
+            await().atMost(WAIT).until(() -> !wrapped.resumedAt.isEmpty());
             assertAll(
                     () -> assertThat(wrapped.resumedAt).as("positions the wrapped model resumed the subscription at, the new live start").containsExactly(wrapped.issued.get(1)),
                     () -> assertThat(catchup.isRunning(ID)).as("running").isTrue(),
@@ -136,6 +141,51 @@ class ReactorCatchupTakeoverResumeRefusedTest {
     }
 
     @Test
+    void a_takeover_whose_resume_the_wrapped_model_refuses_until_work_queued_on_the_worker_that_reported_the_loss_has_run_resumes_it_at_the_new_live_start() {
+        LosingLiveStartModel wrapped = new LosingLiveStartModel(true);
+        ReactorStreamCatchupSubscriptionModel catchup = new ReactorStreamCatchupSubscriptionModel(wrapped, reader);
+        Scheduler worker = Schedulers.newSingle("reports-the-loss");
+        try {
+            // Given a subscription handed over to the wrapped model, and an event written after the live start it went live from
+            subscribeAndHandOver(catchup);
+            reader.head = 4;
+            // And a wrapped model that refuses every resume until work its first refusal queues on the worker that reports the loss has run
+            AtomicBoolean queuedWorkRan = new AtomicBoolean();
+            wrapped.everyResumeAtAPositionThrows = new SubscriptionAlreadyRunningException(ID);
+            wrapped.beforeTheNextResumeAtAPosition = () -> worker.schedule(() -> {
+                wrapped.everyResumeAtAPositionThrows = null;
+                queuedWorkRan.set(true);
+            });
+
+            // When the wrapped model loses the live start as it opens at it, on that worker
+            AtomicReference<Throwable> thrownByTheLoss = new AtomicReference<>();
+            worker.schedule(() -> {
+                try {
+                    wrapped.opensAndLosesTheLiveStart();
+                } catch (Throwable t) {
+                    thrownByTheLoss.set(t);
+                }
+            });
+
+            // Then the queued work runs, and the takeover resumes the subscription at the new live start
+            await().atMost(WAIT).untilAsserted(() ->
+                    assertThat(wrapped.resumedAt).as("positions the wrapped model resumed the subscription at, the new live start").containsExactly(wrapped.issued.get(1)));
+            assertAll(
+                    () -> assertThat(queuedWorkRan).as("work queued on the worker that reported the loss ran").isTrue(),
+                    () -> assertThat(wrapped.refusedResumesAtAPosition).as("resumes the wrapped model refused").hasPositiveValue(),
+                    () -> assertThat(thrownByTheLoss).as("thrown by the loss of the live start").hasNullValue(),
+                    () -> assertThat(wrapped.isRunning(ID)).as("running on the wrapped model").isTrue(),
+                    () -> assertThat(catchup.isRunning(ID)).as("running").isTrue(),
+                    () -> assertThat(received).as("the history again, now with the event written in the gap").containsExactly("e1", "e2", "e3", "e1", "e2", "e3", "e4")
+            );
+        } finally {
+            wrapped.everyResumeAtAPositionThrows = null;
+            catchup.shutdown();
+            worker.dispose();
+        }
+    }
+
+    @Test
     void a_stop_while_the_wrapped_model_keeps_refusing_the_resume_of_a_takeover_returns_and_a_start_that_resumes_subscriptions_runs_the_takeover_again() {
         LosingLiveStartModel wrapped = new LosingLiveStartModel(true);
         ReactorStreamCatchupSubscriptionModel catchup = new ReactorStreamCatchupSubscriptionModel(wrapped, reader);
@@ -144,7 +194,7 @@ class ReactorCatchupTakeoverResumeRefusedTest {
             subscribeAndHandOver(catchup);
             wrapped.everyResumeAtAPositionThrows = new SubscriptionAlreadyRunningException(ID);
             CompletableFuture<Void> takeover = losesTheLiveStartOnAThreadOfItsOwn(wrapped);
-            await().atMost(WAIT).until(() -> wrapped.refusedResumesAtAPosition.get() > 2 || takeover.isDone());
+            await().atMost(WAIT).until(() -> wrapped.refusedResumesAtAPosition.get() > 2);
 
             // When the model is stopped
             CompletableFuture<Void> stop = CompletableFuture.runAsync(catchup::stop);
@@ -184,7 +234,7 @@ class ReactorCatchupTakeoverResumeRefusedTest {
             subscribeAndHandOver(catchup);
             wrapped.everyResumeAtAPositionThrows = new SubscriptionAlreadyRunningException(ID);
             CompletableFuture<Void> takeover = losesTheLiveStartOnAThreadOfItsOwn(wrapped);
-            await().atMost(WAIT).until(() -> wrapped.refusedResumesAtAPosition.get() > 2 || takeover.isDone());
+            await().atMost(WAIT).until(() -> wrapped.refusedResumesAtAPosition.get() > 2);
 
             // When the model is shut down
             CompletableFuture<Void> shutdown = CompletableFuture.runAsync(catchup::shutdown);
@@ -205,7 +255,7 @@ class ReactorCatchupTakeoverResumeRefusedTest {
         assertThat(received).as("history replayed").containsExactly("e1", "e2", "e3");
     }
 
-    // The takeover runs on the thread that reports the loss, under the monitor a stop and a shutdown wait for
+    // The first resume of the takeover runs on the thread that reports the loss, and a refused one is retried elsewhere
     private static CompletableFuture<Void> losesTheLiveStartOnAThreadOfItsOwn(LosingLiveStartModel wrapped) {
         return CompletableFuture.runAsync(wrapped::opensAndLosesTheLiveStart, runnable -> Thread.ofPlatform().daemon().start(runnable));
     }

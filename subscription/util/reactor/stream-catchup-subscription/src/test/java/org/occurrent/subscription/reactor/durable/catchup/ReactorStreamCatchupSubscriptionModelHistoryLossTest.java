@@ -1266,7 +1266,8 @@ class ReactorStreamCatchupSubscriptionModelHistoryLossTest {
     }
 
     // The start runs after the takeover paused the subscription for its resume at the new live start, and the
-    // subscription it resumes loses the history again once that resume has been asked for
+    // subscription it resumes loses the history again once that resume has been asked for. The wrapped model refuses
+    // that first resume, so the takeover resumes later on another thread
     private void verifiesAStartThatResumesTheLostLiveStartJustBeforeTheTakeoverResumesTheSubscriptionSkipsNothing(LosingLiveStartModel wrapped) {
         ReactorStreamCatchupSubscriptionModel catchup = catchupOver(wrapped);
         try {
@@ -1277,6 +1278,7 @@ class ReactorStreamCatchupSubscriptionModelHistoryLossTest {
 
             wrapped.opensAndLosesTheLiveStart();
             wrapped.oplogLoses(lost);
+            org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(wrapped.positionOf(ID)).as("the takeover's resume landed").isEqualTo(wrapped.issued.get(1)));
 
             assertThat(wrapped.restartedFromThePresent).as("restarts from the present").isEmpty();
             assertThat(wrapped.ended).as("subscriptions the wrapped model ended").isEmpty();
