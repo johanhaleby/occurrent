@@ -24,7 +24,10 @@ import com.mongodb.ConnectionString;
 import com.mongodb.MongoClientSettings;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
+import com.mongodb.event.CommandListener;
+import com.mongodb.event.CommandStartedEvent;
 import org.bson.Document;
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
@@ -67,6 +70,7 @@ import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -75,8 +79,9 @@ import static org.occurrent.eventstore.api.EventStoreCapability.STREAM;
 
 /**
  * A catch-up that is cancelled while the replay thread waits out a MongoDB outage inside the retry of canResumeFrom
- * stops that retry, and the warnings it logged for each failed attempt stop. The outage is a {@code failCommand} fail
- * point that closes the connection of every {@code aggregate} the live model sends.
+ * stops that retry, and the warnings it logged for each failed attempt stop. The cancel doesn't wait for an attempt
+ * already running, which logs its warning if it then fails. The outage is a {@code failCommand} fail point that closes
+ * the connection of every {@code aggregate} the live model sends.
  */
 @Testcontainers
 @Timeout(120)
@@ -93,7 +98,8 @@ class CatchupCancelDuringOutageMongoTest {
     @RegisterExtension
     OccurrentMongoFlush flushMongoDBExtension = OccurrentMongoFlush.everyCollectionIn(MongoTestDatabase.of(mongoDBContainer));
 
-    private final ListAppender<ILoggingEvent> modelLogged = new ListAppender<>();
+    private final ModelLog modelLogged = new ModelLog();
+    private final AtomicInteger aggregatesStarted = new AtomicInteger();
     private final ListAppender<ILoggingEvent> catchupLogged = new ListAppender<>();
     private MongoClient client;
     private MongoClient subscriptionClient;
@@ -130,20 +136,75 @@ class CatchupCancelDuringOutageMongoTest {
     }
 
     @Test
-    void a_cancel_during_the_outage_ends_the_retry_of_canResumeFrom_and_the_warnings_stop() {
+    void a_cancel_during_the_outage_ends_the_retry_of_canResumeFrom_and_the_warnings_stop() throws InterruptedException {
         aCancelDuringTheOutageEndsTheRetryAndTheWarningsStop(false);
     }
 
     @Test
-    void a_cancel_during_the_outage_ends_the_retry_when_the_live_model_is_a_subclass_that_overrides_only_the_one_argument_canResumeFrom_and_calls_super() {
+    void a_cancel_during_the_outage_ends_the_retry_when_the_live_model_is_a_subclass_that_overrides_only_the_one_argument_canResumeFrom_and_calls_super() throws InterruptedException {
         aCancelDuringTheOutageEndsTheRetryAndTheWarningsStop(true);
     }
 
-    private void aCancelDuringTheOutageEndsTheRetryAndTheWarningsStop(boolean liveModelOverridesCanResumeFrom) {
+    @Test
+    void an_attempt_running_at_the_cancel_logs_its_failure_and_no_further_attempt_is_made() throws InterruptedException {
+        // Given a retry of canResumeFrom whose second attempt is still waiting for MongoDB
+        Subscription subscription = subscribeDuringAnOutage(false,
+                closeConnectionOfAggregates().append("blockConnection", true).append("blockTimeMS", 2000));
+        await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertThat(aggregatesStarted).as("aggregates sent by the live model").hasValueGreaterThanOrEqualTo(2));
+
+        // When
+        catchup.cancelSubscription(SUBSCRIPTION_ID);
+        int attemptsWhenTheCancelReturned = attemptsLogged();
+        int aggregatesWhenTheCancelReturned = aggregatesStarted.get();
+
+        // Then the replay ends once the running attempt fails, and nothing is asked after it
+        boolean started = subscription.waitUntilStarted(Duration.ofSeconds(10));
+        assertThatTheReplayThreadEnds();
+        assertThat(attemptsLogged()).as("failed attempts logged once the replay ended").isEqualTo(attemptsWhenTheCancelReturned + 1);
+        assertThat(aggregatesStarted).as("aggregates sent once the replay ended").hasValue(aggregatesWhenTheCancelReturned);
+        assertThat(started).as("started").isFalse();
+        assertThat(catchupLogged.list).as("lines logged at ERROR by the catch-up").noneMatch(event -> event.getLevel().isGreaterOrEqual(Level.ERROR));
+    }
+
+    private void aCancelDuringTheOutageEndsTheRetryAndTheWarningsStop(boolean liveModelOverridesCanResumeFrom) throws InterruptedException {
         // Given a catch-up whose replay has delivered its history and now asks whether the live start still holds
+        Subscription subscription = subscribeDuringAnOutage(liveModelOverridesCanResumeFrom, closeConnectionOfAggregates());
+        await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertThat(attemptsLogged()).as("failed attempts logged while the outage lasts").isGreaterThanOrEqualTo(3));
+
+        // When
+        catchup.cancelSubscription(SUBSCRIPTION_ID);
+        int attemptsWhenTheCancelReturned = attemptsLogged();
+
+        // Then the replay ends, and only an attempt running at the cancel can be logged after the cancel returned
+        boolean started = subscription.waitUntilStarted(Duration.ofSeconds(10));
+        assertThatTheReplayThreadEnds();
+        int attemptsWhenTheReplayEnded = attemptsLogged();
+        await().during(Duration.ofSeconds(1)).atMost(Duration.ofSeconds(5)).pollInterval(Duration.ofMillis(50))
+                .untilAsserted(() -> assertThat(attemptsLogged()).as("failed attempts logged after the replay ended").isEqualTo(attemptsWhenTheReplayEnded));
+        assertThat(attemptsWhenTheReplayEnded).as("failed attempts logged once the replay ended").isBetween(attemptsWhenTheCancelReturned, attemptsWhenTheCancelReturned + 1);
+        assertThat(started).as("started").isFalse();
+        assertThat(catchupLogged.list).as("lines logged at ERROR by the catch-up").noneMatch(event -> event.getLevel().isGreaterOrEqual(Level.ERROR));
+    }
+
+    // waitUntilStarted can answer false while the replay thread still runs, so the count is final only once the thread ends
+    private void assertThatTheReplayThreadEnds() throws InterruptedException {
+        Thread replayThread = requireNonNull(modelLogged.threadOfTheLastFailedAttempt, "no failed attempt was logged");
+        assertThat(replayThread.getName()).isEqualTo("occurrent-catchup-" + SUBSCRIPTION_ID);
+        assertThat(replayThread.join(Duration.ofSeconds(30))).as("replay thread ended").isTrue();
+    }
+
+    private Subscription subscribeDuringAnOutage(boolean liveModelOverridesCanResumeFrom, Document failure) {
         ConnectionString connectionString = new ConnectionString(mongoDBContainer.getReplicaSetUrl() + ".events");
         client = MongoClients.create(connectionString);
-        subscriptionClient = MongoClients.create(MongoClientSettings.builder().applyConnectionString(connectionString).applicationName(SUBSCRIPTION_APP).build());
+        subscriptionClient = MongoClients.create(MongoClientSettings.builder().applyConnectionString(connectionString).applicationName(SUBSCRIPTION_APP)
+                .addCommandListener(new CommandListener() {
+                    @Override
+                    public void commandStarted(CommandStartedEvent event) {
+                        if (event.getCommandName().equals("aggregate")) {
+                            aggregatesStarted.incrementAndGet();
+                        }
+                    }
+                }).build());
         String database = requireNonNull(connectionString.getDatabase());
         SpringMongoEventStore eventStore = new SpringMongoEventStore(new MongoTemplate(client, database), new EventStoreConfig.Builder()
                 .eventStoreCollectionName("events")
@@ -166,21 +227,9 @@ class CatchupCancelDuringOutageMongoTest {
         durable = new DurableSubscriptionModel(liveModel, new InMemoryCheckpointStorage());
         catchup = new CatchupSubscriptionModel(durable, eventStore, new CatchupSubscriptionModelConfig(100));
         captureLogs();
-        closeTheConnectionOfEveryAggregateOfTheLiveModel();
-        Subscription subscription = catchup.subscribe(SUBSCRIPTION_ID, StartAt.checkpoint(GlobalCheckpoint.of(0)), __ -> {
+        client.getDatabase("admin").runCommand(new Document("configureFailPoint", "failCommand").append("mode", "alwaysOn").append("data", failure));
+        return catchup.subscribe(SUBSCRIPTION_ID, StartAt.checkpoint(GlobalCheckpoint.of(0)), __ -> {
         });
-        await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertThat(attemptsLogged()).as("failed attempts logged while the outage lasts").isGreaterThanOrEqualTo(3));
-
-        // When
-        catchup.cancelSubscription(SUBSCRIPTION_ID);
-
-        // Then the replay ends, and no attempt is logged after it
-        boolean started = subscription.waitUntilStarted(Duration.ofSeconds(10));
-        int attemptsWhenTheReplayEnded = attemptsLogged();
-        await().during(Duration.ofSeconds(1)).atMost(Duration.ofSeconds(5)).pollInterval(Duration.ofMillis(50))
-                .untilAsserted(() -> assertThat(attemptsLogged()).as("failed attempts logged after the replay ended").isEqualTo(attemptsWhenTheReplayEnded));
-        assertThat(started).as("started").isFalse();
-        assertThat(catchupLogged.list).as("lines logged at ERROR by the catch-up").noneMatch(event -> event.getLevel().isGreaterOrEqual(Level.ERROR));
     }
 
     private void captureLogs() {
@@ -196,16 +245,32 @@ class CatchupCancelDuringOutageMongoTest {
 
     private int attemptsLogged() {
         return (int) modelLogged.list.stream()
-                .filter(event -> event.getLevel() == Level.WARN && event.getFormattedMessage().contains("can resume"))
+                .filter(CatchupCancelDuringOutageMongoTest::isFailedAttempt)
                 .count();
     }
 
-    private void closeTheConnectionOfEveryAggregateOfTheLiveModel() {
-        client.getDatabase("admin").runCommand(new Document("configureFailPoint", "failCommand").append("mode", "alwaysOn")
-                .append("data", new Document("failCommands", List.of("aggregate")).append("closeConnection", true).append("appName", SUBSCRIPTION_APP)));
+    private static Document closeConnectionOfAggregates() {
+        return new Document("failCommands", List.of("aggregate")).append("closeConnection", true).append("appName", SUBSCRIPTION_APP);
     }
 
     private void failPointOff() {
         client.getDatabase("admin").runCommand(new Document("configureFailPoint", "failCommand").append("mode", "off"));
+    }
+
+    private static final class ModelLog extends ListAppender<ILoggingEvent> {
+        private volatile @Nullable Thread threadOfTheLastFailedAttempt;
+
+        @Override
+        protected void append(ILoggingEvent event) {
+            // Set before the event is listed, so a counted attempt always has its thread
+            if (isFailedAttempt(event)) {
+                threadOfTheLastFailedAttempt = Thread.currentThread();
+            }
+            super.append(event);
+        }
+    }
+
+    private static boolean isFailedAttempt(ILoggingEvent event) {
+        return event.getLevel() == Level.WARN && event.getFormattedMessage().contains("can resume");
     }
 }
