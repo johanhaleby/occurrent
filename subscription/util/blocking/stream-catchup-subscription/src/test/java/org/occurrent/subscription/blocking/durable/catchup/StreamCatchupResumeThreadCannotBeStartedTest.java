@@ -46,8 +46,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertAll;
 
 /**
- * Each resume that a start runs gets its own thread. A thread that cannot be started costs no resume its run, and the
- * call still waits for every resume. A log call about that failure that does not return keeps no resume from running.
+ * Each resume that a start runs gets its own thread. A platform thread that cannot be started costs no resume its run,
+ * since that resume runs on a virtual thread, and the call still waits for every resume. A log call about that failure
+ * that does not return keeps no resume from running.
  */
 @DisplayName("StreamCatchupResumeThreadCannotBeStarted")
 @DisplayNameGeneration(ReplaceUnderscores.class)
@@ -135,19 +136,21 @@ class StreamCatchupResumeThreadCannotBeStartedTest {
         );
     }
 
+    /**
+     * A virtual thread needs no native thread, so a resume still runs on one when a platform thread can't be started, and
+     * it can't keep the calling thread from trying a thread for the later resumes.
+     */
     @Test
     @Timeout(30)
-    void a_resume_without_a_thread_runs_after_a_thread_was_tried_for_every_resume_and_its_failure_reaches_the_caller() throws InterruptedException {
+    void a_resume_without_a_thread_runs_on_a_virtual_thread_and_its_failure_reaches_the_caller() throws InterruptedException {
         // Given
         AtomicInteger threadsAskedFor = new AtomicInteger();
-        AtomicInteger threadsAskedForWhenFirstRan = new AtomicInteger();
         AtomicReference<@Nullable Thread> firstRanOn = new AtomicReference<>();
         AtomicInteger secondRuns = new AtomicInteger();
         AtomicInteger thirdRuns = new AtomicInteger();
         IllegalStateException firstFailure = new IllegalStateException("first resume failed");
         List<Runnable> resumeCalls = List.of(
                 () -> {
-                    threadsAskedForWhenFirstRan.set(threadsAskedFor.get());
                     firstRanOn.set(Thread.currentThread());
                     throw firstFailure;
                 },
@@ -162,8 +165,8 @@ class StreamCatchupResumeThreadCannotBeStartedTest {
         // Then
         assertAll(
                 () -> assertThat(ended).as("call ended").isTrue(),
-                () -> assertThat(firstRanOn.get()).as("thread the first resume ran on").isSameAs(caller),
-                () -> assertThat(threadsAskedForWhenFirstRan).as("threads asked for when the first resume ran").hasValue(3),
+                () -> assertThat(firstRanOn.get()).as("thread the first resume ran on").isNotNull().isNotSameAs(caller).matches(Thread::isVirtual, "is virtual"),
+                () -> assertThat(threadsAskedFor).as("threads asked for").hasValue(3),
                 () -> assertThat(callThrew.get()).as("thrown by the call").isSameAs(firstFailure),
                 () -> assertThat(secondRuns).as("runs of the second resume").hasValue(1),
                 () -> assertThat(thirdRuns).as("runs of the third resume").hasValue(1)

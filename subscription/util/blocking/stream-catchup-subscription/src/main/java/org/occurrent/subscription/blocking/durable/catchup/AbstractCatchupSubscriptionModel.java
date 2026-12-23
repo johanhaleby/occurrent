@@ -144,6 +144,12 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // Runs the calls that runInTurn and shutDownInTurn don't run on the calling thread, shared with every other child of
     // the same dispatcher
     private final Executor lifecycleThread;
+    // Make the threads for the calls for one subscription handed over from an action, and for the resumes of a
+    // start(true) that isn't handed over. Not final so that a test can make a thread fail to start
+    ThreadFactory handedPerIdCallThreads = HANDED_PER_ID_CALL_THREADS;
+    ThreadFactory startResumeThreads = START_RESUME_THREADS;
+    // Makes the thread for a resume whose thread from those two can't be started. Not final for the same reason
+    ThreadFactory resumeWithoutThreadThreads = RESUME_WITHOUT_THREAD_THREADS;
     private final AtomicInteger handedCallsNotReturned;
     private final Set<HandedCallsOfAnAction> actionsHoldingHandedCalls;
     private final AtomicLong shutdownsHandedOver;
@@ -222,9 +228,12 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // The lifecycle thread of the models whose handed call runs on this thread, see runOnTheLifecycleThreadAndWait
     private static final ThreadLocal<@Nullable Executor> RUNS_ON_THE_LIFECYCLE_THREAD = new ThreadLocal<>();
     // The threads that run the resumes a start(true) left until after its turn, one for each subscription, so one whose
-    // checkpoint storage doesn't answer holds up no other, unless threads can't be started, see runResumesAtOnce. Platform
+    // checkpoint storage doesn't answer holds up no other, see runResumesAtOnce. Platform
     // threads, as HANDED_PER_ID_CALL_THREADS are, since the live delegate can wait inside synchronized
     private static final ThreadFactory START_RESUME_THREADS = Thread.ofPlatform().daemon().name("occurrent-catchup-start-resume", 0)
+            .inheritInheritableThreadLocals(false).factory();
+    // The threads for a resume whose thread can't be started, see startEach
+    private static final ThreadFactory RESUME_WITHOUT_THREAD_THREADS = Thread.ofVirtual().name("occurrent-catchup-resume-without-thread")
             .inheritInheritableThreadLocals(false).factory();
     // How often a replay run again checks, while an earlier attempt's action still runs, whether it should still wait
     private static final long EARLIER_ATTEMPT_POLL_MILLIS = 100;
@@ -1721,7 +1730,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 }
             }
             runEach(List.<Runnable>of(
-                    () -> runResumesAtOnce(resumesAfterUnlock),
+                    () -> runResumesAtOnce(resumesAfterUnlock, startResumeThreads, resumeWithoutThreadThreads),
                     this::waitForTheLiveResumes,
                     () -> runEach(nestedStarts, StartResumes::waitForTheLiveResumes)), Runnable::run);
         }
@@ -2162,16 +2171,18 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
 
     /**
      * Runs each resume on its own thread so each subscription can resume while another waits for its checkpoint.
-     * A resume whose thread can't be started runs on the calling thread after a thread has been tried for every
-     * resume, so two such resumes run one after the other. Waits for every resume and reports failures of the resumes
-     * in list order as {@link #runEach} does. A failure to start a thread isn't thrown. It is logged at WARN once the
-     * resumes without a thread have returned.
+     * A resume whose thread can't be started runs on a virtual thread of its own, as {@link #startEach} describes, so
+     * it waits behind no other resume. Waits for every resume and reports failures of the resumes in list order as
+     * {@link #runEach} does. A failure to start a thread isn't thrown, and is logged at WARN once a thread has been tried
+     * for every resume. A resume for which not even a virtual thread can be started runs on the calling thread, after a
+     * thread has been tried for every other resume.
      */
-    private static void runResumesAtOnce(List<Runnable> resumeCalls) {
-        runResumesAtOnce(resumeCalls, START_RESUME_THREADS);
+    static void runResumesAtOnce(List<Runnable> resumeCalls, ThreadFactory threads) {
+        runResumesAtOnce(resumeCalls, threads, RESUME_WITHOUT_THREAD_THREADS);
     }
 
-    static void runResumesAtOnce(List<Runnable> resumeCalls, ThreadFactory threads) {
+    // As runResumesAtOnce(resumeCalls, threads), with virtualThreads for a resume whose thread can't be started
+    static void runResumesAtOnce(List<Runnable> resumeCalls, ThreadFactory threads, ThreadFactory virtualThreads) {
         List<CompletableFuture<@Nullable Throwable>> resumes = new ArrayList<>(resumeCalls.size());
         Runnable[] runs = new Runnable[resumeCalls.size()];
         for (Runnable resume : resumeCalls) {
@@ -2188,31 +2199,17 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             resumes.add(resumed);
         }
         @Nullable Throwable[] threadStartFailures = new Throwable[runs.length];
-        // From the first thread until every resume has been started or run, nothing outside a try may allocate, so
-        // that an OutOfMemoryError can't keep a resume from running
+        @Nullable Throwable[] virtualThreadStartFailures = new Throwable[runs.length];
+        startEach(runs, threads, virtualThreads, threadStartFailures, virtualThreadStartFailures);
+        // On the caller as a last resort, once a thread has been tried for every resume, so that a resume run here
+        // holds up no launch
         for (int i = 0; i < runs.length; i++) {
-            try {
-                threads.newThread(runs[i]).start();
-            } catch (Throwable e) {
-                // Such as an OutOfMemoryError for a native thread. The resume still runs, below
-                threadStartFailures[i] = e;
-            }
-        }
-        for (int i = 0; i < runs.length; i++) {
-            if (threadStartFailures[i] != null) {
+            if (virtualThreadStartFailures[i] != null) {
                 runs[i].run();
             }
         }
-        // After every resume has been started or run, so that a log call that doesn't return holds up none of them
-        try {
-            for (Throwable failure : threadStartFailures) {
-                if (failure != null) {
-                    log.warn("Couldn't start a thread for a catch-up resume, so it ran on the calling thread", failure);
-                }
-            }
-        } catch (Throwable ignored) {
-            // Logging can fail too when memory is out, and the resumes' own failures must still reach the caller
-        }
+        // After a thread has been tried for every resume, so that a log call that doesn't return holds up none of them
+        logThreadsNotStarted(threadStartFailures, virtualThreadStartFailures, "a catch-up resume");
         runEach(resumes, resumed -> {
             awaitUninterruptibly(resumed.thenAccept(failed -> {
             }));
@@ -7367,25 +7364,77 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // thread waits for all of them together until deadline, the one the start's reads before its turn had, so the
     // start holds the lifecycle thread up for LIFECYCLE_WAIT at most, apart from its turn. None is withdrawn, since the
     // start they belong to has taken effect, so one whose read takes longer resumes once it answers, after the calls
-    // handed over after it
+    // handed over after it. A resume whose thread can't be started runs on a virtual thread, as startEach describes,
+    // and is waited for like the others. One for which not even that can be started doesn't run and stays paused, since
+    // on the lifecycle thread a resume that doesn't return would hold up every later lifecycle call of the dispatcher
     private void runPerIdCallsInOrder(Set<String> subscriptionIds, Function<String, Runnable> resume, Consumer<Throwable> whenThrows, long deadline) {
-        List<HandedPerIdCall> calls = new ArrayList<>();
+        List<HandedPerIdCall> calls = new ArrayList<>(subscriptionIds.size());
+        Runnable[] runs = new Runnable[subscriptionIds.size()];
         for (String subscriptionId : subscriptionIds) {
-            calls.add(perIdCallOnAThreadOfItsOwn(subscriptionId, false, true, resume.apply(subscriptionId), whenThrows));
+            HandedPerIdCall call = new HandedPerIdCall(subscriptionId, modelLock, false);
+            call.enter();
+            runs[calls.size()] = handedPerIdCallRun(call, resume.apply(subscriptionId), whenThrows);
+            calls.add(call);
         }
+        @Nullable Throwable[] threadStartFailures = new Throwable[runs.length];
+        @Nullable Throwable[] virtualThreadStartFailures = new Throwable[runs.length];
+        startEach(runs, handedPerIdCallThreads, resumeWithoutThreadThreads, threadStartFailures, virtualThreadStartFailures);
+        for (int i = 0; i < runs.length; i++) {
+            if (virtualThreadStartFailures[i] != null) {
+                // Begun, so that the lifecycle thread doesn't wait for it
+                calls.get(i).begin();
+            }
+        }
+        logThreadsNotStarted(threadStartFailures, virtualThreadStartFailures, "a catch-up resume handed over from an action");
         awaitTheBeginOf(calls, deadline);
     }
 
-    private HandedPerIdCall perIdCallOnAThreadOfItsOwn(String subscriptionId, boolean beginsAtClaim, Runnable body, Consumer<Throwable> whenThrows) {
-        return perIdCallOnAThreadOfItsOwn(subscriptionId, beginsAtClaim, false, body, whenThrows);
+    // Asks threads for a thread for each of runs and starts it, also after one couldn't be. A run whose thread can't be
+    // started gets a virtual thread of its own, which needs no native thread, so it waits behind no other run and runs on
+    // no thread that others share. What kept the thread from threads from starting is in threadFailures at the index of
+    // its run, and what kept the virtual thread from starting is in virtualThreadFailures, each null there when its
+    // thread started. Nothing outside a try allocates once the first thread has been asked for, so an OutOfMemoryError
+    // can't keep a later one from being tried
+    private static void startEach(Runnable[] runs, ThreadFactory threads, ThreadFactory virtualThreads, @Nullable Throwable[] threadFailures,
+                                  @Nullable Throwable[] virtualThreadFailures) {
+        for (int i = 0; i < runs.length; i++) {
+            try {
+                threads.newThread(runs[i]).start();
+            } catch (Throwable e) {
+                // Such as an OutOfMemoryError for a native thread
+                threadFailures[i] = e;
+                try {
+                    virtualThreads.newThread(runs[i]).start();
+                } catch (Throwable alsoFailed) {
+                    virtualThreadFailures[i] = alsoFailed;
+                }
+            }
+        }
     }
 
-    private HandedPerIdCall perIdCallOnAThreadOfItsOwn(String subscriptionId, boolean beginsAtClaim, boolean entered, Runnable body, Consumer<Throwable> whenThrows) {
-        HandedPerIdCall call = new HandedPerIdCall(subscriptionId, modelLock, beginsAtClaim);
-        if (entered) {
-            call.enter();
+    private static void logThreadsNotStarted(@Nullable Throwable[] threadFailures, @Nullable Throwable[] virtualThreadFailures, String run) {
+        try {
+            for (int i = 0; i < threadFailures.length; i++) {
+                if (virtualThreadFailures[i] != null) {
+                    log.warn("Couldn't start a thread for " + run, threadFailures[i]);
+                    log.error("Couldn't start a virtual thread for " + run + " either, so it didn't run, and its subscription stays paused until it is resumed again", virtualThreadFailures[i]);
+                } else if (threadFailures[i] != null) {
+                    log.warn("Couldn't start a thread for " + run + ", so it runs on a virtual thread", threadFailures[i]);
+                }
+            }
+        } catch (Throwable ignored) {
+            // Logging can fail too when memory is out, and what the caller does next must still happen
         }
-        HANDED_PER_ID_CALL_THREADS.newThread(() -> {
+    }
+
+    private HandedPerIdCall perIdCallOnAThreadOfItsOwn(String subscriptionId, boolean beginsAtClaim, Runnable body, Consumer<Throwable> whenThrows) {
+        HandedPerIdCall call = new HandedPerIdCall(subscriptionId, modelLock, beginsAtClaim);
+        handedPerIdCallThreads.newThread(handedPerIdCallRun(call, body, whenThrows)).start();
+        return call;
+    }
+
+    private static Runnable handedPerIdCallRun(HandedPerIdCall call, Runnable body, Consumer<Throwable> whenThrows) {
+        return () -> {
             HANDED_PER_ID_CALL.set(call);
             try {
                 body.run();
@@ -7396,8 +7445,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 HANDED_PER_ID_CALL.remove();
                 call.begin();
             }
-        }).start();
-        return call;
+        };
     }
 
     private void awaitTheBeginOf(List<HandedPerIdCall> calls) {
