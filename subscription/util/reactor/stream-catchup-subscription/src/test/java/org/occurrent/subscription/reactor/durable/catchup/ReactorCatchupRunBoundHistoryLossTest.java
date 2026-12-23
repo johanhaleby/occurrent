@@ -23,8 +23,10 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.occurrent.cloudevents.OccurrentCloudEventExtension;
 import org.occurrent.filter.Filter;
+import org.occurrent.subscription.CatchupCannotResumeException;
 import org.occurrent.subscription.CatchupListener;
 import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.GlobalCheckpoint;
@@ -474,6 +476,45 @@ class ReactorCatchupRunBoundHistoryLossTest {
                 () -> assertThat(delivered).as("events the action received after the resume").hasSizeGreaterThan(deliveredBeforeTheTakeover.size()),
                 () -> assertThat(wrapped.resumedAt).as("where the takeover handed over").hasSize(1).doesNotContain(liveStart),
                 () -> assertThat(catchup.isRunning(ID)).as("whether the subscription runs").isTrue()
+        );
+    }
+
+    @Test
+    @Timeout(20)
+    void a_resume_that_reads_a_loss_does_not_pause_a_subscription_made_under_the_id_before_its_pause_reaches_the_wrapped_model() {
+        // Given a paused subscription whose history is lost for good while the wrapped model resumes it, and which is
+        // cancelled and subscribed again before the pause that follows that resume reaches the wrapped model
+        catchup.pauseSubscription(ID);
+        List<String> replacementReceived = new CopyOnWriteArrayList<>();
+        AtomicBoolean replaced = new AtomicBoolean();
+        AtomicReference<Throwable> replacementFailure = new AtomicReference<>();
+        wrapped.beforeTheNextResume = () -> {
+            report(ID, GlobalCheckpoint.of(999), new Run()).afterPause().run();
+            wrapped.beforeTheNextPause = () -> replacementFailure.set(catchThrowable(() -> {
+                catchup.cancelSubscription(ID).block(Duration.ofSeconds(5));
+                catchup.subscribe(ID, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), cloudEvent -> {
+                            replacementReceived.add(cloudEvent.getId());
+                            return Mono.empty();
+                        })
+                        .waitUntilStarted().block(Duration.ofSeconds(5));
+                awaitNoReplayInFlight(catchup);
+                wrapped.latestRuns.put(ID, new Run());
+                replaced.set(true);
+            }));
+        };
+
+        // When the subscription is resumed, and an event is written afterwards
+        Throwable resume = catchThrowable(() -> catchup.resumeSubscription(ID));
+        wrapped.deliver(OccurrentCloudEventExtension.withPosition(CloudEventBuilder.v1().withId("e4").withSource(URI.create("urn:test")).withType("type").build(), 4));
+
+        // Then the old resume is refused with the loss, and the replacement runs and receives the event
+        assertAll(
+                () -> assertThat(replacementFailure.get()).as("what replacing the subscription throws").isNull(),
+                () -> assertThat(replaced).as("whether the subscription was replaced before the pause").isTrue(),
+                () -> assertThat(resume).as("what the old resume throws").isInstanceOf(CatchupCannotResumeException.class),
+                () -> assertThat(wrapped.isPaused(ID)).as("whether the wrapped model holds the replacement paused").isFalse(),
+                () -> assertThat(catchup.isRunning(ID)).as("whether the replacement runs").isTrue(),
+                () -> assertThat(replacementReceived).as("events the replacement received").contains("e4")
         );
     }
 
@@ -1352,6 +1393,21 @@ class ReactorCatchupRunBoundHistoryLossTest {
                 throw new IllegalStateException("latest run of " + subscriptionId + " unknown");
             }
             return latestRuns.get(subscriptionId);
+        }
+
+        // Runs beforeTheNextPause ahead of the run check, so a test can replace the subscription in between
+        @Override
+        public boolean pauseRun(String subscriptionId, NativeRun run) {
+            Runnable beforeThisPause = beforeTheNextPause;
+            beforeTheNextPause = () -> {
+            };
+            beforeThisPause.run();
+            // Reads the flag directly, since isOpen() runs the hook a test hangs on the catch-up asking
+            if (latestRuns.get(subscriptionId) != run || !((Run) run).open || !isRunning(subscriptionId)) {
+                return false;
+            }
+            pauseSubscription(subscriptionId);
+            return true;
         }
 
         @Override
