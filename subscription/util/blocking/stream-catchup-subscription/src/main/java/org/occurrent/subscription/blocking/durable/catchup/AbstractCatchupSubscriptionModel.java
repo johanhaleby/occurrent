@@ -4955,12 +4955,12 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * Delivers the replayed {@code cloudEvents} to {@code action} in order until the calling attempt should no longer
      * replay, and stores the position after each event {@code persistDuringCatchup} matches. {@code persistDuringCatchup}
      * is the attempt's own, so its count runs on across windows. With a {@code cache}, an event an earlier
-     * reconciliation pass delivered is skipped, since the delta is read again until it stops changing and the passes
-     * overlap, and each delivered event is recorded so the live subscription skips it at the handover. Each event is
-     * delivered as a {@link CheckpointAwareCloudEvent} with the checkpoint {@code checkpointAfter} derives, once, so
-     * the delivered and the stored checkpoint are the same. The source stream is closed also when the replay ends
-     * early, so a read backed by a server cursor doesn't leak it. Only meaningful on the virtual thread
-     * {@link #startCatchupAsync} started for this attempt.
+     * reconciliation pass delivered is skipped, since the time replay reads the delta again while the matching count
+     * grows and those passes overlap, and each delivered event is recorded so the live subscription skips it at the
+     * handover. Each event is delivered as a {@link CheckpointAwareCloudEvent} with the checkpoint
+     * {@code checkpointAfter} derives, once, so the delivered and the stored checkpoint are the same. The source stream
+     * is closed also when the replay ends early, so a read backed by a server cursor doesn't leak it. Only meaningful
+     * on the virtual thread {@link #startCatchupAsync} started for this attempt.
      */
     void deliverCatchupEvents(Stream<CloudEvent> cloudEvents, String subscriptionId, Consumer<CloudEvent> action, @Nullable BoundedIdCache<CatchupEventKey> cache,
                               Predicate<CloudEvent> persistDuringCatchup, Function<CloudEvent, Checkpoint> checkpointAfter) {
