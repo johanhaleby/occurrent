@@ -893,6 +893,50 @@ class ReactorCatchupCrossRouteStartTest {
     }
 
     @Test
+    void a_start_that_fails_after_its_wrapped_start_reopened_a_paused_agnostic_subscription_keeps_the_takeover_its_new_run_proposed_paused() {
+        // Given
+        subscribeHandedOver(AGNOSTIC, AgnosticSubscriptionFilter.filter(Filter.all()));
+        catchup.pauseSubscription(AGNOSTIC);
+        boolean pausedBeforeTheStart = catchup.isPaused(AGNOSTIC);
+        AtomicBoolean reopened = loseTheHistoryOfTheRunTheNextStartOpensAndThenFailIt(AGNOSTIC);
+
+        Before before = beforeTheTakeover();
+
+        // When
+        Throwable startFailure = catchThrowable(() -> catchup.start(true));
+        CallerView seen = resumeOnceTheTakeoverIsDecided(AGNOSTIC);
+
+        // Then
+        assertAll(
+                () -> assertThat(pausedBeforeTheStart).as("whether the subscription was paused before the start").isTrue(),
+                () -> assertThat(reopened).as("whether the start reopened the subscription").isTrue(),
+                () -> assertThat(startFailure).as("what the start threw").hasMessage("start failed"));
+        assertParkedUntilTheResume(before, seen);
+    }
+
+    @Test
+    void a_start_that_fails_after_its_wrapped_start_reopened_a_paused_stream_subscription_keeps_the_takeover_its_new_run_proposed_paused() {
+        // Given
+        subscribeHandedOver(STREAM, StreamSubscriptionFilter.filter(Filter.all()));
+        catchup.pauseSubscription(STREAM);
+        boolean pausedBeforeTheStart = catchup.isPaused(STREAM);
+        AtomicBoolean reopened = loseTheHistoryOfTheRunTheNextStartOpensAndThenFailIt(STREAM);
+
+        Before before = beforeTheTakeover();
+
+        // When
+        Throwable startFailure = catchThrowable(() -> catchup.start(true));
+        CallerView seen = resumeOnceTheTakeoverIsDecided(STREAM);
+
+        // Then
+        assertAll(
+                () -> assertThat(pausedBeforeTheStart).as("whether the subscription was paused before the start").isTrue(),
+                () -> assertThat(reopened).as("whether the start reopened the subscription").isTrue(),
+                () -> assertThat(startFailure).as("what the start threw").hasMessage("start failed"));
+        assertParkedUntilTheResume(before, seen);
+    }
+
+    @Test
     void a_replay_that_a_later_start_resumed_hands_over_running_when_the_start_before_it_failed_while_the_later_start_waited_for_the_wrapped_start() throws InterruptedException {
         // Given
         Sinks.Empty<Void> reads = reader.blockReads();
@@ -1225,6 +1269,18 @@ class ReactorCatchupCrossRouteStartTest {
             }
         }
         throw new AssertionError("No listener took over the loss of " + id + " at " + lostFrom);
+    }
+
+    private AtomicBoolean loseTheHistoryOfTheRunTheNextStartOpensAndThenFailIt(String id) {
+        AtomicBoolean reopened = new AtomicBoolean();
+        wrapped.afterTheNextStart = () -> {
+            reopened.set(wrapped.isRunning(id));
+            HistoryLossHandling.TakeOver takeOver = report(id, new Run());
+            wrapped.pauseSubscription(id);
+            takeOver.afterPause().run();
+            throw new IllegalStateException("start failed");
+        };
+        return reopened;
     }
 
     // The reads and the action calls before the takeover was committed

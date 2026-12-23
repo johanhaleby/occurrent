@@ -235,6 +235,11 @@ final class NamedCatchupSupport {
     // How many start(true)s have not returned yet. The wrapped start reopens every id it holds, including one this model
     // had no owner of when the start began, so every proposal waits for each of them, see startEnded.
     private final AtomicInteger startsUnderWay = new AtomicInteger();
+    // The ids the wrapped model held paused, with no takeover proposed and no replay in flight, when a start(true) under
+    // way began. A wrapped start that returned resumed them, so it clears them. One that threw did not, and a takeover
+    // its reopened run proposed is then applied paused, see pauseIfPausedBeforeTheStart. Cleared once the last start
+    // under way decided.
+    private final Set<String> pausedBeforeTheStart = ConcurrentHashMap.newKeySet();
     // What the handovers waiting for every start(true) under way to end wait for, null when none waits. Changed under
     // its own monitor, together with the last end of a start, see whileStartsUnderWay.
     private final Object startsEndedLock = new Object();
@@ -1250,7 +1255,8 @@ final class NamedCatchupSupport {
 
     // Called under the lock of the id, once for a proposal. Marks the takeover asked for, and registers the takeover
     // replay unless another replay of the id is in flight or the wrapped model held the subscription paused when the
-    // loss was reported. A pause asked for while the proposal waited holds that replay paused. Answers the replay to
+    // loss was reported. A pause asked for while the proposal waited, or one the wrapped model held before a start(true)
+    // that threw, holds that replay paused. Answers the replay to
     // launch, or null for none.
     private @Nullable CatchupState applyTakeOver(String subscriptionId, Owned record, ProposedTakeOver proposal) {
         if (proposal.applied) {
@@ -1335,6 +1341,8 @@ final class NamedCatchupSupport {
     // the subscription before the commit comes. Whether the start replaced the run is known only once it returned, so a
     // proposal whose run is closed waits too, and the end of the start drops it only if the start replaced its run. A
     // start that holds the pauses it finds adds the one asked for while a takeover was proposed to held, see holdPause.
+    // An id the wrapped model holds paused with no takeover proposed and no replay in flight is marked in
+    // pausedBeforeTheStart.
     private void waitForStart(String subscriptionId, @Nullable List<HeldPause> held) {
         underIdLock(subscriptionId, () -> {
             Owned record = owned.get(subscriptionId);
@@ -1344,6 +1352,10 @@ final class NamedCatchupSupport {
             ProposedTakeOver proposal = record.proposedTakeOver;
             if (proposal != null && !proposal.applied) {
                 proposal.waitsForReopen = true;
+            }
+            if (proposal == null && catchingUp.get(subscriptionId) == null && !stopped && managesNamedSubscriptions()
+                    && named.isPaused(subscriptionId)) {
+                pausedBeforeTheStart.add(subscriptionId);
             }
             PendingPause.Hold hold = held == null ? null : record.pauseAsked.hold();
             if (hold != null) {
@@ -1429,6 +1441,8 @@ final class NamedCatchupSupport {
                 failure = withFailure(failure, e);
             }
         }
+        // No mark outlives the starts it was found by, so a later loss of a subscription running again isn't parked
+        pausedBeforeTheStart.clear();
         return failure;
     }
 
@@ -1524,12 +1538,21 @@ final class NamedCatchupSupport {
                 return null;
             }
             proposal.waitsForReopen = false;
+            pauseIfPausedBeforeTheStart(subscriptionId, owner);
             if (!proposal.commitWaits) {
                 return null;
             }
             owner.proposedTakeOver = null;
             return applyTakeOver(subscriptionId, owner, proposal);
         });
+    }
+
+    // Called under the lock of the id, for a proposal of the run the starts reopened. A wrapped start that threw left
+    // the id paused before the start unresumed, so the takeover applies paused, now or at the commit that comes after
+    private void pauseIfPausedBeforeTheStart(String subscriptionId, Owned record) {
+        if (pausedBeforeTheStart.contains(subscriptionId)) {
+            record.pauseAsked.set(true);
+        }
     }
 
     // Off the calling thread, after a delay, so a lookup that keeps throwing retries without spinning. A retry that
@@ -1695,9 +1718,12 @@ final class NamedCatchupSupport {
                         startFailure = startWrapped(delegate, resumeSubscriptionsAutomatically);
                     }
                     // Before the proposals are decided and before a replay this start held hands over. A start that threw
-                    // clears none of the pauses it held.
+                    // clears none of the pauses it held, and leaves the ids paused before it unresumed.
                     if (startFailure == null) {
                         clearHeldPauses(held, unpaused, woken);
+                        if (resumeSubscriptionsAutomatically) {
+                            pausedBeforeTheStart.clear();
+                        }
                     }
                 } catch (RuntimeException | Error e) {
                     startFailure = e;
@@ -2610,7 +2636,9 @@ final class NamedCatchupSupport {
         // A pause the wrapped model refused because it held the subscription paused for a proposed takeover, which holds
         // the takeover replay paused once a proposal is applied. Kept on the record rather than on the proposal, since a
         // start(true) that reopened the run and then threw resumed nothing, and the proposal the new run reports holds
-        // it then. Cleared by a resume and by a start(true) that returned, changed under the per-id lock.
+        // it then. Also set for a pause of a live subscription the wrapped model held before such a start, once the
+        // proposal of the reopened run waited for the starts, see pauseIfPausedBeforeTheStart. Cleared by a resume and by
+        // a start(true) that returned, changed under the per-id lock.
         final PendingPause pauseAsked = new PendingPause();
     }
 
