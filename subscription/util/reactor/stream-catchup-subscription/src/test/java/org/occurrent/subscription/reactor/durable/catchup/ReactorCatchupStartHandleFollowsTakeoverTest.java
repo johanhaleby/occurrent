@@ -245,7 +245,7 @@ class ReactorCatchupStartHandleFollowsTakeoverTest {
     }
 
     @Test
-    void a_wait_completes_when_pausing_the_subscription_that_went_live_as_asked_for_during_the_replay_throws() {
+    void a_wait_fails_when_pausing_the_subscription_that_went_live_as_asked_for_during_the_replay_throws() {
         // Given a pause asked for during a replay with no event to hold, and a wrapped model that refuses to pause
         reader.nextReadHasNoEvents();
         Sinks.Empty<Void> reads = reader.blockReads();
@@ -260,7 +260,7 @@ class ReactorCatchupStartHandleFollowsTakeoverTest {
 
         // Then
         assertAll(
-                () -> assertThat(started).as("what the wait throws").isNull(),
+                () -> assertThat(started).as("what the wait throws").isSameAs(wrapped.pauseThrows),
                 () -> assertThat(wrapped.pausesThatThrew).as("how many pauses the wrapped model refused").hasValue(1),
                 () -> assertThat(wrapped.heldIds()).as("the ids the wrapped model holds").contains(ID)
         );

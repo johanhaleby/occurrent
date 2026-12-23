@@ -53,6 +53,7 @@ import org.occurrent.subscription.internal.LongestReplay;
 import reactor.core.Disposable;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.core.publisher.Signal;
 import reactor.core.publisher.SignalType;
 import reactor.core.publisher.Sinks;
 import reactor.core.scheduler.Schedulers;
@@ -571,7 +572,8 @@ final class NamedCatchupSupport {
                         // replays again, unless a takeover in flight took over the subscription the wrapped model holds
                         boolean takenOverInFlight = takenOver == null && !state.handedOver.get() && !release(subscriptionId, replay.owned());
                         if (state.handedOver.get()) {
-                            log.error("Subscription {} went live once its catch-up replay was done, but the handover failed after that, so its start fails.",
+                            // Only the pause asked for during the replay can fail once the wrapped model has the subscription
+                            log.error("Subscription {} went live once its catch-up replay was done, but pausing it as asked for during the replay failed, so it may not be paused.",
                                     subscriptionId, throwable);
                         } else if (takenOverInFlight) {
                             log.error("The catch-up of subscription {} failed, but the subscription model lost the history from its live start meanwhile and a takeover replay in flight takes the subscription over, so waiting for its start answers how that replay ends.",
@@ -1095,15 +1097,8 @@ final class NamedCatchupSupport {
                     throw e;
                 }
                 state.handedOver.set(true);
-                try {
-                    if (state.pendingPause.get() && delegate.isRunning(subscriptionId)) {
-                        delegate.pauseSubscription(subscriptionId);
-                    }
-                } catch (Exception e) {
-                    // The wrapped model has the subscription, so its start must not fail here. Exception, since a
-                    // wrapped model written in Kotlin can throw a checked one
-                    log.error("Subscription {} went live once its catch-up replay was done, but pausing it as asked for during the replay failed, so it may not be paused.",
-                            subscriptionId, e);
+                if (state.pendingPause.get() && delegate.isRunning(subscriptionId)) {
+                    delegate.pauseSubscription(subscriptionId);
                 }
                 // Identity-checked so this removal can never race a later attempt's entry for the same id, even though
                 // the putIfAbsent/isRunning guards at subscribeWithCatchup already make that provably unreachable here:
@@ -2390,11 +2385,12 @@ final class NamedCatchupSupport {
         private final Sinks.Many<CatchupState> takeovers = Sinks.many().replay().latest();
         private volatile boolean takenOver;
 
-        // Called before the takeover is in catchingUp, so its start is still pending and no waiter's code runs here
+        // Called before the takeover is in catchingUp, so its start is still pending and no waiter's code runs here.
+        // takenOver is set before the emit, so a waiter that drops the result of own already finds the takeover
         void follow(CatchupState takeover) {
             synchronized (takeovers) {
-                takeovers.tryEmitNext(takeover);
                 takenOver = true;
+                takeovers.tryEmitNext(takeover);
             }
         }
 
@@ -2403,10 +2399,11 @@ final class NamedCatchupSupport {
         // the takeover that in turn replaces it. So a wait under way moves to the takeover's replay
         Mono<Void> outcome(Mono<Void> own) {
             return Mono.defer(() -> {
-                Flux<Mono<Void>> later = takeovers.asFlux().map(takeover -> takeover.outcome(takeover.started.asMono()));
-                // A takeover already registered answers instead of own, which can have completed before the loss
-                return (takenOver ? later : later.startWith(own))
-                        .switchMap(Mono::materialize)
+                Flux<Signal<Void>> later = takeovers.asFlux().switchMap(takeover -> takeover.outcome(takeover.started.asMono()).materialize());
+                // own answers only if no takeover is registered when its result arrives, since own can have completed
+                // before the loss
+                Mono<Signal<Void>> ownUnlessTakenOver = own.materialize().filter(signal -> !takenOver);
+                return Flux.merge(ownUnlessTakenOver, later)
                         .next()
                         .flatMap(signal -> signal.isOnError() ? Mono.<Void>error(requireNonNull(signal.getThrowable())) : Mono.<Void>empty());
             });
