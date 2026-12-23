@@ -68,8 +68,10 @@ import java.time.LocalDateTime;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static java.util.Objects.requireNonNull;
@@ -101,6 +103,11 @@ class CatchupCancelDuringOutageMongoTest {
     private final ModelLog modelLogged = new ModelLog();
     private final AtomicInteger aggregatesStarted = new AtomicInteger();
     private final ListAppender<ILoggingEvent> catchupLogged = new ListAppender<>();
+    private final CountDownLatch attemptHeld = new CountDownLatch(1);
+    private final CountDownLatch releaseHeldAttempt = new CountDownLatch(1);
+    // Which aggregate of the live model to hold, none when zero
+    private int aggregateToHold;
+    private volatile boolean heldAttemptReleasedByTheTest;
     private MongoClient client;
     private MongoClient subscriptionClient;
     private ExecutorService executor;
@@ -147,19 +154,26 @@ class CatchupCancelDuringOutageMongoTest {
 
     @Test
     void an_attempt_running_at_the_cancel_logs_its_failure_and_no_further_attempt_is_made() throws InterruptedException {
-        // Given a retry of canResumeFrom whose second attempt is still waiting for MongoDB
-        Subscription subscription = subscribeDuringAnOutage(false,
-                closeConnectionOfAggregates().append("blockConnection", true).append("blockTimeMS", 2000));
-        await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertThat(aggregatesStarted).as("aggregates sent by the live model").hasValueGreaterThanOrEqualTo(2));
+        // Given a retry of canResumeFrom whose second attempt is held right before its aggregate is sent
+        aggregateToHold = 2;
+        Subscription subscription = subscribeDuringAnOutage(false, closeConnectionOfAggregates());
+        int attemptsWhenTheCancelReturned;
+        int aggregatesWhenTheCancelReturned;
+        try {
+            assertThat(attemptHeld.await(30, TimeUnit.SECONDS)).as("second attempt held").isTrue();
 
-        // When
-        catchup.cancelSubscription(SUBSCRIPTION_ID);
-        int attemptsWhenTheCancelReturned = attemptsLogged();
-        int aggregatesWhenTheCancelReturned = aggregatesStarted.get();
+            // When
+            catchup.cancelSubscription(SUBSCRIPTION_ID);
+            attemptsWhenTheCancelReturned = attemptsLogged();
+            aggregatesWhenTheCancelReturned = aggregatesStarted.get();
+        } finally {
+            releaseHeldAttempt.countDown();
+        }
 
         // Then the replay ends once the running attempt fails, and nothing is asked after it
         boolean started = subscription.waitUntilStarted(Duration.ofSeconds(10));
         assertThatTheReplayThreadEnds();
+        assertThat(heldAttemptReleasedByTheTest).as("attempt held until the test released it").isTrue();
         assertThat(attemptsLogged()).as("failed attempts logged once the replay ended").isEqualTo(attemptsWhenTheCancelReturned + 1);
         assertThat(aggregatesStarted).as("aggregates sent once the replay ended").hasValue(aggregatesWhenTheCancelReturned);
         assertThat(started).as("started").isFalse();
@@ -196,12 +210,14 @@ class CatchupCancelDuringOutageMongoTest {
     private Subscription subscribeDuringAnOutage(boolean liveModelOverridesCanResumeFrom, Document failure) {
         ConnectionString connectionString = new ConnectionString(mongoDBContainer.getReplicaSetUrl() + ".events");
         client = MongoClients.create(connectionString);
+        // No driver retry of reads, so each attempt sends one aggregate
         subscriptionClient = MongoClients.create(MongoClientSettings.builder().applyConnectionString(connectionString).applicationName(SUBSCRIPTION_APP)
+                .retryReads(false)
                 .addCommandListener(new CommandListener() {
                     @Override
                     public void commandStarted(CommandStartedEvent event) {
-                        if (event.getCommandName().equals("aggregate")) {
-                            aggregatesStarted.incrementAndGet();
+                        if (event.getCommandName().equals("aggregate") && aggregatesStarted.incrementAndGet() == aggregateToHold) {
+                            holdUntilTheTestReleases();
                         }
                     }
                 }).build());
@@ -230,6 +246,24 @@ class CatchupCancelDuringOutageMongoTest {
         client.getDatabase("admin").runCommand(new Document("configureFailPoint", "failCommand").append("mode", "alwaysOn").append("data", failure));
         return catchup.subscribe(SUBSCRIPTION_ID, StartAt.checkpoint(GlobalCheckpoint.of(0)), __ -> {
         });
+    }
+
+    // Ignores interrupts so only the test or the deadline opens the gate, and restores the flag afterwards
+    private void holdUntilTheTestReleases() {
+        attemptHeld.countDown();
+        long deadline = System.nanoTime() + Duration.ofSeconds(60).toNanos();
+        boolean interrupted = false;
+        while (true) {
+            try {
+                heldAttemptReleasedByTheTest = releaseHeldAttempt.await(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
+                break;
+            } catch (InterruptedException e) {
+                interrupted = true;
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private void captureLogs() {
