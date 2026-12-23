@@ -697,7 +697,8 @@ public final class CatchupProjectionFeed<E> {
     }
 
     // Stores the head read before the replay, not the head now (ADR 179). Stores it unconfirmed, which a catch-up reads
-    // as none, because a held live event can still fail and the delete after that failure can fail too.
+    // as none, because a held live event can still fail and the delete after that failure can fail too. A rollback goes
+    // back to 0.34.0, which reads any stored marker as a finished catch-up, so it still starts with this form stored.
     private Mono<Void> markCaughtUp(ReplayStart start, LongConsumer queuedAs) {
         CheckpointStorage marker = catchupMarker;
         return marker == null ? Mono.empty() : Mono.defer(() -> queueMarkerChange(queuedAs,
