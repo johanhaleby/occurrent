@@ -31,6 +31,7 @@ import org.occurrent.eventstore.api.reactor.internal.CatchupReadScope;
 import org.occurrent.eventstore.api.reactor.internal.CatchupReads;
 import org.occurrent.filter.Filter;
 import org.occurrent.subscription.AgnosticSubscriptionFilter;
+import org.occurrent.subscription.CatchupCannotResumeException;
 import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.HistoryLossHandling;
@@ -983,6 +984,144 @@ class ReactorCatchupCrossRouteStartTest {
                 () -> assertThat(catchup.isPaused(AGNOSTIC)).as("whether the subscription is paused after the later start returned").isFalse());
     }
 
+    @Test
+    void a_resume_routed_to_the_stream_route_before_the_agnostic_route_subscribed_the_id_takes_nothing_over_when_that_route_reports_the_loss_of_the_run_the_resume_replaced() throws Exception {
+        // Given
+        GatedMap<String, Object> owned = gateTheOwnersOfTheStreamRoute();
+        HeldThread resumeInTheWrappedModel = wrapped.holdTheNextResume();
+        HeldResume resume = resumeHeldAtTheOwnersOfTheStreamRoute(owned, AGNOSTIC);
+        boolean resumeHeldInTheWrappedModel;
+        Sinks.Empty<Void> reads;
+        int readsBeforeTheResume;
+
+        // When
+        try {
+            subscribeHandedOver(AGNOSTIC, AgnosticSubscriptionFilter.filter(Filter.all()));
+            reads = reader.blockReads();
+            readsBeforeTheResume = reader.reads.get();
+            resume.ownerRead().released().countDown();
+            resumeHeldInTheWrappedModel = resumeInTheWrappedModel.entered().await(10, TimeUnit.SECONDS);
+            Run run = new Run();
+            HistoryLossHandling.TakeOver takeOver = report(AGNOSTIC, run);
+            wrapped.pauseSubscription(AGNOSTIC);
+            run.open = false;
+            resumeInTheWrappedModel.released().countDown();
+            resume.thread().join(TimeUnit.SECONDS.toMillis(10));
+            takeOver.afterPause().run();
+        } finally {
+            resume.ownerRead().released().countDown();
+            resumeInTheWrappedModel.released().countDown();
+            resume.thread().join(TimeUnit.SECONDS.toMillis(10));
+        }
+
+        // Then
+        boolean heldInTheWrappedModel = resumeHeldInTheWrappedModel;
+        assertAll(
+                () -> assertThat(resume.heldAtTheOwners()).as("whether the resume was held at the owners of the stream route").isTrue(),
+                () -> assertThat(heldInTheWrappedModel).as("whether the resume reached the wrapped model").isTrue(),
+                () -> assertThat(resume.failure().get()).as("what the resume threw").isNull());
+        assertNothingTakenOver(AGNOSTIC, readsBeforeTheResume);
+        reads.tryEmitEmpty();
+    }
+
+    @Test
+    void a_resume_routed_to_the_stream_route_before_the_agnostic_route_subscribed_the_id_is_refused_once_that_route_recorded_the_loss_of_its_history() throws Exception {
+        // Given
+        GatedMap<String, Object> owned = gateTheOwnersOfTheStreamRoute();
+        HeldResume resume = resumeHeldAtTheOwnersOfTheStreamRoute(owned, AGNOSTIC);
+
+        // When
+        try {
+            subscribeHandedOver(AGNOSTIC, AgnosticSubscriptionFilter.filter(Filter.all()));
+            // At no position a replay of the agnostic route started from, so the loss is recorded
+            HistoryLossHandling.TakeOver loss = reportAt(AGNOSTIC, new StringBasedCheckpoint("lost-elsewhere"), new Run());
+            wrapped.pauseSubscription(AGNOSTIC);
+            loss.afterPause().run();
+            resume.ownerRead().released().countDown();
+            resume.thread().join(TimeUnit.SECONDS.toMillis(10));
+        } finally {
+            resume.ownerRead().released().countDown();
+            resume.thread().join(TimeUnit.SECONDS.toMillis(10));
+        }
+
+        // Then
+        assertAll(
+                () -> assertThat(resume.heldAtTheOwners()).as("whether the resume was held at the owners of the stream route").isTrue(),
+                () -> assertThat(resume.failure().get()).as("what the resume threw").isInstanceOf(CatchupCannotResumeException.class),
+                () -> assertThat(wrapped.isPaused(AGNOSTIC)).as("whether the wrapped model holds the subscription paused after the resume").isTrue());
+    }
+
+    @Test
+    void a_resume_routed_to_the_stream_route_before_the_agnostic_route_subscribed_the_id_runs_the_takeover_that_route_was_asked_for() throws Exception {
+        // Given
+        GatedMap<String, Object> owned = gateTheOwnersOfTheStreamRoute();
+        HeldResume resume = resumeHeldAtTheOwnersOfTheStreamRoute(owned, AGNOSTIC);
+        boolean takenOverBeforeTheResume;
+        Before before;
+
+        // When
+        try {
+            subscribeHandedOver(AGNOSTIC, AgnosticSubscriptionFilter.filter(Filter.all()));
+            // Reported while the wrapped model holds the subscription paused, so the commit only asks for the takeover
+            wrapped.pauseSubscription(AGNOSTIC);
+            report(AGNOSTIC, new Run()).afterPause().run();
+            takenOverBeforeTheResume = catchup.isCatchingUp(AGNOSTIC) || !wrapped.resumedAt.isEmpty();
+            before = beforeTheTakeover();
+            resume.ownerRead().released().countDown();
+            resume.thread().join(TimeUnit.SECONDS.toMillis(10));
+        } finally {
+            resume.ownerRead().released().countDown();
+            resume.thread().join(TimeUnit.SECONDS.toMillis(10));
+        }
+        boolean takenOver = awaitTheTakeoverHandedOver(AGNOSTIC);
+
+        // Then
+        boolean takenOverBefore = takenOverBeforeTheResume;
+        Before beforeTheResume = before;
+        assertAll(
+                () -> assertThat(resume.heldAtTheOwners()).as("whether the resume was held at the owners of the stream route").isTrue(),
+                () -> assertThat(takenOverBefore).as("whether anything was taken over before the resume").isFalse(),
+                () -> assertThat(resume.failure().get()).as("what the resume threw").isNull(),
+                () -> assertThat(takenOver).as("whether the takeover replay handed over once resumed").isTrue(),
+                () -> assertThat(received).as("events the action received once resumed").hasSizeGreaterThan(beforeTheResume.received().size()),
+                () -> assertThat(catchup.isRunning(AGNOSTIC)).as("whether the subscription runs after the resume").isTrue());
+    }
+
+    @Test
+    void a_resume_routed_to_the_stream_route_before_the_agnostic_route_subscribed_the_id_clears_the_pause_asked_there_while_a_takeover_was_proposed() throws Exception {
+        // Given
+        GatedMap<String, Object> owned = gateTheOwnersOfTheStreamRoute();
+        HeldResume resume = resumeHeldAtTheOwnersOfTheStreamRoute(owned, AGNOSTIC);
+
+        // When
+        try {
+            subscribeHandedOver(AGNOSTIC, AgnosticSubscriptionFilter.filter(Filter.all()));
+            // The run closed, so the resume doesn't apply the proposal and goes to the wrapped model
+            Run run = new Run();
+            report(AGNOSTIC, run);
+            wrapped.pauseSubscription(AGNOSTIC);
+            run.open = false;
+            catchup.pauseSubscription(AGNOSTIC);
+            resume.ownerRead().released().countDown();
+            resume.thread().join(TimeUnit.SECONDS.toMillis(10));
+            HistoryLossHandling.TakeOver takeOver = report(AGNOSTIC, new Run());
+            wrapped.pauseSubscription(AGNOSTIC);
+            takeOver.afterPause().run();
+        } finally {
+            resume.ownerRead().released().countDown();
+            resume.thread().join(TimeUnit.SECONDS.toMillis(10));
+        }
+        boolean takenOver = awaitTheTakeoverHandedOver(AGNOSTIC);
+
+        // Then
+        assertAll(
+                () -> assertThat(resume.heldAtTheOwners()).as("whether the resume was held at the owners of the stream route").isTrue(),
+                () -> assertThat(resume.failure().get()).as("what the resume threw").isNull(),
+                () -> assertThat(takenOver).as("whether the takeover of the loss reported after the resume handed over").isTrue(),
+                () -> assertThat(catchup.isPaused(AGNOSTIC)).as("whether the subscription is paused after the takeover").isFalse(),
+                () -> assertThat(catchup.isRunning(AGNOSTIC)).as("whether the subscription runs after the takeover").isTrue());
+    }
+
     private SubscriptionModel streamRoute() throws ReflectiveOperationException {
         Field route = ReactorCatchupSubscriptionModel.class.getDeclaredField("streamCatchupSubscriptionModel");
         route.setAccessible(true);
@@ -997,6 +1136,25 @@ class ReactorCatchupCrossRouteStartTest {
         GatedMap<String, Object> gated = new GatedMap<>();
         owned.set(support, gated);
         return gated;
+    }
+
+    // A resume of id on a thread of its own, started and held at its first read of owned, once the composition looked up
+    // the route of id
+    private record HeldResume(Thread thread, HeldThread ownerRead, boolean heldAtTheOwners, AtomicReference<@Nullable Throwable> failure) {
+    }
+
+    private HeldResume resumeHeldAtTheOwnersOfTheStreamRoute(GatedMap<String, Object> owned, String id) throws InterruptedException {
+        // Held under a monitor of its own, since the gate holds only a read made under a monitor
+        Object monitor = new Object();
+        AtomicReference<@Nullable Throwable> failure = new AtomicReference<>();
+        Thread resuming = new Thread(() -> failure.set(catchThrowable(() -> {
+            synchronized (monitor) {
+                catchup.resumeSubscription(id);
+            }
+        })));
+        HeldThread ownerRead = owned.holdTheNextGetOf(resuming, monitor);
+        resuming.start();
+        return new HeldResume(resuming, ownerRead, ownerRead.entered().await(10, TimeUnit.SECONDS), failure);
     }
 
     // The replay in flight that the stream route holds for id
@@ -1056,14 +1214,17 @@ class ReactorCatchupCrossRouteStartTest {
     }
 
     private HistoryLossHandling.TakeOver report(String id, Run run) {
+        return reportAt(id, wrapped.positionOf(id), run);
+    }
+
+    private HistoryLossHandling.TakeOver reportAt(String id, Checkpoint lostFrom, Run run) {
         wrapped.latestRuns.put(id, run);
-        Checkpoint liveStart = wrapped.positionOf(id);
         for (RunBoundHistoryLossListener listener : wrapped.runBound) {
-            if (listener.handleHistoryLoss(id, liveStart, run) instanceof HistoryLossHandling.TakeOver takeOver) {
+            if (listener.handleHistoryLoss(id, lostFrom, run) instanceof HistoryLossHandling.TakeOver takeOver) {
                 return takeOver;
             }
         }
-        throw new AssertionError("No listener took over the loss of " + id + " at " + liveStart);
+        throw new AssertionError("No listener took over the loss of " + id + " at " + lostFrom);
     }
 
     // The reads and the action calls before the takeover was committed
