@@ -530,9 +530,16 @@ class ReactorStreamCatchupSubscriptionModelHistoryLossTest {
         ReactorStreamCatchupSubscriptionModel catchup = catchupOver(wrapped);
         try {
             Sinks.Empty<Void> replayBlocked = reader.blockReads();
+            AtomicBoolean pauses = new AtomicBoolean(true);
             Subscription subscription = catchup.subscribe(ID, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)),
-                    cloudEvent -> Mono.fromRunnable(() -> received.add(cloudEvent.getId())));
-            catchup.pauseSubscription(ID);
+                    cloudEvent -> Mono.fromRunnable(() -> {
+                        received.add(cloudEvent.getId());
+                        // A pause asked for while the last replayed event is handled leaves the replay no event to hold,
+                        // so it goes on to the handover
+                        if (cloudEvent.getId().equals("e3") && pauses.compareAndSet(true, false)) {
+                            catchup.pauseSubscription(ID);
+                        }
+                    }));
 
             replayBlocked.tryEmitEmpty();
             subscription.waitUntilStarted().block(Duration.ofSeconds(5));
@@ -1519,6 +1526,13 @@ class ReactorStreamCatchupSubscriptionModelHistoryLossTest {
         volatile long head = 3;
         private final AtomicReference<Mono<Void>> beforeEachRead = new AtomicReference<>(Mono.empty());
 
+        private final AtomicBoolean nextReadHasNoEvents = new AtomicBoolean();
+
+        // For a replay with no event to deliver, which still waits in its read while reads are blocked
+        void nextReadHasNoEvents() {
+            nextReadHasNoEvents.set(true);
+        }
+
         Sinks.Empty<Void> blockReads() {
             Sinks.Empty<Void> sink = Sinks.empty();
             beforeEachRead.set(sink.asMono());
@@ -1537,7 +1551,7 @@ class ReactorStreamCatchupSubscriptionModelHistoryLossTest {
         public Flux<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
             return Flux.defer(() -> {
                 long from = range.afterPosition().orElse(0L) + 1;
-                long to = range.upToPosition().orElse(0L);
+                long to = nextReadHasNoEvents.getAndSet(false) ? 0L : range.upToPosition().orElse(0L);
                 return beforeEachRead.get().thenMany(Flux.fromStream(LongStream.rangeClosed(from, to).boxed()
                         .map(position -> CloudEventBuilder.v1().withId("e" + position).withSource(URI.create("urn:test")).withType("type").build())));
             });

@@ -499,6 +499,7 @@ class ReactorCatchupHandOverWokenByAStartTest {
         catchup.start(false);
 
         // And a paused replay of HELD that finishes inside the wrapped start, so the start holds its pause and wakes its handover
+        reader.nextReadHasNoEvents();
         catchup.subscribe(HELD, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), new BlockingAction(cloudEvent -> false));
         catchup.pauseSubscription(HELD);
         wrapped.beforeTheNextStart = () -> reads.tryEmitEmpty();
@@ -564,6 +565,7 @@ class ReactorCatchupHandOverWokenByAStartTest {
         RunReportingModel wrapped = new RunReportingModel();
         ReactorStreamCatchupSubscriptionModel catchup = new ReactorStreamCatchupSubscriptionModel(wrapped, reader);
         Sinks.Empty<Void> heldReads = reader.blockReads();
+        reader.nextReadHasNoEvents();
         catchup.subscribe(HELD, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), new BlockingAction(cloudEvent -> false));
         catchup.pauseSubscription(HELD);
 
@@ -799,6 +801,8 @@ class ReactorCatchupHandOverWokenByAStartTest {
         final Subscription subscription;
 
         OneSubscription() {
+            // A paused replay holds its next event, so only one with no event to deliver finishes while paused
+            reader.nextReadHasNoEvents();
             subscription = catchup.subscribe(HELD, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), heldAction);
             catchup.pauseSubscription(HELD);
         }
@@ -837,6 +841,8 @@ class ReactorCatchupHandOverWokenByAStartTest {
             takeOver = report(wrapped, LOSING, wrapped.positionOf(LOSING), new Run());
 
             reads = reader.blockReads();
+            // A paused replay holds its next event, so only one with no event to deliver finishes while paused
+            reader.nextReadHasNoEvents();
             catchup.subscribe(HELD, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), heldAction);
             catchup.pauseSubscription(HELD);
             wrapped.deliversOnTheNextSubscribeOf(HELD, liveEvent(reader));

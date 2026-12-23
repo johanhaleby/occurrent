@@ -352,14 +352,15 @@ class ReactorStreamCatchupSubscriptionModelStopAndStartTest {
         List<String> delivered = new CopyOnWriteArrayList<>();
         subscribe(catchup, delivered);
         catchup.pauseSubscription(SUBSCRIPTION_ID);
-        // The replay hands over inside the wrapped model's start(true), once that start has resumed what it holds
+        // The replay reads inside the wrapped model's start(true), once that start has resumed what it holds, and keeps
+        // its first event until the start clears the pause
         wrapped.afterStart = reader::release;
 
         catchup.start(true);
 
         assertThat(catchup.isPaused(SUBSCRIPTION_ID)).as("isPaused(sub) after start(true)").isFalse();
         assertThat(catchup.isRunning(SUBSCRIPTION_ID)).as("isRunning(sub) after start(true)").isTrue();
-        // The start wakes the handover, which subscribes on boundedElastic
+        // The start wakes the replay, which goes on and hands over on boundedElastic
         Awaitility.await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(wrapped.subscribeCalls).containsExactly(SUBSCRIPTION_ID));
         assertThat(delivered).containsExactly("e1", "e2", "e3");
     }
@@ -577,11 +578,19 @@ class ReactorStreamCatchupSubscriptionModelStopAndStartTest {
             assertThat(wrapped.subscribeCalls).as("handovers after " + description).isEmpty();
             assertThat(outcomeOf(subscription)).as("started signal after " + description).isEqualTo(expected.cancelled ? "error" : "waiting");
         } else {
+            if (expected.pausePending) {
+                assertThat(delivered).as("delivered while paused after " + description).isEmpty();
+                assertThat(wrapped.subscribeCalls).as("handovers while paused after " + description).isEmpty();
+                assertThat(outcomeOf(subscription)).as("started signal while paused after " + description).isEqualTo("waiting");
+                catchup.resumeSubscription(SUBSCRIPTION_ID);
+                // The resume wakes the replay on boundedElastic
+                subscription.waitUntilStarted().block(Duration.ofSeconds(10));
+            }
             assertThat(delivered).as("delivered after " + description).containsExactly("e1", "e2", "e3");
             assertThat(wrapped.subscribeCalls).as("handovers after " + description).containsExactly(SUBSCRIPTION_ID);
             assertThat(wrapped.subscribedWhileStopped).as("handovers to a stopped wrapped model after " + description).isEmpty();
             assertThat(outcomeOf(subscription)).as("started signal after " + description).isEqualTo("complete");
-            assertThat(catchup.isPaused(SUBSCRIPTION_ID)).as("isPaused once handed over after " + description).isEqualTo(expected.pausePending);
+            assertThat(catchup.isPaused(SUBSCRIPTION_ID)).as("isPaused once handed over after " + description).isFalse();
         }
     }
 
@@ -594,7 +603,7 @@ class ReactorStreamCatchupSubscriptionModelStopAndStartTest {
         boolean stopped = false;
         // Waiting for start(true) or a resume to run its replay
         boolean parked = false;
-        // Paused during the replay, which hands over paused
+        // Paused during the replay, which calls the action for no event until resumed
         boolean pausePending = false;
         boolean cancelled = false;
 

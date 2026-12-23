@@ -963,20 +963,22 @@ class ReactorCatchupRunBoundHistoryLossTest {
         String other = "other";
         List<String> otherReceived = new CopyOnWriteArrayList<>();
         Sinks.Empty<Void> reads = reader.blockReads();
+        AtomicReference<Throwable> pauseDuringTheStart = new AtomicReference<>();
         catchup.subscribe(other, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), cloudEvent -> {
             otherReceived.add(cloudEvent.getId());
+            // A pause asked for while the last replayed event is handled leaves the replay no event to hold, so it
+            // hands over paused
+            if (cloudEvent.getId().equals("e3")) {
+                pauseDuringTheStart.set(catchThrowable(() -> catchup.pauseSubscription(other)));
+            }
             return Mono.empty();
         });
         boolean catchingUpBeforeTheStart = catchup.isCatchingUp(other);
 
-        // And a wrapped start during which the caller pauses it and its replay reads on, and which then reopens what
+        // And a wrapped start during which its replay reads on and the caller pauses it, and which then reopens what
         // the wrapped model holds paused
         wrapped.startResumesPausedSubscriptions = true;
-        AtomicReference<Throwable> pauseDuringTheStart = new AtomicReference<>();
-        wrapped.beforeTheNextStart = () -> {
-            pauseDuringTheStart.set(catchThrowable(() -> catchup.pauseSubscription(other)));
-            reads.tryEmitEmpty();
-        };
+        wrapped.beforeTheNextStart = () -> reads.tryEmitEmpty();
         IllegalStateException refusal = new IllegalStateException("start failed");
         if (startThrows) {
             wrapped.afterTheNextStart = () -> {

@@ -98,14 +98,13 @@ import static java.util.Objects.requireNonNull;
  * the application ever subscribed by name, and a late {@link IllegalStateException} there would fail an application
  * for a capability it never used.
  * <p>
- * Life-cycle semantics for a subscription still replaying. A pause does not abort the replay, the subscription hands
- * over to the wrapped model paused (blocking parity). A replay that took over a lost live start is the exception. It
- * calls the action for no event while it is paused, and goes on once a resume or a {@code start(true)} clears the
- * pause. A replay that a stop interrupts never hands over, and the
- * subscription is paused, as is a subscription created while the model is stopped. Such a subscription receives nothing
- * until {@code start(true)} or {@code resumeSubscription(id)} runs its replay again from its original start position,
- * so replayed events may be delivered again (the composition is at-least-once anyway). {@code start(false)} keeps it
- * paused. Resuming a paused subscription while the model is stopped, whether its replay was interrupted or it had
+ * Life-cycle semantics for a subscription still replaying. A pause does not abort the replay, but the replay calls
+ * the action for no event while it is paused, and goes on once a resume or a {@code start(true)} clears the pause. A
+ * paused replay with no event left to deliver hands over to the wrapped model paused. A replay that a stop interrupts
+ * never hands over, and the subscription is paused, as is a subscription created while the model is stopped. Such a
+ * subscription receives nothing until {@code start(true)} or {@code resumeSubscription(id)} runs its replay again from
+ * its original start position, so replayed events may be delivered again (the composition is at-least-once anyway).
+ * {@code start(false)} keeps it paused. Resuming a paused subscription while the model is stopped, whether its replay was interrupted or it had
  * already handed over, runs {@code start(false)} first, so nothing else is resumed. When that start throws, nothing is
  * resumed and the next resume starts the model again. Cancelling or shutting down aborts in-flight replays.
  * <p>
@@ -623,7 +622,8 @@ final class NamedCatchupSupport {
             AtomicBoolean heldByPause = new AtomicBoolean();
             // Also checked for an event the replay read before that, so a launch that a stop, a start or a cancel has
             // replaced starts the action for none of the events it still has queued
-            Function<CloudEvent, Mono<Void>> action = cloudEvent -> admitReplayed(state, subscriptionId, keepReplaying, heldByPause, () -> replay.action().apply(cloudEvent));
+            Function<CloudEvent, Mono<Void>> action = cloudEvent -> admitReplayed(state, replay.owned().pauseAsked, subscriptionId, keepReplaying,
+                    heldByPause, () -> replay.action().apply(cloudEvent));
             return pipeline.<Void>inScope(notBefore, firstStart, (replayStart, reader) -> pipeline.replayApplying(reader, replayStart, replay.acknowledgements(), keepReplaying, action,
                             () -> {
                                 CatchupListener boundaryListener = catchupListeners.get(subscriptionId);
@@ -658,16 +658,11 @@ final class NamedCatchupSupport {
         });
     }
 
-    // A paused takeover calls the action for no event, as the wrapped model does for a paused subscription, also while
+    // A paused replay calls the action for no event, as the wrapped model does for a paused subscription, also while
     // a start(true) holds the pause. The event waits outside the action slot, and heldByPause records that it had to.
-    // Any other replay runs on while paused.
-    private Mono<Void> admitReplayed(CatchupState state, String subscriptionId, BooleanSupplier keepReplaying, AtomicBoolean heldByPause,
-                                     Supplier<Mono<Void>> action) {
-        HandedOver takesOver = state.takesOver;
-        if (takesOver == null) {
-            return actionSlots.admit(subscriptionId, keepReplaying, action);
-        }
-        PendingPause pauseAsked = takesOver.replay().owned().pauseAsked;
+    // pauseAsked is the record of the id, where a pause of a proposed takeover is kept.
+    private Mono<Void> admitReplayed(CatchupState state, PendingPause pauseAsked, String subscriptionId, BooleanSupplier keepReplaying,
+                                     AtomicBoolean heldByPause, Supplier<Mono<Void>> action) {
         return Mono.defer(() -> {
             AtomicBoolean heldBack = new AtomicBoolean();
             BooleanSupplier admissible = () -> {
@@ -688,7 +683,7 @@ final class NamedCatchupSupport {
                 if (cleared == null) {
                     cleared = pauseAsked.whileSet();
                 }
-                Mono<Void> again = admitReplayed(state, subscriptionId, keepReplaying, heldByPause, action);
+                Mono<Void> again = admitReplayed(state, pauseAsked, subscriptionId, keepReplaying, heldByPause, action);
                 return cleared == null ? again : cleared.then(again);
             }));
         });
