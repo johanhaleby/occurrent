@@ -618,25 +618,12 @@ final class NamedCatchupSupport {
         BooleanSupplier keepReplaying = () -> !stopped && isCurrent(state, launched);
         return Flux.defer(() -> {
             AtomicReference<PositionCatchupPipeline.ReplayStart> resolved = new AtomicReference<>();
-            // Asked as a pause holds the replay and once it clears. A live start the history lost while the replay was
-            // held doesn't count against the replays run again, since a fresh replay started at the resume can still
-            // finish in time. Set to whether the replay was held once the live start is found lost. A check that fails
-            // finds nothing out, so the replay still waits for the resume.
-            AtomicReference<Boolean> lostWhileHeld = new AtomicReference<>();
-            Function<Boolean, Mono<Void>> checkLiveStart = held -> Mono.<Void>defer(() -> {
-                PositionCatchupPipeline.ReplayStart replayStart = resolved.get();
-                if (replayStart == null || lostWhileHeld.get() != null || !keepReplaying.getAsBoolean()) {
-                    return Mono.empty();
-                }
-                return wrapped.canResumeFrom(replayStart.liveFrom()).filter(holds -> !holds).doOnNext(lost -> lostWhileHeld.compareAndSet(null, held)).then();
-            }).onErrorResume(e -> {
-                log.warn("Could not tell whether the wrapped model {} can still resume subscription {} from the live start of its replay, so the replay goes on.",
-                        wrapped.getClass().getName(), subscriptionId, e);
-                return Mono.empty();
-            });
+            // Set when a pause holds an event of this attempt back. Such an attempt doesn't count against the replays
+            // run again, since the time spent paused may be why the history lost its live start.
+            AtomicBoolean heldByPause = new AtomicBoolean();
             // Also checked for an event the replay read before that, so a launch that a stop, a start or a cancel has
             // replaced starts the action for none of the events it still has queued
-            Function<CloudEvent, Mono<Void>> action = cloudEvent -> admitReplayed(state, subscriptionId, keepReplaying, checkLiveStart, () -> replay.action().apply(cloudEvent));
+            Function<CloudEvent, Mono<Void>> action = cloudEvent -> admitReplayed(state, subscriptionId, keepReplaying, heldByPause, () -> replay.action().apply(cloudEvent));
             return pipeline.<Void>inScope(notBefore, firstStart, (replayStart, reader) -> pipeline.replayApplying(reader, replayStart, replay.acknowledgements(), keepReplaying, action,
                             () -> {
                                 CatchupListener boundaryListener = catchupListeners.get(subscriptionId);
@@ -652,9 +639,9 @@ final class NamedCatchupSupport {
                             return Flux.<Void>empty();
                         }
                         int counted = replayStart.countedFrom(replaysAgain);
-                        // Checked as a first attempt when the live start was lost while held, so the check refuses
-                        // only an origin above 0 and the replay runs again uncharged
-                        boolean charged = !Boolean.TRUE.equals(lostWhileHeld.get());
+                        // An attempt a pause held is checked as a first one, so the check refuses only an origin above 0
+                        // and the replay runs again uncharged
+                        boolean charged = !heldByPause.get();
                         // A replay a stop cut short goes to handOver without the check, which parks it or leaves it to
                         // the launch that replaced it
                         Mono<Boolean> liveStartHolds = keepReplaying.getAsBoolean()
@@ -672,9 +659,9 @@ final class NamedCatchupSupport {
     }
 
     // A paused takeover calls the action for no event, as the wrapped model does for a paused subscription, also while
-    // a start(true) holds the pause. The event waits outside the action slot, with the live start checked as the pause
-    // holds it and once the pause clears. Any other replay runs on while paused.
-    private Mono<Void> admitReplayed(CatchupState state, String subscriptionId, BooleanSupplier keepReplaying, Function<Boolean, Mono<Void>> checkLiveStart,
+    // a start(true) holds the pause. The event waits outside the action slot, and heldByPause records that it had to.
+    // Any other replay runs on while paused.
+    private Mono<Void> admitReplayed(CatchupState state, String subscriptionId, BooleanSupplier keepReplaying, AtomicBoolean heldByPause,
                                      Supplier<Mono<Void>> action) {
         HandedOver takesOver = state.takesOver;
         if (takesOver == null) {
@@ -696,14 +683,13 @@ final class NamedCatchupSupport {
                 if (!heldBack.get()) {
                     return Mono.empty();
                 }
-                return checkLiveStart.apply(false).then(Mono.defer(() -> {
-                    Mono<Void> cleared = state.pendingPause.whileSet();
-                    if (cleared == null) {
-                        cleared = pauseAsked.whileSet();
-                    }
-                    Mono<Void> again = checkLiveStart.apply(true).then(admitReplayed(state, subscriptionId, keepReplaying, checkLiveStart, action));
-                    return cleared == null ? again : cleared.then(again);
-                }));
+                heldByPause.set(true);
+                Mono<Void> cleared = state.pendingPause.whileSet();
+                if (cleared == null) {
+                    cleared = pauseAsked.whileSet();
+                }
+                Mono<Void> again = admitReplayed(state, subscriptionId, keepReplaying, heldByPause, action);
+                return cleared == null ? again : cleared.then(again);
             }));
         });
     }

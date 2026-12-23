@@ -222,50 +222,24 @@ class ReactorCatchupPausedTakeOverReplayTest {
         RunReportingModel wrapped = new RunReportingModel();
         ReactorStreamCatchupSubscriptionModel catchup = new ReactorStreamCatchupSubscriptionModel(wrapped, history);
         try {
-            // Given a takeover from the origin, which the loss of the live start as the subscription opened counts as a
-            // replay run again, whose live start the history lost after each of its first 2 replays, paused as the second
-            // of those is found, so the replay run again for the last time holds its first event
-            subscribeAndHandOver(catchup);
-            history.append("e1", "e2", "e3");
-            HistoryLossHandling.TakeOver takeOver = report(wrapped, ID, wrapped.positionOf(ID));
-            wrapped.pauseSubscription(ID);
-            Set<Checkpoint> readBeforeTheTakeOver = Set.copyOf(wrapped.issued);
-            Set<Checkpoint> lost = ConcurrentHashMap.newKeySet();
-            AtomicReference<@Nullable Checkpoint> heldLiveStart = new AtomicReference<>();
-            CountDownLatch holdBegan = new CountDownLatch(1);
-            wrapped.resumableFrom = checkpoint -> {
-                if (readBeforeTheTakeOver.contains(checkpoint)) {
-                    return true;
-                }
-                if (lost.contains(checkpoint)) {
-                    return false;
-                }
-                if (lost.size() < 2) {
-                    lost.add(checkpoint);
-                    if (lost.size() == 2) {
-                        catchup.pauseSubscription(ID);
-                    }
-                    return false;
-                }
-                if (heldLiveStart.compareAndSet(null, checkpoint)) {
-                    holdBegan.countDown();
-                }
-                return true;
-            };
-            takeOver.afterPause().run();
-            awaitLatch(holdBegan, "the replay run again for the last time never asked about its live start");
+            // Given a takeover replay on its last replay again, held by a pause
+            AtomicReference<@Nullable Checkpoint> lostWhileHeld = new AtomicReference<>();
+            pauseOnTheLastReplayAgain(wrapped, catchup, checkpoint -> !checkpoint.equals(lostWhileHeld.get()));
+            List<String> whilePaused = List.copyOf(action.received);
 
-            // When the history loses that live start while the replay is held, and the subscription is resumed
-            lost.add(requireNonNull(heldLiveStart.get()));
+            // When the history loses its live start while the replay is held, and the subscription is resumed
+            lostWhileHeld.set(wrapped.issued.getLast());
             Throwable resume = catchThrowable(() -> catchup.resumeSubscription(ID).waitUntilStarted().block(DEADLINE));
             awaitNoReplayInFlight(catchup);
 
             // Then
             assertAll(
+                    () -> assertThat(whilePaused).as("events delivered before the resume").containsExactly("e1", "e2", "e3", "e1", "e2", "e3"),
                     () -> assertThat(resume).as("what the resume throws").isNull(),
                     () -> assertThat(catchup.isRunning(ID)).as("whether the subscription went live").isTrue(),
                     () -> assertThat(wrapped.resumedAt).as("where the wrapped model resumed the subscription").last().isEqualTo(wrapped.issued.getLast()),
-                    () -> assertThat(action.received).as("events delivered in all").contains("e1", "e2", "e3")
+                    () -> assertThat(action.received).as("events delivered in all, the last 2 replays after the resume")
+                            .containsExactly("e1", "e2", "e3", "e1", "e2", "e3", "e1", "e2", "e3", "e1", "e2", "e3")
             );
         } finally {
             history.releaseAll();
@@ -274,51 +248,34 @@ class ReactorCatchupPausedTakeOverReplayTest {
     }
 
     @Test
-    void a_takeover_replay_whose_live_start_probe_fails_as_a_pause_holds_it_delivers_every_event_and_goes_live_once_resumed() throws Exception {
+    void a_takeover_replay_on_its_last_replay_again_whose_live_start_only_the_check_after_the_resume_finds_lost_replays_again_and_goes_live_once_resumed() throws Exception {
         RunReportingModel wrapped = new RunReportingModel();
         ReactorStreamCatchupSubscriptionModel catchup = new ReactorStreamCatchupSubscriptionModel(wrapped, history);
         try {
-            // Given a takeover replay paused while its action is inside its first event, and a wrapped model that fails
-            // the next time it is asked about the live start, which is as the pause holds the second event
-            subscribeAndHandOver(catchup);
-            history.append("e1", "e2", "e3");
-            history.hold("e1");
-            action.blockOn("e1");
-            HistoryLossHandling.TakeOver takeOver = report(wrapped, ID, wrapped.positionOf(ID));
-            wrapped.pauseSubscription(ID);
-            takeOver.afterPause().run();
-            history.awaitRead("e1");
-            Thread release = releaseOnAnotherThread("e1");
-            awaitLatch(action.blocked, "the action never got e1");
-            catchup.pauseSubscription(ID);
-            CountDownLatch probeFailed = new CountDownLatch(1);
-            wrapped.resumableFrom = checkpoint -> {
-                if (probeFailed.getCount() > 0) {
-                    probeFailed.countDown();
-                    throw new IllegalStateException("the wrapped model could not tell whether it can resume");
-                }
-                return true;
-            };
-            action.release.countDown();
-            awaitLatch(probeFailed, "the paused replay never asked about its live start");
-            Thread.sleep(SETTLE.toMillis());
+            // Given a takeover replay on its last replay again, held by a pause, whose live start the history holds until
+            // the resumed replay has delivered an event
+            AtomicReference<@Nullable Checkpoint> lastLiveStart = new AtomicReference<>();
+            pauseOnTheLastReplayAgain(wrapped, catchup, checkpoint -> {
+                lastLiveStart.compareAndSet(null, checkpoint);
+                // The first 2 replays delivered 6 events
+                return !checkpoint.equals(lastLiveStart.get()) || action.received.size() <= 6;
+            });
             List<String> whilePaused = List.copyOf(action.received);
 
             // When
             Throwable resume = catchThrowable(() -> catchup.resumeSubscription(ID).waitUntilStarted().block(DEADLINE));
-            release.join(DEADLINE.toMillis());
             awaitNoReplayInFlight(catchup);
 
             // Then
             assertAll(
-                    () -> assertThat(whilePaused).as("events delivered before the resume").containsExactly("e1"),
+                    () -> assertThat(whilePaused).as("events delivered before the resume").containsExactly("e1", "e2", "e3", "e1", "e2", "e3"),
                     () -> assertThat(resume).as("what the resume throws").isNull(),
                     () -> assertThat(catchup.isRunning(ID)).as("whether the subscription went live").isTrue(),
                     () -> assertThat(wrapped.resumedAt).as("where the wrapped model resumed the subscription").last().isEqualTo(wrapped.issued.getLast()),
-                    () -> assertThat(action.received).as("events delivered in all").containsExactly("e1", "e2", "e3")
+                    () -> assertThat(action.received).as("events delivered in all, the last 2 replays after the resume")
+                            .containsExactly("e1", "e2", "e3", "e1", "e2", "e3", "e1", "e2", "e3", "e1", "e2", "e3")
             );
         } finally {
-            action.release.countDown();
             history.releaseAll();
             catchup.shutdown();
         }
@@ -383,6 +340,42 @@ class ReactorCatchupPausedTakeOverReplayTest {
         catchup.subscribe(ID, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), action)
                 .waitUntilStarted().block(DEADLINE);
         awaitNoReplayInFlight(catchup);
+    }
+
+    // Takes over from the origin, which the loss of the live start as the subscription opened counts as a replay run
+    // again. The history loses the live start after each of the first 2 replays, and the subscription is paused as the
+    // second of those is found, so the replay run again for the last time holds its first event.
+    // laterLiveStartHolds answers for every live start read after those 2.
+    private void pauseOnTheLastReplayAgain(RunReportingModel wrapped, ReactorStreamCatchupSubscriptionModel catchup,
+                                           Predicate<Checkpoint> laterLiveStartHolds) throws InterruptedException {
+        subscribeAndHandOver(catchup);
+        history.append("e1", "e2", "e3");
+        HistoryLossHandling.TakeOver takeOver = report(wrapped, ID, wrapped.positionOf(ID));
+        wrapped.pauseSubscription(ID);
+        Set<Checkpoint> readBeforeTheTakeOver = Set.copyOf(wrapped.issued);
+        Set<Checkpoint> lost = ConcurrentHashMap.newKeySet();
+        CountDownLatch paused = new CountDownLatch(1);
+        wrapped.resumableFrom = checkpoint -> {
+            if (readBeforeTheTakeOver.contains(checkpoint)) {
+                return true;
+            }
+            if (lost.contains(checkpoint)) {
+                return false;
+            }
+            if (lost.size() < 2) {
+                lost.add(checkpoint);
+                if (lost.size() == 2) {
+                    catchup.pauseSubscription(ID);
+                    paused.countDown();
+                }
+                return false;
+            }
+            return laterLiveStartHolds.test(checkpoint);
+        };
+        takeOver.afterPause().run();
+        awaitLatch(paused, "the subscription was never paused");
+        // Nothing reports that an event is held, so the last replay is given time to reach its first one
+        Thread.sleep(SETTLE.toMillis());
     }
 
     // Hands over, reports the loss of the live start without committing the takeover, has the wrapped model pause the
