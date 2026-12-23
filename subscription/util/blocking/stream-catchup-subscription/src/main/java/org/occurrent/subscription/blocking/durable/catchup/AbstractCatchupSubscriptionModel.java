@@ -3425,6 +3425,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             if (takenOver != null) {
                 return takenOver;
             }
+            // Asked again, since takeOverIfAsked records the loss when a replay again would store over a resume's position
+            CatchupCannotResumeException lostMeanwhile = subscription == null || subscription.owner() != this ? null : subscription.historyLost().refusal(subscriptionId);
+            if (lostMeanwhile != null) {
+                throw lostMeanwhile;
+            }
             // Asked again once the live delegate has answered whether a takeover is due
             if (shutDownSince(since)) {
                 return null;
@@ -3725,19 +3730,26 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * Each time it returns the live start, it remembers it as the one handed over. When the live delegate then loses
      * the history from exactly that live start as it opens, this model takes the subscription over and replays again,
      * as {@link #takeOverIfAsked} describes, instead of leaving the live delegate to restart it from the present or to
-     * stop it. Only meaningful on the virtual thread {@link #startCatchupAsync} started for this attempt.
+     * stop it. A replay a resume at a given position left parked over a position it stored is not remembered, and one
+     * whose stored position couldn't be read is, with storage read again before the takeover stores anything. Only
+     * meaningful on the virtual thread {@link #startCatchupAsync} started for this attempt.
      */
     protected StartAt startAtToUse(String subscriptionId, StartAt startAt, @Nullable StartAt delegatedStartAt, ReplayStart<?> handoverStart) {
         Checkpoint liveStart = handoverStart.liveFrom();
         ReplayState replay = CURRENT_ATTEMPT.get().replay;
         Subscribed made = subscribed.get(subscriptionId);
         boolean noLive = delegatedStartAt == null;
-        Function<Checkpoint, StartAt> goLiveFrom = position -> {
-            // Not for a replay a resume at a given position left parked, since a takeover replays again and stores
-            if (!leftOutOfAResumeAtAPosition(subscriptionId, replay) && takesOverLostLiveStarts() && made != null && made.owner() == this && samePosition(position, liveStart)
-                    && subscribed.get(subscriptionId) == made) {
+        Consumer<Checkpoint> rememberAsHandedOver = position -> {
+            if (takesOverLostLiveStarts() && made != null && made.owner() == this && samePosition(position, liveStart) && subscribed.get(subscriptionId) == made) {
                 handedOver.put(subscriptionId, new HandedOver(this, made, position, handoverStart.replayAgainFrom(position), replay, new AtomicBoolean(), new AtomicBoolean(), noLive,
                         handoverStart.startsAtTheBeginning()));
+            }
+        };
+        Function<Checkpoint, StartAt> goLiveFrom = position -> {
+            // Not for a replay left parked over a position a resume at a given position stored, since a takeover replays
+            // again and stores. One whose stored position is unknown is remembered, and its takeover reads storage first
+            if (!leftOutOfAResumeAtAPosition(subscriptionId, replay) || replay.storedPositionUnknown) {
+                rememberAsHandedOver.accept(position);
             }
             return StartAt.checkpoint(position);
         };
@@ -3746,8 +3758,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         }
         return StartAt.dynamic(this.<Supplier<StartAt>, UseCheckpointInStorage>returnIfCheckpointStorageConfigIs(UseCheckpointInStorage.class,
                         cfg -> () -> {
-                            // Not remembered as handed over either, since a takeover stores where it replays again from
+                            // Stores nothing. Remembered as handed over only while storage can't say what is stored
                             if (leftOutOfAResumeAtAPosition(subscriptionId, replay)) {
+                                if (replay.storedPositionUnknown) {
+                                    rememberAsHandedOver.accept(liveStart);
+                                }
                                 return StartAt.checkpoint(liveStart);
                             }
                             Checkpoint position = cfg.storage().read(subscriptionId);
@@ -3783,7 +3798,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             nothingStored = returnIfCheckpointStorageConfigIs(UseCheckpointInStorage.class, cfg -> cfg.storage().read(subscriptionId) == null).orElse(true);
         } catch (RuntimeException e) {
             log.warn("Couldn't read the stored position of catch-up subscription {} after it was resumed at a given position, so its parked catch-up replay stays kept from storing"
-                    + " and storage is read again before it hands over.", subscriptionId, e);
+                    + " and storage is read again before it hands over or is taken over.", subscriptionId, e);
             return;
         }
         if (nothingStored) {
@@ -4042,12 +4057,24 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             // Not stored under the model lock. The takeover runs outside the lock first, under the claim, as its own
             // thread runs it, and the resume's next turn returns that replay's handle. Decided after the live delegate
             // was asked above whether it holds the subscription paused, since it can pause it at any moment
-            if (storesTheReplayOrigin(made) && modelLock.isHeldByCurrentThread()) {
+            // A record whose stored position is unknown reads storage, which isn't done under the model lock either
+            if ((storesTheReplayOrigin(made) || made.replay().storedPositionUnknown) && modelLock.isHeldByCurrentThread()) {
                 throw new ReadAgain(() -> {
                     try (Claim alsoIgnored = claim(subscriptionId)) {
                         return takeOverIfAsked(subscriptionId, since);
                     }
                 });
+            }
+            if (leftOverAStoredPosition(subscriptionId, made)) {
+                // A replay again would store over the position, so the loss is recorded as one no replay takes over
+                handedOver.remove(subscriptionId, made);
+                pauseRequestedDuringCatchup.remove(subscriptionId);
+                HistoryLost historyLost = subscription.historyLost();
+                if (historyLost.recordUnlessCleared(historyLost.clears(), made.liveStart(), false)) {
+                    String lost = made.liveStart().asString();
+                    log.error(HistoryLossMessages.TERMINAL_FAILURE_LOG, subscriptionId, lost, lost);
+                }
+                return null;
             }
             boolean stored = saveTheReplayOrigin(subscriptionId, made);
             // Before the record goes, so a loss of the live start reported again is claimed at every moment
@@ -4087,9 +4114,21 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         return !made.noLive() && storesPositions();
     }
 
-    // Saves where a takeover replays again from, and answers whether it was stored. A save that throws propagates
+    // Whether the replay of made was left parked over a position a resume at a given position stored, so nothing may be
+    // stored over it. Storage is read again while that is unknown, and a read that still throws fails the caller, which
+    // keeps the record
+    private boolean leftOverAStoredPosition(String subscriptionId, HandedOver made) {
+        boolean leftOut = leftOutOfAResumeAtAPosition(subscriptionId, made.replay());
+        if (leftOut && made.replay().storedPositionUnknown) {
+            throw new IllegalStateException("Couldn't read the stored position of catch-up subscription " + subscriptionId + ", so its takeover stores nothing yet");
+        }
+        return leftOut;
+    }
+
+    // Saves where a takeover replays again from, and answers whether it was stored. Nothing is stored over a position a
+    // resume at a given position stored. A save that throws propagates
     private boolean saveTheReplayOrigin(String subscriptionId, HandedOver made) {
-        return storesTheReplayOrigin(made) && this.<Boolean, UseCheckpointInStorage>returnIfCheckpointStorageConfigIs(UseCheckpointInStorage.class, cfg -> {
+        return !leftOverAStoredPosition(subscriptionId, made) && storesTheReplayOrigin(made) && this.<Boolean, UseCheckpointInStorage>returnIfCheckpointStorageConfigIs(UseCheckpointInStorage.class, cfg -> {
             try {
                 cfg.storage().save(subscriptionId, made.replayAgainFrom(), writeConditionFor(cfg, subscriptionId));
             } finally {
