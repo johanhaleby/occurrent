@@ -1867,8 +1867,10 @@ public final class ReactiveHandover<T, K> {
                 if (item.ack() != null) {
                     liveBacklog.decrementAndGet();
                 }
-                // Delivered only when the delivery completed, since an error or a cancel left the payload unhandled
-                exhausted = countTowardsDrainUnderAdmission(item.turn(), signal == SignalType.ON_COMPLETE);
+                // Delivered only when the delivery completed and its handler did not fail, since an error or a
+                // cancel left the payload unhandled, and a waited delivery completes even when its handler failed
+                boolean handled = signal == SignalType.ON_COMPLETE && (ack == null || ack.handled());
+                exhausted = countTowardsDrainUnderAdmission(item.turn(), handled);
             }
             tellDrainedSources(exhausted);
             endIfDrained();
@@ -2160,6 +2162,11 @@ public final class ReactiveHandover<T, K> {
     private Mono<Void> ownPartEnded(LiveAck liveAck, K dedupKey, @Nullable K folded, Mono<Void> delivery) {
         return delivery.materialize().flatMap(signal -> {
             Throwable failure = signal.getThrowable();
+            // Every branch below turns the error into a normal completion, so the drain reads the handler's outcome
+            // off the ack, not off how this ended
+            if (failure != null) {
+                liveAck.handlerFailed();
+            }
             if (!liveAck.waited()) {
                 if (failure != null) {
                     return failingFrom(dedupKey, failure);
@@ -2718,6 +2725,8 @@ public final class ReactiveHandover<T, K> {
         private volatile boolean deliveryEnded;
         // Taken by whichever path answers it once its delivery has started, so only one of them does
         private final AtomicBoolean answerClaimed = new AtomicBoolean();
+        // Whether its own handler failed though its delivery completed, its error having gone into the answer
+        private volatile boolean handlerFailed;
 
         private LiveAck(MonoSink<Outcome> sink, boolean answeredOnceQueued, boolean neverWaitsForReplay, boolean nobodyOffersAgain,
                         @Nullable LiveAck parent) {
@@ -2765,6 +2774,14 @@ public final class ReactiveHandover<T, K> {
 
         private boolean answerOpen() {
             return parts.get() > 0;
+        }
+
+        private void handlerFailed() {
+            handlerFailed = true;
+        }
+
+        private boolean handled() {
+            return !handlerFailed;
         }
 
         private void markDeliveryEnded() {
