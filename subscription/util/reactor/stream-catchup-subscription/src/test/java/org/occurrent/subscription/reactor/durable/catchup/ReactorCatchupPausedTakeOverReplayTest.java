@@ -422,7 +422,7 @@ class ReactorCatchupPausedTakeOverReplayTest {
     }
 
     // A history whose read of a held event waits until the test releases it
-    private static final class GatedHistory implements UnscopedPositionOrderedReader {
+    static final class GatedHistory implements UnscopedPositionOrderedReader {
         private final List<CloudEvent> events = new CopyOnWriteArrayList<>();
         private final Map<String, Gate> gates = new ConcurrentHashMap<>();
 
@@ -447,6 +447,10 @@ class ReactorCatchupPausedTakeOverReplayTest {
 
         void awaitRead(String eventId) throws InterruptedException {
             awaitLatch(requireNonNull(gates.get(eventId)).read, "the replay never read " + eventId);
+        }
+
+        boolean handedToTheReplay(String eventId) {
+            return requireNonNull(gates.get(eventId), eventId + " is not held").taken.getCount() == 0;
         }
 
         // Waits for a released event to have been handed to the replay, and then for what that leads to. A replay that
@@ -501,7 +505,7 @@ class ReactorCatchupPausedTakeOverReplayTest {
     }
 
     // Records the id of every event, and blocks on the event it is told to block on until released
-    private static final class RecordingAction implements Function<CloudEvent, Mono<Void>> {
+    static final class RecordingAction implements Function<CloudEvent, Mono<Void>> {
         private volatile @Nullable String blocksOn;
         final List<String> received = new CopyOnWriteArrayList<>();
         final CountDownLatch blocked = new CountDownLatch(1);

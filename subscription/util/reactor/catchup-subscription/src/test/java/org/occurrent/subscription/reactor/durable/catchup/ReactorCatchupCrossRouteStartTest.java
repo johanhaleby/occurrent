@@ -472,7 +472,8 @@ class ReactorCatchupCrossRouteStartTest {
 
     @Test
     void a_subscription_subscribed_under_the_id_of_a_replay_cancelled_while_a_start_that_failed_hands_that_replay_over_paused_keeps_running() throws InterruptedException {
-        // Given
+        // Given a replay with no event to deliver, so the pause doesn't keep it from handing over
+        reader.eventId = null;
         Sinks.Empty<Void> reads = reader.blockReads();
         catchup.subscribe(STREAM, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), __ -> Mono.empty());
         catchup.pauseSubscription(STREAM);
@@ -517,8 +518,9 @@ class ReactorCatchupCrossRouteStartTest {
 
     @Test
     void a_subscription_subscribed_under_the_id_of_a_replay_that_handed_over_paused_while_a_start_that_fails_waited_to_clear_its_pause_keeps_running() throws Exception {
-        // Given
+        // Given a replay with no event to deliver, so the pause doesn't keep it from handing over
         GatedMap<String, Object> owned = gateTheOwnersOfTheStreamRoute();
+        reader.eventId = null;
         Sinks.Empty<Void> reads = reader.blockReads();
         catchup.subscribe(STREAM, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), __ -> Mono.empty());
         catchup.pauseSubscription(STREAM);
@@ -748,7 +750,8 @@ class ReactorCatchupCrossRouteStartTest {
 
     @Test
     void a_replay_paused_before_a_start_that_fails_runs_no_live_action_once_it_finished_during_that_start() {
-        // Given
+        // Given a replay with no event to deliver, so the pause doesn't keep it from finishing
+        reader.eventId = null;
         List<String> received = new CopyOnWriteArrayList<>();
         Sinks.Empty<Void> reads = reader.blockReads();
         catchup.subscribe(STREAM, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), event -> Mono.fromRunnable(() -> received.add(event.getId())));

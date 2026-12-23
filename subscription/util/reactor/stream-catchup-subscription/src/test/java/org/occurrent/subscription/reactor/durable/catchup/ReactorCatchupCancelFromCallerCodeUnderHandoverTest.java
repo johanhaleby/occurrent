@@ -95,20 +95,30 @@ class ReactorCatchupCancelFromCallerCodeUnderHandoverTest {
                 hookFailures.add(t);
             }
         };
+        CompletableFuture<Void> lastReplayed = new CompletableFuture<>();
+        CompletableFuture<Void> pauseReturned = new CompletableFuture<>();
         catchup.subscribe(SUBSCRIPTION_ID, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)),
                 cloudEvent -> {
                     received.add(cloudEvent.getId());
+                    // A pause asked for while the last replayed event is handled leaves the replay no event to hold, so it
+                    // hands over paused
+                    if ("e3".equals(cloudEvent.getId())) {
+                        lastReplayed.complete(null);
+                        pauseReturned.join();
+                    }
                     return LIVE_EVENT_ID.equals(cloudEvent.getId()) ? Mono.<Void>never().doOnCancel(cancelFromThisAndAnotherThread) : Mono.empty();
                 });
-        catchup.pauseSubscription(SUBSCRIPTION_ID);
 
-        // The release runs the rest of the replay, its handover and the pause of the wrapped model on this thread
+        // The release runs the replay, its handover and the pause of the wrapped model on this thread
         CompletableFuture<Void> replayReturned = new CompletableFuture<>();
         Thread replay = daemon("replay", () -> {
             reader.release();
             replayReturned.complete(null);
         });
         replay.start();
+        await(lastReplayed, "The replay up to its last event", replay);
+        catchup.pauseSubscription(SUBSCRIPTION_ID);
+        pauseReturned.complete(null);
         await(replayReturned, "The replay that hands over and pauses", replay);
 
         assertThat(wrapped.pauseCalls).as("pauses of the wrapped model").containsExactly(SUBSCRIPTION_ID);
