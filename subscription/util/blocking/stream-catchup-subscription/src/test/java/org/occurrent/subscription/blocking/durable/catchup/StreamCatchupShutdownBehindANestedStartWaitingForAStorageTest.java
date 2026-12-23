@@ -119,7 +119,14 @@ class StreamCatchupShutdownBehindANestedStartWaitingForAStorageTest {
 
     private void assertShutdownCompletesWhileCheckpointIsBlocked() throws InterruptedException {
         CompletableFuture<Void> start = CompletableFuture.runAsync(() -> model.start(true), daemonExecutor("outer-start"));
-        assertThat(storage.readEntered.await(15, TimeUnit.SECONDS)).as("the nested start reads the blocked checkpoint").isTrue();
+        // No bound of its own, since a slow runner can take long to reach the read and @Timeout ends a hung start
+        while (!storage.readEntered.await(100, TimeUnit.MILLISECONDS) && !start.isDone()) {
+        }
+        if (start.isDone()) {
+            // Throws what the start threw
+            start.join();
+        }
+        assertThat(storage.readEntered.getCount()).as("the nested start reads the blocked checkpoint").isZero();
 
         assertThat(CompletableFuture.runAsync(model::shutdown, daemonExecutor("shutdown-under-test")))
                 .as("shutdown completes while the checkpoint is still blocked").succeedsWithin(Duration.ofSeconds(5));
