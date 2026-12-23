@@ -130,7 +130,9 @@ class ReactiveProjectionAnnotationPushSourceMongoTest {
 
         @Bean
         PushSubscriptionModel pushModel() {
-            return new PushSubscriptionModel();
+            PushSubscriptionModel model = new PushSubscriptionModel();
+            model.liveFeedReady();
+            return model;
         }
 
         @Bean

@@ -187,7 +187,9 @@ class DomainEventFeedProjectionPushStartupModeTest {
                     return true;
                 }
             };
-            return new DomainEventFeed<>(reader, converter, TestEvent::id);
+            var feed = new DomainEventFeed<>(reader, converter, TestEvent::id);
+            feed.liveFeedReady();
+            return feed;
         }
     }
 

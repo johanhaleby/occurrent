@@ -383,7 +383,9 @@ class ReactiveAnnotationFailFastTest {
 
         @Bean
         PushSubscriptionModel pushModel() {
-            return new PushSubscriptionModel();
+            PushSubscriptionModel model = new PushSubscriptionModel();
+            model.liveFeedReady();
+            return model;
         }
 
         // A real fake, not a mock: the reactive catch-up calls hasElement() on what read() returns, and a mock's null
@@ -498,7 +500,9 @@ class ReactiveAnnotationFailFastTest {
                     return true;
                 }
             };
-            return new DomainEventFeed<>(emptyReader, converter, event -> "k");
+            var feed = new DomainEventFeed<>(emptyReader, converter, event -> "k");
+            feed.liveFeedReady();
+            return feed;
         }
 
         @Bean

@@ -1354,6 +1354,16 @@ class ReactorCatchupCrossRouteStartTest {
         }
 
         @Override
+        public boolean pauseRun(String subscriptionId, NativeRun run) {
+            HeldThread.holdIfAsked(nextPauseHeld);
+            if (latestRuns.get(subscriptionId) != run || !run.isOpen() || !isRunning(subscriptionId)) {
+                return false;
+            }
+            paused.add(subscriptionId);
+            return true;
+        }
+
+        @Override
         public void addHistoryLossListener(HistoryLossListener listener) {
             if (listener instanceof RunBoundHistoryLossListener listenerOfRuns) {
                 runBound.add(listenerOfRuns);

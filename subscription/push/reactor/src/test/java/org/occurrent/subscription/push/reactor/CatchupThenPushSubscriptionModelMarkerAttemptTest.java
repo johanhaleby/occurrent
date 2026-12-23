@@ -69,7 +69,7 @@ class CatchupThenPushSubscriptionModelMarkerAttemptTest {
     private static final Duration TIMEOUT = Duration.ofSeconds(5);
 
     private final InMemoryReactivePositionOrderedReader store = new InMemoryReactivePositionOrderedReader();
-    private final PushSubscriptionModel feed = new PushSubscriptionModel();
+    private final PushSubscriptionModel feed = ReadyFeeds.pushModel();
     private final CatchupSignals signals = new CatchupSignals();
 
     // The refusal an earlier attempt saw is not this attempt's. Attempt 1 reads a checkpoint another component stored
@@ -169,7 +169,7 @@ class CatchupThenPushSubscriptionModelMarkerAttemptTest {
     void a_start_that_finds_a_marker_tells_the_listener_nothing_even_when_a_live_payload_was_also_replayed() {
         store.append(List.of(event("1"), event("2")));
         InMemoryCheckpointStorage marker = new InMemoryCheckpointStorage();
-        new CatchupThenPushSubscriptionModel(store, new PushSubscriptionModel(), marker)
+        new CatchupThenPushSubscriptionModel(store, ReadyFeeds.pushModel(), marker)
                 .subscribe("proj", null, StartAt.subscriptionModelDefault(), e -> Mono.empty()).waitUntilStarted().block(TIMEOUT);
         await().atMost(TIMEOUT).untilAsserted(() -> assertThat(marker.read("proj").hasElement().block(TIMEOUT)).isTrue());
         store.append(List.of(event("3"), event("4")));

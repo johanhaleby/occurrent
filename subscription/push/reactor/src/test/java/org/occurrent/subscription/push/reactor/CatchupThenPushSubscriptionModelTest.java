@@ -68,7 +68,7 @@ class CatchupThenPushSubscriptionModelTest {
     // has a standing interest in this id's catch-ups rather than in any one of them.
     @Test
     void a_second_catch_up_for_the_same_id_reads_its_history_as_history() {
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         AtomicInteger round = new AtomicInteger();
         PositionOrderedReader reader = reader(() -> Flux.just(cloudEvent("e" + round.incrementAndGet(), "Created")), 1);
 
@@ -89,7 +89,7 @@ class CatchupThenPushSubscriptionModelTest {
     // nothing for it, and nothing else ever delivers it again.
     @Test
     void a_payload_buffered_during_the_history_read_is_delivered_as_part_of_the_catch_up() {
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         List<String> timeline = new CopyOnWriteArrayList<>();
         CloudEvent buffered = cloudEvent("buffered", "Updated");
         PositionOrderedReader reader = reader(() -> Flux.just(cloudEvent("history", "Created"))
@@ -117,7 +117,7 @@ class CatchupThenPushSubscriptionModelTest {
 
     @Test
     void catches_up_history_then_delivers_the_live_feed() {
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         List<String> delivered = new CopyOnWriteArrayList<>();
         PositionOrderedReader reader = reader(() -> Flux.just(cloudEvent("1", "Created"), cloudEvent("2", "Updated"), cloudEvent("3", "Updated")), 3);
 
@@ -134,7 +134,7 @@ class CatchupThenPushSubscriptionModelTest {
 
     @Test
     void an_event_both_replayed_and_delivered_live_during_catch_up_is_delivered_once() {
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         List<String> delivered = new CopyOnWriteArrayList<>();
         CloudEvent e1 = cloudEvent("1", "Created");
         CloudEvent e2 = cloudEvent("2", "Updated");
@@ -157,7 +157,7 @@ class CatchupThenPushSubscriptionModelTest {
     // callback must not hear about it either, since nothing applied the append it came from.
     @Test
     void a_live_event_sharing_only_its_id_with_a_replayed_event_is_delivered_and_not_reported_as_replayed() {
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         CloudEvent fromA = cloudEvent("1", "Created");
         CloudEvent fromB = CloudEventBuilder.v1(fromA).withSource(URI.create("urn:producer:b")).build();
         PositionOrderedReader reader = reader(() -> Flux.just(fromA).doOnNext(__ -> feed.accept(fromB).subscribe()), 1);
@@ -189,7 +189,7 @@ class CatchupThenPushSubscriptionModelTest {
 
     @Test
     void a_late_committing_event_not_in_the_replay_arrives_via_the_feed_and_is_not_lost() {
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         List<String> delivered = new CopyOnWriteArrayList<>();
         CloudEvent e1 = cloudEvent("1", "Created");
         CloudEvent e2 = cloudEvent("2", "Updated");
@@ -223,7 +223,7 @@ class CatchupThenPushSubscriptionModelTest {
     @Test
     void a_start_is_never_announced_by_an_attempt_that_has_lost_the_id() throws Exception {
         PositionOrderedReader reader = reader(() -> Flux.just(cloudEvent("1", "Created")), 1);
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, null);
 
         List<Object> announced = new CopyOnWriteArrayList<>();
@@ -281,7 +281,7 @@ class CatchupThenPushSubscriptionModelTest {
     void a_catch_up_with_nothing_buffered_still_reports_catching_up_until_its_marker_is_written() throws Exception {
         HeldMarkerStorage marker = new HeldMarkerStorage();
         PositionOrderedReader reader = reader(() -> Flux.just(cloudEvent("1", "Created")), 1);
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
 
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, marker);
         // Nothing is pushed to the feed while the replay runs, so the live buffer is empty at the drain.
@@ -336,7 +336,7 @@ class CatchupThenPushSubscriptionModelTest {
         InMemoryReactivePositionOrderedReader reader = new InMemoryReactivePositionOrderedReader();
         reader.append(List.of(cloudEvent("1", "Created"), cloudEvent("2", "Updated")));
 
-        PushSubscriptionModel feed1 = new PushSubscriptionModel();
+        PushSubscriptionModel feed1 = ReadyFeeds.pushModel();
         List<String> firstRun = new CopyOnWriteArrayList<>();
         new CatchupThenPushSubscriptionModel(reader, feed1, marker)
                 .subscribe("proj", null, StartAt.subscriptionModelDefault(), recordInto(firstRun))
@@ -347,7 +347,7 @@ class CatchupThenPushSubscriptionModelTest {
         reader.append(List.of(cloudEvent("3", "Updated")));
 
         // Restart: fresh feed and model, same reader and marker. The replay starts after the stored head.
-        PushSubscriptionModel feed2 = new PushSubscriptionModel();
+        PushSubscriptionModel feed2 = ReadyFeeds.pushModel();
         List<String> secondRun = new CopyOnWriteArrayList<>();
         CatchupThenPushSubscriptionModel restarted = new CatchupThenPushSubscriptionModel(reader, feed2, marker);
         EpisodeLog log = new EpisodeLog();
@@ -365,7 +365,7 @@ class CatchupThenPushSubscriptionModelTest {
     void subscribing_again_after_a_cancel_replays_the_history_as_a_first_subscribe_does() {
         InMemoryCheckpointStorage marker = new InMemoryCheckpointStorage();
         PositionOrderedReader reader = reader(() -> Flux.just(cloudEvent("1", "Created"), cloudEvent("2", "Updated")), 2);
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, marker);
         model.subscribe("proj", null, StartAt.subscriptionModelDefault(), recordInto(new CopyOnWriteArrayList<>())).waitUntilStarted().block();
         await().untilAsserted(() -> assertThat(marker.read("proj").block()).as("catch-up marker once the first replay is done").isNotNull());
@@ -380,7 +380,7 @@ class CatchupThenPushSubscriptionModelTest {
     @Test
     void starting_the_model_again_replays_a_catch_up_that_was_stopped() {
         InMemoryCheckpointStorage marker = new InMemoryCheckpointStorage();
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         CountDownLatch firstFolded = new CountDownLatch(1);
         CountDownLatch releaseFold = new CountDownLatch(1);
         PositionOrderedReader reader = reader(() -> Flux.just(cloudEvent("1", "Created"), cloudEvent("2", "Updated")), 2);
@@ -422,7 +422,7 @@ class CatchupThenPushSubscriptionModelTest {
 
     @Test
     void a_failed_catch_up_is_not_replayed_by_starting_the_model_again() {
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(failingReader(), feed, null);
 
         Subscription subscription = model.subscribe("sub", null, StartAt.subscriptionModelDefault(), ce -> Mono.empty());
@@ -439,7 +439,7 @@ class CatchupThenPushSubscriptionModelTest {
 
     @Test
     void overflowing_the_live_buffer_during_replay_fails_loud() {
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         CloudEvent e1 = cloudEvent("1", "Created");
         List<Throwable> ackErrors = new CopyOnWriteArrayList<>();
         boolean[] pushed = {false};
@@ -470,7 +470,7 @@ class CatchupThenPushSubscriptionModelTest {
 
     @Test
     void a_non_default_start_at_is_rejected() {
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         PositionOrderedReader reader = reader(Flux::empty, 0);
 
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, null);
@@ -482,7 +482,7 @@ class CatchupThenPushSubscriptionModelTest {
 
     @Test
     void a_dcb_subscription_filter_cannot_be_replayed() {
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         PositionOrderedReader reader = reader(Flux::empty, 0);
 
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, null);
@@ -494,7 +494,7 @@ class CatchupThenPushSubscriptionModelTest {
 
     @Test
     void a_catch_up_failure_keeps_the_registration_refusing() {
-        PushSubscriptionModel liveFeed = new PushSubscriptionModel();
+        PushSubscriptionModel liveFeed = ReadyFeeds.pushModel();
         PositionOrderedReader failingReader = failingReader();
 
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(failingReader, liveFeed, null);
@@ -523,6 +523,7 @@ class CatchupThenPushSubscriptionModelTest {
         List<RoutingOutcome> observed = new CopyOnWriteArrayList<>();
         PushSubscriptionModel liveFeed = new PushSubscriptionModel(DataFieldReader.refusing(),
                 (CloudEvent ce, RoutingOutcome outcome) -> observed.add(outcome));
+        liveFeed.liveFeedReady();
         PositionOrderedReader failingReader = failingReader();
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(failingReader, liveFeed, null);
 
@@ -549,6 +550,7 @@ class CatchupThenPushSubscriptionModelTest {
         List<RoutingOutcome> observed = new CopyOnWriteArrayList<>();
         PushSubscriptionModel liveFeed = new PushSubscriptionModel(DataFieldReader.refusing(),
                 (CloudEvent ce, RoutingOutcome outcome) -> observed.add(outcome));
+        liveFeed.liveFeedReady();
         RuntimeException handlerFailure = new IllegalStateException("handler boom");
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader(Flux::empty, 0), liveFeed, null);
 
@@ -573,8 +575,9 @@ class CatchupThenPushSubscriptionModelTest {
         List<RoutingOutcome> observed = new CopyOnWriteArrayList<>();
         PushSubscriptionModel liveFeed = new PushSubscriptionModel(DataFieldReader.refusing(),
                 (CloudEvent ce, RoutingOutcome outcome) -> observed.add(outcome));
+        liveFeed.liveFeedReady();
 
-        PushSubscriptionModel otherFeed = new PushSubscriptionModel();
+        PushSubscriptionModel otherFeed = ReadyFeeds.pushModel();
         CatchupThenPushSubscriptionModel otherModel = new CatchupThenPushSubscriptionModel(failingReader(), otherFeed, null);
         Subscription otherSubscription = otherModel.subscribe("other", null, StartAt.subscriptionModelDefault(), ce -> Mono.empty());
         assertThat(catchThrowable(() -> otherSubscription.waitUntilStarted().block(Duration.ofSeconds(5))))
@@ -596,7 +599,7 @@ class CatchupThenPushSubscriptionModelTest {
 
     @Test
     void the_same_subscription_id_can_be_used_again_once_a_failed_catch_up_is_cancelled() {
-        PushSubscriptionModel liveFeed = new PushSubscriptionModel();
+        PushSubscriptionModel liveFeed = ReadyFeeds.pushModel();
 
         CatchupThenPushSubscriptionModel failingModel = new CatchupThenPushSubscriptionModel(failingReader(), liveFeed, null);
         Subscription failed = failingModel.subscribe("sub", null, StartAt.subscriptionModelDefault(), ce -> Mono.empty());
@@ -625,8 +628,8 @@ class CatchupThenPushSubscriptionModelTest {
     void a_subscription_on_its_own_feed_is_unaffected_by_another_ones_failed_catch_up() {
         // One feed per subscription, which is what ADR 90 asks for anyway. Sharing one feed between the two only ever
         // worked here because the failure released the slot, and it no longer does.
-        PushSubscriptionModel failedFeed = new PushSubscriptionModel();
-        PushSubscriptionModel healthyFeed = new PushSubscriptionModel();
+        PushSubscriptionModel failedFeed = ReadyFeeds.pushModel();
+        PushSubscriptionModel healthyFeed = ReadyFeeds.pushModel();
 
         CatchupThenPushSubscriptionModel failingModel = new CatchupThenPushSubscriptionModel(failingReader(), failedFeed, null);
         Subscription failed = failingModel.subscribe("failed", null, StartAt.subscriptionModelDefault(), ce -> Mono.empty());
@@ -649,7 +652,7 @@ class CatchupThenPushSubscriptionModelTest {
 
     @Test
     void a_catch_up_that_fails_asynchronously_after_subscribe_returned_still_leaves_the_registration_refusing() {
-        PushSubscriptionModel liveFeed = new PushSubscriptionModel();
+        PushSubscriptionModel liveFeed = ReadyFeeds.pushModel();
 
         CatchupThenPushSubscriptionModel failingModel = new CatchupThenPushSubscriptionModel(asynchronouslyFailingReader(), liveFeed, null);
         // Deliberately never joined, which is what startupMode = BACKGROUND does: nobody is waiting to be told, so the
@@ -675,7 +678,7 @@ class CatchupThenPushSubscriptionModelTest {
 
     @Test
     void a_reader_that_does_not_write_positions_fails_fast_at_construction() {
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         PositionOrderedReader reader = positionlessReader();
 
         Throwable thrown = catchThrowable(() -> new CatchupThenPushSubscriptionModel(reader, feed, null));
@@ -685,7 +688,7 @@ class CatchupThenPushSubscriptionModelTest {
 
     @Test
     void knows_a_subscription_that_is_still_replaying() {
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         AtomicReference<CatchupThenPushSubscriptionModel> subject = new AtomicReference<>();
         List<Set<String>> seenDuringReplay = new CopyOnWriteArrayList<>();
         // Read from inside the replay, which is the only moment the answer could come from the replay bookkeeping rather
@@ -703,7 +706,7 @@ class CatchupThenPushSubscriptionModelTest {
 
     @Test
     void forgets_a_cancelled_subscription() {
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         PositionOrderedReader reader = reader(() -> Flux.just(cloudEvent("1", "Created")), 1);
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, null);
         model.subscribe("proj", null, StartAt.subscriptionModelDefault(), __ -> Mono.empty()).waitUntilStarted().block();
@@ -720,7 +723,7 @@ class CatchupThenPushSubscriptionModelTest {
      */
     @Test
     void a_subscription_reports_catching_up_while_its_replay_is_still_in_flight() {
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         CountDownLatch replayReached = new CountDownLatch(1);
         CountDownLatch releaseReplay = new CountDownLatch(1);
         PositionOrderedReader reader = reader(() -> Flux.just(cloudEvent("1", "Created")), 1);
@@ -746,7 +749,7 @@ class CatchupThenPushSubscriptionModelTest {
 
     @Test
     void an_id_the_model_has_never_seen_is_not_catching_up() {
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         PositionOrderedReader reader = reader(Flux::empty, 0);
 
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, null);
@@ -756,7 +759,7 @@ class CatchupThenPushSubscriptionModelTest {
 
     @Test
     void a_failed_catch_up_is_not_catching_up_but_keeps_the_registration_running() {
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(failingReader(), feed, null);
 
         Subscription subscription = model.subscribe("sub", null, StartAt.subscriptionModelDefault(), ce -> Mono.empty());
@@ -771,7 +774,7 @@ class CatchupThenPushSubscriptionModelTest {
 
     @Test
     void is_catching_up_rejects_a_null_subscription_id() {
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         PositionOrderedReader reader = reader(Flux::empty, 0);
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, null);
 
@@ -787,6 +790,7 @@ class CatchupThenPushSubscriptionModelTest {
         List<RoutingOutcome> outcomes = new CopyOnWriteArrayList<>();
         PushSubscriptionModel feed = new PushSubscriptionModel(DataFieldReader.refusing(),
                 (CloudEvent cloudEvent, RoutingOutcome outcome) -> outcomes.add(outcome));
+        feed.liveFeedReady();
         CountDownLatch replayReached = new CountDownLatch(1);
         CountDownLatch releaseReplay = new CountDownLatch(1);
         List<String> folded = new CopyOnWriteArrayList<>();
@@ -816,7 +820,7 @@ class CatchupThenPushSubscriptionModelTest {
     // stop() stops the live feed too, so the event reaches no subscription at all
     @Test
     void accept_or_defer_after_a_stop_before_the_replay_finished_returns_unavailable() {
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         CountDownLatch replayReached = new CountDownLatch(1);
         CountDownLatch releaseReplay = new CountDownLatch(1);
         List<String> folded = new CopyOnWriteArrayList<>();
@@ -844,7 +848,7 @@ class CatchupThenPushSubscriptionModelTest {
 
     @Test
     void accept_or_defer_returns_delivered_once_the_live_event_has_been_handled() {
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         List<String> delivered = new CopyOnWriteArrayList<>();
         PositionOrderedReader reader = reader(() -> Flux.just(cloudEvent("1", "Created")), 1);
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, null);
@@ -860,7 +864,7 @@ class CatchupThenPushSubscriptionModelTest {
 
     @Test
     void accept_or_defer_returns_delivered_for_a_live_copy_of_an_event_the_replay_already_applied() {
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         List<String> delivered = new CopyOnWriteArrayList<>();
         PositionOrderedReader reader = reader(() -> Flux.just(cloudEvent("1", "Created")), 1);
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, null);
@@ -880,6 +884,7 @@ class CatchupThenPushSubscriptionModelTest {
         List<RoutingOutcome> outcomes = new CopyOnWriteArrayList<>();
         PushSubscriptionModel feed = new PushSubscriptionModel(DataFieldReader.refusing(),
                 (CloudEvent cloudEvent, RoutingOutcome outcome) -> outcomes.add(outcome));
+        feed.liveFeedReady();
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(failingReader(), feed, null);
         Subscription subscription = model.subscribe("sub", null, StartAt.subscriptionModelDefault(), ce -> Mono.empty());
         assertThat(catchThrowable(() -> subscription.waitUntilStarted().block())).hasMessageContaining("replay boom");
@@ -898,7 +903,7 @@ class CatchupThenPushSubscriptionModelTest {
         CountDownLatch slowEntered = new CountDownLatch(1);
         CountDownLatch releaseSlow = new CountDownLatch(1);
         List<String> delivered = new CopyOnWriteArrayList<>();
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader(Flux::empty, 0), feed, null,
                 new CatchupThenLiveOptions(CatchupThenLiveOptions.DEFAULT_DEDUP_CACHE_SIZE, cap));
         model.subscribe("proj", null, StartAt.subscriptionModelDefault(), ce -> Mono.fromRunnable(() -> {
@@ -937,7 +942,7 @@ class CatchupThenPushSubscriptionModelTest {
         CountDownLatch firstEntered = new CountDownLatch(1);
         CountDownLatch releaseFirst = new CountDownLatch(1);
         List<String> delivered = new CopyOnWriteArrayList<>();
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader(Flux::empty, 0), feed, null);
         model.subscribe("proj", null, StartAt.subscriptionModelDefault(), ce -> Mono.fromRunnable(() -> {
             delivered.add(ce.getId());
@@ -965,7 +970,7 @@ class CatchupThenPushSubscriptionModelTest {
     // event store does, gets its call answered once the event is queued. The event is applied after that handler.
     @Test
     void events_a_live_handler_feeds_back_are_applied_after_it_in_the_order_it_fed_them() {
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         List<String> delivered = new CopyOnWriteArrayList<>();
         PositionOrderedReader reader = reader(() -> Flux.just(cloudEvent("1", "Created")), 1);
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, null);
@@ -981,7 +986,7 @@ class CatchupThenPushSubscriptionModelTest {
 
     @Test
     void an_event_a_live_handler_blocks_on_feeding_back_is_applied_after_it() {
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         List<String> delivered = new CopyOnWriteArrayList<>();
         PositionOrderedReader reader = reader(() -> Flux.just(cloudEvent("1", "Created")), 1);
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, null);
@@ -999,7 +1004,7 @@ class CatchupThenPushSubscriptionModelTest {
 
     @Test
     void an_event_a_replayed_handler_feeds_back_is_applied_after_the_replay() {
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         List<String> delivered = new CopyOnWriteArrayList<>();
         PositionOrderedReader reader = reader(() -> Flux.just(cloudEvent("1", "Created"), cloudEvent("2", "Updated")), 2);
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, null);
@@ -1015,7 +1020,7 @@ class CatchupThenPushSubscriptionModelTest {
 
     @Test
     void accept_or_defer_from_a_live_handler_is_not_deliverable_and_the_event_is_never_applied() {
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         List<String> delivered = new CopyOnWriteArrayList<>();
         List<RoutingOutcome> nestedOutcomes = new CopyOnWriteArrayList<>();
         List<Throwable> nestedErrors = new CopyOnWriteArrayList<>();
@@ -1039,7 +1044,7 @@ class CatchupThenPushSubscriptionModelTest {
 
     @Test
     void accept_or_defer_from_a_replayed_handler_is_not_deliverable_and_the_event_is_never_applied() {
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         List<String> delivered = new CopyOnWriteArrayList<>();
         List<RoutingOutcome> nestedOutcomes = new CopyOnWriteArrayList<>();
         List<Throwable> nestedErrors = new CopyOnWriteArrayList<>();
@@ -1063,7 +1068,7 @@ class CatchupThenPushSubscriptionModelTest {
     // marker is written and a new subscription replays the history that holds it.
     @Test
     void after_an_event_a_handler_wrote_fails_cancelling_and_subscribing_again_replays_it_and_what_followed_it() {
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         List<CloudEvent> store = new CopyOnWriteArrayList<>(List.of(cloudEvent("1", "Created")));
         PositionOrderedReader reader = reader(() -> Flux.fromIterable(store), 1);
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, new InMemoryCheckpointStorage());
@@ -1101,7 +1106,7 @@ class CatchupThenPushSubscriptionModelTest {
     // without "bad" for good.
     @Test
     void a_live_event_whose_handler_wrote_an_event_that_fails_gets_that_failure_and_is_refused_when_written_again() {
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         List<CloudEvent> store = new CopyOnWriteArrayList<>(List.of(cloudEvent("1", "Created")));
         PositionOrderedReader reader = reader(() -> Flux.fromIterable(store), 1);
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, new InMemoryCheckpointStorage());

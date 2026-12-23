@@ -62,7 +62,7 @@ class CatchupThenPushSubscriptionModelOwnershipTest {
 
     @Test
     void an_old_replay_that_lost_the_id_stops_replaying_rather_than_running_the_rest_of_the_history() throws Exception {
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         PositionOrderedReader reader = reader(() -> Flux.just(cloudEvent("1"), cloudEvent("2"), cloudEvent("3")));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, new InMemoryCheckpointStorage());
 
@@ -114,7 +114,7 @@ class CatchupThenPushSubscriptionModelOwnershipTest {
      */
     @Test
     void an_old_replays_late_failure_does_not_evict_the_new_subscriptions_launcher() throws Exception {
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         CountDownLatch parked = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
         // The first attempt reads its history, parks, and then fails. The second reads a history that works.
@@ -167,7 +167,7 @@ class CatchupThenPushSubscriptionModelOwnershipTest {
 
     @Test
     void an_old_replays_late_completion_does_not_evict_the_new_subscriptions_launcher() throws Exception {
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         PositionOrderedReader reader = reader(() -> Flux.just(cloudEvent("1"), cloudEvent("2")));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, null);
 
@@ -214,7 +214,7 @@ class CatchupThenPushSubscriptionModelOwnershipTest {
 
     @Test
     void an_old_replays_late_completion_does_not_apply_a_pause_meant_for_the_new_subscription() throws Exception {
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         PositionOrderedReader reader = reader(() -> Flux.just(cloudEvent("1")));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, null);
 
@@ -257,7 +257,7 @@ class CatchupThenPushSubscriptionModelOwnershipTest {
      */
     @Test
     void a_catch_up_with_nothing_buffered_still_drops_its_launcher_and_applies_its_pending_pause() throws Exception {
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         PositionOrderedReader reader = reader(() -> Flux.just(cloudEvent("1")));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, null);
 
@@ -296,7 +296,7 @@ class CatchupThenPushSubscriptionModelOwnershipTest {
      */
     @Test
     void a_resume_landing_after_the_drain_does_not_replay_a_catch_up_that_already_succeeded() throws Exception {
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         PositionOrderedReader reader = reader(() -> Flux.just(cloudEvent("1"), cloudEvent("2")));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, null);
 
@@ -358,7 +358,7 @@ class CatchupThenPushSubscriptionModelOwnershipTest {
             }
         };
 
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         PositionOrderedReader reader = reader(() -> Flux.just(cloudEvent("1"), cloudEvent("2")));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, marker);
 
@@ -393,7 +393,7 @@ class CatchupThenPushSubscriptionModelOwnershipTest {
      */
     @Test
     void a_resume_inside_the_completion_window_does_not_replay_a_catch_up_that_succeeded() throws Exception {
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         PositionOrderedReader reader = reader(() -> Flux.just(cloudEvent("1"), cloudEvent("2")));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, null);
 
@@ -436,7 +436,7 @@ class CatchupThenPushSubscriptionModelOwnershipTest {
     @Test
     void a_model_started_after_a_cancel_reads_the_history_again() {
         InMemoryCheckpointStorage marker = new InMemoryCheckpointStorage();
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         PositionOrderedReader reader = reader(() -> Flux.just(cloudEvent("1"), cloudEvent("2")));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, marker);
 
@@ -450,7 +450,7 @@ class CatchupThenPushSubscriptionModelOwnershipTest {
         model.cancelSubscription("sub");
         await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(marker.read("sub").hasElement().block()).as("catch-up marker after the cancel").isFalse());
 
-        CatchupThenPushSubscriptionModel restarted = new CatchupThenPushSubscriptionModel(reader, new PushSubscriptionModel(), marker);
+        CatchupThenPushSubscriptionModel restarted = new CatchupThenPushSubscriptionModel(reader, ReadyFeeds.pushModel(), marker);
         List<String> secondHandled = new CopyOnWriteArrayList<>();
         restarted.subscribe("sub", null, StartAt.subscriptionModelDefault(),
                 ce -> Mono.fromRunnable(() -> secondHandled.add(ce.getId()))).waitUntilStarted().block(Duration.ofSeconds(5));
@@ -468,7 +468,7 @@ class CatchupThenPushSubscriptionModelOwnershipTest {
      */
     @Test
     void a_stop_landing_between_the_pause_check_and_the_pause_still_completes_the_catch_up() throws Exception {
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         PositionOrderedReader reader = reader(() -> Flux.just(cloudEvent("1")));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, null);
 
@@ -520,7 +520,7 @@ class CatchupThenPushSubscriptionModelOwnershipTest {
         CountDownLatch releaseReplay = new CountDownLatch(1);
         CountDownLatch cancelling = new CountDownLatch(1);
         CountDownLatch releaseCancel = new CountDownLatch(1);
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         PositionOrderedReader reader = reader(() -> Flux.just(cloudEvent("1"), cloudEvent("2")).doOnCancel(() -> {
             cancelling.countDown();
             awaitLatch(releaseCancel);
@@ -612,7 +612,7 @@ class CatchupThenPushSubscriptionModelOwnershipTest {
         CountDownLatch cancelled = new CountDownLatch(1);
         InMemoryCheckpointStorage marker = new InMemoryCheckpointStorage();
 
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         PositionOrderedReader reader = reader(() -> Flux.just(cloudEvent("1"), cloudEvent("2")));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, marker);
 
@@ -662,7 +662,7 @@ class CatchupThenPushSubscriptionModelOwnershipTest {
         CountDownLatch stopped = new CountDownLatch(1);
         InMemoryCheckpointStorage marker = new InMemoryCheckpointStorage();
 
-        PushSubscriptionModel feed = new PushSubscriptionModel();
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader(() -> Flux.just(cloudEvent("1"))), feed, marker);
 
         Subscription subscription = model.subscribe("sub", null, StartAt.subscriptionModelDefault(), ce -> Mono.fromRunnable(() -> {

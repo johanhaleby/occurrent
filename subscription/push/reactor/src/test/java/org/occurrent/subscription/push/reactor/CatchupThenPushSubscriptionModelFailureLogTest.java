@@ -115,7 +115,7 @@ class CatchupThenPushSubscriptionModelFailureLogTest {
     }
 
     private void failCatchUp(String subscriptionId) {
-        PushSubscriptionModel liveFeed = new PushSubscriptionModel();
+        PushSubscriptionModel liveFeed = ReadyFeeds.pushModel();
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(failingReader(), liveFeed, null);
         models.add(model);
 
@@ -126,7 +126,7 @@ class CatchupThenPushSubscriptionModelFailureLogTest {
         InMemoryReactivePositionOrderedReader store = new InMemoryReactivePositionOrderedReader();
         InMemoryCheckpointStorage checkpoints = new InMemoryCheckpointStorage();
         checkpoints.save(subscriptionId, new StringBasedCheckpoint("resume-token-xyz")).block(Duration.ofSeconds(5));
-        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, new PushSubscriptionModel(), checkpoints);
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, ReadyFeeds.pushModel(), checkpoints);
         models.add(model);
 
         model.subscribe(subscriptionId, null, StartAt.subscriptionModelDefault(), cloudEvent -> Mono.empty());
@@ -136,7 +136,7 @@ class CatchupThenPushSubscriptionModelFailureLogTest {
         InMemoryReactivePositionOrderedReader store = new InMemoryReactivePositionOrderedReader();
         store.append(List.of(CloudEventBuilder.v1().withId("1").withSource(URI.create("urn:occurrent:test")).withType("Created").build()));
         MarkerStoreWhoseDeleteFails markers = new MarkerStoreWhoseDeleteFails();
-        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, new PushSubscriptionModel(), markers);
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, ReadyFeeds.pushModel(), markers);
         models.add(model);
         model.subscribe(subscriptionId, null, StartAt.subscriptionModelDefault(), cloudEvent -> Mono.empty()).waitUntilStarted().block(Duration.ofSeconds(5));
         await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(markers.read(subscriptionId).hasElement().block()).as("catch-up marker written").isTrue());

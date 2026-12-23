@@ -134,7 +134,7 @@ class DomainEventFeedResumePositionTest {
     @Test
     void going_live_without_a_catch_up_writes_no_marker() {
         log.append("1", "2");
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(log, converter, Counted::eventId, marker);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(log, converter, Counted::eventId, marker);
         feed.register("counter", new RecordingReplayAwareView(), Filter.all());
 
         feed.goLive("counter").block(TIMEOUT);
@@ -157,7 +157,7 @@ class DomainEventFeedResumePositionTest {
     private RecordingReplayAwareView stoppedAtTheFirstReplayedEvent() {
         AtomicReference<DomainEventFeed<Counted>> feed = new AtomicReference<>();
         RecordingReplayAwareView view = new RecordingReplayAwareView(event -> feed.get().stopCatchUp());
-        feed.set(new DomainEventFeed<>(log, converter, Counted::eventId, marker));
+        feed.set(ReadyFeeds.domainEventFeed(log, converter, Counted::eventId, marker));
         feed.get().register("counter", view, Filter.all());
         feed.get().catchUpAll().block(TIMEOUT);
         return view;
@@ -170,7 +170,7 @@ class DomainEventFeedResumePositionTest {
     }
 
     private void catchUpAll(RecordingReplayAwareView view) {
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(log, converter, Counted::eventId, marker);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(log, converter, Counted::eventId, marker);
         feed.register("counter", view, Filter.all());
         feed.catchUpAll().block(TIMEOUT);
     }

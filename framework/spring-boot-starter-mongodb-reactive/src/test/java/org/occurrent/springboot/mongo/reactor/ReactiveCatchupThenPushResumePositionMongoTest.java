@@ -186,7 +186,9 @@ class ReactiveCatchupThenPushResumePositionMongoTest {
     }
 
     private CatchupThenPushSubscriptionModel start(PositionOrderedReader reader, List<String> delivered) {
-        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, new PushSubscriptionModel(), marker);
+        PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, marker);
         model.subscribe("proj", null, StartAt.subscriptionModelDefault(), e -> Mono.fromRunnable(() -> delivered.add(e.getId())))
                 .waitUntilStarted().block(TIMEOUT);
         // The marker is written after the catch-up is reported done, so wait for the model to finish before reading it.

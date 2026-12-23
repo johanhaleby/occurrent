@@ -72,7 +72,7 @@ class DomainEventFeedTest {
 
     @Test
     void feeding_an_event_before_a_projection_is_registered_is_refused() {
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader(), countedConverter(), Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader(), countedConverter(), Counted::eventId);
 
         // Completing is what a listener reads as "handled", so it would acknowledge the message and the broker would
         // discard an event nothing received. Under occurrent.subscription.mode=manual registration is deferred, so a
@@ -93,7 +93,7 @@ class DomainEventFeedTest {
 
     @Test
     void a_projection_registered_after_the_accept_and_wait_mono_was_assembled_is_still_found() {
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader(), countedConverter(), Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader(), countedConverter(), Counted::eventId);
         ConcurrentHashMap<String, Integer> repo = new ConcurrentHashMap<>();
 
         // Assembled while the feed is empty. The lookup is deferred to subscription time, the same lateness
@@ -109,7 +109,7 @@ class DomainEventFeedTest {
 
     @Test
     void catching_up_a_feed_with_no_projection_is_refused() {
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader(), countedConverter(), Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader(), countedConverter(), Counted::eventId);
 
         // It used to complete empty, so a feed nobody had registered on reported a successful catch-up and then
         // silently fed nothing. catchUp(String) already refused, so this is the pair of them agreeing.
@@ -121,7 +121,7 @@ class DomainEventFeedTest {
 
     @Test
     void a_feed_reports_whether_a_projection_is_registered() {
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader(), countedConverter(), Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader(), countedConverter(), Counted::eventId);
         ConcurrentHashMap<String, Integer> repo = new ConcurrentHashMap<>();
 
         assertThat(feed.hasProjection()).isFalse();
@@ -133,7 +133,7 @@ class DomainEventFeedTest {
 
     @Test
     void stopping_a_catch_up_on_a_feed_with_no_projection_does_nothing() {
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader(), countedConverter(), Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader(), countedConverter(), Counted::eventId);
 
         // A shutdown verb, unlike the two above. One that throws because there was nothing to shut down is a nuisance
         // in a context-close path, not a safeguard.
@@ -143,7 +143,7 @@ class DomainEventFeedTest {
     @Test
     void registering_two_projections_with_the_same_id_throws() {
         CloudEventConverter<Counted> converter = countedConverter();
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader(), converter, Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader(), converter, Counted::eventId);
 
         ConcurrentHashMap<String, Integer> repo = new ConcurrentHashMap<>();
         ViewStateRepository<Integer, String> repository = ViewStateRepository.create(repo::get, repo::put);
@@ -162,7 +162,7 @@ class DomainEventFeedTest {
     @Test
     void registering_with_a_null_id_throws_instead_of_failing_inside_the_id_set() {
         CloudEventConverter<Counted> converter = countedConverter();
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader(), converter, Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader(), converter, Counted::eventId);
 
         ConcurrentHashMap<String, Integer> repo = new ConcurrentHashMap<>();
         ViewStateRepository<Integer, String> repository = ViewStateRepository.create(repo::get, repo::put);
@@ -175,7 +175,7 @@ class DomainEventFeedTest {
     @Test
     void a_failed_registration_does_not_permanently_reserve_the_id() {
         CloudEventConverter<Counted> converter = countedConverter();
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(readerThatDoesNotWritePosition(), converter, Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(readerThatDoesNotWritePosition(), converter, Counted::eventId);
 
         ConcurrentHashMap<String, Integer> repo = new ConcurrentHashMap<>();
         ViewStateRepository<Integer, String> repository = ViewStateRepository.create(repo::get, repo::put);
@@ -195,7 +195,7 @@ class DomainEventFeedTest {
     @Test
     void go_live_of_the_registered_id_skips_the_replay_and_goes_live() {
         CloudEventConverter<Counted> converter = countedConverter();
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader("1", "2"), converter, Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader("1", "2"), converter, Counted::eventId);
 
         ConcurrentHashMap<String, Integer> repo = new ConcurrentHashMap<>();
         feed.register("counter", projection(), ViewStateRepository.create(repo::get, repo::put));
@@ -210,7 +210,7 @@ class DomainEventFeedTest {
     @Test
     void go_live_of_an_unregistered_id_throws() {
         CloudEventConverter<Counted> converter = countedConverter();
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader(), converter, Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader(), converter, Counted::eventId);
 
         StepVerifier.create(feed.goLive("missing"))
                 .verifyErrorSatisfies(e -> assertThat(e)
@@ -222,7 +222,7 @@ class DomainEventFeedTest {
     @Test
     void go_live_of_an_id_that_does_not_match_the_registered_projection_throws() {
         CloudEventConverter<Counted> converter = countedConverter();
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader(), converter, Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader(), converter, Counted::eventId);
 
         ConcurrentHashMap<String, Integer> repo = new ConcurrentHashMap<>();
         feed.register("counter", projection(), ViewStateRepository.create(repo::get, repo::put));
@@ -239,7 +239,7 @@ class DomainEventFeedTest {
         CloudEventConverter<Counted> converter = countedConverter();
         InMemoryCheckpointStorage marker = new InMemoryCheckpointStorage();
 
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader("1", "2"), converter, Counted::eventId, marker);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader("1", "2"), converter, Counted::eventId, marker);
         ConcurrentHashMap<String, Integer> throwaway = new ConcurrentHashMap<>();
         feed.register("counter", projection(), ViewStateRepository.create(throwaway::get, throwaway::put));
         feed.goLive("counter").block();
@@ -247,7 +247,7 @@ class DomainEventFeedTest {
         assertThat(marker.read("counter").blockOptional()).isEmpty();
 
         Map<String, Integer> repo = new ConcurrentHashMap<>();
-        DomainEventFeed<Counted> restarted = new DomainEventFeed<>(reader("1", "2"), converter, Counted::eventId, marker);
+        DomainEventFeed<Counted> restarted = ReadyFeeds.domainEventFeed(reader("1", "2"), converter, Counted::eventId, marker);
         restarted.register("counter", projection(), ViewStateRepository.create(repo::get, repo::put));
         restarted.catchUpAll().block();
 
@@ -257,7 +257,7 @@ class DomainEventFeedTest {
     @Test
     void registering_two_projections_with_different_ids_throws() {
         CloudEventConverter<Counted> converter = countedConverter();
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader(), converter, Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader(), converter, Counted::eventId);
 
         ConcurrentHashMap<String, Integer> repo = new ConcurrentHashMap<>();
         ViewStateRepository<Integer, String> repository = ViewStateRepository.create(repo::get, repo::put);
@@ -278,7 +278,7 @@ class DomainEventFeedTest {
     @Test
     void accept_and_wait_with_metadata_feeds_the_registered_projection_with_the_metadata_intact() {
         CloudEventConverter<Counted> converter = countedConverter();
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader(), converter, Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader(), converter, Counted::eventId);
 
         ConcurrentHashMap<String, Long> repo = new ConcurrentHashMap<>();
         ViewStateRepository<Long, String> repository = ViewStateRepository.create(repo::get, repo::put);
@@ -307,7 +307,7 @@ class DomainEventFeedTest {
             repo.put(id, state);
         });
         InMemoryCheckpointStorage marker = new InMemoryCheckpointStorage();
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader("1", "2"), converter, Counted::eventId, marker);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader("1", "2"), converter, Counted::eventId, marker);
         feed.register("counter", projection(), repository);
 
         CountDownLatch catchUpFinished = new CountDownLatch(1);
@@ -339,7 +339,7 @@ class DomainEventFeedTest {
 
     @Test
     void stopping_a_feed_whose_catch_up_never_started_errors_a_waiting_accept_and_wait_and_a_later_catch_up_does_not_fold_its_event() {
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader("1", "2"), countedConverter(), Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader("1", "2"), countedConverter(), Counted::eventId);
         Map<String, Integer> repo = new ConcurrentHashMap<>();
         feed.register("counter", projection(), ViewStateRepository.create(repo::get, repo::put));
         CompletableFuture<Void> accepted = feed.acceptAndWait(new Counted("3")).toFuture();
@@ -393,7 +393,7 @@ class DomainEventFeedTest {
     @Test
     void register_with_a_metadata_aware_fold_replays_and_folds_live_events_with_metadata_intact() {
         CloudEventConverter<Counted> converter = countedConverter();
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader(), converter, Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader(), converter, Counted::eventId);
         ConcurrentHashMap<String, Long> repo = new ConcurrentHashMap<>();
         // The metadata-aware register overload: the caller supplies a BiFunction<EventMetadata, E, Mono<Void>> fold
         // directly instead of a Projection and repository.
@@ -411,7 +411,7 @@ class DomainEventFeedTest {
     @Test
     void handover_options_passed_to_the_constructor_reach_every_registered_projections_catch_up() {
         CloudEventConverter<Counted> converter = countedConverter();
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader(), converter, Counted::eventId, null, new CatchupThenLiveOptions(10, 2));
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader(), converter, Counted::eventId, null, new CatchupThenLiveOptions(10, 2));
 
         Map<String, Integer> repo = new ConcurrentHashMap<>();
         ViewStateRepository<Integer, String> repository = ViewStateRepository.create(repo::get, repo::put);
@@ -434,7 +434,7 @@ class DomainEventFeedTest {
     @Test
     void accept_or_defer_completes_with_deferred_before_the_registered_projection_is_live_and_never_folds_the_event_afterwards() {
         CloudEventConverter<Counted> converter = countedConverter();
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader("1"), converter, Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader("1"), converter, Counted::eventId);
         List<String> folded = new CopyOnWriteArrayList<>();
         Function<Counted, Mono<Void>> fold = event -> Mono.fromRunnable(() -> folded.add(event.eventId()));
         feed.register("counter", fold, Filter.all());
@@ -454,7 +454,7 @@ class DomainEventFeedTest {
     @Test
     void accept_or_defer_completes_with_delivered_once_the_registered_projection_is_live_and_the_event_is_folded() {
         CloudEventConverter<Counted> converter = countedConverter();
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader(), converter, Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader(), converter, Counted::eventId);
         ConcurrentHashMap<String, Integer> repo = new ConcurrentHashMap<>();
         feed.register("counter", projection(), ViewStateRepository.create(repo::get, repo::put));
         feed.catchUpAll().block();
@@ -468,7 +468,7 @@ class DomainEventFeedTest {
     @Test
     void accept_or_defer_with_metadata_feeds_the_registered_projection_with_the_metadata_intact() {
         CloudEventConverter<Counted> converter = countedConverter();
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader(), converter, Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader(), converter, Counted::eventId);
         ConcurrentHashMap<String, Long> repo = new ConcurrentHashMap<>();
         feed.register("positions", positionKeyedProjection(), ViewStateRepository.create(repo::get, repo::put));
         feed.catchUpAll().block();
@@ -481,7 +481,7 @@ class DomainEventFeedTest {
 
     @Test
     void accept_or_defer_before_a_projection_is_registered_is_refused() {
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader(), countedConverter(), Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader(), countedConverter(), Counted::eventId);
 
         StepVerifier.create(feed.acceptOrDefer(new Counted("1")))
                 .expectErrorSatisfies(e -> assertThat(e).isInstanceOf(IllegalStateException.class).hasMessageContaining("has no projection registered"))
@@ -493,7 +493,7 @@ class DomainEventFeedTest {
 
     @Test
     void accept_or_defer_errors_after_a_failed_catch_up_instead_of_completing_with_an_outcome() {
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(failingReader(), countedConverter(), Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(failingReader(), countedConverter(), Counted::eventId);
         ConcurrentHashMap<String, Integer> repo = new ConcurrentHashMap<>();
         feed.register("counter", projection(), ViewStateRepository.create(repo::get, repo::put));
         StepVerifier.create(feed.catchUpAll()).expectError(IllegalStateException.class).verify(Duration.ofSeconds(5));
@@ -533,7 +533,7 @@ class DomainEventFeedTest {
     // The fold of "2" feeds "c", whose fold fails. Returned once the feed refuses an event the fold ignores, since the
     // feed starts refusing only once the failure has forgotten the marker, which runs after "2" was answered.
     private static DomainEventFeed<Counted> feedWhoseEventFedFromTheFoldOfTwoFailed(List<String> folded) {
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader("1"), countedConverter(), Counted::eventId, new InMemoryCheckpointStorage());
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader("1"), countedConverter(), Counted::eventId, new InMemoryCheckpointStorage());
         Function<Counted, Mono<Void>> fold = event -> switch (event.eventId()) {
             case "2" -> Mono.defer(() -> feed.acceptAndWait(new Counted("c"))).then(Mono.fromRunnable(() -> folded.add("2")));
             case "c" -> Mono.error(new IllegalStateException("fold failed for c"));
@@ -561,7 +561,7 @@ class DomainEventFeedTest {
     @Test
     void accept_and_wait_cloud_event_matching_the_registered_filter_folds_the_event_once_live() {
         CloudEventConverter<Counted> converter = countedConverter();
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader(), converter, Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader(), converter, Counted::eventId);
         ConcurrentHashMap<String, Integer> repo = new ConcurrentHashMap<>();
         feed.register("counter", projection(), ViewStateRepository.create(repo::get, repo::put));
         feed.catchUpAll().block();
@@ -574,7 +574,7 @@ class DomainEventFeedTest {
     @Test
     void accept_and_wait_cloud_event_folds_the_event_with_the_metadata_of_the_cloud_event() {
         CloudEventConverter<Counted> converter = countedConverter();
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader(), converter, Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader(), converter, Counted::eventId);
         ConcurrentHashMap<String, Long> repo = new ConcurrentHashMap<>();
         feed.register("positions", positionKeyedProjection(), ViewStateRepository.create(repo::get, repo::put));
         feed.catchUpAll().block();
@@ -593,7 +593,7 @@ class DomainEventFeedTest {
     @Test
     void accept_and_wait_cloud_event_waits_for_the_catch_up_instead_of_completing_with_a_deferral() throws Exception {
         CloudEventConverter<Counted> converter = countedConverter();
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader(), converter, Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader(), converter, Counted::eventId);
         ConcurrentHashMap<String, Integer> repo = new ConcurrentHashMap<>();
         feed.register("counter", projection(), ViewStateRepository.create(repo::get, repo::put));
         CompletableFuture<Void> accepted = feed.acceptAndWaitCloudEvent(converter.toCloudEvent(new Counted("live"))).toFuture();
@@ -609,7 +609,7 @@ class DomainEventFeedTest {
     void accept_and_wait_cloud_event_not_matching_the_registered_filter_completes_without_decoding_or_folding() {
         AtomicInteger decodes = new AtomicInteger();
         CloudEventConverter<Counted> converter = countingConverter(decodes);
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader(), converter, Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader(), converter, Counted::eventId);
         ConcurrentHashMap<String, Integer> repo = new ConcurrentHashMap<>();
         feed.register("counter", projection(), ViewStateRepository.create(repo::get, repo::put));
         CloudEvent nonMatching = CloudEventBuilder.v1().withId("x").withSource(SOURCE).withType("SomethingElseHappened").build();
@@ -625,7 +625,7 @@ class DomainEventFeedTest {
     @Test
     void accept_and_wait_cloud_event_before_a_projection_is_registered_is_refused() {
         CloudEventConverter<Counted> converter = countedConverter();
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader(), converter, Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader(), converter, Counted::eventId);
 
         StepVerifier.create(feed.acceptAndWaitCloudEvent(converter.toCloudEvent(new Counted("1"))))
                 .expectErrorSatisfies(e -> assertThat(e).isInstanceOf(IllegalStateException.class).hasMessageContaining("has no projection registered"))
@@ -635,7 +635,7 @@ class DomainEventFeedTest {
     @Test
     void accept_and_wait_cloud_event_with_a_payload_filter_no_data_field_reader_can_read_is_refused() {
         CloudEventConverter<Counted> converter = countedConverter();
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader(), converter, Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader(), converter, Counted::eventId);
         Function<Counted, Mono<Void>> fold = event -> Mono.empty();
         feed.register("counter", fold, Filter.data("amount", eq(42)));
         feed.goLive("counter").block();
@@ -648,7 +648,7 @@ class DomainEventFeedTest {
     @Test
     void accept_and_wait_cloud_event_errors_after_a_failed_catch_up_instead_of_completing() {
         CloudEventConverter<Counted> converter = countedConverter();
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(failingReader(), converter, Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(failingReader(), converter, Counted::eventId);
         ConcurrentHashMap<String, Integer> repo = new ConcurrentHashMap<>();
         feed.register("counter", projection(), ViewStateRepository.create(repo::get, repo::put));
         StepVerifier.create(feed.catchUpAll()).expectError(IllegalStateException.class).verify(Duration.ofSeconds(5));
@@ -671,7 +671,7 @@ class DomainEventFeedTest {
                     return Mono.fromFuture(release);
                 })
                 : Mono.fromRunnable(() -> folded.add(event.eventId()));
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader(), converter, Counted::eventId, null, new CatchupThenLiveOptions(10, 1));
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader(), converter, Counted::eventId, null, new CatchupThenLiveOptions(10, 1));
         feed.register("counter", fold, Filter.type(converter.getCloudEventType(Counted.class)));
         feed.catchUpAll().block(Duration.ofSeconds(5));
         // A listener that acknowledges its message only when it is handed an outcome.
@@ -701,7 +701,7 @@ class DomainEventFeedTest {
     @Test
     void accept_and_wait_waits_for_the_projection_to_go_live_and_folds_the_event_instead_of_deferring_it() throws Exception {
         CloudEventConverter<Counted> converter = countedConverter();
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader(), converter, Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader(), converter, Counted::eventId);
         ConcurrentHashMap<String, Integer> repo = new ConcurrentHashMap<>();
         feed.register("counter", projection(), ViewStateRepository.create(repo::get, repo::put));
         CompletableFuture<Void> plain = feed.acceptAndWait(new Counted("early")).toFuture();
@@ -718,7 +718,7 @@ class DomainEventFeedTest {
 
     @Test
     void accept_and_wait_folds_the_event_live_once_the_projection_is_live() {
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader(), countedConverter(), Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader(), countedConverter(), Counted::eventId);
         ConcurrentHashMap<String, Integer> repo = new ConcurrentHashMap<>();
         feed.register("counter", projection(), ViewStateRepository.create(repo::get, repo::put));
         feed.catchUpAll().block();
@@ -731,7 +731,7 @@ class DomainEventFeedTest {
     @Test
     void accept_or_defer_cloud_event_matching_the_registered_filter_delivers_and_reports_delivered() {
         CloudEventConverter<Counted> converter = countedConverter();
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader(), converter, Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader(), converter, Counted::eventId);
         ConcurrentHashMap<String, Integer> repo = new ConcurrentHashMap<>();
         feed.register("counter", projection(), ViewStateRepository.create(repo::get, repo::put));
         feed.catchUpAll().block();
@@ -750,7 +750,7 @@ class DomainEventFeedTest {
     @Test
     void accept_or_defer_cloud_event_matching_the_registered_filter_reports_deferred_before_catch_up_and_never_buffers() {
         CloudEventConverter<Counted> converter = countedConverter();
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader(), converter, Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader(), converter, Counted::eventId);
         ConcurrentHashMap<String, Integer> repo = new ConcurrentHashMap<>();
         feed.register("counter", projection(), ViewStateRepository.create(repo::get, repo::put));
         // Deliberately never caught up or gone live. The projection is registered but not yet ready to receive.
@@ -769,7 +769,7 @@ class DomainEventFeedTest {
     @Test
     void a_deferred_event_redelivered_after_going_live_is_applied_once_not_twice() {
         CloudEventConverter<Counted> converter = countedConverter();
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader(), converter, Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader(), converter, Counted::eventId);
         ConcurrentHashMap<String, Integer> repo = new ConcurrentHashMap<>();
         feed.register("counter", projection(), ViewStateRepository.create(repo::get, repo::put));
         CloudEvent event = converter.toCloudEvent(new Counted("1"));
@@ -794,7 +794,7 @@ class DomainEventFeedTest {
     @Test
     void go_live_while_the_catch_up_replays_completes_only_once_that_replay_has_ended() throws Exception {
         CloudEventConverter<Counted> converter = countedConverter();
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader("1"), converter, Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader("1"), converter, Counted::eventId);
         List<String> folded = new CopyOnWriteArrayList<>();
         CountDownLatch replaying = new CountDownLatch(1);
         CountDownLatch releaseReplay = new CountDownLatch(1);
@@ -829,7 +829,7 @@ class DomainEventFeedTest {
     @Test
     void go_live_chained_after_accepting_an_event_waits_for_the_catch_up_that_started_while_that_event_was_folded() throws Exception {
         CloudEventConverter<Counted> converter = countedConverter();
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader("R"), converter, Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader("R"), converter, Counted::eventId);
         List<String> folded = new CopyOnWriteArrayList<>();
         CountDownLatch foldingL1 = new CountDownLatch(1);
         CountDownLatch releaseL1 = new CountDownLatch(1);
@@ -891,7 +891,7 @@ class DomainEventFeedTest {
     @Test
     void accept_or_defer_cloud_event_not_matching_the_registered_filter_from_the_registered_fold_still_completes_with_filtered() {
         CloudEventConverter<Counted> converter = countedConverter();
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader("1"), converter, Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader("1"), converter, Counted::eventId);
         List<String> folded = new CopyOnWriteArrayList<>();
         List<RoutingOutcome> outcomes = new CopyOnWriteArrayList<>();
         CloudEvent nonMatching = CloudEventBuilder.v1().withId("x").withSource(SOURCE).withType("SomethingElseHappened").build();
@@ -909,7 +909,7 @@ class DomainEventFeedTest {
 
     private static List<Object> assertThatAFeedBackFromTheLiveFoldIsFoldedAfterIt(BiFunction<DomainEventFeed<Counted>, CloudEventConverter<Counted>, Mono<Object>> feedBack) {
         CloudEventConverter<Counted> converter = countedConverter();
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader("1"), converter, Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader("1"), converter, Counted::eventId);
         List<String> folded = new CopyOnWriteArrayList<>();
         List<Object> answers = new CopyOnWriteArrayList<>();
         feed.register("counter", event -> (event.eventId().equals("2")
@@ -929,7 +929,7 @@ class DomainEventFeedTest {
     private static void assertThatAcceptOrDeferFromTheFoldIsRefused(boolean live,
                                                                     BiFunction<DomainEventFeed<Counted>, CloudEventConverter<Counted>, Mono<RoutingOutcome>> acceptOrDefer) {
         CloudEventConverter<Counted> converter = countedConverter();
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(live ? reader("1") : reader("1", "2"), converter, Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(live ? reader("1") : reader("1", "2"), converter, Counted::eventId);
         List<String> folded = new CopyOnWriteArrayList<>();
         List<RoutingOutcome> outcomes = new CopyOnWriteArrayList<>();
         List<Throwable> errors = new CopyOnWriteArrayList<>();
@@ -986,7 +986,7 @@ class DomainEventFeedTest {
     void accept_or_defer_cloud_event_not_matching_the_registered_filter_reports_filtered_and_is_never_decoded() {
         AtomicInteger decodes = new AtomicInteger();
         CloudEventConverter<Counted> converter = countingConverter(decodes);
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader(), converter, Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader(), converter, Counted::eventId);
         ConcurrentHashMap<String, Integer> repo = new ConcurrentHashMap<>();
         feed.register("counter", projection(), ViewStateRepository.create(repo::get, repo::put));
         feed.catchUpAll().block();
@@ -1002,7 +1002,7 @@ class DomainEventFeedTest {
     @Test
     void accept_or_defer_cloud_event_before_a_projection_is_registered_is_refused() {
         CloudEventConverter<Counted> converter = countedConverter();
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader(), converter, Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader(), converter, Counted::eventId);
 
         StepVerifier.create(feed.acceptOrDeferCloudEvent(converter.toCloudEvent(new Counted("1"))))
                 .expectErrorSatisfies(e -> assertThat(e)
@@ -1016,7 +1016,7 @@ class DomainEventFeedTest {
         // The live match and the replay share one filter, given once at register(..), so they can never disagree
         // about which events are this projection's the way two independently configured filters could.
         CloudEventConverter<Counted> converter = countedConverter();
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader(), converter, Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader(), converter, Counted::eventId);
         ConcurrentHashMap<String, Integer> repo = new ConcurrentHashMap<>();
         Function<Counted, Mono<Void>> fold = event -> Mono.fromRunnable(() -> repo.merge("counter", 1, Integer::sum));
         feed.register("counter", fold, Filter.type(converter.getCloudEventType(Counted.class)));
@@ -1038,7 +1038,7 @@ class DomainEventFeedTest {
         // could, so this must not regress into a startup failure now that acceptOrDeferCloudEvent needs a DataFieldReader
         // for the very same filter.
         CloudEventConverter<Counted> converter = countedConverter();
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader(), converter, Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader(), converter, Counted::eventId);
         Function<Counted, Mono<Void>> fold = event -> Mono.empty();
 
         Throwable thrown = catchThrowable(() -> feed.register("counter", fold, Filter.data("amount", eq(42))));
@@ -1050,7 +1050,7 @@ class DomainEventFeedTest {
     @Test
     void a_payload_filter_with_no_data_field_reader_is_refused_on_the_first_accept_or_defer_cloud_event_call_not_at_register() {
         CloudEventConverter<Counted> converter = countedConverter();
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader(), converter, Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader(), converter, Counted::eventId);
         Function<Counted, Mono<Void>> fold = event -> Mono.empty();
         feed.register("counter", fold, Filter.data("amount", eq(42)));
         feed.goLive("counter").block();
@@ -1080,7 +1080,7 @@ class DomainEventFeedTest {
             }
         };
         CloudEventConverter<Counted> converter = countedConverter();
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader(), converter, Counted::eventId, null,
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader(), converter, Counted::eventId, null,
                 CatchupThenLiveOptions.defaults(), countingRefusingReader);
         Function<Counted, Mono<Void>> fold = event -> Mono.empty();
         feed.register("counter", fold, Filter.data("amount", eq(42)));
@@ -1102,7 +1102,7 @@ class DomainEventFeedTest {
     void a_data_field_reader_supplied_to_the_feed_answers_a_payload_condition_on_the_live_path() {
         CloudEventConverter<Counted> converter = countedConverter();
         DataFieldReader reader = (cloudEvent, path) -> path.equals("amount") ? Optional.of(42) : Optional.empty();
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader(), converter, Counted::eventId, null,
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader(), converter, Counted::eventId, null,
                 CatchupThenLiveOptions.defaults(), reader);
         ConcurrentHashMap<String, Integer> repo = new ConcurrentHashMap<>();
         Function<Counted, Mono<Void>> fold = event -> Mono.fromRunnable(() -> repo.merge("counter", 1, Integer::sum));
@@ -1121,7 +1121,7 @@ class DomainEventFeedTest {
         DataFieldReader throwingReader = (cloudEvent, path) -> {
             throw new IllegalStateException("payload unreadable");
         };
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader(), converter, Counted::eventId, null,
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader(), converter, Counted::eventId, null,
                 CatchupThenLiveOptions.defaults(), throwingReader);
         Function<Counted, Mono<Void>> fold = event -> Mono.empty();
         feed.register("counter", fold, Filter.data("amount", eq(42)));
@@ -1140,7 +1140,7 @@ class DomainEventFeedTest {
         AtomicInteger converted = new AtomicInteger();
         CloudEventConverter<Counted> converter = parkingConverter(converted, parked, proceed);
         Map<String, Integer> repo = new ConcurrentHashMap<>();
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader("1", "2"), converter, Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader("1", "2"), converter, Counted::eventId);
         feed.register("counter", projection(), ViewStateRepository.create(repo::get, repo::put));
 
         CountDownLatch catchUpFinished = new CountDownLatch(1);
@@ -1171,7 +1171,7 @@ class DomainEventFeedTest {
         AtomicInteger converted = new AtomicInteger();
         CloudEventConverter<Counted> converter = parkingConverter(converted, parked, proceed);
         Map<String, Integer> repo = new ConcurrentHashMap<>();
-        DomainEventFeed<Counted> feed = new DomainEventFeed<>(reader("1", "2"), converter, Counted::eventId);
+        DomainEventFeed<Counted> feed = ReadyFeeds.domainEventFeed(reader("1", "2"), converter, Counted::eventId);
         feed.register("counter", projection(), ViewStateRepository.create(repo::get, repo::put));
 
         CountDownLatch catchUpFinished = new CountDownLatch(1);

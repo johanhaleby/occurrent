@@ -32,17 +32,23 @@ import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.RoutingOutcome;
 import org.occurrent.subscription.api.reactor.CheckpointStorage;
+import org.occurrent.subscription.api.reactor.internal.LiveFeedFence;
 import org.occurrent.subscription.api.reactor.internal.ReactiveHandover;
 import org.occurrent.subscription.internal.CatchupMarkers;
 import org.occurrent.subscription.internal.HandoverMessages;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
+import java.util.function.LongConsumer;
 
 /**
  * The reactor counterpart of the blocking {@code CatchupProjectionFeed}: feeds a projection with
@@ -90,6 +96,8 @@ import java.util.function.Function;
 @NullMarked
 public final class CatchupProjectionFeed<E> {
 
+    private static final Logger log = LoggerFactory.getLogger(CatchupProjectionFeed.class);
+
     private final BiFunction<EventMetadata, E, Mono<Void>> fold;
     private final Filter replayFilter;
     private final PositionOrderedReader reader;
@@ -102,11 +110,21 @@ public final class CatchupProjectionFeed<E> {
     // Counts stopCatchUp() calls. Read by the replay once per event, so a stop takes effect at the next event rather
     // than at the end.
     private final AtomicLong stops = new AtomicLong();
+    // Its own, or the one the DomainEventFeed that registered this feed shares, so a call on either counts for both
+    private final LiveFeedFence liveFeedFence;
+    // Held while reading or changing the two fields below, so a marker change is queued and counted in one step
+    private final Object markerOperationLock = new Object();
+    // Counts the marker writes and forgets queued, so a confirm knows whether one was queued after its own write
+    private long markerChanges;
+    // The last marker save, confirm or forget queued, or an empty Mono once it ended
+    private Mono<Void> lastMarkerOperation = Mono.empty();
 
     private CatchupProjectionFeed(String id, BiFunction<EventMetadata, E, Mono<Void>> fold, Filter replayFilter, PositionOrderedReader reader,
                                         CloudEventConverter<E> converter, Function<E, String> eventId,
-                                        @Nullable CheckpointStorage catchupMarker, CatchupThenLiveOptions options) {
+                                        @Nullable CheckpointStorage catchupMarker, CatchupThenLiveOptions options,
+                                        LiveFeedFence liveFeedFence) {
         this.id = id;
+        this.liveFeedFence = liveFeedFence;
         this.fold = fold;
         this.replayFilter = replayFilter;
         this.reader = reader;
@@ -204,7 +222,23 @@ public final class CatchupProjectionFeed<E> {
         Objects.requireNonNull(converter, "converter cannot be null");
         Objects.requireNonNull(eventId, "eventId cannot be null");
         Objects.requireNonNull(options, "options cannot be null");
-        return new CatchupProjectionFeed<>(id, fold, replayFilter, reader, converter, eventId, catchupMarker, options);
+        return create(id, fold, replayFilter, reader, converter, eventId, catchupMarker, options, new LiveFeedFence());
+    }
+
+    // Package-private, so the feed a DomainEventFeed registers waits on the fence the DomainEventFeed's feeders open
+    static <E> CatchupProjectionFeed<E> create(
+            String id, BiFunction<EventMetadata, E, Mono<Void>> fold, Filter replayFilter,
+            PositionOrderedReader reader, CloudEventConverter<E> converter, Function<E, String> eventId,
+            @Nullable CheckpointStorage catchupMarker, CatchupThenLiveOptions options, LiveFeedFence liveFeedFence) {
+        Objects.requireNonNull(id, "id cannot be null");
+        Objects.requireNonNull(fold, "fold cannot be null");
+        Objects.requireNonNull(replayFilter, "replayFilter cannot be null");
+        Objects.requireNonNull(reader, "reader cannot be null");
+        Objects.requireNonNull(converter, "converter cannot be null");
+        Objects.requireNonNull(eventId, "eventId cannot be null");
+        Objects.requireNonNull(options, "options cannot be null");
+        Objects.requireNonNull(liveFeedFence, "liveFeedFence cannot be null");
+        return new CatchupProjectionFeed<>(id, fold, replayFilter, reader, converter, eventId, catchupMarker, options, liveFeedFence);
     }
 
     /**
@@ -418,12 +452,25 @@ public final class CatchupProjectionFeed<E> {
         // this call is made, so deferring would let a re-subscription of the returned Mono start a second catch-up
         // over the same one-subscriber live sink, which fails it permanently.
         long stopsWhenAsked = stops.get();
+        // A catch-up asked for once this feed refused for good still gets its replay, so only a failure that starts
+        // during the wait ends it
+        boolean refusedWhenAsked = handover.refusesPermanently();
         // then() drops whether the catch-up finished or was stopped. A stop here is always one this feed's own owner
         // asked for, so it already knows.
         return handover.catchUp(new ReactiveHandover.Source<>() {
             // Set in isAlreadyCaughtUp(), which the handover calls before replayStarted() and replay(). Volatile
             // because a live delivery's thread reads it when it reports a duplicate (ADR 179).
             private volatile ReplayStart start = ReplayStart.FROM_BEGINNING_UNMARKED;
+
+            @Override
+            public boolean passLiveFeedNow() {
+                return liveFeedFence.passIfOpen();
+            }
+
+            @Override
+            public Mono<Boolean> awaitLiveFeed() {
+                return awaitLiveFeedReady(() -> stops.get() == stopsWhenAsked, refusedWhenAsked);
+            }
 
             @Override
             public Mono<Boolean> isAlreadyCaughtUp() {
@@ -441,9 +488,17 @@ public final class CatchupProjectionFeed<E> {
                 return stops.get() == stopsWhenAsked;
             }
 
+            // The marker change this source's write was queued as, -1 until it was queued, which no change is
+            private volatile long ownMarkerWrite = -1;
+
             @Override
             public Mono<Void> markCaughtUp() {
-                return CatchupProjectionFeed.this.markCaughtUp(start);
+                return CatchupProjectionFeed.this.markCaughtUp(start, queuedAs -> ownMarkerWrite = queuedAs);
+            }
+
+            @Override
+            public Mono<Void> confirmCaughtUp() {
+                return Mono.defer(() -> CatchupProjectionFeed.this.confirmCaughtUp(start, ownMarkerWrite));
             }
 
             @Override
@@ -580,6 +635,49 @@ public final class CatchupProjectionFeed<E> {
         return id;
     }
 
+    /**
+     * Records that whatever feeds this feed is in place, so every event published from now on reaches it. A feeder you
+     * write yourself, such as a broker listener or an HTTP endpoint, calls it once, as soon as it is ready to receive
+     * events. Calling it again does nothing, until a {@link #catchUp()} has been let through to read the store. From
+     * then on every call throws an {@link IllegalStateException}, because an event stored after that read and fed only
+     * by the feeder making the call would reach neither the catch-up nor this feed. So every feeder makes its call
+     * before the catch-up starts. A feed that a {@link DomainEventFeed} registers shares that
+     * {@link DomainEventFeed}'s readiness, so a {@link DomainEventFeed#liveFeedReady()} call counts for it.
+     * <p>
+     * {@link #catchUp()} doesn't read the store, not even the marker, until this call, so an event published before
+     * the feeder was in place is still in the history the replay reads. The wait parks no thread. It logs a warning
+     * every 10 seconds that names this method, and a {@link #stopCatchUp()} made after the {@link #catchUp()} ends it
+     * with no replay and no marker. Meanwhile {@link #acceptAndWait(Object)} buffers the events for the catch-up, and
+     * once they fill the live buffer the next one fails the catch-up without a read. {@link #goLive()} doesn't wait
+     * for this call.
+     */
+    public void liveFeedReady() {
+        liveFeedFence.open();
+    }
+
+    /**
+     * @return {@code true} once {@link #liveFeedReady()} has been called successfully. It stays {@code true}.
+     */
+    public boolean isLiveFeedReady() {
+        return liveFeedFence.isOpen();
+    }
+
+    // False when a stop made after this catch-up was asked for ends the wait. Errors when this feed starts refusing for
+    // good during the wait, which a full live buffer does, unless it already refused when the catch-up was asked for.
+    // Either is noticed within LiveFeedFence.CHECK_INTERVAL_MILLIS.
+    private Mono<Boolean> awaitLiveFeedReady(BooleanSupplier notStopped, boolean refusedWhenAsked) {
+        BooleanSupplier failedMeanwhile = () -> !refusedWhenAsked && handover.refusesPermanently();
+        return liveFeedFence.awaitPass(() -> notStopped.getAsBoolean() && !failedMeanwhile.getAsBoolean(),
+                        LiveFeedFence.WARNING_INTERVAL,
+                        () -> log.warn("The catch-up of projection feed {} is still waiting for liveFeedReady(), and replays "
+                                + "nothing until it is called. A feeder calls it once whatever feeds this feed is in place.", id))
+                .flatMap(passed -> !passed && failedMeanwhile.getAsBoolean()
+                        ? Mono.<Boolean>error(new IllegalStateException("The catch-up of projection feed " + id
+                        + " failed while it waited for liveFeedReady(), because the events accepted meanwhile filled its "
+                        + "live buffer."))
+                        : Mono.just(passed));
+    }
+
     // A null id would collapse every such event to one de-dup key and silently drop deliveries, so fail loud instead.
     private String eventKey(E event) {
         return Objects.requireNonNull(eventId.apply(event), "The eventId function returned null; every domain event must have a stable non-null id for de-duplication.");
@@ -589,16 +687,68 @@ public final class CatchupProjectionFeed<E> {
         if (catchupMarker == null) {
             return Mono.just(ReplayStart.FROM_BEGINNING_UNMARKED);
         }
+        // An unconfirmed marker reads as none, so a catch-up whose held live events were not all delivered replays from
+        // the beginning
         return catchupMarker.read(id)
-                .map(stored -> Optional.of(CatchupMarkers.positionOf(id, stored)))
+                .map(stored -> CatchupMarkers.isUnconfirmed(stored) ? Optional.<Long>empty() : Optional.of(CatchupMarkers.positionOf(id, stored)))
                 .defaultIfEmpty(Optional.empty())
                 .flatMap(storedPosition -> reader.currentPosition()
                         .map(head -> new ReplayStart(storedPosition.orElse(null), head)));
     }
 
-    // Stores the head read before the replay, not the head now (ADR 179)
-    private Mono<Void> markCaughtUp(ReplayStart start) {
-        return catchupMarker == null ? Mono.empty() : catchupMarker.save(id, GlobalCheckpoint.of(start.head())).then();
+    // Stores the head read before the replay, not the head now (ADR 179). Stores it unconfirmed, which a catch-up reads
+    // as none, because a held live event can still fail and the delete after that failure can fail too. A rollback goes
+    // back to 0.34.0, which reads any stored marker as a finished catch-up, so it still starts with this form stored.
+    private Mono<Void> markCaughtUp(ReplayStart start, LongConsumer queuedAs) {
+        CheckpointStorage marker = catchupMarker;
+        return marker == null ? Mono.empty() : Mono.defer(() -> queueMarkerChange(queuedAs,
+                Mono.defer(() -> marker.save(id, CatchupMarkers.unconfirmed(start.head())).then())));
+    }
+
+    // Stores the head as one a catch-up resumes after, once the handover delivered every live event it held. Stores
+    // nothing when a write or a forget was queued after ownWrite, so a forget is never undone. After an error the
+    // unconfirmed marker stays, and the next start replays the whole history.
+    private Mono<Void> confirmCaughtUp(ReplayStart start, long ownWrite) {
+        CheckpointStorage marker = catchupMarker;
+        return marker == null ? Mono.empty() : Mono.defer(() -> confirmIfUnchangedSince(ownWrite,
+                        Mono.defer(() -> marker.save(id, GlobalCheckpoint.of(start.head())).then())))
+                .onErrorResume(error -> {
+                    log.warn("Could not confirm the catch-up marker of projection feed {}, so its next start may replay "
+                            + "its whole history", id, error);
+                    return Mono.empty();
+                });
+    }
+
+    private Mono<Void> queueMarkerChange(LongConsumer queuedAs, Mono<Void> change) {
+        synchronized (markerOperationLock) {
+            queuedAs.accept(++markerChanges);
+            return afterTheLastMarkerOperation(change);
+        }
+    }
+
+    private Mono<Void> confirmIfUnchangedSince(long ownWrite, Mono<Void> confirm) {
+        synchronized (markerOperationLock) {
+            return markerChanges == ownWrite ? afterTheLastMarkerOperation(confirm) : Mono.empty();
+        }
+    }
+
+    // Runs operation once every marker operation queued before it has ended, whatever its outcome, so the stored marker
+    // is what the last of them wrote. Called under markerOperationLock.
+    private Mono<Void> afterTheLastMarkerOperation(Mono<Void> operation) {
+        AtomicReference<Mono<Void>> self = new AtomicReference<>();
+        Mono<Void> next = lastMarkerOperation.onErrorResume(__ -> Mono.empty())
+                .then(operation)
+                .doFinally(__ -> {
+                    synchronized (markerOperationLock) {
+                        if (lastMarkerOperation == self.get()) {
+                            lastMarkerOperation = Mono.empty();
+                        }
+                    }
+                })
+                .cache();
+        self.set(next);
+        lastMarkerOperation = next;
+        return next;
     }
 
     // The stored position a catch-up resumes after, null when there is none, and the head read before its replay
@@ -618,20 +768,25 @@ public final class CatchupProjectionFeed<E> {
     // catch-up failed, and a marker read it made earlier says nothing about what is stored now. Deletes nothing when
     // that is not a catch-up marker, such as a durable subscription's resume token, since it is not this feed's to
     // delete. Names the id, since the handover logs this when every attempt failed, and an operator needs to know
-    // which marker can still be stored.
+    // which marker can still be stored. Queued behind any marker write still running, so that write cannot store the
+    // marker again after this deletes it, and counted as a marker change, so no confirm queued after it stores one.
     private Mono<Void> forgetCaughtUp() {
         CheckpointStorage marker = catchupMarker;
         if (marker == null) {
             return Mono.empty();
         }
-        return marker.read(id)
-                .filter(this::isCatchupMarker)
-                .flatMap(__ -> marker.delete(id))
+        return Mono.defer(() -> queueMarkerChange(__ -> {
+                }, Mono.defer(() -> marker.read(id)
+                        .filter(this::isCatchupMarker)
+                        .flatMap(stored -> marker.delete(id)))))
                 .onErrorMap(error -> new IllegalStateException("Could not delete the catch-up marker of projection "
                         + "feed " + id + ".", error));
     }
 
     private boolean isCatchupMarker(Checkpoint stored) {
+        if (CatchupMarkers.isUnconfirmed(stored)) {
+            return true;
+        }
         try {
             CatchupMarkers.positionOf(id, stored);
             return true;

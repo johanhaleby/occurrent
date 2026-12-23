@@ -33,6 +33,7 @@ import org.occurrent.subscription.RoutingOutcome;
 import org.occurrent.subscription.SubscriptionFilterMatcher;
 import org.occurrent.subscription.UnreadableLiveFilterException;
 import org.occurrent.subscription.api.reactor.CheckpointStorage;
+import org.occurrent.subscription.api.reactor.internal.LiveFeedFence;
 import org.occurrent.subscription.internal.SingleConsumerMessages;
 import reactor.core.publisher.Mono;
 
@@ -106,6 +107,8 @@ public final class DomainEventFeed<E> {
     // The one projection registered on this feed, or null while it is free. Paired with the Filter it was
     // registered with, so the CloudEvent accept methods always read the two together.
     private final AtomicReference<@Nullable Registered<E>> feed = new AtomicReference<>();
+    // Shared with the feed every registration builds, so a liveFeedReady() before or after register(..) counts for it
+    private final LiveFeedFence liveFeedFence = new LiveFeedFence();
 
     public DomainEventFeed(PositionOrderedReader reader, CloudEventConverter<E> converter,
                            Function<E, String> eventId, @Nullable CheckpointStorage catchupMarker) {
@@ -160,7 +163,7 @@ public final class DomainEventFeed<E> {
         // "two copies that nothing compares" shape this class exists to avoid.
         Filter filter = ProjectionFilters.filterFor(converter, projection);
         BiFunction<EventMetadata, E, Mono<Void>> fold = Projections.reactiveUpdateWithMetadata(projection, repository, id);
-        claim(id, filter, CatchupProjectionFeed.create(id, fold, filter, reader, converter, eventId, catchupMarker, options));
+        claim(id, filter, CatchupProjectionFeed.create(id, fold, filter, reader, converter, eventId, catchupMarker, options, liveFeedFence));
     }
 
     /**
@@ -183,7 +186,10 @@ public final class DomainEventFeed<E> {
      */
     public void register(String id, Function<E, Mono<Void>> fold, Filter replayFilter) {
         Objects.requireNonNull(id, "id cannot be null");
-        claim(id, replayFilter, CatchupProjectionFeed.create(id, fold, replayFilter, reader, converter, eventId, catchupMarker, options));
+        Objects.requireNonNull(fold, "fold cannot be null");
+        // A one-argument fold has no metadata channel, so the replay drops the metadata it decoded
+        claim(id, replayFilter, CatchupProjectionFeed.create(id, (EventMetadata metadata, E event) -> fold.apply(event), replayFilter,
+                reader, converter, eventId, catchupMarker, options, liveFeedFence));
     }
 
     /**
@@ -199,7 +205,7 @@ public final class DomainEventFeed<E> {
      */
     public void register(String id, BiFunction<EventMetadata, E, Mono<Void>> fold, Filter replayFilter) {
         Objects.requireNonNull(id, "id cannot be null");
-        claim(id, replayFilter, CatchupProjectionFeed.create(id, fold, replayFilter, reader, converter, eventId, catchupMarker, options));
+        claim(id, replayFilter, CatchupProjectionFeed.create(id, fold, replayFilter, reader, converter, eventId, catchupMarker, options, liveFeedFence));
     }
 
     // The projection feed is built by the caller before this runs, so a registration that fails validation (an
@@ -220,6 +226,29 @@ public final class DomainEventFeed<E> {
      */
     public boolean hasProjection() {
         return feed.get() != null;
+    }
+
+    /**
+     * Records that whatever feeds this feed is in place, so every event published from now on reaches it. Occurrent
+     * ships no reactor source, so the feeder you write yourself, such as a broker listener or an HTTP endpoint, calls
+     * it once, as soon as it is ready to receive events. It can come before or after {@link #register}. Calling it
+     * again does nothing, until a catch-up has been let through to read the store.
+     * <p>
+     * {@link #catchUpAll()} and {@link #catchUp(String)} don't read the store until this call, so a feeder that
+     * becomes ready after the catch-up was asked for, while it is still waiting, still gets every event the replay
+     * doesn't read. A call after a catch-up was let through throws an {@link IllegalStateException}, as
+     * {@link CatchupProjectionFeed#liveFeedReady()} describes, so make the call before the catch-up starts.
+     * {@link #goLive(String)} doesn't wait for it.
+     */
+    public void liveFeedReady() {
+        liveFeedFence.open();
+    }
+
+    /**
+     * @return {@code true} once {@link #liveFeedReady()} has been called successfully. It stays {@code true}.
+     */
+    public boolean isLiveFeedReady() {
+        return liveFeedFence.isOpen();
     }
 
     /**

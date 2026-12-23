@@ -30,6 +30,7 @@ import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.MonoSink;
 import reactor.core.publisher.Operators;
+import reactor.core.publisher.SignalType;
 import reactor.core.publisher.Sinks;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -99,6 +100,27 @@ public final class ReactiveHandover<T, K> {
      * record that the catch-up completed.
      */
     public interface Source<T> {
+        /**
+         * Whether whatever feeds this handover its live payloads is in place already, so the catch-up reads the event
+         * store without waiting. Asked once per catch-up when it is asked for. {@code true} lets the catch-up through,
+         * and {@code false} has it subscribe {@link #awaitLiveFeed()} instead. The default answers {@code true}.
+         */
+        default boolean passLiveFeedNow() {
+            return true;
+        }
+
+        /**
+         * Waits until whatever feeds this handover its live payloads is in place, and only then lets the catch-up read
+         * the event store. Subscribed once per catch-up whose {@link #passLiveFeedNow()} answered {@code false}, before
+         * the first {@link #isAlreadyCaughtUp()}, so nothing a catch-up reads comes before the live feed. Emit {@code true} to go on, or {@code false} when a stop ends the
+         * wait, which the handover treats as a replay stopped through {@link #keepReplaying()} before it read
+         * anything. An error fails the catch-up. Must not park a thread while it waits. The default emits
+         * {@code true} at once.
+         */
+        default Mono<Boolean> awaitLiveFeed() {
+            return Mono.just(true);
+        }
+
         /**
          * Whether this catch-up skips its replay and goes straight to live. Subscribed when the catch-up is asked for,
          * and again once its turn to replay has come when another catch-up went live in between, both before
@@ -194,6 +216,21 @@ public final class ReactiveHandover<T, K> {
          * and never again. The default does nothing.
          */
         default void liveDrained() {
+        }
+
+        /**
+         * Every payload buffered while the history was being read was delivered, and this handover was not failing
+         * when the last of them was, so none of them can still be refused. Subscribed once per catch-up, just before
+         * {@link #liveDrained()}, and not at all when a payload of that drain was refused, stopped or otherwise
+         * answered without being delivered. A source that stores a resume position in {@link #markCaughtUp()} in a
+         * form a later catch-up does not resume after makes it one here. So after a catch-up that fails before this
+         * point, a later catch-up replays the whole history, even when {@link #forgetCaughtUp()} could not delete what
+         * was stored. Not awaited, and an error signal from the returned {@link Mono} is logged. A failure that starts after
+         * this call still calls {@link #forgetCaughtUp()}, so a source orders the two the way it orders its other
+         * marker writes. The default emits nothing.
+         */
+        default Mono<Void> confirmCaughtUp() {
+            return Mono.empty();
         }
 
         /**
@@ -296,12 +333,16 @@ public final class ReactiveHandover<T, K> {
     private final LinkedBlockingQueue<Item<K>> liveBuffer;
     // One per catch-up that reached its drain, holding the source to tell once its own buffered set is exhausted, the
     // last turn that belongs to it, and how many of those payloads are left. One per catch-up rather than one set of
-    // fields, so a later catch-up neither takes over the drain of the one before it nor ends it early.
+    // fields, so a later catch-up neither takes over the drain of the one before it nor ends it early. Also notes
+    // whether a payload of it was answered without being delivered, since its source then must not confirm its marker.
     private record Drain<S>(Source<S> source, long boundaryTurn, java.util.concurrent.atomic.AtomicLong remaining,
-                            AtomicBoolean holdsReplayTurn) {
+                            AtomicBoolean holdsReplayTurn, AtomicBoolean answeredWithoutDelivery) {
     }
 
     private final java.util.Queue<Drain<T>> drains = new java.util.concurrent.ConcurrentLinkedQueue<>();
+    // One per catch-up writing its marker, which has no drain yet, so a payload answered without being delivered then
+    // still keeps it from confirming the marker once its drain exists
+    private final java.util.Queue<AtomicBoolean> answeredWhileMarkerIsWritten = new java.util.concurrent.ConcurrentLinkedQueue<>();
     // The source whose replay filled replayedIds, so a live payload that replay already delivered can reach it. Set
     // when a replay starts rather than by every catchUp(Source), so a catch-up that replays nothing leaves it in
     // place, and cleared with replayedIds when a replay is abandoned.
@@ -1131,7 +1172,7 @@ public final class ReactiveHandover<T, K> {
         List<Drain<T>> exhausted;
         synchronized (admission) {
             liveBacklog.decrementAndGet();
-            exhausted = countTowardsDrainUnderAdmission(item.turn());
+            exhausted = countTowardsDrainUnderAdmission(item.turn(), false);
         }
         tellDrainedSources(exhausted);
         endIfDrained();
@@ -1144,6 +1185,7 @@ public final class ReactiveHandover<T, K> {
     private void tellDrainedSources(List<Drain<T>> exhausted) {
         for (Drain<T> drain : exhausted) {
             try {
+                confirmIfEveryPayloadDelivered(drain);
                 runAsOwnCode(drain.source()::liveDrained);
             } catch (Throwable e) {
                 // Throwable, JVM-fatal errors included, because anything thrown past here left the acknowledgements
@@ -1154,6 +1196,26 @@ public final class ReactiveHandover<T, K> {
             } finally {
                 releaseReplayTurn(drain.holdsReplayTurn());
             }
+        }
+    }
+
+    // Confirms only a drain whose every payload was delivered while no failure had started, since a failure refuses
+    // the payloads still held, and a refused one at or below the marker is never replayed by a start that resumes after
+    // it. A failure that starts after this check finds every payload of the drain delivered already, and forgets the
+    // marker after the confirmation, since the source queues both. Subscribed before liveDrained(), which can free
+    // what the confirmation needs. Never throws, so liveDrained() is still called.
+    private void confirmIfEveryPayloadDelivered(Drain<T> drain) {
+        if (drain.answeredWithoutDelivery().get() || failureStarted.get() != null || refusesPermanently()) {
+            return;
+        }
+        try {
+            subscribedAsOwnCode(Mono.defer(drain.source()::confirmCaughtUp), NOBODY_WAITS)
+                    .subscribe(null, error -> log.error("The catch-up-then-live handover for this {} could not confirm "
+                            + "the catch-up marker, so the next catch-up may replay the whole history.", noun, error));
+        } catch (Throwable e) {
+            // Throwable, since what is thrown here would otherwise skip liveDrained() and the turn's release
+            log.error("The catch-up-then-live handover for this {} failed while confirming the catch-up marker, so the "
+                    + "next catch-up may replay the whole history.", noun, e);
         }
     }
 
@@ -1313,7 +1375,8 @@ public final class ReactiveHandover<T, K> {
      * recognizes the call when that code subscribes the returned {@code Mono} on the thread this handover called it on,
      * which blocking on it does, or returns the {@code Mono} as part of its own. Every other method here that takes a
      * payload recognizes its caller the same way. A call from that code errors while this handover is failing, the same
-     * as a call from other code, and errors when reading the catch-up marker fails. While a replay holds live delivery
+     * as a call from other code, and errors when reading the catch-up marker fails, unless the catch-up was still
+     * waiting in {@link Source#awaitLiveFeed()} when the call was made, which it doesn't wait for. While a replay holds live delivery
      * back, {@link #acceptIfLive(Object)} goes on refusing until that replay ends. Code that blocks on the result from
      * a thread it switched to is not recognized, so it waits like any other caller, for a replay or a hold on live
      * delivery that cannot end while that code blocks.
@@ -1368,7 +1431,24 @@ public final class ReactiveHandover<T, K> {
         long goneLiveWhenAsked = latestReplayGoneLive.get();
         // Read once when the catch-up is asked and reused, so the replay and the marker write agree, and the marker is
         // written only when the replay ran. Read again only on this catch-up's turn, below.
-        Mono<Boolean> alreadyDone = source.isAlreadyCaughtUp().cache();
+        // The marker and the head are read only once whatever feeds this handover is in place. With the feed in place
+        // already, isAlreadyCaughtUp() is called here as before, so a marker read that throws still throws out of this
+        // call. Otherwise the catch-up waits first, and a wait a stop ends is a replay stopped through keepReplaying(),
+        // with nothing read. Set once this catch-up is let through, so code this handover runs that asks for it before
+        // then isn't held up by the wait
+        AtomicBoolean liveFeedAwaited = new AtomicBoolean(source.passLiveFeedNow());
+        // Set once the marker read starts, so a failure before it, the wait for the live feed included, forgets nothing.
+        // Before that read a source can't tell whether what is stored under its id is its own marker. A read that
+        // starts and fails still forgets, as before the wait was added
+        AtomicBoolean markerReadStarted = new AtomicBoolean();
+        Mono<Boolean> alreadyDone = (liveFeedAwaited.get()
+                ? source.isAlreadyCaughtUp().doOnSubscribe(ignored -> markerReadStarted.set(true))
+                : Mono.defer(source::awaitLiveFeed)
+                .doOnNext(liveFeedAwaited::set)
+                .flatMap(ready -> ready
+                        ? source.isAlreadyCaughtUp().doOnSubscribe(ignored -> markerReadStarted.set(true))
+                        : Mono.<Boolean>error(CatchupStopped.INSTANCE)))
+                .cache();
         // Tracks whether replayStarted() ran and replayCompleted() has not yet closed it out, so the error handler
         // below knows whether there is a replay lifecycle left open to abandon, rather than calling replayAbandoned()
         // after a clean replayCompleted() has already told the view its batch is durable (ADR 110).
@@ -1379,6 +1459,9 @@ public final class ReactiveHandover<T, K> {
         // This catch-up's own drain, so the payloads buffered while it read its history are counted against it and
         // against no other catch-up.
         AtomicReference<Drain<T>> myDrain = new AtomicReference<>();
+        // Whether a payload was answered without being delivered from the end of the history read on, while the
+        // marker was written and then in the drain, since this catch-up then must not confirm its marker
+        AtomicBoolean answeredWithoutDelivery = new AtomicBoolean();
         // Whether this catch-up is the replay holding the turn, so only the one that took it releases it.
         AtomicBoolean holdsReplayTurn = new AtomicBoolean();
         // Whether this catch-up subscribed the live sink, so a failure of its pipeline is known to end live delivery.
@@ -1543,18 +1626,11 @@ public final class ReactiveHandover<T, K> {
                     fedByReplayToTheLiveSink(replayFeed);
                     return Mono.error(error);
                 })
-                .then(Mono.fromRunnable(() -> {
-                    // Taken after historyDone, under the same guard admission uses, so every payload already
-                    // taken in has a turn at or below the boundary and every later one is above it. Counting
-                    // deliveries alone was not enough: a payload taken in after the boundary, delivered before one
-                    // taken in before it, would count against the drain and end it early.
-                    synchronized (admission) {
-                        Drain<T> drain = new Drain<>(source, admitted.get(), new java.util.concurrent.atomic.AtomicLong(liveBacklog.get()), holdsReplayTurn);
-                        myDrain.set(drain);
-                        drains.add(drain);
-                    }
-                }))
+                // A payload answered without being delivered while the marker is written may be one the replay
+                // missed, and its drain does not exist yet to note it, so this watch notes it for the drain instead
+                .then(Mono.fromRunnable(() -> answeredWhileMarkerIsWritten.add(answeredWithoutDelivery)))
                 .then(recordMarker)
+                .doFinally(ignored -> answeredWhileMarkerIsWritten.remove(answeredWithoutDelivery))
                 .doOnSuccess(ignored -> {
                     // Set before the live sink starts draining, the same point BlockingHandover.drainBufferAndGoLive
                     // flips its own live field. A payload acceptIfLive(..) sees after this point is treated as live
@@ -1566,6 +1642,19 @@ public final class ReactiveHandover<T, K> {
                     // and lets this drain deliver the payloads it is about to deliver.
                     catchUpEnded(counted);
                     latestReplayGoneLive.accumulateAndGet(replayNumber.get(), Math::max);
+                    // Taken after the unconfirmed marker is stored and before live delivery is released, under the
+                    // guard admission uses, so every payload taken in before the release, including one taken in
+                    // while the marker was being written, has a turn at or below the boundary and is in the drain
+                    // whose end confirms the marker. Counting deliveries alone was not enough: a payload taken in
+                    // after the boundary, delivered before one taken in before it, would count against the drain and
+                    // end it early.
+                    Drain<T> drain;
+                    synchronized (admission) {
+                        answeredWhileMarkerIsWritten.remove(answeredWithoutDelivery);
+                        drain = new Drain<>(source, admitted.get(), new java.util.concurrent.atomic.AtomicLong(liveBacklog.get()), holdsReplayTurn, answeredWithoutDelivery);
+                        myDrain.set(drain);
+                        drains.add(drain);
+                    }
                     // Held here until the marker step ends, not from the end of the replay, so a payload a handover
                     // that was already live held back is never delivered and acknowledged while a phase that can still
                     // fail is running. A failure fails its acknowledgement instead, and its caller offers it again.
@@ -1575,11 +1664,11 @@ public final class ReactiveHandover<T, K> {
                     // do it before the marker step ends. A buffer with anything in it reaches liveDrained
                     // from the last delivery instead, which also runs after this point.
                     boolean nothingBuffered;
-                    Drain<T> drain = myDrain.get();
                     synchronized (admission) {
-                        nothingBuffered = drain != null && drain.remaining().get() == 0L && drains.remove(drain);
+                        nothingBuffered = drain.remaining().get() == 0L && drains.remove(drain);
                     }
                     if (nothingBuffered) {
+                        confirmIfEveryPayloadDelivered(drain);
                         runAsOwnCode(source::liveDrained);
                         // Otherwise the last delivery of the drain gives the turn back, since the payloads it holds
                         // were checked against this replay's keys and are reported to this replay's source.
@@ -1649,7 +1738,7 @@ public final class ReactiveHandover<T, K> {
                     }
                     try {
                         failed(error, source, catchupDone, replayOpen, pause, myDrain, holdsReplayTurn, deliversLive,
-                                refusedForAnotherFailure, markerMayBeWritten);
+                                refusedForAnotherFailure, markerReadStarted, markerMayBeWritten);
                     } finally {
                         // After failed(..) has marked this handover failing, so a stop that finds no catch-up running
                         // lets that failure answer the payloads.
@@ -1665,7 +1754,8 @@ public final class ReactiveHandover<T, K> {
                 return catchupDone.asMono();
             }
             askedByOwnCodeAfter.compareAndSet(-1, replaysStarted.get());
-            return alreadyDone.thenReturn(true);
+            // A catch-up still waiting for its live feed can't read the marker before that code returns either
+            return liveFeedAwaited.get() ? alreadyDone.thenReturn(true) : Mono.just(true);
         });
     }
 
@@ -1699,7 +1789,7 @@ public final class ReactiveHandover<T, K> {
                 dropped.add(ack);
                 if (ack.turn() != LiveAck.NOT_ADMITTED) {
                     liveBacklog.decrementAndGet();
-                    exhausted.addAll(countTowardsDrainUnderAdmission(ack.turn()));
+                    exhausted.addAll(countTowardsDrainUnderAdmission(ack.turn(), false));
                 }
             }
             liveBuffer.removeIf(ReactiveHandover::dropped);
@@ -1753,14 +1843,22 @@ public final class ReactiveHandover<T, K> {
     // Assumes the admission guard is held, which is what the drain snapshot is taken under. Without that, a delivery
     // finishing between the snapshot and the registration would be counted into a drain that nothing can decrement,
     // and that drain would never end. Returns the drains this payload exhausted, so their sources are told outside
-    // the guard rather than under it.
-    private List<Drain<T>> countTowardsDrainUnderAdmission(long turn) {
+    // the guard rather than under it. A payload counted without having been delivered keeps the drain it counts
+    // against from confirming its marker.
+    private List<Drain<T>> countTowardsDrainUnderAdmission(long turn, boolean delivered) {
         List<Drain<T>> exhausted = new ArrayList<>(1);
+        if (!delivered) {
+            answeredWhileMarkerIsWritten.forEach(watch -> watch.set(true));
+        }
         for (Drain<T> drain : drains) {
             if (turn > drain.boundaryTurn()) {
                 continue;
             }
-            long left = drain.remaining().updateAndGet(value -> value > 0L ? value - 1L : value);
+            long before = drain.remaining().getAndUpdate(value -> value > 0L ? value - 1L : value);
+            if (before > 0L && !delivered) {
+                drain.answeredWithoutDelivery().set(true);
+            }
+            long left = before > 0L ? before - 1L : before;
             if (left == 0L && drains.remove(drain)) {
                 exhausted.add(drain);
             }
@@ -1809,7 +1907,10 @@ public final class ReactiveHandover<T, K> {
                 if (item.ack() != null) {
                     liveBacklog.decrementAndGet();
                 }
-                exhausted = countTowardsDrainUnderAdmission(item.turn());
+                // Delivered only when the delivery completed and its handler did not fail, since an error or a
+                // cancel left the payload unhandled, and a waited delivery completes even when its handler failed
+                boolean handled = signal == SignalType.ON_COMPLETE && (ack == null || ack.handled());
+                exhausted = countTowardsDrainUnderAdmission(item.turn(), handled);
             }
             tellDrainedSources(exhausted);
             endIfDrained();
@@ -2101,6 +2202,11 @@ public final class ReactiveHandover<T, K> {
     private Mono<Void> ownPartEnded(LiveAck liveAck, K dedupKey, @Nullable K folded, Mono<Void> delivery) {
         return delivery.materialize().flatMap(signal -> {
             Throwable failure = signal.getThrowable();
+            // Every branch below turns the error into a normal completion, so the drain reads the handler's outcome
+            // off the ack, not off how this ended
+            if (failure != null) {
+                liveAck.handlerFailed();
+            }
             if (!liveAck.waited()) {
                 if (failure != null) {
                     return failingFrom(dedupKey, failure);
@@ -2267,7 +2373,7 @@ public final class ReactiveHandover<T, K> {
     // payload its own code was told was queued still gets its delivery. A later one only tells its own caller.
     private void failed(Throwable error, Source<T> source, Sinks.One<Boolean> catchupDone, AtomicBoolean replayOpen,
                         Sinks.Empty<Void> pause, AtomicReference<Drain<T>> myDrain, AtomicBoolean holdsReplayTurn,
-                        AtomicBoolean deliversLive, AtomicBoolean refusedForAnotherFailure,
+                        AtomicBoolean deliversLive, AtomicBoolean refusedForAnotherFailure, AtomicBoolean markerReadStarted,
                         AtomicBoolean markerMayBeWritten) {
         abandonReplayWithoutMasking(source, replayOpen);
         // This catch-up's own drain goes with its failure, so a payload left in the live sink cannot count it down
@@ -2300,6 +2406,8 @@ public final class ReactiveHandover<T, K> {
             // keeps the marker.
             Mono<Void> forgetOwnMarker = markerMayBeWritten.get() ? forgetCaughtUp(List.of(source)) : Mono.empty();
             forgetOwnMarker.subscribe(null, null, () -> {
+                // Before any turn goes back, so a catch-up taking one finds no pause of this one in place
+                resumeLiveDelivery(pause);
                 abandonedDrains.forEach(abandoned -> releaseReplayTurn(abandoned.holdsReplayTurn()));
                 // Logged only when the catch-up signal can no longer error, which is the live phase, where
                 // catchupDone has already emitted and nothing else tells anyone.
@@ -2307,7 +2415,6 @@ public final class ReactiveHandover<T, K> {
                     log.error("A catch-up of this {} failed after it had already reported its catch-up done, while "
                             + "the {} was already failing or had failed.", noun, noun, error);
                 }
-                resumeLiveDelivery(pause);
                 releaseReplayTurn(holdsReplayTurn);
             });
             return;
@@ -2329,8 +2436,17 @@ public final class ReactiveHandover<T, K> {
                     + "\"Cancel\" section of ADR 179. " + SharedStorageMessages.MARKER_WHEN_SEVERAL_INSTANCES_RUN_IT + " "
                     + SharedStorageMessages.NEW_ID_WHEN_SEVERAL_INSTANCES_RUN_IT, noun, noun, error);
         }
+        // A catch-up that failed before its marker read started, in the wait for the live feed, can't know that what is
+        // stored under its id is its own marker, so it forgets nothing of its own. The live source read its marker
+        // before it went live.
         Source<T> live = liveSource.get();
-        List<Source<T>> sources = live == null || live == source ? List.of(source) : List.of(source, live);
+        List<Source<T>> sources = new ArrayList<>(2);
+        if (markerReadStarted.get()) {
+            sources.add(source);
+        }
+        if (live != null && live != source) {
+            sources.add(live);
+        }
         // The pause and the replay turn stay held until this handover is failing, so a catch-up waiting for either
         // sees the failure when it resumes. A replay that runs meanwhile without waiting for this failure checks for the
         // failure before and after it writes the marker, see recordMarker in catchUp(..).
@@ -2352,8 +2468,10 @@ public final class ReactiveHandover<T, K> {
             } else {
                 deliverWhatWasTakenIn();
             }
-            abandonedDrains.forEach(abandoned -> releaseReplayTurn(abandoned.holdsReplayTurn()));
+            // The pause goes before any turn, so a catch-up that takes a turn given back here finds no pause of this
+            // one in place and installs its own
             resumeLiveDelivery(pause);
+            abandonedDrains.forEach(abandoned -> releaseReplayTurn(abandoned.holdsReplayTurn()));
             releaseReplayTurn(holdsReplayTurn);
             endIfDrained();
             // The catch-up signal errors with the raw cause, since that caller asked about the catch-up itself. In the
@@ -2656,6 +2774,8 @@ public final class ReactiveHandover<T, K> {
         private volatile boolean deliveryEnded;
         // Taken by whichever path answers it once its delivery has started, so only one of them does
         private final AtomicBoolean answerClaimed = new AtomicBoolean();
+        // Whether its own handler failed though its delivery completed, its error having gone into the answer
+        private volatile boolean handlerFailed;
 
         private LiveAck(MonoSink<Outcome> sink, boolean answeredOnceQueued, boolean neverWaitsForReplay, boolean nobodyOffersAgain,
                         @Nullable LiveAck parent) {
@@ -2703,6 +2823,14 @@ public final class ReactiveHandover<T, K> {
 
         private boolean answerOpen() {
             return parts.get() > 0;
+        }
+
+        private void handlerFailed() {
+            handlerFailed = true;
+        }
+
+        private boolean handled() {
+            return !handlerFailed;
         }
 
         private void markDeliveryEnded() {
