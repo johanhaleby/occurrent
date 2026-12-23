@@ -624,9 +624,10 @@ class ReactorCatchupHandOverWokenByAStartTest {
     @Test
     void a_pause_of_a_proposed_takeover_holds_it_when_it_commits_before_a_throwing_start_releases_the_pause() throws Exception {
         ScriptedReader reader = new ScriptedReader();
+        GatedReader gatedReader = new GatedReader(reader);
         RunReportingModel wrapped = new RunReportingModel();
         wrapped.refusesToPauseWhatItHoldsPaused = true;
-        ReactorStreamCatchupSubscriptionModel catchup = new ReactorStreamCatchupSubscriptionModel(wrapped, reader);
+        ReactorStreamCatchupSubscriptionModel catchup = new ReactorStreamCatchupSubscriptionModel(wrapped, gatedReader);
         BlockingAction firstAction = new BlockingAction(cloudEvent -> false);
         catchup.subscribe(FIRST, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), firstAction)
                 .waitUntilStarted().block(DEADLINE);
@@ -638,6 +639,8 @@ class ReactorCatchupHandOverWokenByAStartTest {
         wrapped.pauseSubscription(FIRST);
         catchup.pauseSubscription(FIRST);
         Sinks.Empty<Void> reads = reader.blockReads();
+        // With an event to replay the takeover would be held before it could hand over
+        gatedReader.yieldsNothing = true;
 
         AtomicReference<@Nullable Throwable> startFailure = new AtomicReference<>();
         Thread start = new Thread(() -> run(() -> catchup.start(true), startFailure), "start");
@@ -681,12 +684,19 @@ class ReactorCatchupHandOverWokenByAStartTest {
                 assertThat(readFailure.get()).as("failure of the reads of " + FIRST).isNull();
             }
             wrapped.deliver(liveEvent(reader));
+            boolean pausedAfterTheStart = catchup.isPaused(FIRST);
+            boolean wrappedPausedAfterTheStart = wrapped.isPaused(FIRST);
+            List<String> receivedWhilePaused = List.copyOf(firstAction.received);
+            catchup.resumeSubscription(FIRST);
+            wrapped.deliver(liveEvent(reader));
 
             assertAll(
                     () -> assertThat(start.isAlive()).as("start still running").isFalse(),
                     () -> assertThat(startFailure.get()).as("failure of the start").hasMessage(START_FAILED),
-                    () -> assertThat(wrapped.isPaused(FIRST)).as(FIRST + " still paused by the wrapped model").isTrue(),
-                    () -> assertThat(firstAction.received).as("events given to " + FIRST).doesNotContain(LIVE_EVENT)
+                    () -> assertThat(pausedAfterTheStart).as(FIRST + " still paused").isTrue(),
+                    () -> assertThat(wrappedPausedAfterTheStart).as(FIRST + " still paused by the wrapped model").isTrue(),
+                    () -> assertThat(receivedWhilePaused).as("events given to " + FIRST + " before the resume, all by its first replay").containsExactly("e1", "e2", "e3"),
+                    () -> assertThat(firstAction.received).as("events given to " + FIRST + " after the resume").containsExactly("e1", "e2", "e3", LIVE_EVENT)
             );
         } finally {
             decideSecond.countDown();
@@ -858,6 +868,8 @@ class ReactorCatchupHandOverWokenByAStartTest {
         private final ScriptedReader reader;
         volatile Runnable beforeTheNextRead = () -> {
         };
+        // A read still happens and waits as the reader's does, and then has no events
+        volatile boolean yieldsNothing;
 
         GatedReader(ScriptedReader reader) {
             this.reader = reader;
@@ -870,7 +882,8 @@ class ReactorCatchupHandOverWokenByAStartTest {
                 beforeTheNextRead = () -> {
                 };
                 before.run();
-                return reader.readInPositionOrder(filter, range);
+                Flux<CloudEvent> events = reader.readInPositionOrder(filter, range);
+                return yieldsNothing ? events.filter(event -> false) : events;
             });
         }
 

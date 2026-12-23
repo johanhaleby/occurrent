@@ -20,6 +20,7 @@ import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
+import reactor.core.scheduler.Schedulers;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -40,6 +41,8 @@ final class PendingPause {
     private Sinks.@Nullable Empty<Void> waiters;
     // No start holds the pause set now any more, and the waiters are still to be woken
     private boolean wakeDue;
+    // Completes once the pause is cleared, null when nothing waits for that
+    private Sinks.@Nullable Empty<Void> cleared;
 
     // One start's hold, at the change of the pause it found, moved to the change a restore made of the pause it held
     static final class Hold {
@@ -60,6 +63,22 @@ final class PendingPause {
         this.pending = pending;
         changes++;
         noteHeldEnded(wasHeld);
+        if (!pending && cleared != null) {
+            cleared.tryEmitEmpty();
+            cleared = null;
+        }
+    }
+
+    // What completes once the pause is cleared, or null when none is set, held by a start or not. A waiter goes on
+    // on boundedElastic, since the pause is cleared with this monitor and others held
+    synchronized @Nullable Mono<Void> whileSet() {
+        if (!pending) {
+            return null;
+        }
+        if (cleared == null) {
+            cleared = Sinks.empty();
+        }
+        return cleared.asMono().publishOn(Schedulers.boundedElastic());
     }
 
     // A pause of a held pause sets it again, so it holds once the start returned
@@ -74,6 +93,11 @@ final class PendingPause {
     // Set whether a start holds it or not
     synchronized boolean isSet() {
         return pending;
+    }
+
+    // Set, and held by a start
+    synchronized boolean isHeld() {
+        return held();
     }
 
     private boolean held() {

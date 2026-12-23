@@ -166,7 +166,7 @@ class ReactorStreamCatchupSubscriptionModelHistoryLossTest {
     }
 
     @Test
-    void a_pause_while_the_catch_up_replays_again_after_taking_the_subscription_over_leaves_it_paused_after_the_handover_and_a_resume_delivers() {
+    void a_pause_while_the_catch_up_replays_again_after_taking_the_subscription_over_holds_that_replay_until_a_resume_delivers() throws InterruptedException {
         LosingLiveStartModel wrapped = new LosingLiveStartModel(true);
         ReactorStreamCatchupSubscriptionModel catchup = catchupOver(wrapped);
         try {
@@ -180,18 +180,22 @@ class ReactorStreamCatchupSubscriptionModelHistoryLossTest {
             assertThat(catchup.isRunning(ID)).isFalse();
             replayBlocked.tryEmitEmpty();
 
-            assertThat(wrapped.resumedAt).as("handed over, at the new live start").hasSize(1);
-            assertThat(wrapped.isPaused(ID)).as("and paused once it was").isTrue();
+            assertThat(catchup.isCatchingUp(ID)).as("the replay is held, still in flight").isTrue();
+            assertThat(wrapped.resumedAt).as("not handed over while paused").isEmpty();
             assertThat(catchup.isPaused(ID)).isTrue();
             assertThat(catchup.isRunning(ID)).isFalse();
             wrapped.deliver(liveEvent("e5", 5));
-            assertThat(received).as("a paused subscription delivers nothing").endsWith("e4").doesNotContain("e5");
+            assertThat(received).as("a paused subscription delivers nothing").containsExactly("e1", "e2", "e3");
 
             catchup.resumeSubscription(ID);
+            awaitNoReplayInFlight(catchup);
 
+            assertThat(wrapped.resumedAt).as("handed over, at the new live start").hasSize(1);
+            assertThat(wrapped.isPaused(ID)).as("and not paused").isFalse();
+            assertThat(catchup.isPaused(ID)).isFalse();
             assertThat(catchup.isRunning(ID)).isTrue();
             wrapped.deliver(liveEvent("e6", 6));
-            assertThat(received).endsWith("e4", "e6");
+            assertThat(received).containsExactly("e1", "e2", "e3", "e1", "e2", "e3", "e4", "e6");
         } finally {
             catchup.shutdown();
         }
@@ -515,7 +519,7 @@ class ReactorStreamCatchupSubscriptionModelHistoryLossTest {
     }
 
     @Test
-    void a_pause_asked_during_the_replay_before_the_live_start_is_lost_on_the_thread_of_the_handover_leaves_the_subscription_paused_after_the_takeover_and_a_resume_delivers() {
+    void a_pause_asked_during_the_replay_before_the_live_start_is_lost_on_the_thread_of_the_handover_holds_the_takeover_replay_until_a_resume_delivers() throws InterruptedException {
         LosingLiveStartModel wrapped = new LosingLiveStartModel(true);
         wrapped.loses = LosingLiveStartModel.Loses.ON_THE_THREAD_OF_SUBSCRIBE;
         AtomicReference<Sinks.Empty<Void>> takeoverReplayBlocked = new AtomicReference<>();
@@ -539,14 +543,21 @@ class ReactorStreamCatchupSubscriptionModelHistoryLossTest {
 
             takeoverReplayBlocked.get().tryEmitEmpty();
 
-            assertThat(received).as("the history again, now with the event written in the gap").containsExactly("e1", "e2", "e3", "e1", "e2", "e3", "e4");
-            assertThat(wrapped.resumedAt).as("resumed at a live start read for the replay that ran again, and paused after")
-                    .containsExactly(wrapped.issued.get(1));
+            assertThat(received).as("nothing from the replay that runs again while paused").containsExactly("e1", "e2", "e3");
+            assertThat(catchup.isCatchingUp(ID)).as("the replay is held, still in flight").isTrue();
+            assertThat(wrapped.resumedAt).as("not handed over while paused").isEmpty();
             assertThat(catchup.isPaused(ID)).isTrue();
             assertThat(catchup.isRunning(ID)).isFalse();
-            assertThat(wrapped.isPaused(ID)).isTrue();
 
             catchup.resumeSubscription(ID);
+            awaitNoReplayInFlight(catchup);
+
+            assertThat(received).as("the history again, now with the event written in the gap").containsExactly("e1", "e2", "e3", "e1", "e2", "e3", "e4");
+            assertThat(wrapped.resumedAt).as("resumed at a live start read for the replay that ran again")
+                    .containsExactly(wrapped.issued.get(1));
+            assertThat(catchup.isPaused(ID)).isFalse();
+            assertThat(catchup.isRunning(ID)).isTrue();
+            assertThat(wrapped.isPaused(ID)).isFalse();
             wrapped.deliver(liveEvent("e5", 5));
             assertThat(received).as("a resume delivers what is written after the new live start").endsWith("e4", "e5");
         } finally {
@@ -837,7 +848,7 @@ class ReactorStreamCatchupSubscriptionModelHistoryLossTest {
     }
 
     @Test
-    void a_pause_after_the_catch_up_answered_a_loss_of_the_live_start_and_before_the_wrapped_model_paused_the_subscription_leaves_it_paused_after_the_takeover_and_a_resume_delivers() throws InterruptedException {
+    void a_pause_after_the_catch_up_answered_a_loss_of_the_live_start_and_before_the_wrapped_model_paused_the_subscription_holds_the_takeover_replay_until_a_resume_delivers() throws InterruptedException {
         // Given a subscription whose live start the wrapped model lost, and which it hasn't paused for the takeover yet
         LosingLiveStartModel wrapped = new LosingLiveStartModel(true);
         ReactorStreamCatchupSubscriptionModel catchup = catchupOver(wrapped);
@@ -851,21 +862,25 @@ class ReactorStreamCatchupSubscriptionModelHistoryLossTest {
             boolean pausedBeforeTheTakeover = catchup.isPaused(ID);
             wrapped.pauseSubscription(ID);
             lossOfTheLiveStart.afterPause().run();
-            awaitNoReplayInFlight(catchup);
+            boolean catchingUpAfterTheTakeover = catchup.isCatchingUp(ID);
             boolean pausedAfterTheTakeover = catchup.isPaused(ID);
             wrapped.deliver(liveEvent("e5", 5));
             List<String> receivedWhilePaused = List.copyOf(received);
             Throwable thrown = catchThrowable(() -> catchup.resumeSubscription(ID));
+            awaitNoReplayInFlight(catchup);
+            boolean pausedAfterTheResume = catchup.isPaused(ID);
             wrapped.deliver(liveEvent("e6", 6));
 
-            // Then the subscription is paused before and after the takeover, which delivers the event written in the gap,
-            // and a resume delivers again
+            // Then the subscription is paused before and after the takeover ran, whose replay is held, and a resume
+            // delivers the history with the event written in the gap, and delivers again
             assertAll(
                     () -> assertThat(pausedBeforeTheTakeover).as("whether the subscription is paused before the takeover ran").isTrue(),
-                    () -> assertThat(pausedAfterTheTakeover).as("whether the subscription is paused after the takeover handed over").isTrue(),
-                    () -> assertThat(receivedWhilePaused).as("what the subscription received until it was resumed").containsExactly("e1", "e2", "e3", "e1", "e2", "e3", "e4"),
+                    () -> assertThat(catchingUpAfterTheTakeover).as("whether the takeover replay is held in flight").isTrue(),
+                    () -> assertThat(pausedAfterTheTakeover).as("whether the subscription is paused after the takeover ran").isTrue(),
+                    () -> assertThat(receivedWhilePaused).as("what the subscription received until it was resumed").containsExactly("e1", "e2", "e3"),
                     () -> assertThat(thrown).as("what the resume throws").isNull(),
-                    () -> assertThat(received).as("what the subscription received").endsWith("e4", "e6")
+                    () -> assertThat(pausedAfterTheResume).as("whether the subscription is paused after the resume").isFalse(),
+                    () -> assertThat(received).as("what the subscription received").containsExactly("e1", "e2", "e3", "e1", "e2", "e3", "e4", "e6")
             );
         } finally {
             catchup.shutdown();
@@ -873,7 +888,7 @@ class ReactorStreamCatchupSubscriptionModelHistoryLossTest {
     }
 
     @Test
-    void a_pause_after_the_wrapped_model_paused_the_subscription_for_the_takeover_and_before_it_ran_the_takeover_leaves_it_paused_after_the_takeover() {
+    void a_pause_after_the_wrapped_model_paused_the_subscription_for_the_takeover_and_before_it_ran_the_takeover_holds_the_takeover_replay_until_a_resume() throws InterruptedException {
         LosingLiveStartModel wrapped = new LosingLiveStartModel(true);
         ReactorStreamCatchupSubscriptionModel catchup = catchupOver(wrapped);
         try {
@@ -889,8 +904,19 @@ class ReactorStreamCatchupSubscriptionModelHistoryLossTest {
 
             assertAll(
                     () -> assertThat(pausedBeforeTheTakeover).as("whether the subscription is paused before the takeover ran").isTrue(),
-                    () -> assertThat(catchup.isPaused(ID)).as("whether the subscription is paused after the takeover handed over").isTrue(),
-                    () -> assertThat(catchup.isRunning(ID)).as("whether the subscription is running after the takeover handed over").isFalse(),
+                    () -> assertThat(catchup.isCatchingUp(ID)).as("whether the takeover replay is held in flight").isTrue(),
+                    () -> assertThat(catchup.isPaused(ID)).as("whether the subscription is paused after the takeover ran").isTrue(),
+                    () -> assertThat(catchup.isRunning(ID)).as("whether the subscription is running after the takeover ran").isFalse(),
+                    () -> assertThat(received).as("nothing from the takeover replay while paused").containsExactly("e1", "e2", "e3")
+            );
+
+            catchup.resumeSubscription(ID);
+            awaitNoReplayInFlight(catchup);
+
+            assertAll(
+                    () -> assertThat(catchup.isPaused(ID)).as("whether the subscription is paused after the resume").isFalse(),
+                    () -> assertThat(catchup.isRunning(ID)).as("whether the subscription is running after the resume").isTrue(),
+                    () -> assertThat(wrapped.isPaused(ID)).as("whether the wrapped model holds it paused after the resume").isFalse(),
                     () -> assertThat(received).as("the history again, now with the event written in the gap").containsExactly("e1", "e2", "e3", "e1", "e2", "e3", "e4")
             );
         } finally {
@@ -1100,7 +1126,7 @@ class ReactorStreamCatchupSubscriptionModelHistoryLossTest {
     }
 
     @Test
-    void a_pause_the_wrapped_model_refuses_as_already_paused_for_a_takeover_registered_meanwhile_leaves_the_subscription_paused_after_the_takeover_and_a_resume_delivers() throws InterruptedException {
+    void a_pause_the_wrapped_model_refuses_as_already_paused_for_a_takeover_registered_meanwhile_holds_the_takeover_replay_until_a_resume_delivers() throws InterruptedException {
         // Given a subscription whose live start the wrapped model is about to lose, and a wrapped model that refuses to
         // pause a subscription it holds paused
         LosingLiveStartModel wrapped = new LosingLiveStartModel(true);
@@ -1120,18 +1146,24 @@ class ReactorStreamCatchupSubscriptionModelHistoryLossTest {
             Throwable pause = catchThrowable(() -> catchup.pauseSubscription(ID));
             boolean pausedBeforeTheTakeover = catchup.isPaused(ID);
             ((HistoryLossHandling.TakeOver) lossOfTheLiveStart.get()).afterPause().run();
-            awaitNoReplayInFlight(catchup);
+            boolean catchingUpAfterTheTakeover = catchup.isCatchingUp(ID);
             boolean pausedAfterTheTakeover = catchup.isPaused(ID);
+            List<String> receivedWhilePaused = List.copyOf(received);
             Throwable resume = catchThrowable(() -> catchup.resumeSubscription(ID));
+            awaitNoReplayInFlight(catchup);
+            boolean pausedAfterTheResume = catchup.isPaused(ID);
             wrapped.deliver(liveEvent("e5", 5));
 
-            // Then the pause is not refused, the subscription is paused before and after the takeover, which delivers the
-            // event written in the gap, and a resume delivers again
+            // Then the pause is not refused, the subscription is paused before and after the takeover ran, whose replay
+            // is held, and a resume delivers the history with the event written in the gap, and delivers again
             assertAll(
                     () -> assertThat(pause).as("what the pause throws").isNull(),
                     () -> assertThat(pausedBeforeTheTakeover).as("whether the subscription is paused before the takeover ran").isTrue(),
-                    () -> assertThat(pausedAfterTheTakeover).as("whether the subscription is paused after the takeover handed over").isTrue(),
+                    () -> assertThat(catchingUpAfterTheTakeover).as("whether the takeover replay is held in flight").isTrue(),
+                    () -> assertThat(pausedAfterTheTakeover).as("whether the subscription is paused after the takeover ran").isTrue(),
+                    () -> assertThat(receivedWhilePaused).as("what the subscription received until it was resumed").containsExactly("e1", "e2", "e3"),
                     () -> assertThat(resume).as("what the resume throws").isNull(),
+                    () -> assertThat(pausedAfterTheResume).as("whether the subscription is paused after the resume").isFalse(),
                     () -> assertThat(received).as("what the subscription received").containsExactly("e1", "e2", "e3", "e1", "e2", "e3", "e4", "e5")
             );
         } finally {

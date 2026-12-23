@@ -787,6 +787,8 @@ class ReactorCatchupCrossRouteStartTest {
         HistoryLossHandling.TakeOver takeOver = report(STREAM, new Run());
         wrapped.pauseSubscription(STREAM);
         Sinks.Empty<Void> reads = reader.blockReads();
+        // A paused takeover replay with an event to deliver holds it and doesn't finish
+        reader.eventId = null;
         takeOver.afterPause().run();
         catchup.pauseSubscription(STREAM);
         boolean takeOverInFlight = catchup.isCatchingUp(STREAM);
@@ -812,6 +814,45 @@ class ReactorCatchupCrossRouteStartTest {
                 () -> assertThat(pausedAfterTheStart).as("whether the subscription is paused after the start failed").isTrue(),
                 () -> assertThat(resume).as("what the resume threw").isNull(),
                 () -> assertThat(received).as("the events the action received once resumed").contains("live after the resume").doesNotContain("live during the start", "live while paused"));
+    }
+
+    @Test
+    void a_takeover_replay_paused_before_a_start_that_fails_holds_its_event_until_the_resume() {
+        // Given
+        List<String> received = new CopyOnWriteArrayList<>();
+        Subscription subscription = catchup.subscribe(STREAM, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), event -> Mono.fromRunnable(() -> received.add(event.getId())));
+        StepVerifier.create(subscription.waitUntilStarted()).expectComplete().verify(Duration.ofSeconds(10));
+        HistoryLossHandling.TakeOver takeOver = report(STREAM, new Run());
+        wrapped.pauseSubscription(STREAM);
+        Sinks.Empty<Void> reads = reader.blockReads();
+        reader.eventId = "e2";
+        takeOver.afterPause().run();
+        catchup.pauseSubscription(STREAM);
+        AtomicReference<List<String>> readWhenTheStartThrew = new AtomicReference<>(List.of());
+        AtomicReference<List<String>> receivedWhenTheStartThrew = new AtomicReference<>(List.of());
+        wrapped.beforeTheNextStart = () -> {
+            reads.tryEmitEmpty();
+            readWhenTheStartThrew.set(List.copyOf(reader.answered));
+            receivedWhenTheStartThrew.set(List.copyOf(received));
+            throw new IllegalStateException("start failed");
+        };
+
+        // When
+        Throwable startFailure = catchThrowable(() -> catchup.start(true));
+        List<String> receivedAfterTheStartThrew = List.copyOf(received);
+        boolean replayingAfterTheStartThrew = catchup.isCatchingUp(STREAM);
+        Throwable resume = catchThrowable(() -> catchup.resumeSubscription(STREAM));
+        await("the takeover replay handed over").atMost(Duration.ofSeconds(10)).until(() -> !wrapped.resumedAt.isEmpty() && !catchup.isCatchingUp(STREAM));
+
+        // Then
+        assertAll(
+                () -> assertThat(startFailure).as("what the start threw").hasMessage("start failed"),
+                () -> assertThat(readWhenTheStartThrew.get()).as("the events the reads had answered by the time the start threw").containsExactly("e1", "e2"),
+                () -> assertThat(receivedWhenTheStartThrew.get()).as("the events the action received by the time the start threw").containsExactly("e1"),
+                () -> assertThat(receivedAfterTheStartThrew).as("the events the action received once the start had thrown").containsExactly("e1"),
+                () -> assertThat(replayingAfterTheStartThrew).as("whether the takeover replay was still in flight once the start had thrown").isTrue(),
+                () -> assertThat(resume).as("what the resume threw").isNull(),
+                () -> assertThat(received).as("the events the action received once resumed").containsExactly("e1", "e2"));
     }
 
     @Test
@@ -1291,11 +1332,13 @@ class ReactorCatchupCrossRouteStartTest {
         }
     }
 
-    // Answers one event at position 1. Once blockReads() was called, each read counts and waits for the returned sink.
-    // Once blockTheNextCallingThread() was called, the next read call holds the thread that makes it until the test
-    // releases it.
+    // Answers one event at position 1, with the id in eventId, or no event while that is null. Once blockReads() was
+    // called, each read counts and waits for the returned sink. Once blockTheNextCallingThread() was called, the next
+    // read call holds the thread that makes it until the test releases it.
     private static final class OneEventReader implements PositionOrderedReader, CatchupReads {
         final AtomicInteger reads = new AtomicInteger();
+        final List<String> answered = new CopyOnWriteArrayList<>();
+        volatile @Nullable String eventId = "e1";
         private volatile Mono<Void> readsWaitFor = Mono.empty();
         private final AtomicReference<@Nullable HeldThread> nextCallHeld = new AtomicReference<>();
 
@@ -1324,8 +1367,9 @@ class ReactorCatchupCrossRouteStartTest {
             holdTheCallingThreadIfAsked();
             long from = range.afterPosition().orElse(0L) + 1;
             long to = Math.min(range.upToPosition().orElse(1L), 1L);
-            Flux<CloudEvent> events = from > to ? Flux.empty() : Flux.just(CloudEventBuilder.v1().withId("e1").withSource(URI.create("urn:test")).withType("type").build());
-            return readsWaitFor.thenMany(events);
+            String id = eventId;
+            Flux<CloudEvent> events = from > to || id == null ? Flux.empty() : Flux.just(CloudEventBuilder.v1().withId(id).withSource(URI.create("urn:test")).withType("type").build());
+            return readsWaitFor.thenMany(events.doOnNext(event -> answered.add(event.getId())));
         }
 
         @Override
