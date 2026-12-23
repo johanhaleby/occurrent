@@ -304,7 +304,9 @@ class RegistrationRacingCloseTest {
         // registration and hides whether the registrar cancelled its own.
         @Bean(destroyMethod = "")
         PushSubscriptionModel pushModel() {
-            return new PushSubscriptionModel();
+            PushSubscriptionModel model = new PushSubscriptionModel();
+            model.liveFeedReady();
+            return model;
         }
 
         @Bean
@@ -398,7 +400,9 @@ class RegistrationRacingCloseTest {
                     return true;
                 }
             };
-            return new DomainEventFeed<>(reader, converter, TestEvent::id);
+            var feed = new DomainEventFeed<>(reader, converter, TestEvent::id);
+            feed.liveFeedReady();
+            return feed;
         }
 
     }

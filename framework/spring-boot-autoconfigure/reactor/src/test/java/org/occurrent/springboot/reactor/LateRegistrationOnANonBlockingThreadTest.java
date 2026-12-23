@@ -1042,12 +1042,16 @@ class LateRegistrationOnANonBlockingThreadTest {
     static class TwoDomainFeedsConfiguration {
         @Bean
         DomainEventFeed<TestEvent> feedA(CloudEventConverter<TestEvent> converter) {
-            return new DomainEventFeed<>(historyOfOneEvent(), converter, TestEvent::id);
+            var feed = new DomainEventFeed<>(historyOfOneEvent(), converter, TestEvent::id);
+            feed.liveFeedReady();
+            return feed;
         }
 
         @Bean
         DomainEventFeed<TestEvent> feedB(CloudEventConverter<TestEvent> converter) {
-            return new DomainEventFeed<>(historyOfOneEvent(), converter, TestEvent::id);
+            var feed = new DomainEventFeed<>(historyOfOneEvent(), converter, TestEvent::id);
+            feed.liveFeedReady();
+            return feed;
         }
     }
 
@@ -1056,7 +1060,9 @@ class LateRegistrationOnANonBlockingThreadTest {
     static class PushModelConfiguration {
         @Bean
         PushSubscriptionModel pushModel() {
-            return new PushSubscriptionModel();
+            PushSubscriptionModel model = new PushSubscriptionModel();
+            model.liveFeedReady();
+            return model;
         }
 
         @Bean

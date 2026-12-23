@@ -135,7 +135,9 @@ class ProjectionPushStartupModeTest {
 
         @Bean
         PushSubscriptionModel pushModel() {
-            return new PushSubscriptionModel();
+            PushSubscriptionModel model = new PushSubscriptionModel();
+            model.liveFeedReady();
+            return model;
         }
 
         // A real fake, not a mock: the reactive catch-up calls hasElement() on what read() returns, and a mock's null

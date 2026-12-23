@@ -52,7 +52,7 @@ class BlockingMaterializedViewUpdateTest {
     @Test
     void a_catch_up_replay_forwards_its_lifecycle_to_a_replay_aware_blocking_view_wrapped_through_the_bridge() {
         FakeReplayAwareView view = new FakeReplayAwareView();
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create(
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create(
                 "counter", Projections.reactiveUpdateWithMetadata(view), Filter.all(), reader("1", "2"), countedConverter(), Counted::eventId, null);
 
         feed.catchUp().block();
@@ -63,7 +63,7 @@ class BlockingMaterializedViewUpdateTest {
     @Test
     void a_stopped_catch_up_forwards_replay_abandoned_to_the_wrapped_view_instead_of_replay_completed() {
         FakeReplayAwareView view = new FakeReplayAwareView();
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create(
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create(
                 "counter", Projections.reactiveUpdateWithMetadata(view), Filter.all(), reader("1", "2"), countedConverter(), Counted::eventId, null);
         // Stops from inside the first fold, so the stop is in place before the replay considers delivering "2" and
         // the abandon runs on a replay genuinely still in flight.
@@ -80,7 +80,7 @@ class BlockingMaterializedViewUpdateTest {
     @Test
     void a_live_copy_of_a_replayed_event_forwards_already_delivered_by_replay_to_the_wrapped_view() {
         FakeReplayAwareView view = new FakeReplayAwareView();
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create(
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create(
                 "counter", Projections.reactiveUpdateWithMetadata(view), Filter.all(), reader("1", "2"), countedConverter(), Counted::eventId, null);
 
         feed.acceptAndWait(new Counted("2")).subscribe(); // buffered before the catch-up, overlaps the replay
@@ -94,7 +94,7 @@ class BlockingMaterializedViewUpdateTest {
     @Test
     void a_blocking_view_with_no_replay_awareness_is_driven_write_through_with_no_lifecycle_calls() {
         FakeView view = new FakeView();
-        CatchupProjectionFeed<Counted> feed = CatchupProjectionFeed.create(
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create(
                 "counter", Projections.reactiveUpdateWithMetadata(view), Filter.all(), reader("1", "2"), countedConverter(), Counted::eventId, null);
 
         feed.catchUp().block();

@@ -34,6 +34,7 @@ import org.occurrent.subscription.api.reactor.RegisteringSubscribable;
 import org.occurrent.subscription.api.reactor.ReplayAwareSubscriptions;
 import org.occurrent.subscription.api.reactor.Subscription;
 import org.occurrent.subscription.api.reactor.SubscriptionModel;
+import org.occurrent.subscription.api.reactor.internal.LiveFeedFence;
 import org.occurrent.subscription.api.reactor.internal.ReactiveHandover;
 import org.occurrent.subscription.CatchupListener;
 import org.occurrent.subscription.internal.CatchupMarkers;
@@ -72,6 +73,16 @@ import java.util.function.Supplier;
  * sink until after that, unless the sink is full, and the overlap is de-duplicated by the CloudEvent id and source
  * together. A replay stopped before going live drops the events fed from outside that the sink held, and keeps the
  * events a replayed handler wrote, as described below.
+ * <p>
+ * A catch-up doesn't read the event store, not even the marker, until {@link PushSubscriptionModel#liveFeedReady()}
+ * has been called on the model it wraps, so the feeder of that model is in place before the replay reads where it
+ * starts. The wait parks no thread and holds no lock. It logs a warning every 10 seconds that names
+ * {@code liveFeedReady()}, and a stop, a cancel or a shutdown ends it with no replay and no marker. A stopped wait
+ * leaves the subscription the way a stopped replay does, so {@code start(true)} or {@code resumeSubscription(id)}
+ * launches it again, and it waits again. While it waits, {@link #isCatchingUp(String)} answers {@code true}, and the
+ * events {@code accept(..)} buffers count against {@code maxBufferedEvents}, so the next event after a full buffer
+ * fails the catch-up without a read. A feeder you write yourself calls {@code liveFeedReady()} once it can receive
+ * events, before the catch-up starts. A call after a catch-up was let through to read the event store throws.
  * <p>
  * Contract (see ADR 62 and the blocking model): catch-up is Occurrent's job and live resume is the broker's. An
  * optional {@link CheckpointStorage} catch-up marker lets a later catch-up for the id resume after a position an
@@ -371,6 +382,16 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         AtomicBoolean storedIsNotAMarker = new AtomicBoolean();
         Mono<Boolean> catchupDone = handover.catchUp(new ReactiveHandover.Source<>() {
             @Override
+            public boolean passLiveFeedNow() {
+                return liveFeed.liveFeedFence().passIfOpen();
+            }
+
+            @Override
+            public Mono<Boolean> awaitLiveFeed() {
+                return awaitLiveFeedReady(subscriptionId, handover, replayDone);
+            }
+
+            @Override
             public Mono<Boolean> isAlreadyCaughtUp() {
                 // Reads where the replay starts and the head markCaughtUp() would store, see ADR 179's "What a reactor
                 // catch-up start replays". Every attempt replays, possibly nothing.
@@ -566,6 +587,25 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         return !shuttingDown && !stopped && catchupOwners.get(subscriptionId) == replay;
     }
 
+    // Waits without the monitor and without parking a thread, so a stop(), a start(..), a cancelSubscription(id) or a
+    // shutdown() is never held up by it. False once one of them has taken the replay from this attempt, which the
+    // handover then treats as a stopped replay. Errors once the handover refuses for good, which happens when
+    // accept(..) fills its live buffer meanwhile, so the catch-up fails without reading the event store. Either is
+    // noticed within LiveFeedFence.CHECK_INTERVAL_MILLIS.
+    private Mono<Boolean> awaitLiveFeedReady(String subscriptionId, ReactiveHandover<CloudEvent, CloudEventKey> handover,
+                                             Sinks.One<Boolean> replay) {
+        return liveFeed.liveFeedFence().awaitPass(
+                        () -> shouldKeepReplaying(subscriptionId, replay) && !handover.refusesPermanently(), LiveFeedFence.WARNING_INTERVAL,
+                        () -> log.warn("The catch-up of subscription {} is still waiting for liveFeedReady() on the "
+                                + "PushSubscriptionModel it wraps, and replays nothing until it is called. A feeder "
+                                + "calls it once whatever feeds the model is in place.", subscriptionId))
+                .flatMap(passed -> !passed && handover.refusesPermanently()
+                        ? Mono.<Boolean>error(new IllegalStateException("The catch-up of subscription " + subscriptionId
+                        + " failed while it waited for liveFeedReady(), because the events accepted meanwhile filled its "
+                        + "live buffer of " + options.maxBufferedEvents() + " events."))
+                        : Mono.just(passed));
+    }
+
     // The ownership check and whatever it guards have to be one step, or a stale attempt's own late completion can
     // still act on an id a cancelSubscription(id) plus subscribe(id, ..) already gave to a newer one. Synchronized
     // on the same monitor launchReplay's puts and cancelSubscription's removes use.
@@ -713,6 +753,17 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     public boolean isCatchingUp(String subscriptionId) {
         Objects.requireNonNull(subscriptionId, "subscriptionId cannot be null");
         return replayingSubscriptions.containsKey(subscriptionId);
+    }
+
+    /**
+     * Whether {@link PushSubscriptionModel#liveFeedReady()} has been called on the {@link PushSubscriptionModel} this
+     * model wraps. Until it has, a replay waits before it reads the event store, so a caller that would otherwise wait
+     * for a subscription to start can ask this first and decide not to wait. Once {@code true}, it stays {@code true}.
+     *
+     * @return {@code true} once {@link PushSubscriptionModel#liveFeedReady()} has been called.
+     */
+    public final boolean isLiveFeedReady() {
+        return liveFeed.isLiveFeedReady();
     }
 
     /**

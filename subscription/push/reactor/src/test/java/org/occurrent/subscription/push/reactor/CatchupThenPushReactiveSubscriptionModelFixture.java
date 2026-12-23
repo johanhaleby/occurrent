@@ -31,7 +31,7 @@ import java.util.List;
 class CatchupThenPushReactiveSubscriptionModelFixture implements ReactiveSubscriptionModelFixture {
 
     private final InMemoryReactivePositionOrderedReader reader = new InMemoryReactivePositionOrderedReader();
-    private final PushSubscriptionModel liveFeed = new PushSubscriptionModel();
+    private final PushSubscriptionModel liveFeed = ReadyFeeds.pushModel();
     private final CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, liveFeed, null);
 
     @Override

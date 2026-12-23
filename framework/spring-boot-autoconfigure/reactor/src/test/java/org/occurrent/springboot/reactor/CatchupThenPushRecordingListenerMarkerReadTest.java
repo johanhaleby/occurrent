@@ -83,6 +83,11 @@ class CatchupThenPushRecordingListenerMarkerReadTest {
 
     private final AppendedLog log = new AppendedLog();
     private final PushSubscriptionModel feed = new PushSubscriptionModel();
+
+    {
+        feed.liveFeedReady();
+    }
+
     private final AppliedAppendStore store = AppliedAppendStore.inMemory();
     private final List<String> applied = new CopyOnWriteArrayList<>();
     private final RecordingReactiveUpdate<String> recording = Projections.recordingAppliedAppends(

@@ -309,6 +309,9 @@ other sections compile fine and behave differently, so read them first.
 - [A source built after a catch-up started fails its build](#a-source-built-after-a-catch-up-started-fails-its-build).
   A `liveFeedReady()` call after a catch-up on the same model or feed started reading the event store throws, so a
   RabbitMQ or Kafka source built that late fails its `build()`. Compiles unchanged.
+- [A reactor catch-up waits for its live feed before it replays](#a-reactor-catch-up-waits-for-its-live-feed-before-it-replays).
+  A feeder you write yourself behind a reactor catch-up calls `liveFeedReady()` once, or the catch-up replays nothing
+  and logs a warning. Compiles unchanged.
 - [The reactor `HistoryLossReportingSubscriptions` gains a method](#the-reactor-historylossreportingsubscriptions-gains-a-method).
   **Breaks the build** if you implement the interface yourself.
 - [A failure after the write doesn't run the command again](#a-failure-after-the-write-doesnt-run-the-command-again). A
@@ -6155,6 +6158,69 @@ checked which permission RabbitMQ 4.3.1 asks for.
 
 The code compiles unchanged, and there is no OpenRewrite recipe, since the call goes in your feeder. See
 [ADR 189](../architecture/decisions/0189-a-blocking-catch-up-replays-only-once-its-live-feed-is-in-place.md).
+
+## A reactor catch-up waits for its live feed before it replays
+
+A reactor `CatchupThenPushSubscriptionModel`, and `catchUp(..)` or `catchUpAll()` on a reactor `DomainEventFeed` or
+`CatchupProjectionFeed`, no longer read the event store until whatever feeds the model or the feed has called
+`liveFeedReady()` on it. In 0.34.0 a reactor catch-up read the store as soon as it started. A feeder that began
+delivering after that read missed every event stored after the read and published before it was running, and nothing
+was logged. The running process never got those events. With a catch-up marker, a later start resumed after the
+position read before the replay and got them then.
+
+Occurrent ships no reactor source, so the feeder is one you write yourself, such as a listener on a message broker or
+an HTTP endpoint. It makes the call once, as soon as it is ready to receive events:
+
+```java
+PushSubscriptionModel pushModel = new PushSubscriptionModel();
+CatchupThenPushSubscriptionModel catchupThenPush = new CatchupThenPushSubscriptionModel(reader, pushModel, checkpointStorage);
+// Once your feeder can hand events to pushModel
+pushModel.liveFeedReady();
+```
+
+On a `DomainEventFeed`, call `domainEventFeed.liveFeedReady()`, before or after the projection is registered. On a
+`CatchupProjectionFeed` you build yourself, call `liveFeedReady()` on it.
+
+Make every call before the catch-up starts. A call after a catch-up on the same model or feed was let through to read
+the event store throws an `IllegalStateException`, for as long as the model or feed lives, because an event stored
+after that read and fed only by that feeder would reach neither the catch-up nor the feeder. To recover, create a new
+model or feed, or restart the application, and make every call before its catch-up starts. Its catch-up replays the
+events the late feeder may have missed. A reactor catch-up marker is the position the earlier catch-up read before its
+replay, so a catch-up that resumes after it replays every event stored after that read, and one with no marker replays
+the whole history.
+
+Without the call the catch-up replays nothing and logs a warning every 10 seconds, for example:
+
+```
+The catch-up of subscription my-projection is still waiting for liveFeedReady() on the PushSubscriptionModel it wraps, and replays nothing until it is called. ...
+```
+
+The wait parks no thread. Meanwhile `isCatchingUp(id)` on the model answers `true`, and `waitUntilStarted()` and the
+`Mono` from `catchUp(..)` or `catchUpAll()` don't complete, so code of your own that waits for the catch-up at
+startup waits as long as the catch-up does. A `catchUp()` the view calls from its fold doesn't wait, and the replay it
+asks for waits once the fold has returned. A `stop()`, `cancelSubscription(id)` or `shutdown()` on the model, or a
+`stopCatchUp()` on the feed made after the `catchUp(..)`, ends the wait within 50 ms without a replay or a marker. After a
+stopped wait, `start(true)` or `resumeSubscription(id)` launches the replay again, as after a stopped replay, and it
+waits again. The subscription is on the `PushSubscriptionModel` while it waits, so
+`accept(..)` buffers the events for it and `acceptOrDefer(..)` reports them `DEFERRED`. Once the buffer holds
+`maxBufferedEvents`, 100,000 by default, the next event fails the catch-up without reading the store, and the `Mono`
+from `accept(..)` errors for every later event the subscription would receive.
+
+A `@Projection` with `source = PUSH` that would wait for its catch-up, and finds that nothing has called
+`liveFeedReady()` yet, catches up in the background instead and logs a warning like this one:
+
+```
+@Projection 'my-projection' catches up in the background instead of holding up its start, because nothing had called liveFeedReady() on its PushSubscriptionModel or DomainEventFeed yet, and the catch-up replays nothing until that call. ...
+```
+
+Waiting would hold the startup for good when the feeder starts after the application context refreshes. A feeder
+that makes the call in a `@Bean` method that isn't `@Lazy` keeps the startup waiting for the catch-up.
+
+`goLive(id)` and a subscription on a `PushSubscriptionModel` with no catch-up in front read no history and don't wait,
+so a feeder started after them still misses what was published before it was running.
+
+The code compiles unchanged, and there is no OpenRewrite recipe, since the call goes in your feeder. See
+[ADR 197](../architecture/decisions/0197-a-reactor-catch-up-replays-only-once-its-live-feed-is-in-place.md).
 
 ## A source built after a catch-up started fails its build
 
