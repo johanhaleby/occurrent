@@ -220,6 +220,24 @@ class CatchupThenPushSubscriptionModelBufferOverflowTest {
         }
     }
 
+    /** A new subscription whose marker save is stored and then fails deletes that marker, after two failed marker deletes. */
+    @Test
+    void a_failed_new_subscription_deletes_the_marker_its_failing_save_stored_after_two_failed_marker_deletes() {
+        MarkerWhoseFirstTwoDeletesFail storage = new MarkerWhoseFirstTwoDeletesFail(marker);
+        write("h1");
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(readerOf(store, NOTHING, NOTHING), feed, storage, bufferOfOne());
+        model.subscribe(ID, null, StartAt.subscriptionModelDefault(), recordInto(new CopyOnWriteArrayList<>())).waitUntilStarted().block(WAIT);
+        await().atMost(WAIT).untilAsserted(() -> assertThat(marker.read(ID).block()).as("catch-up marker of the first subscription").isNotNull());
+        assertThat(catchThrowable(() -> model.cancelSubscription(ID).block(WAIT))).as("the cancel whose marker delete fails").hasStackTraceContaining("The marker store is unavailable");
+        storage.savesFailAfterStoring = true;
+
+        Subscription replacement = model.subscribe(ID, null, StartAt.subscriptionModelDefault(), recordInto(new CopyOnWriteArrayList<>()));
+        Throwable failure = catchThrowable(() -> replacement.waitUntilStarted().block(WAIT));
+
+        assertThat(failure).as("start of the new subscription").hasStackTraceContaining("The marker was stored but the save failed");
+        await().atMost(WAIT).untilAsserted(() -> assertThat(marker.read(ID).block()).as("catch-up marker after the new subscription failed").isNull());
+    }
+
     private void a_write_the_buffer_has_no_room_for_before_live_stops_later_writes(Hold hold) {
         List<String> delivered = new CopyOnWriteArrayList<>();
         String refused = overflowBeforeLive(hold, delivered).refused();
@@ -425,6 +443,42 @@ class CatchupThenPushSubscriptionModelBufferOverflowTest {
         @Override
         public Mono<Void> delete(String subscriptionId) {
             return Mono.defer(() -> deletes.incrementAndGet() == 1
+                    ? Mono.error(new RuntimeException("The marker store is unavailable"))
+                    : backing.delete(subscriptionId));
+        }
+    }
+
+    // The first two deletes fail, and once savesFailAfterStoring is set a save stores the marker and then errors
+    private static final class MarkerWhoseFirstTwoDeletesFail implements CheckpointStorage {
+        private final CheckpointStorage backing;
+        private final AtomicInteger deletes = new AtomicInteger();
+        private volatile boolean savesFailAfterStoring;
+
+        private MarkerWhoseFirstTwoDeletesFail(CheckpointStorage backing) {
+            this.backing = backing;
+        }
+
+        @Override
+        public Mono<Checkpoint> read(String subscriptionId) {
+            return backing.read(subscriptionId);
+        }
+
+        @Override
+        public Mono<Checkpoint> save(String subscriptionId, Checkpoint checkpoint, CheckpointWriteCondition writeCondition) {
+            Mono<Checkpoint> saved = backing.save(subscriptionId, checkpoint, writeCondition);
+            return savesFailAfterStoring
+                    ? saved.then(Mono.error(new RuntimeException("The marker was stored but the save failed")))
+                    : saved;
+        }
+
+        @Override
+        public Mono<Long> writeVersion(String subscriptionId) {
+            return backing.writeVersion(subscriptionId);
+        }
+
+        @Override
+        public Mono<Void> delete(String subscriptionId) {
+            return Mono.defer(() -> deletes.incrementAndGet() <= 2
                     ? Mono.error(new RuntimeException("The marker store is unavailable"))
                     : backing.delete(subscriptionId));
         }
