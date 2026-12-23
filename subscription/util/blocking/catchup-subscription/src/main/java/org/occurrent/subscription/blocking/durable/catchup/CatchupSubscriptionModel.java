@@ -416,6 +416,13 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
         presentCatchupModels().forEach(model -> model.runBetweenTheHandoverLockAndTheHandover(hook));
     }
 
+    // Package-private for the test that stands where
+    // AbstractCatchupSubscriptionModel.runWhenACallWaitsForTheHandoverLock describes, on every child. Not public, and not
+    // part of its contract
+    void runWhenACallWaitsForTheHandoverLock(Consumer<String> hook) {
+        presentCatchupModels().forEach(model -> model.runWhenACallWaitsForTheHandoverLock(hook));
+    }
+
     // beginStart() rather than a child's own start(), for the same reason stop() uses stopReplay(). The parked replays
     // run again only once the live delegate is started, so each hands over to a delegate that runs, and only when
     // resuming automatically, as the delegate itself resumes only then. When the delegate's start throws, each child

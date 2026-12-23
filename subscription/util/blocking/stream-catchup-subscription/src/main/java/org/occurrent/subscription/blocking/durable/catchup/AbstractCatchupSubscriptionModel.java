@@ -303,6 +303,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // the replay it started may already run. Exists for the same reason
     private volatile Runnable betweenTheHandoverLockAndTheClaimOfASubscribe = () -> {
     };
+    // Runs with the id on the thread of a lifecycle call that found the id's handover lock held, once per wait, after
+    // its first poll for the lock failed. Exists for the same reason
+    private volatile Consumer<String> whenACallWaitsForTheHandoverLock = subscriptionId -> {
+    };
     // One claim per subscriptionId, held by a lifecycle call for as long as it runs, see claim(..). An entry exists
     // while a thread holds the claim or waits for it, and is removed once none does, so the map holds nothing for an id
     // whose calls have all returned.
@@ -5321,6 +5325,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         this.betweenTheHandoverLockAndTheClaimOfASubscribe = Objects.requireNonNull(hook, "hook cannot be null");
     }
 
+    // Package-private for the same reason as runBetweenHandoverLockAndAction
+    void runWhenACallWaitsForTheHandoverLock(Consumer<String> hook) {
+        this.whenACallWaitsForTheHandoverLock = Objects.requireNonNull(hook, "hook cannot be null");
+    }
+
     boolean hasParkedReplay(String subscriptionId) {
         return parkedReplays.containsKey(subscriptionId);
     }
@@ -5556,7 +5565,12 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         long waitingSince = System.nanoTime();
         boolean underTheModelLock = modelLock.isHeldByCurrentThread();
         whileWaitingForOneSubscription(() -> {
+            boolean toldOfTheWait = false;
             while (!tryLockWithin(lock, CALLERS_CODE_POLL)) {
+                if (!toldOfTheWait) {
+                    toldOfTheWait = true;
+                    whenACallWaitsForTheHandoverLock.accept(subscriptionId);
+                }
                 Long since = callersCodeUnderTheHandoverLockSince.get(subscriptionId);
                 if (since != null && heldUpSince(since, waitingSince)) {
                     log.error("A call for subscription {} waited {} ms for its handover lock while code the caller supplied, such as a CatchupListener, ran under it, and gives up. {}",
