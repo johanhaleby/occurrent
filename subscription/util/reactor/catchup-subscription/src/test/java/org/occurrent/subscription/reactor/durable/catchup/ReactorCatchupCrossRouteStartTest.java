@@ -937,6 +937,39 @@ class ReactorCatchupCrossRouteStartTest {
     }
 
     @Test
+    void a_start_that_fails_in_the_agnostic_route_after_the_stream_routes_wrapped_start_reopened_a_paused_agnostic_subscription_runs_the_takeover_its_new_run_proposed() {
+        // Given
+        subscribeHandedOver(AGNOSTIC, AgnosticSubscriptionFilter.filter(Filter.all()));
+        catchup.pauseSubscription(AGNOSTIC);
+        boolean pausedBeforeTheStart = catchup.isPaused(AGNOSTIC);
+        AtomicBoolean reopened = new AtomicBoolean();
+        wrapped.afterTheNextStart = () -> {
+            reopened.set(wrapped.isRunning(AGNOSTIC));
+            wrapped.beforeTheNextStart = () -> {
+                HistoryLossHandling.TakeOver takeOver = report(AGNOSTIC, new Run());
+                wrapped.pauseSubscription(AGNOSTIC);
+                takeOver.afterPause().run();
+                throw new IllegalStateException("start failed");
+            };
+        };
+
+        Before before = beforeTheTakeover();
+
+        // When
+        Throwable startFailure = catchThrowable(() -> catchup.start(true));
+
+        // Then
+        assertAll(
+                () -> assertThat(pausedBeforeTheStart).as("whether the subscription was paused before the start").isTrue(),
+                () -> assertThat(reopened).as("whether the stream route's wrapped start reopened the subscription").isTrue(),
+                () -> assertThat(startFailure).as("what the start threw").hasMessage("start failed"),
+                () -> assertThat(awaitTheTakeoverHandedOver(AGNOSTIC)).as("whether the takeover replay handed over without a resume").isTrue(),
+                () -> assertThat(received).as("events the action received without a resume").hasSizeGreaterThan(before.received().size()),
+                () -> assertThat(catchup.isPaused(AGNOSTIC)).as("whether the subscription is paused").isFalse(),
+                () -> assertThat(catchup.isRunning(AGNOSTIC)).as("whether the subscription runs").isTrue());
+    }
+
+    @Test
     void a_replay_that_a_later_start_resumed_hands_over_running_when_the_start_before_it_failed_while_the_later_start_waited_for_the_wrapped_start() throws InterruptedException {
         // Given
         Sinks.Empty<Void> reads = reader.blockReads();

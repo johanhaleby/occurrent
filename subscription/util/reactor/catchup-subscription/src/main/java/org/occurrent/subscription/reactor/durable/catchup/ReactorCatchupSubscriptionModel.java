@@ -381,9 +381,11 @@ public class ReactorCatchupSubscriptionModel implements CheckpointAwareSubscript
     // Once the start of a route threw, a later route doesn't start the wrapped model again, which would resume what the
     // caller paused. It counts as started when the wrapped model runs, as the route that threw does. Adds the replays
     // every route launches to launches rather than running them, since a replay can run its reader or action on this
-    // thread and block it before a later route has started.
+    // thread and block it before a later route has started. Every route is passed to each start, since its wrapped
+    // start resumes the subscriptions of every route.
     private void startEveryInnerModel(boolean resumeSubscriptionsAutomatically, List<Runnable> launches) {
-        onEveryInnerModel(inner -> namedSupportOf(inner).startDeferringLaunches(resumeSubscriptionsAutomatically, launches),
+        List<NamedCatchupSupport> routes = namedSupports().toList();
+        onEveryInnerModel(inner -> namedSupportOf(inner).startDeferringLaunches(resumeSubscriptionsAutomatically, launches, routes),
                 inner -> namedSupportOf(inner).startAfterAnEarlierRouteThrew(resumeSubscriptionsAutomatically, launches));
     }
 

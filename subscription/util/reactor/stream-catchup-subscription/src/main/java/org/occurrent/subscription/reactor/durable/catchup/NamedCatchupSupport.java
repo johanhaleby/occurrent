@@ -69,6 +69,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
@@ -236,10 +237,13 @@ final class NamedCatchupSupport {
     // had no owner of when the start began, so every proposal waits for each of them, see startEnded.
     private final AtomicInteger startsUnderWay = new AtomicInteger();
     // The ids the wrapped model held paused, with no takeover proposed and no replay in flight, when a start(true) under
-    // way began. A wrapped start that returned resumed them, so it clears them. One that threw did not, and a takeover
-    // its reopened run proposed is then applied paused, see pauseIfPausedBeforeTheStart. Cleared once the last start
-    // under way decided.
-    private final Set<String> pausedBeforeTheStart = ConcurrentHashMap.newKeySet();
+    // way began, each with the number of its mark. A wrapped start that returned resumed them, so it clears the marks
+    // numbered up to the last one taken before it began, in the support of every route, since one wrapped start resumes
+    // the ids of every route. One that threw did not, and a takeover its reopened run proposed is then applied paused,
+    // see pauseIfPausedBeforeTheStart. Cleared once the last start under way decided.
+    private final ConcurrentMap<String, Long> pausedBeforeTheStart = new ConcurrentHashMap<>();
+    // Numbers the marks in pausedBeforeTheStart. Shared by every support, so the routes of one wrapped model compare them.
+    private static final AtomicLong PAUSE_MARKS = new AtomicLong();
     // What the handovers waiting for every start(true) under way to end wait for, null when none waits. Changed under
     // its own monitor, together with the last end of a start, see whileStartsUnderWay.
     private final Object startsEndedLock = new Object();
@@ -1355,7 +1359,7 @@ final class NamedCatchupSupport {
             }
             if (proposal == null && catchingUp.get(subscriptionId) == null && !stopped && managesNamedSubscriptions()
                     && named.isPaused(subscriptionId)) {
-                pausedBeforeTheStart.add(subscriptionId);
+                pausedBeforeTheStart.put(subscriptionId, PAUSE_MARKS.incrementAndGet());
             }
             PendingPause.Hold hold = held == null ? null : record.pauseAsked.hold();
             if (hold != null) {
@@ -1550,9 +1554,15 @@ final class NamedCatchupSupport {
     // Called under the lock of the id, for a proposal of the run the starts reopened. A wrapped start that threw left
     // the id paused before the start unresumed, so the takeover applies paused, now or at the commit that comes after
     private void pauseIfPausedBeforeTheStart(String subscriptionId, Owned record) {
-        if (pausedBeforeTheStart.contains(subscriptionId)) {
+        if (pausedBeforeTheStart.containsKey(subscriptionId)) {
             record.pauseAsked.set(true);
         }
+    }
+
+    // Clears the marks numbered up to lastMark, which a wrapped start that returned resumed, and keeps a later one even
+    // when it replaced one of those for the same id
+    private void unmarkPausedBeforeTheStart(long lastMark) {
+        pausedBeforeTheStart.values().removeIf(mark -> mark <= lastMark);
     }
 
     // Off the calling thread, after a delay, so a lookup that keeps throwing retries without spinning. A retry that
@@ -1669,23 +1679,24 @@ final class NamedCatchupSupport {
 
     void start(boolean resumeSubscriptionsAutomatically) {
         if (managesNamedSubscriptions()) {
-            startUnlessShutdown(resumeSubscriptionsAutomatically, null);
+            startUnlessShutdown(resumeSubscriptionsAutomatically, null, List.of(this));
         }
     }
 
-    // A start of one route of a model that runs several routes over one wrapped model. Adds the replays this start
-    // launches to launches instead of running them, so the model runs them once every route has started, since a replay
-    // can run its reader or action on this thread and block it before a later route clears its stopped flag and claims
-    // its parked replays.
-    void startDeferringLaunches(boolean resumeSubscriptionsAutomatically, List<Runnable> launches) {
+    // A start of one route of a model that runs several routes over one wrapped model, routes being the support of
+    // every route, this route included. Adds the replays this start launches to launches instead of running them, so the
+    // model runs them once every route has started, since a replay can run its reader or action on this thread and
+    // block it before a later route clears its stopped flag and claims its parked replays.
+    void startDeferringLaunches(boolean resumeSubscriptionsAutomatically, List<Runnable> launches, List<NamedCatchupSupport> routes) {
         if (managesNamedSubscriptions()) {
-            startUnlessShutdown(resumeSubscriptionsAutomatically, launches);
+            startUnlessShutdown(resumeSubscriptionsAutomatically, launches, routes);
         }
     }
 
     // False when this model was shut down, which starts nothing. Runs the launches here when deferred is null, and adds
-    // them to deferred otherwise.
-    private boolean startUnlessShutdown(boolean resumeSubscriptionsAutomatically, @Nullable List<Runnable> deferred) {
+    // them to deferred otherwise. A wrapped start that returned clears the pauses it resumed in each of routes.
+    private boolean startUnlessShutdown(boolean resumeSubscriptionsAutomatically, @Nullable List<Runnable> deferred,
+                                        List<NamedCatchupSupport> routes) {
         SubscriptionModel delegate = requireNamed();
         // Each pause asked for before this start, which it clears only once the wrapped start returned
         List<HeldPause> held = new ArrayList<>();
@@ -1711,10 +1722,13 @@ final class NamedCatchupSupport {
                         // Before the wrapped model starts, since a replay can hand over while it starts
                         catchingUp.forEach((subscriptionId, state) -> holdPause(subscriptionId, state, held));
                     }
+                    long lastMarkBeforeTheStart;
                     synchronized (startLock) {
                         if (shutdown) {
                             return false;
                         }
+                        // A mark taken later may be a pause asked for after the wrapped start resumed the id
+                        lastMarkBeforeTheStart = PAUSE_MARKS.get();
                         startFailure = startWrapped(delegate, resumeSubscriptionsAutomatically);
                     }
                     // Before the proposals are decided and before a replay this start held hands over. A start that threw
@@ -1722,7 +1736,10 @@ final class NamedCatchupSupport {
                     if (startFailure == null) {
                         clearHeldPauses(held, unpaused, woken);
                         if (resumeSubscriptionsAutomatically) {
-                            pausedBeforeTheStart.clear();
+                            // The wrapped start resumed the ids of every route
+                            for (NamedCatchupSupport route : routes) {
+                                route.unmarkPausedBeforeTheStart(lastMarkBeforeTheStart);
+                            }
                         }
                     }
                 } catch (RuntimeException | Error e) {
@@ -2070,7 +2087,7 @@ final class NamedCatchupSupport {
         routes.forEach(route -> route.refuseIfHistoryLost(subscriptionId));
         // Resuming one subscription starts a stopped model without resuming the others, as the life-cycle contract
         // says, whether its replay is parked or it has handed over. A start that throws resumes nothing.
-        if (stopped && isPaused(subscriptionId) && !startUnlessShutdown(false, null)) {
+        if (stopped && isPaused(subscriptionId) && !startUnlessShutdown(false, null, List.of(this))) {
             throw shutDownRefusal("resume", subscriptionId);
         }
         List<CountedResume> counted = new ArrayList<>();
