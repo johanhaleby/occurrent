@@ -652,12 +652,18 @@ final class NamedCatchupSupport {
 
     // In this flux, so a stop or a cancel that disposes the replay disposes a handover that waits too, and a failure of
     // the handover fails the replay as it would have failed it right away. A woken handover goes on on boundedElastic,
-    // so the start, pause or resume that woke it runs no live action of it and doesn't wait for one.
+    // so the start, pause or resume that woke it runs no live action of it and doesn't wait for one. Each try ends
+    // before repeat subscribes the next, so a delegate that keeps refusing a resume holds one subscription, not one
+    // per refusal, and a cancel of the replay ends the retries.
     private Flux<Void> handOverOnceNoStartHoldsThePause(Replay replay, CatchupState state, Object launched, PositionCatchupPipeline.ReplayStart replayStart, int replaysAgain) {
-        Mono<Void> startsReturned = handOver(replay, state, launched, replayStart, replaysAgain);
-        return startsReturned == null ? Flux.empty()
-                : startsReturned.publishOn(Schedulers.boundedElastic())
-                .thenMany(Flux.defer(() -> handOverOnceNoStartHoldsThePause(replay, state, launched, replayStart, replaysAgain)));
+        return Mono.defer(() -> {
+                    Mono<Void> startsReturned = handOver(replay, state, launched, replayStart, replaysAgain);
+                    return startsReturned == null ? Mono.just(false)
+                            : startsReturned.publishOn(Schedulers.boundedElastic()).thenReturn(true);
+                })
+                .repeat()
+                .takeWhile(tryAgain -> tryAgain)
+                .thenMany(Flux.empty());
     }
 
     // Announced inside the map operation that holds this id, which cancelSubscription's own remove also takes, so a
