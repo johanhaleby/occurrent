@@ -143,10 +143,9 @@
                         <goals>
                             <goal>test</goal>
                         </goals>
+                        <!-- Set here so a -Dtest on the command line cannot run other tests on one carrier thread -->
                         <configuration>
-                            <includes>
-                                <include>**/*OnOneCarrierThreadTest.java</include>
-                            </includes>
+                            <test>**/*OnOneCarrierThreadTest</test>
                             <argLine>-Djdk.virtualThreadScheduler.parallelism=1 -Djdk.virtualThreadScheduler.maxPoolSize=1</argLine>
                         </configuration>
                     </execution>
