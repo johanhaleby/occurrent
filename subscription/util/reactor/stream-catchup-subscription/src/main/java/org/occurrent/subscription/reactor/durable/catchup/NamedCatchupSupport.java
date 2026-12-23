@@ -237,13 +237,21 @@ final class NamedCatchupSupport {
     // had no owner of when the start began, so every proposal waits for each of them, see startEnded.
     private final AtomicInteger startsUnderWay = new AtomicInteger();
     // The ids the wrapped model held paused, with no takeover proposed and no replay in flight, when a start(true) under
-    // way began, each with the number of its mark. A wrapped start that returned resumed them, so it clears the marks
-    // numbered up to the last one taken before it began, in the support of every route, since one wrapped start resumes
-    // the ids of every route. One that threw did not, and a takeover its reopened run proposed is then applied paused,
-    // see pauseIfPausedBeforeTheStart. Cleared once the last start under way decided.
-    private final ConcurrentMap<String, Long> pausedBeforeTheStart = new ConcurrentHashMap<>();
+    // way began, each with the mark taken then. A wrapped start that returned resumed the run it held, so right after it
+    // returns every route drops each mark whose run the wrapped model no longer holds paused, see dropMarksAfterAStart. A
+    // resume of the id drops its mark too. A start that threw resumed nothing, and a takeover its reopened run proposed is
+    // then applied paused, see pauseIfPausedBeforeTheStart. Cleared once the last start under way decided.
+    private final ConcurrentMap<String, PauseMark> pausedBeforeTheStart = new ConcurrentHashMap<>();
     // Numbers the marks in pausedBeforeTheStart. Shared by every support, so the routes of one wrapped model compare them.
     private static final AtomicLong PAUSE_MARKS = new AtomicLong();
+    // Counts the wrapped starts and resumes that returned, each raised before it drops the marks it resumed, so a mark put
+    // after a drop that missed it is checked by the start that put it, see waitForStart. Shared by every support too.
+    private static final AtomicLong REOPENS = new AtomicLong();
+
+    // The run the wrapped model held paused when the mark was taken, null when the wrapped model names no runs, and the
+    // number of the mark. A mark with no run is dropped by any wrapped start that returns after it was taken.
+    private record PauseMark(long number, @Nullable NativeRun run) {
+    }
     // What the handovers waiting for every start(true) under way to end wait for, null when none waits. Changed under
     // its own monitor, together with the last end of a start, see whileStartsUnderWay.
     private final Object startsEndedLock = new Object();
@@ -1357,9 +1365,17 @@ final class NamedCatchupSupport {
             if (proposal != null && !proposal.applied) {
                 proposal.waitsForReopen = true;
             }
-            if (proposal == null && catchingUp.get(subscriptionId) == null && !stopped && managesNamedSubscriptions()
-                    && named.isPaused(subscriptionId)) {
-                pausedBeforeTheStart.put(subscriptionId, PAUSE_MARKS.incrementAndGet());
+            if (proposal == null && catchingUp.get(subscriptionId) == null && !stopped && managesNamedSubscriptions()) {
+                long reopensBefore = REOPENS.get();
+                if (named.isPaused(subscriptionId)) {
+                    PauseMark mark = new PauseMark(PAUSE_MARKS.incrementAndGet(), runs == null ? null : runs.latestRun(subscriptionId));
+                    pausedBeforeTheStart.put(subscriptionId, mark);
+                    // A wrapped start or resume that returned since the pause was read may have run its drop before
+                    // this mark was put, so the mark is checked here as that drop checks it
+                    if (REOPENS.get() != reopensBefore && resumedSinceTheMark(subscriptionId, mark, mark.number())) {
+                        pausedBeforeTheStart.remove(subscriptionId, mark);
+                    }
+                }
             }
             PendingPause.Hold hold = held == null ? null : record.pauseAsked.hold();
             if (hold != null) {
@@ -1559,10 +1575,22 @@ final class NamedCatchupSupport {
         }
     }
 
-    // Clears the marks numbered up to lastMark, which a wrapped start that returned resumed, and keeps a later one even
-    // when it replaced one of those for the same id
-    private void unmarkPausedBeforeTheStart(long lastMark) {
-        pausedBeforeTheStart.values().removeIf(mark -> mark <= lastMark);
+    // Called under startLock right after a wrapped start returned, with lastMark the number of the last mark taken before
+    // that, see resumedSinceTheMark
+    private void dropMarksAfterAStart(long lastMark) {
+        pausedBeforeTheStart.entrySet().removeIf(entry -> resumedSinceTheMark(entry.getKey(), entry.getValue(), lastMark));
+    }
+
+    // Whether a wrapped start that returned or a resume of the id resumed the run the mark was taken at, so the wrapped
+    // model no longer holds that run paused. A run it still holds paused was paused after that start reopened the id.
+    // A mark with no run, from a wrapped model that names no runs, counts as resumed when it is numbered up to lastMark.
+    // That loses a pause asked for while the start ran, as before the marks, and loses no event.
+    private boolean resumedSinceTheMark(String subscriptionId, PauseMark mark, long lastMark) {
+        NativeRun run = mark.run();
+        if (run == null || runs == null) {
+            return mark.number() <= lastMark;
+        }
+        return runs.latestRun(subscriptionId) != run || !requireNonNull(named).isPaused(subscriptionId);
     }
 
     // Off the calling thread, after a delay, so a lookup that keeps throwing retries without spinning. A retry that
@@ -1722,25 +1750,25 @@ final class NamedCatchupSupport {
                         // Before the wrapped model starts, since a replay can hand over while it starts
                         catchingUp.forEach((subscriptionId, state) -> holdPause(subscriptionId, state, held));
                     }
-                    long lastMarkBeforeTheStart;
                     synchronized (startLock) {
                         if (shutdown) {
                             return false;
                         }
-                        // A mark taken later may be a pause asked for after the wrapped start resumed the id
-                        lastMarkBeforeTheStart = PAUSE_MARKS.get();
                         startFailure = startWrapped(delegate, resumeSubscriptionsAutomatically);
+                        // Before another wrapped start can reopen a marked id, so a mark whose run the wrapped model still
+                        // holds paused was taken after this start reopened the id. It resumed the ids of every route.
+                        if (startFailure == null && resumeSubscriptionsAutomatically) {
+                            REOPENS.incrementAndGet();
+                            long lastMarkBeforeTheReturn = PAUSE_MARKS.get();
+                            for (NamedCatchupSupport route : routes) {
+                                route.dropMarksAfterAStart(lastMarkBeforeTheReturn);
+                            }
+                        }
                     }
                     // Before the proposals are decided and before a replay this start held hands over. A start that threw
                     // clears none of the pauses it held, and leaves the ids paused before it unresumed.
                     if (startFailure == null) {
                         clearHeldPauses(held, unpaused, woken);
-                        if (resumeSubscriptionsAutomatically) {
-                            // The wrapped start resumed the ids of every route
-                            for (NamedCatchupSupport route : routes) {
-                                route.unmarkPausedBeforeTheStart(lastMarkBeforeTheStart);
-                            }
-                        }
                     }
                 } catch (RuntimeException | Error e) {
                     startFailure = e;
@@ -2116,6 +2144,10 @@ final class NamedCatchupSupport {
                 endResumes(subscriptionId, counted, true, resumeFailure);
                 throw resumeFailure;
             }
+            // Before a loss its reopened run reported is decided, so a start under way that throws doesn't apply that
+            // takeover paused. A resume that throws keeps the mark, with the pause it puts back.
+            REOPENS.incrementAndGet();
+            routes.forEach(route -> route.pausedBeforeTheStart.remove(subscriptionId));
             rethrow(endResumes(subscriptionId, counted, false, null));
             // Only once the wrapped resume returned, since one that throws puts the pause it cleared back
             for (CountedResume resume : counted) {
