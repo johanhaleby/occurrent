@@ -1313,7 +1313,8 @@ class ReactorStreamCatchupSubscriptionModelHistoryLossTest {
     }
 
     // The start runs after the takeover paused the subscription for its resume at the new live start, and the
-    // subscription it resumes loses the history again once that resume has been asked for
+    // subscription it resumes loses the history again once that resume has been asked for. The wrapped model refuses
+    // that first resume, so the takeover resumes later on another thread
     private void verifiesAStartThatResumesTheLostLiveStartJustBeforeTheTakeoverResumesTheSubscriptionSkipsNothing(LosingLiveStartModel wrapped) {
         ReactorStreamCatchupSubscriptionModel catchup = catchupOver(wrapped);
         try {
@@ -1324,6 +1325,7 @@ class ReactorStreamCatchupSubscriptionModelHistoryLossTest {
 
             wrapped.opensAndLosesTheLiveStart();
             wrapped.oplogLoses(lost);
+            org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(wrapped.positionOf(ID)).as("the takeover's resume landed").isEqualTo(wrapped.issued.get(1)));
 
             assertThat(wrapped.restartedFromThePresent).as("restarts from the present").isEmpty();
             assertThat(wrapped.ended).as("subscriptions the wrapped model ended").isEmpty();
@@ -1614,6 +1616,9 @@ class ReactorStreamCatchupSubscriptionModelHistoryLossTest {
         volatile @Nullable RuntimeException nextCancelThrows;
         volatile Runnable beforeTheNextResumeAtAPosition = () -> {
         };
+        // While set, every resume at a position throws this before it resumes anything and leaves the subscription held
+        volatile @Nullable RuntimeException everyResumeAtAPositionThrows;
+        final AtomicInteger refusedResumesAtAPosition = new AtomicInteger();
         // Runs once, on the thread of the next resumeSubscription(id) before it resumes anything
         volatile Runnable beforeTheNextResume = () -> {
         };
@@ -1854,6 +1859,11 @@ class ReactorStreamCatchupSubscriptionModelHistoryLossTest {
             beforeTheNextResumeAtAPosition = () -> {
             };
             beforeThisResume.run();
+            RuntimeException refusal = everyResumeAtAPositionThrows;
+            if (refusal != null) {
+                refusedResumesAtAPosition.incrementAndGet();
+                throw refusal;
+            }
             Checkpoint position = ((StartAt.StartAtCheckpoint) startAt).checkpoint;
             resumedAt.add(position);
             Held current = held.get(subscriptionId);

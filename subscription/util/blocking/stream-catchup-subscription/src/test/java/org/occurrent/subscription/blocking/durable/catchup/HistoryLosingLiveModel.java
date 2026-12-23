@@ -70,6 +70,8 @@ final class HistoryLosingLiveModel implements CheckpointAwareSubscriptionModel, 
     private volatile @Nullable Checkpoint lossReportedInsideSubscribe;
     private volatile @Nullable Throwable nextSubscribeThrows;
     private volatile @Nullable RuntimeException nextRepositioningResumeThrows;
+    private volatile @Nullable RuntimeException everyRepositioningResumeThrows;
+    private volatile boolean runsTheSubscriptionBeforeEveryRefusal;
     private volatile Runnable betweenTheNextTakeOverPauseAndWhatFollows = () -> {
     };
     private volatile Runnable beforeTheNextResumeAt = () -> {
@@ -91,6 +93,8 @@ final class HistoryLosingLiveModel implements CheckpointAwareSubscriptionModel, 
     final List<String> subscribePausedCalls = new CopyOnWriteArrayList<>();
     final List<StartAt> subscribePausedStartAts = new CopyOnWriteArrayList<>();
     final List<String> resumeCalls = new CopyOnWriteArrayList<>();
+    // Every start a resume at a given position was asked for, also by a resume that then throws
+    final List<StartAt> resumeAtStartAts = new CopyOnWriteArrayList<>();
     final AtomicInteger startCalls = new AtomicInteger();
     final List<String> restartedFromNow = new CopyOnWriteArrayList<>();
     final List<Checkpoint> lossesReported = new CopyOnWriteArrayList<>();
@@ -115,6 +119,24 @@ final class HistoryLosingLiveModel implements CheckpointAwareSubscriptionModel, 
     HistoryLosingLiveModel failingTheNextRepositioningResumeWith(RuntimeException failure) {
         nextRepositioningResumeThrows = failure;
         return this;
+    }
+
+    // Every repositioning resume throws this and leaves the subscription paused, until stopsFailingRepositioningResumes
+    HistoryLosingLiveModel failingEveryRepositioningResumeWith(RuntimeException failure) {
+        everyRepositioningResumeThrows = failure;
+        return this;
+    }
+
+    // Every repositioning resume runs the subscription where the live model holds it, then throws this, until stopsFailingRepositioningResumes
+    HistoryLosingLiveModel runningTheSubscriptionAndFailingEveryRepositioningResumeWith(RuntimeException failure) {
+        runsTheSubscriptionBeforeEveryRefusal = true;
+        everyRepositioningResumeThrows = failure;
+        return this;
+    }
+
+    void stopsFailingRepositioningResumes() {
+        everyRepositioningResumeThrows = null;
+        runsTheSubscriptionBeforeEveryRefusal = false;
     }
 
     // Runs once, after the next takeover has paused the subscription and before what follows the pause
@@ -278,6 +300,7 @@ final class HistoryLosingLiveModel implements CheckpointAwareSubscriptionModel, 
 
     @Override
     public Subscription resumeSubscription(String subscriptionId, StartAt startAt) {
+        resumeAtStartAts.add(startAt);
         Runnable beforeThisResume = beforeTheNextResumeAt;
         beforeTheNextResumeAt = () -> {
         };
@@ -286,6 +309,16 @@ final class HistoryLosingLiveModel implements CheckpointAwareSubscriptionModel, 
         if (failure != null) {
             nextRepositioningResumeThrows = null;
             throw failure;
+        }
+        RuntimeException everyFailure = everyRepositioningResumeThrows;
+        if (everyFailure != null) {
+            if (runsTheSubscriptionBeforeEveryRefusal) {
+                Open held = paused.remove(subscriptionId);
+                if (held != null) {
+                    running.put(subscriptionId, held);
+                }
+            }
+            throw everyFailure;
         }
         Open held = paused.remove(subscriptionId);
         if (held == null) {

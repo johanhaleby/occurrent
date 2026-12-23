@@ -3588,7 +3588,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 return new CatchupSubscription(subscriptionId, attempt.replay.result, forgotten(subscriptionId, null));
             }
             attempt.replay.result.handedOver(attempt.replay.handle);
-            Subscription resumed = resumeTheLiveDelegate(subscriptionId, liveStart, attempt.replay.takesOver);
+            Subscription resumed = resumeTheLiveDelegate(subscriptionId, liveStart, attempt);
             if (currentAttempt.remove(subscriptionId, attempt)) {
                 runningCatchupSubscriptions.remove(subscriptionId);
             }
@@ -3673,13 +3673,13 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
 
     // Repositioned, since a live delegate that reads no stored position resumes from where it last read, which can lie
     // past the history the replay read
-    private Subscription resumeTheLiveDelegate(String subscriptionId, StartAt liveStart, boolean takesOver) {
+    private Subscription resumeTheLiveDelegate(String subscriptionId, StartAt liveStart, CatchupAttempt attempt) {
         SubscriptionModel liveDelegate = getWrappedSubscriptionModel();
         Subscription resumed;
         if (!(liveStart instanceof StartAtCheckpoint)) {
             resumed = liveDelegate.resumeSubscription(subscriptionId);
-        } else if (takesOver) {
-            resumed = resumeWhereTheTakeoverGoesLive(subscriptionId, liveStart);
+        } else if (attempt.replay.takesOver) {
+            resumed = resumeWhereTheTakeoverGoesLive(subscriptionId, liveStart, attempt);
         } else {
             resumed = repositionableLiveDelegate(subscriptionId).resumeSubscription(subscriptionId, liveStart);
         }
@@ -3696,9 +3696,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     }
 
     // A start(true) of the live delegate can resume the subscription where the live delegate lost the history until the
-    // resume here returns, and it is paused again each time. Throws when the resume is refused while the live delegate
-    // doesn't run the subscription.
-    private Subscription resumeWhereTheTakeoverGoesLive(String subscriptionId, StartAt liveStart) {
+    // resume here returns, and it is paused again each time. A refused resume is tried again while the live delegate
+    // runs the subscription or holds it paused. Throws the refusal when it does neither, and once a stop or a shutdown
+    // began, the replay was cancelled or parked, or the thread was interrupted, checked after the pause too, since a stop
+    // can begin while the live delegate pauses
+    private Subscription resumeWhereTheTakeoverGoesLive(String subscriptionId, StartAt liveStart, CatchupAttempt attempt) {
         SubscriptionModel liveDelegate = getWrappedSubscriptionModel();
         RepositionableSubscriptions repositionable = repositionableLiveDelegate(subscriptionId);
         SubscriptionAlreadyRunningException resumedMeanwhile = null;
@@ -3709,8 +3711,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 } catch (SubscriptionNotRunningException pausedOrEndedMeanwhile) {
                     // The resume below says which
                 }
-            } else if (resumedMeanwhile != null) {
-                throw resumedMeanwhile;
+            } else if (resumedMeanwhile != null && !liveDelegate.isPaused(subscriptionId)) {
+                throw unwantedOnceStopped(resumedMeanwhile, attempt);
+            }
+            if (resumedMeanwhile != null && askedToEnd(attempt)) {
+                throw unwantedOnceStopped(resumedMeanwhile, attempt);
             }
             try {
                 return repositionable.resumeSubscription(subscriptionId, liveStart);
@@ -3718,6 +3723,21 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 resumedMeanwhile = e;
             }
         }
+    }
+
+    // A stop that began ends the retries too, since it waits only up to LIFECYCLE_WAIT for the handover lock this holds,
+    // and once it gave up it stops the live delegate, which a later retry would resume after the stop returned. A
+    // shutdown doesn't wait for the lock
+    private boolean askedToEnd(CatchupAttempt attempt) {
+        return shuttingDown || stopped || attempt.owesAPark() || attempt.abandoned() || Thread.currentThread().isInterrupted();
+    }
+
+    // Recorded as unwanted once a stop began, so runAgainAfter parks the takeover and start(true) runs it again
+    private SubscriptionAlreadyRunningException unwantedOnceStopped(SubscriptionAlreadyRunningException refusal, CatchupAttempt attempt) {
+        if (!stillWanted(attempt)) {
+            attempt.unwantedFailure = refusal;
+        }
+        return refusal;
     }
 
     /**
