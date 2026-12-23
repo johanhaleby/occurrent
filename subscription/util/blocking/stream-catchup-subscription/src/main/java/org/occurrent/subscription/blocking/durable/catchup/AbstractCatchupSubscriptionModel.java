@@ -704,12 +704,13 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // The position the live delegate lost the history from, whether it is the live start a replay would go live from,
     // how many times a resume at a given position cleared it, and the position the last such resume gave. A loss
     // reported before such a resume must not be recorded after it, which would mark a subscription it has resumed as
-    // lost, unless it is a loss of the position that resume gave.
+    // lost, unless it is a loss of the position that resume gave. A handover that keeps another writer's checkpoint is
+    // recorded here too, so a resume refuses, though no history was lost then.
     private static final class HistoryLost {
-        private record State(int clears, @Nullable Checkpoint lostFrom, boolean liveStart, @Nullable String resumedAt) {
+        private record State(int clears, @Nullable Checkpoint lostFrom, boolean liveStart, boolean keptAnotherWriters, @Nullable String resumedAt) {
         }
 
-        private final AtomicReference<State> state = new AtomicReference<>(new State(0, null, false, null));
+        private final AtomicReference<State> state = new AtomicReference<>(new State(0, null, false, false, null));
 
         @Nullable Checkpoint get() {
             return state.get().lostFrom();
@@ -718,7 +719,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         // What a resume refuses with while a loss is recorded, or null
         @Nullable CatchupCannotResumeException refusal(String subscriptionId) {
             State seen = state.get();
-            return seen.lostFrom() == null ? null : HistoryLossMessages.resumeRefused(subscriptionId, seen.lostFrom(), seen.liveStart());
+            if (seen.lostFrom() == null) {
+                return null;
+            }
+            return seen.keptAnotherWriters() ? refusedToReplaceAnotherWritersCheckpoint(subscriptionId)
+                    : HistoryLossMessages.resumeRefused(subscriptionId, seen.lostFrom(), seen.liveStart());
         }
 
         int clears() {
@@ -728,7 +733,16 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         // False when it was cleared since clearsWhenReported by a resume at a position other than lostFrom. liveStart says
         // lostFrom is the live start a replay would go live from
         boolean recordUnlessCleared(int clearsWhenReported, Checkpoint lostFrom, boolean liveStart) {
-            State before = state.getAndUpdate(it -> records(it, clearsWhenReported, lostFrom) ? new State(it.clears(), lostFrom, liveStart, it.resumedAt()) : it);
+            return record(clearsWhenReported, lostFrom, liveStart, false);
+        }
+
+        // As recordUnlessCleared, for a handover at liveStart that keeps another writer's checkpoint
+        boolean recordKeptCheckpointUnlessCleared(int clearsWhenReported, Checkpoint liveStart) {
+            return record(clearsWhenReported, liveStart, false, true);
+        }
+
+        private boolean record(int clearsWhenReported, Checkpoint lostFrom, boolean liveStart, boolean keptAnotherWriters) {
+            State before = state.getAndUpdate(it -> records(it, clearsWhenReported, lostFrom) ? new State(it.clears(), lostFrom, liveStart, keptAnotherWriters, it.resumedAt()) : it);
             return records(before, clearsWhenReported, lostFrom);
         }
 
@@ -746,8 +760,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             String at = resumedAt == null ? null : resumedAt.asString();
             while (true) {
                 State seen = state.get();
-                boolean kept = isAt(seen.lostFrom(), at);
-                State after = new State(seen.clears() + 1, kept ? seen.lostFrom() : null, kept && seen.liveStart(), at);
+                // Another writer's checkpoint is no lost history, so a resume at any position clears it
+                boolean kept = !seen.keptAnotherWriters() && isAt(seen.lostFrom(), at);
+                State after = new State(seen.clears() + 1, kept ? seen.lostFrom() : null, kept && seen.liveStart(), false, at);
                 if (state.compareAndSet(seen, after)) {
                     return new Cleared(seen, after);
                 }
@@ -760,15 +775,22 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         }
 
         record Cleared(State before, State after) {
-            // The loss the clear removed, or null when there was none or it was kept
+            // The lost history the clear removed, or null when there was none or it was kept
             @Nullable Checkpoint lost() {
-                return after.lostFrom() == null ? before.lostFrom() : null;
+                return after.lostFrom() == null && !before.keptAnotherWriters() ? before.lostFrom() : null;
             }
         }
 
         private static boolean isAt(@Nullable Checkpoint lostFrom, @Nullable String position) {
             return lostFrom != null && lostFrom.asString().equals(position);
         }
+    }
+
+    // What a handover that keeps another writer's checkpoint fails with, and what a resume refuses with after it
+    private static CatchupCannotResumeException refusedToReplaceAnotherWritersCheckpoint(String subscriptionId) {
+        return new CatchupCannotResumeException("Cannot run catch-up subscription " + subscriptionId + ", because another writer stored a checkpoint for it after storage recovered,"
+                + " and going live would store over that checkpoint. Cancel the subscription, which deletes the stored checkpoint, the other writer's included, and subscribe again from the beginning,"
+                + " or from a checkpoint the application kept. " + SharedStorageMessages.CHECKPOINT_DELETE_WHEN_SEVERAL_INSTANCES_RUN_IT);
     }
 
     // Reports subscriptionModelContextType (the dispatcher's type when wrapped) so a caller's StartAt.dynamic
@@ -3594,10 +3616,26 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         }
         Subscribed made = attempt.replay.made;
         Consumer<CloudEvent> letInByTheRecord = made == null ? event -> acceptInAnAction(subscriptionId, liveConsumer, event) : afterEndedReplaysReturned(subscriptionId, liveConsumer, made);
+        // A live model that asks a StartAt on its own thread can retry a refusal without end, so a replay that can be
+        // refused asks here, where the refusal ends it
+        StartAt toSubscribeWith = startAtToUse;
+        if (attempt.replay.storesTheLiveStart) {
+            // Lifts the mark of a parked replay over nothing stored, which sets storeOnlyIfAbsent
+            leftOutOfAResumeAtAPosition(subscriptionId, attempt.replay);
+            if (attempt.replay.storeOnlyIfAbsent) {
+                try {
+                    toSubscribeWith = liveStartOf(startAtToUse);
+                } catch (CatchupCannotResumeException e) {
+                    throw e;
+                } catch (Exception e) {
+                    log.warn("Couldn't resolve where catch-up subscription {} goes live from, so the live model resolves it itself.", subscriptionId, e);
+                }
+            }
+        }
         Subscription subscription;
         attempt.replay.result.handedOver(attempt.replay.handle);
         try {
-            subscription = getWrappedSubscriptionModel().subscribe(subscriptionId, filter, startAtToUse, letInByTheRecord);
+            subscription = getWrappedSubscriptionModel().subscribe(subscriptionId, filter, toSubscribeWith, letInByTheRecord);
         } finally {
             positionMayHaveMoved(subscriptionId);
         }
@@ -3722,8 +3760,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * storage it stores the live start when nothing is stored, or when a catch-up of either kind stored a position or a
      * time, since the live delegate may not support either. It also stores it over a later stored position when it is the
      * live start kept in the checkpoint {@code startAt} resolves to, since the caller kept that checkpoint with state that
-     * holds no event after it. It returns what is stored otherwise. Without checkpoint
-     * storage it returns the live start. When the live delegate must not run, it stores nothing, and returns what
+     * holds no event after it. It returns what is stored otherwise. When this replay has stored nothing since a read
+     * found nothing stored, or had a save refused, it stores over no checkpoint, and throws
+     * {@link CatchupCannotResumeException} where it would have to. Without checkpoint storage it returns the live start.
+     * When the live delegate must not run, it stores nothing, and returns what
      * {@code startAt} resolves to for each model that wraps another and the live start for the innermost one, so a
      * wrapper told to store nothing stores nothing and the innermost model goes live from where the replay read.
      * <p>
@@ -3756,10 +3796,12 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         if (noLive) {
             return StartAt.dynamic(context -> SubscriptionModelWrapper.class.isAssignableFrom(context.subscriptionModelType()) ? startAt.get(context) : goLiveFrom.apply(liveStart));
         }
+        replay.storesTheLiveStart = true;
         return StartAt.dynamic(this.<Supplier<StartAt>, UseCheckpointInStorage>returnIfCheckpointStorageConfigIs(UseCheckpointInStorage.class,
                         cfg -> () -> {
-                            // Stores nothing. Remembered as handed over only while storage can't say what is stored
-                            if (leftOutOfAResumeAtAPosition(subscriptionId, replay)) {
+                            // Stores nothing. Remembered as handed over only while storage can't say what is stored. Not
+                            // after a refused create, since a live delegate that stores would store over the winner
+                            if (!replay.refusedByAnotherWriter && leftOutOfAResumeAtAPosition(subscriptionId, replay)) {
                                 if (replay.storedPositionUnknown) {
                                     rememberAsHandedOver.accept(liveStart);
                                 }
@@ -3767,15 +3809,17 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                             }
                             Checkpoint position = storeTheLiveStart(cfg, subscriptionId, startAt, liveStart, replay);
                             // Cleared also when nothing was written, since a takeover may write over what the live
-                            // delegate goes live from. A save that reached storage and then threw leaves it there
-                            replay.storeOnlyIfAbsent = false;
+                            // delegate goes live from. A save that reached storage and then threw leaves it there. Kept
+                            // for a refused replay, which stores over no other writer's checkpoint when asked again
+                            replay.storeOnlyIfAbsent = replay.refusedByAnotherWriter;
                             return goLiveFrom.apply(position);
                         })
                 .orElse(() -> goLiveFrom.apply(liveStart)));
     }
 
     // Answers what the live delegate goes live from. liveStart is stored over nothing, over a position a catch-up
-    // replays from and over a live start the start keeps
+    // replays from and over a live start the start keeps. While storeOnlyIfAbsent is set it only creates, and throws
+    // where it would have to store over another writer's checkpoint
     private Checkpoint storeTheLiveStart(UseCheckpointInStorage cfg, String subscriptionId, StartAt startAt, Checkpoint liveStart, ReplayState replay) {
         Checkpoint stored = cfg.storage().read(subscriptionId);
         if (stored == null && replay.storeOnlyIfAbsent) {
@@ -3791,6 +3835,13 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             stored = cfg.storage().read(subscriptionId);
         }
         if (stored == null || isCatchupCheckpoint(stored) || keptInTheStart(startAt, liveStart)) {
+            if (replay.storeOnlyIfAbsent) {
+                // A save of liveStart that threw after reaching storage leaves it there
+                if (samePosition(liveStart, stored)) {
+                    return stored;
+                }
+                throw keepAnotherWritersCheckpoint(subscriptionId, liveStart);
+            }
             try {
                 return cfg.storage().save(subscriptionId, liveStart, writeConditionFor(cfg, subscriptionId));
             } finally {
@@ -3800,15 +3851,23 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         return stored;
     }
 
+    // Records a refusal no replay takes over, as takeOverIfAsked does, so a resume refuses, and answers what the
+    // handover fails with, so the live delegate is neither subscribed nor resumed
+    private CatchupCannotResumeException keepAnotherWritersCheckpoint(String subscriptionId, Checkpoint liveStart) {
+        Subscribed made = subscribed.get(subscriptionId);
+        if (made != null && made.owner() == this && made.historyLost().recordKeptCheckpointUnlessCleared(made.historyLost().clears(), liveStart)) {
+            log.error("Another writer stored a checkpoint for catch-up subscription {} after storage recovered, so the catch-up keeps it and doesn't go live over it."
+                    + " Resuming the subscription throws CatchupCannotResumeException.", subscriptionId);
+        }
+        return refusedToReplaceAnotherWritersCheckpoint(subscriptionId);
+    }
+
     // Saves checkpoint and answers what is stored. While storeOnlyIfAbsent is set it only creates a checkpoint, and
     // answers null with nothing written when another writer stored one first. A storage that evaluates no write
     // conditions for the id can't create only, so it is written as any other checkpoint
     private @Nullable Checkpoint saveUnlessAnotherIsStored(String subscriptionId, UseCheckpointInStorage cfg, ReplayState replay, Checkpoint checkpoint) {
         CheckpointWriteCondition writeCondition = writeConditionFor(cfg, subscriptionId);
         Checkpoint saved;
-        if (replay.storeOnlyIfAbsent) {
-            replay.triedToCreate = checkpoint;
-        }
         if (!replay.storeOnlyIfAbsent || !cfg.storage().evaluatesWriteConditionsFor(subscriptionId)) {
             saved = cfg.storage().save(subscriptionId, checkpoint, writeCondition);
         } else {
@@ -3857,6 +3916,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         }
         if (nothingStored) {
             // Set first, so no save sees the mark lifted without it. Another instance can store a position after this read
+            leftOut.readNothingStored = true;
             leftOut.storeOnlyIfAbsent = true;
             leftOut.leftOutOfAResumeAtAPosition = false;
         }
@@ -4566,10 +4626,17 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         private volatile boolean storedPositionUnknown = false;
         // Set once a read finds nothing stored and lifts leftOutOfAResumeAtAPosition. Another writer can store a
         // checkpoint after that read, so the next save only creates one. Cleared once this replay has stored one,
-        // starts from a stored one or hands over to go live
+        // starts from a stored one or hands over to go live, unless a save of it was refused
         private volatile boolean storeOnlyIfAbsent = false;
-        // What the last save under storeOnlyIfAbsent tried to store. A save that threw can have reached storage
-        private volatile @Nullable Checkpoint triedToCreate;
+        // Set with storeOnlyIfAbsent and never cleared. Another writer can have stored over whatever this replay created
+        // since that read, so its handover deletes nothing
+        private volatile boolean readNothingStored = false;
+        // Set when a save during the replay was refused because another writer had stored a checkpoint. Its handover
+        // then goes live from a live checkpoint stored, and throws over any other
+        private volatile boolean refusedByAnotherWriter = false;
+        // Set by startAtToUse when the StartAt it answers can store the live start, on the thread that hands over.
+        // Without a live delegate that StartAt answers the caller's own start to a wrapping model
+        private boolean storesTheLiveStart = false;
         // The last call to the action that an attempt at this replay let through, null when none did. Kept on the replay,
         // since the call can still be under way after a stop or a pause parked the replay or a later attempt runs it
         // again. That attempt waits for every earlier one before it lets an event through, so at most one call is under
@@ -4611,7 +4678,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             this.longestReplay = takenOver == null ? new LongestReplay() : takenOver.replay().longestReplay;
             // Still set only when the takeover stored nothing, so this replay's first save is the one that creates
             this.storeOnlyIfAbsent = takenOver != null && takenOver.replay().storeOnlyIfAbsent;
-            this.triedToCreate = takenOver == null ? null : takenOver.replay().triedToCreate;
+            this.readNothingStored = takenOver != null && takenOver.replay().readNothingStored;
         }
 
         private ReplayState(ReplayState held) {
@@ -4628,7 +4695,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             this.leftOutOfAResumeAtAPosition = held.leftOutOfAResumeAtAPosition;
             this.storedPositionUnknown = held.storedPositionUnknown;
             this.storeOnlyIfAbsent = held.storeOnlyIfAbsent;
-            this.triedToCreate = held.triedToCreate;
+            this.readNothingStored = held.readNothingStored;
+            this.refusedByAnotherWriter = held.refusedByAnotherWriter;
             this.lastAdmittedCall = held.lastAdmittedCall;
         }
 
@@ -4843,7 +4911,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * <p>
      * When a resume at a given position left this replay parked and a later read found nothing stored, its first save
      * only creates a checkpoint, where the storage evaluates write conditions for the id. If another writer stored one
-     * first, nothing is written and the replay stores no more.
+     * first, nothing is written and the replay stores no more. Its handover then goes live from the stored checkpoint
+     * when that is a live one, and otherwise fails with {@link CatchupCannotResumeException}.
      */
     protected void saveCatchupCheckpoint(String subscriptionId, UseCheckpointInStorage cfg, Checkpoint checkpoint) {
         ReplayState replay = CURRENT_ATTEMPT.get().replay;
@@ -4857,6 +4926,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             replay.lastStored.set(checkpoint);
         } else {
             // Without the handover lock, since a thread holding it can be waiting for this store
+            replay.refusedByAnotherWriter = true;
             replay.leftOutOfAResumeAtAPosition = true;
             log.warn("Another writer stored a checkpoint for catch-up subscription {}, so its replay keeps that one and stores no more.", subscriptionId);
         }
@@ -4909,8 +4979,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             if (liveFrom == null || !wrappedModelCanResumeFrom(liveFrom)) {
                 return null;
             }
-            // The run starts from what is stored, so it stores over it as it goes
-            replay.storeOnlyIfAbsent = false;
+            // The run starts from what is stored, so it stores over it as it goes. Not one already refused, which stores
+            // nothing and keeps its handover from storing over another writer's
+            replay.storeOnlyIfAbsent = replay.refusedByAnotherWriter;
             return stored;
         } catch (RuntimeException e) {
             if (endedUnwanted(attempt, e)) {
@@ -5266,21 +5337,16 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     /**
      * Deletes the position the calling attempt's catch-up stored, for a handover to a live delegate that must not run,
      * so nothing stored is left for it. Nothing is deleted when a resume at a given position left the replay parked,
-     * since what is stored is then the given position. Nor when a later read found nothing stored for that replay and
-     * it has stored nothing since, unless what is stored is what its last save tried to store before throwing.
+     * since what is stored is then the given position. Nor when a later read found nothing stored for that replay,
+     * since another writer may have stored over whatever it created, and the storage can't delete on a condition.
      * Called with {@code subscriptionId}'s handover lock held, which the resume marks the replay under.
      */
     protected void deleteTheCatchupPosition(String subscriptionId) {
         ReplayState replay = CURRENT_ATTEMPT.get().replay;
-        if (replay.leftOutOfAResumeAtAPosition) {
+        if (replay.leftOutOfAResumeAtAPosition || replay.readNothingStored) {
             return;
         }
         doIfCheckpointStorageConfigIs(UseCheckpointInStorage.class, cfg -> {
-            // While storeOnlyIfAbsent is set another writer stored what is there, unless a save that threw reached storage
-            Checkpoint tried = replay.triedToCreate;
-            if (replay.storeOnlyIfAbsent && (tried == null || !samePosition(tried, cfg.storage().read(subscriptionId)))) {
-                return;
-            }
             try {
                 cfg.storage().delete(subscriptionId);
             } finally {
