@@ -150,6 +150,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     ThreadFactory startResumeThreads = START_RESUME_THREADS;
     // Makes the thread for a resume whose thread from those two can't be started. Not final for the same reason
     ThreadFactory resumeWithoutThreadThreads = RESUME_WITHOUT_THREAD_THREADS;
+    // Makes the thread of each replay. Not final for the same reason
+    ThreadFactory replayThreads = REPLAY_THREADS;
     private final AtomicInteger handedCallsNotReturned;
     private final Set<HandedCallsOfAnAction> actionsHoldingHandedCalls;
     private final AtomicLong shutdownsHandedOver;
@@ -235,6 +237,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // The threads for a resume whose thread can't be started, see startEach
     private static final ThreadFactory RESUME_WITHOUT_THREAD_THREADS = Thread.ofVirtual().name("occurrent-catchup-resume-without-thread")
             .inheritInheritableThreadLocals(false).factory();
+    // The threads that run replays
+    private static final ThreadFactory REPLAY_THREADS = Thread.ofVirtual().factory();
     // How often a replay run again checks, while an earlier attempt's action still runs, whether it should still wait
     private static final long EARLIER_ATTEMPT_POLL_MILLIS = 100;
     // How often a call that waits for the model lock, or for the lifecycle thread, checks whether code a caller supplied
@@ -5455,7 +5459,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * does, and returns it with whether it runs, or {@code null} when this model has no parked replay for it. It stays
      * parked when this model is stopped by then, the {@link CatchupListener} throws as it starts, or the listener took
      * {@code owed} off by a pause, and is dropped when the listener cancelled the subscription, whether it then returned
-     * or threw, see registerOrPark.
+     * or threw, see registerOrPark. It also stays parked when its thread fails to start, and this then throws what the
+     * start threw.
      */
     private @Nullable RunAgain runParkedReplayAgain(String subscriptionId, boolean resuming, @Nullable OwedResume owed, @Nullable ShutdownSnapshot since) {
         final CatchupAttempt attempt;
@@ -5489,9 +5494,28 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             attempt = registerOrPark(subscriptionId, parked.replay(), parked.earlierAttemptsDone(), false, owed, since);
         }
         if (attempt != null) {
-            runOnItsOwnThread(subscriptionId, attempt);
+            try {
+                runOnItsOwnThread(subscriptionId, attempt);
+            } catch (RuntimeException | Error e) {
+                parkUnstarted(subscriptionId, attempt, e);
+                throw e;
+            }
         }
         return new RunAgain(parked.replay(), attempt != null);
+    }
+
+    // No thread runs a relaunched replay whose thread failed to start, so it parks again and its handle stays pending
+    // for a later resume. A cancel or a shutdown() since the registration leaves no thread to end the handle, so this
+    // cancels it
+    private void parkUnstarted(String subscriptionId, CatchupAttempt attempt, Throwable failure) {
+        try (HandoverLock ignored = lockHandover(subscriptionId)) {
+            if (!hold(subscriptionId, attempt) && (attempt.replay.cancelled || shuttingDown)) {
+                attempt.replay.result.cancel(false);
+            }
+        } catch (RuntimeException | Error e) {
+            addSuppressed(failure, e);
+        }
+        attempt.earlierAttemptsDone.whenComplete((ignored, alsoIgnored) -> attempt.done.complete(null));
     }
 
     private record RunAgain(ReplayState replay, boolean runs) {
@@ -6830,7 +6854,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
 
         // Runs a replay the resume held again, so it is as it was before, and returns whether it is. Its next attempt
         // waits on its own thread for the thread of the attempt the resume held to return. It stays held when this model
-        // is stopped by then or the CatchupListener throws as it starts. A replay left out may store positions again.
+        // is stopped by then, the CatchupListener throws as it starts, or its thread fails to start, which throws. A
+        // replay left out may store positions again.
         boolean putBack() {
             if (leftOut != null) {
                 try (HandoverLock ignored = lockHandover(subscriptionId)) {
@@ -9074,7 +9099,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         // takes the attempt out of currentAttempt under the handover lock, and the handovers take it out under that
         // lock before the replay returns, so the flag is final once it returns. One that fails can still be current
         // when what decides its failure throws, so endUndecidedAttempt reads the flag again under the lock.
-        Thread.ofVirtual().name("occurrent-catchup-" + subscriptionId).start(() -> {
+        Thread thread = replayThreads.newThread(() -> {
             CURRENT_ATTEMPT.set(attempt);
             CatchupCannotResumeException heldPaused = null;
             try {
@@ -9112,6 +9137,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 reportHeldPaused(subscriptionId, heldPaused);
             }
         });
+        thread.setName("occurrent-catchup-" + subscriptionId);
+        thread.start();
     }
 
     // A failure runAgainAfter didn't decide on leaves the attempt current. Ending it here lets a resume start the replay
