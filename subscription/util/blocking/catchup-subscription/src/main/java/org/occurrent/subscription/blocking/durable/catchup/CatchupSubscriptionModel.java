@@ -417,10 +417,10 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
     }
 
     // Package-private for the test that stands where
-    // AbstractCatchupSubscriptionModel.runBeforeAStartResumeTakesTheClaim describes, on every child. Not public, and not
+    // AbstractCatchupSubscriptionModel.runWhenACallWaitsForTheHandoverLock describes, on every child. Not public, and not
     // part of its contract
-    void runBeforeAStartResumeTakesTheClaim(Consumer<String> hook) {
-        presentCatchupModels().forEach(model -> model.runBeforeAStartResumeTakesTheClaim(hook));
+    void runWhenACallWaitsForTheHandoverLock(Consumer<String> hook) {
+        presentCatchupModels().forEach(model -> model.runWhenACallWaitsForTheHandoverLock(hook));
     }
 
     // beginStart() rather than a child's own start(), for the same reason stop() uses stopReplay(). The parked replays

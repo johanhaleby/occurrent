@@ -74,6 +74,7 @@ class CatchupStartWhileAResumeReplayHandsOverTest {
 
     private static final String X = "x";
     private static final long BOUND_SECONDS = 20;
+    private static final String START_THREAD = "start-of-the-model";
 
     private final InMemorySubscriptionModel inMemory = new InMemorySubscriptionModel();
     private final InMemoryEventStore eventStore = new InMemoryEventStore(inMemory).withoutStreamPosition();
@@ -82,9 +83,8 @@ class CatchupStartWhileAResumeReplayHandsOverTest {
     private final AtomicBoolean holdTheHandover = new AtomicBoolean();
     private final CountDownLatch inTheHandover = new CountDownLatch(1);
     private final CountDownLatch releaseTheHandover = new CountDownLatch(1);
-    private final AtomicInteger startAttemptsOnTheClaimOfX = new AtomicInteger();
-    private final CountDownLatch startAtTheClaimOfX = new CountDownLatch(1);
-    private final AtomicBoolean handoverHeldAtTheFirstClaimAttempt = new AtomicBoolean();
+    private final CountDownLatch startWaitsForTheHandoverLockOfX = new CountDownLatch(1);
+    private final AtomicBoolean handoverHeldWhenTheStartWaited = new AtomicBoolean();
     private final ListAppender<ILoggingEvent> logged = new ListAppender<>();
     private final Logger modelLog = (Logger) LoggerFactory.getLogger(AbstractCatchupSubscriptionModel.class);
     private OpenCountingSubscriptionModel live;
@@ -158,11 +158,10 @@ class CatchupStartWhileAResumeReplayHandsOverTest {
                     startAskedWhetherXIsPaused.countDown();
                 }
             };
-            CompletableFuture<Void> start = CompletableFuture.runAsync(() -> model.start(true), daemonExecutor("start-of-the-model"));
+            CompletableFuture<Void> start = CompletableFuture.runAsync(() -> model.start(true), daemonExecutor(START_THREAD));
             assertThat(startAskedWhetherXIsPaused.await(BOUND_SECONDS, TimeUnit.SECONDS)).as("whether the start(true) asked the live delegate whether x is paused").isTrue();
             assertThat(replayHeldWhenTheStartAsked).as("whether the replay was held when the start(true) asked whether x is paused").isTrue();
-            await("the start(true) returned or waits for x's claim after its turn").atMost(BOUND_SECONDS, TimeUnit.SECONDS)
-                    .until(() -> start.isDone() || startAttemptsOnTheClaimOfX.get() > 1);
+            await("the start(true) returned while the replay was held").atMost(BOUND_SECONDS, TimeUnit.SECONDS).until(start::isDone);
             int opensWhileTheReplayWasHeld = live.opensOfX.get() - opensBefore;
             List<String> resumesAskedWhileTheReplayWasHeld = List.copyOf(live.resumed);
             releaseTheReplay.countDown();
@@ -198,9 +197,9 @@ class CatchupStartWhileAResumeReplayHandsOverTest {
         assertThat(inTheHandover.await(BOUND_SECONDS, TimeUnit.SECONDS)).as("whether the replay of the resume of x reached its handover").isTrue();
 
         // When a start(true) is made while the handover is held, and the handover is then released
-        CompletableFuture<Void> start = CompletableFuture.runAsync(() -> model.start(true), daemonExecutor("start-of-the-model"));
-        assertThat(startAtTheClaimOfX.await(BOUND_SECONDS, TimeUnit.SECONDS)).as("whether the start(true) reached an attempt on x's claim").isTrue();
-        assertThat(handoverHeldAtTheFirstClaimAttempt).as("whether the handover was held at the first attempt of the start(true) on x's claim").isTrue();
+        CompletableFuture<Void> start = CompletableFuture.runAsync(() -> model.start(true), daemonExecutor(START_THREAD));
+        assertThat(startWaitsForTheHandoverLockOfX.await(BOUND_SECONDS, TimeUnit.SECONDS)).as("whether the start(true) waited for x's handover lock").isTrue();
+        assertThat(handoverHeldWhenTheStartWaited).as("whether the handover was held when the start(true) waited for x's handover lock").isTrue();
         releaseTheHandover.countDown();
 
         // Then the start and the resume return without throwing, x runs, the live delegate opened it once, nothing was logged at ERROR, and x gets what is written next once
@@ -229,24 +228,21 @@ class CatchupStartWhileAResumeReplayHandsOverTest {
                 }
             }
         };
-        Consumer<String> atTheClaim = id -> {
-            if (X.equals(id)) {
-                startAttemptsOnTheClaimOfX.incrementAndGet();
-                if (startAtTheClaimOfX.getCount() > 0) {
-                    handoverHeldAtTheFirstClaimAttempt.set(inTheHandover.getCount() == 0 && releaseTheHandover.getCount() > 0);
-                }
-                startAtTheClaimOfX.countDown();
+        Consumer<String> atTheWait = id -> {
+            if (X.equals(id) && START_THREAD.equals(Thread.currentThread().getName())) {
+                handoverHeldWhenTheStartWaited.set(inTheHandover.getCount() == 0 && releaseTheHandover.getCount() > 0);
+                startWaitsForTheHandoverLockOfX.countDown();
             }
         };
         if (kind.equals("stream")) {
             StreamCatchupSubscriptionModel stream = new StreamCatchupSubscriptionModel(live, eventStore, config);
             stream.runBetweenTheHandoverLockAndTheHandover(hook);
-            stream.runBeforeAStartResumeTakesTheClaim(atTheClaim);
+            stream.runWhenACallWaitsForTheHandoverLock(atTheWait);
             model = stream;
         } else {
             CatchupSubscriptionModel dispatcher = new CatchupSubscriptionModel(live, eventStore, config);
             dispatcher.runBetweenTheHandoverLockAndTheHandover(hook);
-            dispatcher.runBeforeAStartResumeTakesTheClaim(atTheClaim);
+            dispatcher.runWhenACallWaitsForTheHandoverLock(atTheWait);
             model = dispatcher;
         }
     }

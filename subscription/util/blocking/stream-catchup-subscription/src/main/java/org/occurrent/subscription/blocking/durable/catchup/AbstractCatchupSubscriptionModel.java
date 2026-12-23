@@ -303,9 +303,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // the replay it started may already run. Exists for the same reason
     private volatile Runnable betweenTheHandoverLockAndTheClaimOfASubscribe = () -> {
     };
-    // Runs with the id on the thread of a start(true) before each attempt it makes on the claim of a subscription it
-    // resumes, in the turn and after it. Exists for the same reason
-    private volatile Consumer<String> beforeAStartResumeTakesTheClaim = subscriptionId -> {
+    // Runs with the id on the thread of a lifecycle call that found the id's handover lock held, once per wait, after
+    // its first poll for the lock failed. Exists for the same reason
+    private volatile Consumer<String> whenACallWaitsForTheHandoverLock = subscriptionId -> {
     };
     // One claim per subscriptionId, held by a lifecycle call for as long as it runs, see claim(..). An entry exists
     // while a thread holds the claim or waits for it, and is removed once none does, so the map holds nothing for an id
@@ -5326,8 +5326,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     }
 
     // Package-private for the same reason as runBetweenHandoverLockAndAction
-    void runBeforeAStartResumeTakesTheClaim(Consumer<String> hook) {
-        this.beforeAStartResumeTakesTheClaim = Objects.requireNonNull(hook, "hook cannot be null");
+    void runWhenACallWaitsForTheHandoverLock(Consumer<String> hook) {
+        this.whenACallWaitsForTheHandoverLock = Objects.requireNonNull(hook, "hook cannot be null");
     }
 
     boolean hasParkedReplay(String subscriptionId) {
@@ -5565,7 +5565,12 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         long waitingSince = System.nanoTime();
         boolean underTheModelLock = modelLock.isHeldByCurrentThread();
         whileWaitingForOneSubscription(() -> {
+            boolean toldOfTheWait = false;
             while (!tryLockWithin(lock, CALLERS_CODE_POLL)) {
+                if (!toldOfTheWait) {
+                    toldOfTheWait = true;
+                    whenACallWaitsForTheHandoverLock.accept(subscriptionId);
+                }
                 Long since = callersCodeUnderTheHandoverLockSince.get(subscriptionId);
                 if (since != null && heldUpSince(since, waitingSince)) {
                     log.error("A call for subscription {} waited {} ms for its handover lock while code the caller supplied, such as a CatchupListener, ran under it, and gives up. {}",
@@ -5637,7 +5642,6 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     }
 
     private Claim claimForStartResume(String subscriptionId, String whatChanged) {
-        beforeAStartResumeTakesTheClaim.accept(subscriptionId);
         return claim(subscriptionId, whatChanged, () -> whatChanged, true, false);
     }
 
@@ -5654,7 +5658,6 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         long deadline = System.nanoTime() + LIFECYCLE_WAIT.toNanos();
         ReentrantLock lock = useClaimLock(subscriptionId);
         try {
-            beforeAStartResumeTakesTheClaim.accept(subscriptionId);
             while (stillOwed.getAsBoolean()) {
                 if (cancelsUnderWay.containsKey(subscriptionId)) {
                     deadline = System.nanoTime() + LIFECYCLE_WAIT.toNanos();
