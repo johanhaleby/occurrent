@@ -25,6 +25,7 @@ import org.junit.jupiter.api.Timeout;
 import org.occurrent.cloudevents.OccurrentCloudEventExtension;
 import org.occurrent.filter.Filter;
 import org.occurrent.subscription.CatchupCannotResumeException;
+import org.occurrent.subscription.DuplicateSubscriptionIdException;
 import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StreamSubscriptionFilter;
@@ -37,6 +38,8 @@ import java.net.URI;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
@@ -85,6 +88,51 @@ class ReactorCatchupResumeRacingHistoryLossTest {
                     () -> assertThat(thrownByAFurtherResume).as("what a further resume throws").isInstanceOf(CatchupCannotResumeException.class),
                     () -> assertThat(wrapped.resumedWhereItWasHeld).as("resumes that reached the wrapped model").hasValue(1),
                     () -> assertThat(received).as("events the action got").containsExactly("e1", "e2", "e3")
+            );
+        } finally {
+            catchup.shutdown();
+        }
+    }
+
+    @Test
+    void a_subscribe_of_the_id_is_refused_until_the_pause_of_a_refused_resume_has_returned_so_the_pause_never_reaches_a_replacement() {
+        LosingLiveStartModel wrapped = new LosingLiveStartModel(true);
+        ReactorStreamCatchupSubscriptionModel catchup = new ReactorStreamCatchupSubscriptionModel(wrapped, reader);
+        List<String> receivedByTheReplacement = new CopyOnWriteArrayList<>();
+        Runnable subscribeTheReplacement = () -> catchup.subscribe(ID, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)),
+                cloudEvent -> Mono.fromRunnable(() -> receivedByTheReplacement.add(cloudEvent.getId()))).waitUntilStarted().block(WAIT);
+        AtomicBoolean cancelledBeforeThePause = new AtomicBoolean();
+        AtomicReference<Throwable> thrownBySubscribeBeforeThePause = new AtomicReference<>();
+        try {
+            // Given a subscription handed over to the wrapped model and then paused
+            catchup.subscribe(ID, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)),
+                    cloudEvent -> Mono.fromRunnable(() -> received.add(cloudEvent.getId()))).waitUntilStarted().block(WAIT);
+            catchup.pauseSubscription(ID);
+            // And a wrapped model that, once asked to resume and before it does, reports a loss that no replay can take over
+            wrapped.beforeTheNextResume = () -> {
+                wrapped.losesTheHistoryFrom(ID, new StringBasedCheckpoint("a later lost position"));
+                // And, once asked to pause after that and before it does, the id is cancelled and subscribed again
+                wrapped.beforeTheNextPause = () -> {
+                    catchup.cancelSubscription(ID).block(WAIT);
+                    cancelledBeforeThePause.set(true);
+                    thrownBySubscribeBeforeThePause.set(catchThrowable(subscribeTheReplacement::run));
+                };
+            };
+
+            // When the subscription is resumed, and the id is subscribed once the resume returned if it was refused before
+            Throwable thrown = catchThrowable(() -> catchup.resumeSubscription(ID));
+            if (thrownBySubscribeBeforeThePause.get() != null) {
+                subscribeTheReplacement.run();
+            }
+            wrapped.deliver(liveEvent("e4", 4));
+
+            // Then the replacement receives what is written after it subscribed
+            assertAll(
+                    () -> assertThat(cancelledBeforeThePause).as("cancelled before the pause ran").isTrue(),
+                    () -> assertThat(thrown).as("what the resume throws").isInstanceOf(CatchupCannotResumeException.class),
+                    () -> assertThat(receivedByTheReplacement).as("events the replacement got").containsExactly("e1", "e2", "e3", "e4"),
+                    () -> assertThat(thrownBySubscribeBeforeThePause.get()).as("what a subscribe before the pause returned throws")
+                            .isInstanceOf(DuplicateSubscriptionIdException.class)
             );
         } finally {
             catchup.shutdown();
