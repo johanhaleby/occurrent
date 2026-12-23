@@ -303,6 +303,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // the replay it started may already run. Exists for the same reason
     private volatile Runnable betweenTheHandoverLockAndTheClaimOfASubscribe = () -> {
     };
+    // Runs with the id on the thread of a start(true) before each attempt it makes on the claim of a subscription it
+    // resumes, in the turn and after it. Exists for the same reason
+    private volatile Consumer<String> beforeAStartResumeTakesTheClaim = subscriptionId -> {
+    };
     // One claim per subscriptionId, held by a lifecycle call for as long as it runs, see claim(..). An entry exists
     // while a thread holds the claim or waits for it, and is removed once none does, so the map holds nothing for an id
     // whose calls have all returned.
@@ -5321,6 +5325,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         this.betweenTheHandoverLockAndTheClaimOfASubscribe = Objects.requireNonNull(hook, "hook cannot be null");
     }
 
+    // Package-private for the same reason as runBetweenHandoverLockAndAction
+    void runBeforeAStartResumeTakesTheClaim(Consumer<String> hook) {
+        this.beforeAStartResumeTakesTheClaim = Objects.requireNonNull(hook, "hook cannot be null");
+    }
+
     boolean hasParkedReplay(String subscriptionId) {
         return parkedReplays.containsKey(subscriptionId);
     }
@@ -5628,6 +5637,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     }
 
     private Claim claimForStartResume(String subscriptionId, String whatChanged) {
+        beforeAStartResumeTakesTheClaim.accept(subscriptionId);
         return claim(subscriptionId, whatChanged, () -> whatChanged, true, false);
     }
 
@@ -5644,6 +5654,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         long deadline = System.nanoTime() + LIFECYCLE_WAIT.toNanos();
         ReentrantLock lock = useClaimLock(subscriptionId);
         try {
+            beforeAStartResumeTakesTheClaim.accept(subscriptionId);
             while (stillOwed.getAsBoolean()) {
                 if (cancelsUnderWay.containsKey(subscriptionId)) {
                     deadline = System.nanoTime() + LIFECYCLE_WAIT.toNanos();

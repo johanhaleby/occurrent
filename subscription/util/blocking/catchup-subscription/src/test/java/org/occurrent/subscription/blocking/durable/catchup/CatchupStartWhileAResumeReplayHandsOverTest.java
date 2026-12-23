@@ -44,8 +44,10 @@ import org.slf4j.LoggerFactory;
 import java.net.URI;
 import java.time.OffsetDateTime;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
@@ -80,6 +82,9 @@ class CatchupStartWhileAResumeReplayHandsOverTest {
     private final AtomicBoolean holdTheHandover = new AtomicBoolean();
     private final CountDownLatch inTheHandover = new CountDownLatch(1);
     private final CountDownLatch releaseTheHandover = new CountDownLatch(1);
+    private final AtomicInteger startAttemptsOnTheClaimOfX = new AtomicInteger();
+    private final CountDownLatch startAtTheClaimOfX = new CountDownLatch(1);
+    private final AtomicBoolean handoverHeldAtTheFirstClaimAttempt = new AtomicBoolean();
     private final ListAppender<ILoggingEvent> logged = new ListAppender<>();
     private final Logger modelLog = (Logger) LoggerFactory.getLogger(AbstractCatchupSubscriptionModel.class);
     private OpenCountingSubscriptionModel live;
@@ -143,13 +148,21 @@ class CatchupStartWhileAResumeReplayHandsOverTest {
             assertThat(inTheReplay.await(BOUND_SECONDS, TimeUnit.SECONDS)).as("whether the replay of the resume of x reached x's action").isTrue();
 
             // When a start(true) is made while the replay is held, and the replay is then released
-            CompletableFuture<Thread> startingThread = new CompletableFuture<>();
-            CompletableFuture<Void> start = CompletableFuture.runAsync(() -> {
-                startingThread.complete(Thread.currentThread());
-                model.start(true);
-            }, daemonExecutor("start-of-the-model"));
-            await("the start(true) returned or waits").atMost(BOUND_SECONDS, TimeUnit.SECONDS)
-                    .until(() -> start.isDone() || waits(startingThread.getNow(null)));
+            Set<Thread> startingTheLiveDelegate = ConcurrentHashMap.newKeySet();
+            CountDownLatch startAskedWhetherXIsPaused = new CountDownLatch(1);
+            AtomicBoolean replayHeldWhenTheStartAsked = new AtomicBoolean();
+            live.beforeStart = () -> startingTheLiveDelegate.add(Thread.currentThread());
+            live.beforeIsPaused = id -> {
+                if (X.equals(id) && startingTheLiveDelegate.contains(Thread.currentThread()) && startAskedWhetherXIsPaused.getCount() > 0) {
+                    replayHeldWhenTheStartAsked.set(releaseTheReplay.getCount() > 0);
+                    startAskedWhetherXIsPaused.countDown();
+                }
+            };
+            CompletableFuture<Void> start = CompletableFuture.runAsync(() -> model.start(true), daemonExecutor("start-of-the-model"));
+            assertThat(startAskedWhetherXIsPaused.await(BOUND_SECONDS, TimeUnit.SECONDS)).as("whether the start(true) asked the live delegate whether x is paused").isTrue();
+            assertThat(replayHeldWhenTheStartAsked).as("whether the replay was held when the start(true) asked whether x is paused").isTrue();
+            await("the start(true) returned or waits for x's claim after its turn").atMost(BOUND_SECONDS, TimeUnit.SECONDS)
+                    .until(() -> start.isDone() || startAttemptsOnTheClaimOfX.get() > 1);
             int opensWhileTheReplayWasHeld = live.opensOfX.get() - opensBefore;
             List<String> resumesAskedWhileTheReplayWasHeld = List.copyOf(live.resumed);
             releaseTheReplay.countDown();
@@ -185,13 +198,9 @@ class CatchupStartWhileAResumeReplayHandsOverTest {
         assertThat(inTheHandover.await(BOUND_SECONDS, TimeUnit.SECONDS)).as("whether the replay of the resume of x reached its handover").isTrue();
 
         // When a start(true) is made while the handover is held, and the handover is then released
-        CompletableFuture<Thread> startingThread = new CompletableFuture<>();
-        CompletableFuture<Void> start = CompletableFuture.runAsync(() -> {
-            startingThread.complete(Thread.currentThread());
-            model.start(true);
-        }, daemonExecutor("start-of-the-model"));
-        await("the start(true) returned or waits on the held handover").atMost(BOUND_SECONDS, TimeUnit.SECONDS)
-                .until(() -> start.isDone() || waits(startingThread.getNow(null)));
+        CompletableFuture<Void> start = CompletableFuture.runAsync(() -> model.start(true), daemonExecutor("start-of-the-model"));
+        assertThat(startAtTheClaimOfX.await(BOUND_SECONDS, TimeUnit.SECONDS)).as("whether the start(true) reached an attempt on x's claim").isTrue();
+        assertThat(handoverHeldAtTheFirstClaimAttempt).as("whether the handover was held at the first attempt of the start(true) on x's claim").isTrue();
         releaseTheHandover.countDown();
 
         // Then the start and the resume return without throwing, x runs, the live delegate opened it once, nothing was logged at ERROR, and x gets what is written next once
@@ -220,19 +229,26 @@ class CatchupStartWhileAResumeReplayHandsOverTest {
                 }
             }
         };
+        Consumer<String> atTheClaim = id -> {
+            if (X.equals(id)) {
+                startAttemptsOnTheClaimOfX.incrementAndGet();
+                if (startAtTheClaimOfX.getCount() > 0) {
+                    handoverHeldAtTheFirstClaimAttempt.set(inTheHandover.getCount() == 0 && releaseTheHandover.getCount() > 0);
+                }
+                startAtTheClaimOfX.countDown();
+            }
+        };
         if (kind.equals("stream")) {
             StreamCatchupSubscriptionModel stream = new StreamCatchupSubscriptionModel(live, eventStore, config);
             stream.runBetweenTheHandoverLockAndTheHandover(hook);
+            stream.runBeforeAStartResumeTakesTheClaim(atTheClaim);
             model = stream;
         } else {
             CatchupSubscriptionModel dispatcher = new CatchupSubscriptionModel(live, eventStore, config);
             dispatcher.runBetweenTheHandoverLockAndTheHandover(hook);
+            dispatcher.runBeforeAStartResumeTakesTheClaim(atTheClaim);
             model = dispatcher;
         }
-    }
-
-    private static boolean waits(Thread thread) {
-        return thread != null && (thread.getState() == Thread.State.WAITING || thread.getState() == Thread.State.TIMED_WAITING || thread.getState() == Thread.State.BLOCKED);
     }
 
     private List<String> writeEvents(int count) {
