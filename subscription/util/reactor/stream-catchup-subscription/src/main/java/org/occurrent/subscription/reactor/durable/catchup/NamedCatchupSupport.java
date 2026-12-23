@@ -1367,8 +1367,11 @@ final class NamedCatchupSupport {
             }
             if (proposal == null && catchingUp.get(subscriptionId) == null && !stopped && managesNamedSubscriptions()) {
                 long reopensBefore = REOPENS.get();
-                if (named.isPaused(subscriptionId)) {
-                    PauseMark mark = new PauseMark(PAUSE_MARKS.incrementAndGet(), runs == null ? null : runs.latestRun(subscriptionId));
+                // The run is read before and after the pause, since a paused answer read before another start reopened
+                // the subscription is about the run that start replaced
+                NativeRun pausedRun = runs == null ? null : runs.latestRun(subscriptionId);
+                if (named.isPaused(subscriptionId) && (runs == null || runs.latestRun(subscriptionId) == pausedRun)) {
+                    PauseMark mark = new PauseMark(PAUSE_MARKS.incrementAndGet(), pausedRun);
                     pausedBeforeTheStart.put(subscriptionId, mark);
                     // A wrapped start or resume that returned since the pause was read may have run its drop before
                     // this mark was put, so the mark is checked here as that drop checks it

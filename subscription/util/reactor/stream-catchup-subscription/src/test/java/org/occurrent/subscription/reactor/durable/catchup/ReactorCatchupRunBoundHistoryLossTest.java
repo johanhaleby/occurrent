@@ -56,6 +56,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 import static java.util.Objects.requireNonNull;
@@ -582,6 +583,82 @@ class ReactorCatchupRunBoundHistoryLossTest {
                 () -> assertThat(catchupsStarted).as("replays launched after the resume").hasSize(replaysBeforeTheTakeover + 1),
                 () -> assertThat(delivered).as("events the action received after the resume").hasSizeGreaterThan(deliveredBeforeTheTakeover.size()),
                 () -> assertThat(wrapped.resumedAt).as("where the takeover handed over").hasSize(1).doesNotContain(liveStart),
+                () -> assertThat(catchup.isRunning(ID)).as("whether the subscription runs").isTrue()
+        );
+    }
+
+    @Test
+    void a_start_that_fails_after_an_overlapping_start_reopened_the_subscription_while_it_read_the_pause_it_found_runs_the_takeover_the_reopened_run_proposed() throws InterruptedException {
+        // Given a subscription the caller paused in the run it was opened in
+        Run pausedIn = new Run();
+        wrapped.latestRuns.put(ID, pausedIn);
+        wrapped.startResumesPausedSubscriptions = true;
+        catchup.pauseSubscription(ID);
+
+        // and a first start held in its wrapped start before that reopens the subscription, and a second start held once
+        // it read that pause, whose wrapped start throws without reopening anything
+        IllegalStateException refusal = new IllegalStateException("start failed");
+        AtomicReference<@Nullable Run> reopenedByTheFirst = new AtomicReference<>();
+        AtomicBoolean pausedAsTheSecondReadIt = new AtomicBoolean();
+        CountDownLatch firstStartInside = new CountDownLatch(1);
+        CountDownLatch releaseFirstStart = new CountDownLatch(1);
+        CountDownLatch firstStartReopened = new CountDownLatch(1);
+        CountDownLatch secondStartReadThePause = new CountDownLatch(1);
+        CountDownLatch releaseSecondStart = new CountDownLatch(1);
+        wrapped.beforeTheNextStart = () -> {
+            wrapped.beforeTheNextStart = () -> {
+                throw refusal;
+            };
+            firstStartInside.countDown();
+            awaitLatch(releaseFirstStart, "the first start was never released");
+        };
+        wrapped.afterTheNextStart = () -> {
+            Run reopenedIn = (Run) requireNonNull(wrapped.latestRuns.get(ID));
+            reopenedByTheFirst.set(reopenedIn);
+            firstStartReopened.countDown();
+            HistoryLossHandling.TakeOver takeOver = report(reopenedIn);
+            wrapped.pauseSubscription(ID);
+            takeOver.afterPause().run();
+        };
+        wrapped.whenAskedWhetherPaused = paused -> {
+            if (Thread.currentThread().getName().equals("second-start") && secondStartReadThePause.getCount() > 0) {
+                pausedAsTheSecondReadIt.set(paused);
+                secondStartReadThePause.countDown();
+                awaitLatch(releaseSecondStart, "the second start was never released");
+            }
+        };
+        AtomicReference<@Nullable Throwable> firstFailure = new AtomicReference<>();
+        Thread first = startOnAThreadOfItsOwn("first-start", firstFailure);
+        awaitLatch(firstStartInside, "the first start never reached its wrapped start");
+        AtomicReference<@Nullable Throwable> secondFailure = new AtomicReference<>();
+        Thread second = startOnAThreadOfItsOwn("second-start", secondFailure);
+        awaitLatch(secondStartReadThePause, "the second start never read the pause");
+        List<String> deliveredBeforeTheTakeover = List.copyOf(delivered);
+        int replaysBeforeTheTakeover = catchupsStarted.size();
+
+        // When the first start reopens the subscription before the second reads the run it found paused, has the run it
+        // opened report the loss and pause, and returns, and the second start then fails
+        releaseFirstStart.countDown();
+        awaitLatch(firstStartReopened, "the first start never reopened the subscription");
+        releaseSecondStart.countDown();
+        first.join(TimeUnit.SECONDS.toMillis(10));
+        second.join(TimeUnit.SECONDS.toMillis(10));
+        boolean takenOver = awaitTheTakeoverHandedOver();
+
+        // Then the takeover runs with no resume, as the pause the second start found was in the run the first start
+        // replaced, and the pause of the reopened run came from the loss it reported
+        assertAll(
+                () -> assertThat(pausedAsTheSecondReadIt).as("whether the second start read the subscription paused").isTrue(),
+                () -> assertThat(reopenedByTheFirst.get()).as("the run the first start reopened the subscription in").isNotNull().isNotSameAs(pausedIn),
+                () -> assertThat(first.isAlive()).as("whether the first start still runs").isFalse(),
+                () -> assertThat(second.isAlive()).as("whether the second start still runs").isFalse(),
+                () -> assertThat(firstFailure.get()).as("what the first start throws").isNull(),
+                () -> assertThat(secondFailure.get()).as("what the second start throws").isSameAs(refusal),
+                () -> assertThat(takenOver).as("whether the takeover replay handed over without a resume").isTrue(),
+                () -> assertThat(catchupsStarted).as("replays launched without a resume").hasSize(replaysBeforeTheTakeover + 1),
+                () -> assertThat(delivered).as("events the action received without a resume").hasSizeGreaterThan(deliveredBeforeTheTakeover.size()),
+                () -> assertThat(wrapped.resumedAt).as("where the takeover handed over").hasSize(1).doesNotContain(liveStart),
+                () -> assertThat(catchup.isPaused(ID)).as("whether the subscription is paused").isFalse(),
                 () -> assertThat(catchup.isRunning(ID)).as("whether the subscription runs").isTrue()
         );
     }
@@ -1572,6 +1649,17 @@ class ReactorCatchupRunBoundHistoryLossTest {
                 throw new IllegalStateException("latest run of " + subscriptionId + " unknown");
             }
             return latestRuns.get(subscriptionId);
+        }
+
+        // Run on the thread of every ask whether a subscription is paused, with the answer, before it is answered
+        volatile Consumer<Boolean> whenAskedWhetherPaused = paused -> {
+        };
+
+        @Override
+        public boolean isPaused(String subscriptionId) {
+            boolean paused = super.isPaused(subscriptionId);
+            whenAskedWhetherPaused.accept(paused);
+            return paused;
         }
 
         @Override
