@@ -31,6 +31,7 @@ import org.occurrent.eventstore.api.blocking.PositionOrderedReader;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import org.occurrent.filter.Filter;
 import org.occurrent.subscription.CatchupThenLiveOptions;
+import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
@@ -70,10 +71,10 @@ class RecordingProjectionBufferOverflowBeforeReplayTest {
         CountDownLatch releaseMarkerLookup = new CountDownLatch(1);
         InMemoryCheckpointStorage marker = new InMemoryCheckpointStorage() {
             @Override
-            public boolean exists(String subscriptionId) {
+            public Checkpoint read(String subscriptionId) {
                 markerLookupReached.countDown();
                 await(releaseMarkerLookup);
-                return super.exists(subscriptionId);
+                return super.read(subscriptionId);
             }
         };
         // A reader that is not the store keeps the model fed by the push feed, the path whose live buffer can overflow

@@ -289,7 +289,9 @@ other sections compile fine and behave differently, so read them first.
 - [A catch-up marker on the reactor stack is a position to resume after](#a-catch-up-marker-on-the-reactor-stack-is-a-position-to-resume-after).
   A reactor `CatchupThenPushSubscriptionModel`, `CatchupProjectionFeed` or `DomainEventFeed` start that reads a stored
   marker replays the events after it instead of skipping its replay, and a cancel no longer promises a rebuild.
-  Compiles unchanged.
+  A 0.34.0 node skips its replay on an unconfirmed marker, on either stack, so read
+  [Unconfirmed catch-up markers and 0.34.0 nodes](#unconfirmed-catch-up-markers-and-0340-nodes) before a rolling upgrade
+  or a rollback. Compiles unchanged.
 - [A blocking catch-up holds live events until it has delivered what it held](#a-blocking-catch-up-holds-live-events-until-it-has-delivered-what-it-held).
   `acceptOrDefer(..)` answers `DEFERRED` until the events held during the replay are delivered, where 0.34.0 went live
   before that, and a write to the in-memory event store and a `goLive()` wait meanwhile. An `acceptAndWait(..)` from
@@ -1726,7 +1728,9 @@ sent saga reads to secondaries to spare the primary, expect that load on the pri
 ### Upgrading from 0.34.0 and rolling back to it
 
 Upgrade the nodes that run sagas with a stop-then-start deploy. Stop every 0.34.0 node that runs sagas before any
-0.35.0 node starts. That takes the service that hosts the sagas down between the two.
+0.35.0 node starts. That takes the service that hosts the sagas down between the two. For a `@Saga` with
+`source = PUSH`, a rollback also needs the steps in
+[Unconfirmed catch-up markers and 0.34.0 nodes](#unconfirmed-catch-up-markers-and-0340-nodes).
 
 A 0.35.0 node can quarantine an instance and store it as `QUARANTINED_RECORDING`. A 0.34.0 node throws on every event
 addressed to such an instance, because it decodes the status with `SagaStatus.valueOf`. Its timer poller never selects
@@ -3915,7 +3919,7 @@ again before the instance you recover subscribes.
   the same way.
 - A subscription with `source = PUSH` runs on every instance, and each instance stores the marker once its own replay
   is done. When it does that after your cancel deleted the marker, the subscribe on the instance you recover finds the
-  marker and skips its replay on the blocking stack, or replays only the events after it on the reactive stack.
+  stored position and skips its replay on the blocking stack, or replays only the events after it on the reactive stack.
 
 An old subscription that consumes from the new one's queue or group can acknowledge events the new subscription
 still needs. This can happen even when the old subscription's filter declines the event.
@@ -4715,8 +4719,10 @@ yours to decide. A recipe that removed the call would have to guess what to put 
 
 This applies to the blocking `CatchupThenPushSubscriptionModel` when you give it a `CheckpointStorage` for the catch-up
 marker, and to every `@Projection` or `@Saga` with `source = PUSH` in the blocking Spring Boot starter, unless it sets
-`catchup = NONE`. The marker keeps its 0.34.0 meaning on the blocking stack. A stored marker means the catch-up
-finished, and a start that finds it skips its replay.
+`catchup = NONE`. On the blocking stack a `position:<n>` marker still means the catch-up finished, as in 0.34.0, and a
+start that finds it skips its replay. The model saves an `unconfirmed:position:<n>` value first, which a 0.35.0 start of
+it reads as no marker, see
+[Unconfirmed catch-up markers and 0.34.0 nodes](#unconfirmed-catch-up-markers-and-0340-nodes).
 
 ### What changes
 
@@ -4724,7 +4730,8 @@ In 0.34.0 the javadoc said that `cancelSubscription(id)` deletes the marker, so 
 the history. The cancel still deletes the marker before anything else, and the code is the same as in 0.34.0, but that
 promise is gone. A delete that a Redis failover loses, or that a MongoDB member with the in-memory storage engine rolls
 back, leaves the marker stored. So does a marker write the store applies after the delete. The next subscribe of the id
-then skips its replay. 0.34.0 had the same gap.
+then skips its replay, unless what is left stored is the `unconfirmed:position:<n>` form that
+`CatchupThenPushSubscriptionModel` writes before the marker itself. 0.34.0 had the same gap.
 
 ### What to do
 
@@ -4732,10 +4739,12 @@ then skips its replay. 0.34.0 had the same gap.
   [recovery runbook](../runbooks/mongodb-subscription-refused-rewind.md).
 * A push `@Saga` with `catchup = NONE` replays nothing.
 * Don't give a durable subscription and a blocking catch-up-then-push model, `CatchupProjectionFeed` or
-  `DomainEventFeed` the same subscription id in the same `CheckpointStorage`. Any checkpoint stored under the id counts
-  as the marker, so a checkpoint the durable subscription stored makes the blocking catch-up skip its replay.
+  `DomainEventFeed` the same subscription id in the same `CheckpointStorage`. A blocking catch-up takes a checkpoint the
+  durable subscription stored as its marker, and skips its replay.
 
-The code compiles unchanged, and there is no OpenRewrite recipe, because no signature changes. Nothing stored changes.
+The code compiles unchanged, and there is no OpenRewrite recipe, because no signature changes. A marker 0.34.0 stored
+still means the catch-up finished, so the upgrade changes nothing that is stored. A rollback can need a change, see
+[Unconfirmed catch-up markers and 0.34.0 nodes](#unconfirmed-catch-up-markers-and-0340-nodes).
 [ADR 179](../architecture/decisions/0179-a-catch-up-marker-means-done-on-blocking-and-a-resume-position-on-reactor.md)
 has the reasoning.
 
@@ -5582,12 +5591,14 @@ This applies to the reactor `CatchupThenPushSubscriptionModel`, `CatchupProjecti
 give them a `CheckpointStorage` for the catch-up marker. It also applies to every `@Projection` with `source = PUSH` in
 the reactive Spring Boot starter, unless it sets `catchup = NONE`. The starter builds the push model with the
 application's `CheckpointStorage` bean, so you never pass one yourself. The blocking ones, and every `@Projection` or
-`@Saga` with `source = PUSH` in the blocking starter, keep the 0.34.0 meaning. A stored marker means the catch-up
-finished, and a start that finds it skips its replay. Their cancel changes too, see
-[A blocking cancel no longer promises a rebuild](#a-blocking-cancel-no-longer-promises-a-rebuild).
+`@Saga` with `source = PUSH` in the blocking starter, keep the 0.34.0 meaning. A `position:<n>` marker means the
+catch-up finished, and a start that finds it skips its replay. The blocking `CatchupThenPushSubscriptionModel` also saves an
+`unconfirmed:position:<n>` value first, and a start that finds that one replays the whole history, see
+[Unconfirmed catch-up markers and 0.34.0 nodes](#unconfirmed-catch-up-markers-and-0340-nodes). Their cancel changes
+too, see [A blocking cancel no longer promises a rebuild](#a-blocking-cancel-no-longer-promises-a-rebuild).
 
 In 0.34.0 a stored marker meant that the history had been read in full, and a catch-up that found it went live without
-a replay. In 0.35.0 a reactor catch-up start that reads a stored marker replays the events after it. See "What a
+a replay. In 0.35.0 a reactor catch-up start that reads a stored position replays the events after it. See "What a
 reactor catch-up start replays" in
 [ADR 179](../architecture/decisions/0179-a-catch-up-marker-means-done-on-blocking-and-a-resume-position-on-reactor.md#what-a-reactor-catch-up-start-replays)
 for what a start reads, replays and stores, and the cases that change it. ADR 179 also says why the blocking stack
@@ -5644,7 +5655,84 @@ long it can replay most of the history. That replay sends no replay callbacks, s
 a replay, such as the one `Projections` builds, reads and writes once per event through it, and the applied-append
 recorder writes a record for each append the projection applies. Plan for that replay, and set
 `startupMode = BACKGROUND` when a startup probe could cut it short. A 0.34.0 node that reads a marker 0.35.0 stored
-skips its replay, as it always did, so a rolling upgrade needs nothing more on either side.
+skips its replay, as it always did. For a `position:<n>` marker that needs nothing more on either side. An
+unconfirmed marker does, as the next part says.
+
+### Unconfirmed catch-up markers and 0.34.0 nodes
+
+Some 0.35.0 classes save a catch-up marker twice, first as `unconfirmed:position:<n>` and then as `position:<n>`. Both
+`CatchupThenPushSubscriptionModel`s do that, and so do the reactor `CatchupProjectionFeed` and `DomainEventFeed`. It
+includes every `@Projection` or `@Saga` with `source = PUSH` in the Spring Boot starters, unless it sets
+`catchup = NONE`. These classes replay the whole history when they find the unconfirmed value. 0.34.0 only asks whether
+a marker exists, so a 0.34.0 node, blocking or reactor, reads that value as a finished catch-up, skips the replay and
+can miss events. The blocking `CatchupProjectionFeed` and `DomainEventFeed` in 0.35.0 save only `position:<n>` and read
+any stored value as a finished catch-up.
+
+On the blocking `CatchupThenPushSubscriptionModel` the unconfirmed value stays stored in these cases:
+
+- The first save stores it and then throws, so the catch-up fails.
+- The second save fails without storing. When it fails with an exception, the subscription goes live anyway and logs a
+  `WARN`.
+- The process stops between the two saves.
+- The store loses the second save after accepting it, for example in a Redis failover.
+- The store applies a first save late, after the second save or after a cancel deleted the marker.
+
+The next 0.35.0 start of the id on the blocking stack then replays the whole history, and the handler applies those
+events again, because delivery is at least once.
+
+The reactor stack saves the unconfirmed value before it delivers the live events it held during the replay, and
+`position:<n>` after them. The unconfirmed value is therefore stored for as long as that delivery takes, and it stays
+when the second save never happens, unless something deletes the marker.
+
+Upgrade the nodes that run these subscriptions and feeds with a stop-then-start deploy. Stop every such 0.34.0 node
+before any 0.35.0 node starts. A 0.34.0 node reads the marker when it starts a catch-up, so one restart of a 0.34.0 node
+during a rolling deploy is enough to skip a replay.
+
+To roll back to 0.34.0:
+
+1. Stop every 0.35.0 node that runs these subscriptions and feeds, and wait until each of those processes has exited.
+2. Establish that your store has applied or dropped every write those processes sent. A store can apply a write after the
+   process that sent it has exited. If you can't establish this, don't continue with these steps. Rebuild under new
+   subscription ids instead, as described after the list of stores below.
+3. Delete each marker whose value starts with `unconfirmed:`.
+4. Right before you start the first 0.34.0 node, look for `unconfirmed:` values again. Delete any you find.
+5. Start the 0.34.0 nodes. A catch-up whose marker you deleted replays the whole history, and the handler applies those
+   events again.
+
+Where to find the markers depends on your `CheckpointStorage`:
+
+- `NativeMongoCheckpointStorage`, `SpringMongoCheckpointStorage` and `ReactorCheckpointStorage` keep one document per
+  subscription id, with the id in `_id` and the value in `checkpoint`. In the commands below, replace `COLLECTION` with
+  the name of the collection your storage uses. When you create the storage yourself, that's the collection you give it.
+  The Spring Boot starters create a storage only when your application has no `CheckpointStorage` bean, so a bean of your
+  own decides where the markers are. The starter's storage picks its collection from two properties:
+
+  | `occurrent.subscription.mongodb.collection` | `occurrent.subscription.collection` (deprecated) | Collection                          |
+  |---------------------------------------------|--------------------------------------------------|-------------------------------------|
+  | not set                                     | not set                                          | `subscriptions`                     |
+  | set                                         | not set                                          | the `mongodb.collection` value      |
+  | not set                                     | set                                              | the deprecated property's value     |
+  | set                                         | set to the same value                            | that value                          |
+  | set                                         | set to another value                             | none (`IllegalStateException`)      |
+
+  ```javascript
+  db.getCollection("COLLECTION").find({ checkpoint: /^unconfirmed:/ })
+  db.getCollection("COLLECTION").deleteMany({ checkpoint: /^unconfirmed:/ })
+  ```
+
+- `SpringRedisCheckpointStorage` keeps the value under a key named after the subscription id. Call
+  `read(subscriptionId)` for each of your ids, and `delete(subscriptionId)` for one whose value starts with
+  `unconfirmed:`.
+- `InMemoryCheckpointStorage` keeps the markers in the memory of one process, so there's nothing to delete.
+- With a `CheckpointStorage` of your own, do what you do for Redis, and check `asString()` of what `read` returns.
+
+When you can't establish that every write has been applied or dropped, rebuild each of these read models on 0.34.0 under
+a new subscription id, as in
+[Fresh state under a new subscription id](../runbooks/mongodb-subscription-refused-rewind.md#fresh-state-under-a-new-subscription-id).
+Register only the new ids on the 0.34.0 nodes. A marker written late under an old id then isn't read, so you don't have
+to wait for the old markers where the runbook's first step asks you to verify that checkpoint writes have finished. The
+runbook covers read models. For a `@Saga`, or another subscription that doesn't build a read model, don't roll back
+until you can establish that the writes are done.
 
 ## A blocking catch-up holds live events until it has delivered what it held
 

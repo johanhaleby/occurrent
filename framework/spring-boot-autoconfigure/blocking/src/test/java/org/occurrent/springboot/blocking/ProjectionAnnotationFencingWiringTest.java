@@ -30,10 +30,13 @@ import org.occurrent.eventstore.api.blocking.PositionOrderedReader;
 import org.occurrent.filter.Filter;
 import org.occurrent.springboot.common.OccurrentProperties;
 import org.occurrent.subscription.CheckpointWriteCondition;
+import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.api.blocking.CheckpointStorage;
 import org.occurrent.subscription.api.blocking.CompetingConsumerStrategy;
 import org.occurrent.subscription.api.blocking.CompetingConsumerStrategy.CompetingConsumerListener;
+import org.occurrent.subscription.internal.CatchupMarkers;
 import org.occurrent.subscription.push.blocking.PushSubscriptionModel;
+import org.mockito.InOrder;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.annotation.Bean;
@@ -48,7 +51,9 @@ import java.util.stream.Stream;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.when;
@@ -58,7 +63,7 @@ import static org.mockito.Mockito.when;
  * {@code CatchupThenPushSubscriptionModel} and has to reach it with a {@link org.occurrent.subscription.api.blocking.CheckpointWriteVersionSource}
  * built over a lazily resolved {@link CompetingConsumerStrategy} bean (ADR 116). The finite fake reader's one event
  * completes the catch-up synchronously, since the default {@code startupMode} blocks registration until it does,
- * and the marker write that follows is what carries the condition under test. Container-free, the same way
+ * and the two marker writes that follow carry the condition under test. Container-free, the same way
  * {@link BackgroundCatchupFailureTest} is.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
@@ -84,7 +89,7 @@ class ProjectionAnnotationFencingWiringTest {
                 .withBean(CheckpointStorage.class, () -> checkpointStorage)
                 .run(context -> {
                     assertThat(context).hasNotFailed();
-                    verify(checkpointStorage).save(eq(SUBSCRIPTION_ID), any(), eq(CheckpointWriteCondition.notOlderThan(42L)));
+                    verifyMarkerSavedUnconfirmedThenConfirmed(checkpointStorage, CheckpointWriteCondition.notOlderThan(42L));
                 });
     }
 
@@ -135,8 +140,16 @@ class ProjectionAnnotationFencingWiringTest {
         runner.withBean(CheckpointStorage.class, () -> checkpointStorage)
                 .run(context -> {
                     assertThat(context).hasNotFailed();
-                    verify(checkpointStorage).save(eq(SUBSCRIPTION_ID), any(), eq(CheckpointWriteCondition.any()));
+                    verifyMarkerSavedUnconfirmedThenConfirmed(checkpointStorage, CheckpointWriteCondition.any());
                 });
+    }
+
+    // The finite reader's head is 1. No third save, so none can go out under another condition.
+    private static void verifyMarkerSavedUnconfirmedThenConfirmed(CheckpointStorage checkpointStorage, CheckpointWriteCondition condition) {
+        InOrder inOrder = inOrder(checkpointStorage);
+        inOrder.verify(checkpointStorage).save(eq(SUBSCRIPTION_ID), eq(CatchupMarkers.unconfirmed(1)), eq(condition));
+        inOrder.verify(checkpointStorage).save(eq(SUBSCRIPTION_ID), eq(GlobalCheckpoint.of(1)), eq(condition));
+        verify(checkpointStorage, times(2)).save(any(), any(), any());
     }
 
     private static CloudEvent cloudEvent(String id) {
@@ -196,7 +209,7 @@ class ProjectionAnnotationFencingWiringTest {
         }
 
         // One event, so the catch-up (which the default startupMode waits for) reaches the end of the reader and
-        // writes its one-shot marker, the write this test class observes the condition of.
+        // writes its marker, the writes this test class observes the condition of.
         @Bean
         PositionOrderedReader reader() {
             return new PositionOrderedReader() {
