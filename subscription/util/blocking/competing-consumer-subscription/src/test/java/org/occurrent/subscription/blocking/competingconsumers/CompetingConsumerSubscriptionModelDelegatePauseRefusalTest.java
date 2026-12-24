@@ -42,7 +42,6 @@ import org.occurrent.subscription.api.blocking.SubscriptionModel;
 import org.occurrent.subscription.api.blocking.internal.DrainingSubscriptions;
 import org.slf4j.LoggerFactory;
 
-import java.lang.reflect.Field;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -391,7 +390,7 @@ class CompetingConsumerSubscriptionModelDelegatePauseRefusalTest {
         }
 
         @Test
-        void a_lease_lost_and_granted_again_while_the_subscription_is_busy_is_still_given_up() throws InterruptedException {
+        void a_lease_lost_and_granted_again_while_the_subscription_is_busy_is_kept_until_its_deliveries_end() throws InterruptedException {
             // Given
             CompetingConsumerSubscriptionModel model = subscribedModel(draining, SUBSCRIPTION_ID);
             CountDownLatch giveUpIsPending = new CountDownLatch(1);
@@ -407,14 +406,19 @@ class CompetingConsumerSubscriptionModelDelegatePauseRefusalTest {
 
             // Then
             assertThat(pause).succeedsWithin(Duration.ofSeconds(5));
+            staysHeld(SUBSCRIPTION_ID);
+            assertAll(
+                    () -> assertThat(drain).isNotDone(),
+                    () -> assertThat(recording.hasLock(SUBSCRIPTION_ID, SUBSCRIBER_ID)).isTrue(),
+                    () -> assertThat(model.isPaused(SUBSCRIPTION_ID)).isTrue()
+            );
+            drain.complete(null);
             await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(givenUp(SUBSCRIPTION_ID))
                     .contains("unregister:" + SUBSCRIPTION_ID + ":" + SUBSCRIBER_ID));
-            assertThat(drain).isNotDone();
-            assertThat(model.isPaused(SUBSCRIPTION_ID)).isTrue();
         }
 
         @Test
-        void a_lease_lost_and_granted_again_during_the_pause_is_given_up_once_the_pause_returns() throws InterruptedException {
+        void a_lease_lost_and_granted_again_during_the_pause_is_kept_until_its_deliveries_end() throws InterruptedException {
             // Given
             CompetingConsumerSubscriptionModel model = subscribedModel(draining, SUBSCRIPTION_ID);
             CompletableFuture<Void> drain = draining.startDelivery(SUBSCRIPTION_ID);
@@ -430,12 +434,57 @@ class CompetingConsumerSubscriptionModelDelegatePauseRefusalTest {
 
             // Then
             assertThat(pause).succeedsWithin(Duration.ofSeconds(5));
+            staysHeld(SUBSCRIPTION_ID);
+            assertAll(
+                    () -> assertThat(drain).isNotDone(),
+                    () -> assertThat(recording.hasLock(SUBSCRIPTION_ID, SUBSCRIBER_ID)).isTrue(),
+                    () -> assertThat(model.isPaused(SUBSCRIPTION_ID)).isTrue()
+            );
+            drain.complete(null);
             await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(givenUp(SUBSCRIPTION_ID))
                     .contains("unregister:" + SUBSCRIPTION_ID + ":" + SUBSCRIBER_ID));
+        }
+
+        @Test
+        void a_lease_loss_reported_once_the_lease_is_held_again_keeps_it_until_its_deliveries_end() {
+            // Given
+            CompetingConsumerSubscriptionModel model = subscribedModel(draining, SUBSCRIPTION_ID);
+            CompletableFuture<Void> drain = draining.startDelivery(SUBSCRIPTION_ID);
+            returnsInTime(() -> model.pauseSubscription(SUBSCRIPTION_ID));
+
+            // When
+            returnsInTime(() -> recording.reportALossAfterTheLeaseIsHeldAgain(SUBSCRIPTION_ID, SUBSCRIBER_ID));
+
+            // Then
+            staysHeld(SUBSCRIPTION_ID);
             assertAll(
                     () -> assertThat(drain).isNotDone(),
                     () -> assertThat(model.isPaused(SUBSCRIPTION_ID)).isTrue()
             );
+            drain.complete(null);
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(givenUp(SUBSCRIPTION_ID))
+                    .contains("unregister:" + SUBSCRIPTION_ID + ":" + SUBSCRIBER_ID));
+        }
+
+        @Test
+        void a_grant_reported_while_the_paused_subscription_still_delivers_keeps_the_lease_until_its_deliveries_end() {
+            // Given
+            CompetingConsumerSubscriptionModel model = subscribedModel(draining, SUBSCRIPTION_ID);
+            CompletableFuture<Void> drain = draining.startDelivery(SUBSCRIPTION_ID);
+            returnsInTime(() -> model.pauseSubscription(SUBSCRIPTION_ID));
+
+            // When
+            returnsInTime(() -> recording.theLeaseFreesUp(SUBSCRIPTION_ID, SUBSCRIBER_ID));
+
+            // Then
+            staysHeld(SUBSCRIPTION_ID);
+            assertAll(
+                    () -> assertThat(drain).isNotDone(),
+                    () -> assertThat(model.isPaused(SUBSCRIPTION_ID)).isTrue()
+            );
+            drain.complete(null);
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(givenUp(SUBSCRIPTION_ID))
+                    .contains("unregister:" + SUBSCRIPTION_ID + ":" + SUBSCRIBER_ID));
         }
 
         @Test
@@ -477,19 +526,6 @@ class CompetingConsumerSubscriptionModelDelegatePauseRefusalTest {
             );
         }
 
-        @Test
-        void cancelling_a_subscription_whose_unregistration_reports_the_lease_lost_keeps_no_record_of_it() {
-            // Given
-            CompetingConsumerSubscriptionModel model = subscribedModel(draining, SUBSCRIPTION_ID);
-            recording.reportTheLeaseLostWhenUnregistering();
-
-            // When
-            returnsInTime(() -> model.cancelSubscription(SUBSCRIPTION_ID));
-
-            // Then
-            assertThat(leasesRecordedAsLost(model)).isEmpty();
-        }
-
         private CompetingConsumerSubscriptionModel subscribedModel(SubscriptionModel wrapped, String... subscriptionIds) {
             CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(wrapped, recording);
             models.add(model);
@@ -498,17 +534,6 @@ class CompetingConsumerSubscriptionModelDelegatePauseRefusalTest {
                 });
             }
             return model;
-        }
-
-        // No public method shows this set, and a leftover entry only costs memory
-        private Set<?> leasesRecordedAsLost(CompetingConsumerSubscriptionModel model) {
-            try {
-                Field field = CompetingConsumerSubscriptionModel.class.getDeclaredField("leaseLostBeforeAGiveUp");
-                field.setAccessible(true);
-                return (Set<?>) field.get(model);
-            } catch (ReflectiveOperationException e) {
-                throw new IllegalStateException(e);
-            }
         }
 
         private List<String> givenUp(String subscriptionId) {
@@ -782,19 +807,18 @@ class CompetingConsumerSubscriptionModelDelegatePauseRefusalTest {
         private final Set<String> registered = ConcurrentHashMap.newKeySet();
         // Subscriptions whose lease this node does not hold
         private final Set<String> notHeld = ConcurrentHashMap.newKeySet();
-        private volatile boolean reportsTheLeaseLostWhenUnregistering;
 
         void holdTheLeaseElsewhere(String subscriptionId) {
             notHeld.add(subscriptionId);
         }
 
-        // Like the Mongo strategy, tells listeners of a prohibition from within unregister
-        void reportTheLeaseLostWhenUnregistering() {
-            reportsTheLeaseLostWhenUnregistering = true;
-        }
-
         void loseTheLease(String subscriptionId, String subscriberId) {
             notHeld.add(subscriptionId);
+            listeners.forEach(listener -> listener.onConsumeProhibited(subscriptionId, subscriberId));
+        }
+
+        // A report that reaches the listener late, after this node has acquired the lease again
+        void reportALossAfterTheLeaseIsHeldAgain(String subscriptionId, String subscriberId) {
             listeners.forEach(listener -> listener.onConsumeProhibited(subscriptionId, subscriberId));
         }
 
@@ -817,9 +841,6 @@ class CompetingConsumerSubscriptionModelDelegatePauseRefusalTest {
         public void unregisterCompetingConsumer(String subscriptionId, String subscriberId) {
             calls.add("unregister:" + subscriptionId + ":" + subscriberId);
             registered.remove(subscriptionId);
-            if (reportsTheLeaseLostWhenUnregistering) {
-                loseTheLease(subscriptionId, subscriberId);
-            }
         }
 
         @Override

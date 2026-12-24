@@ -929,10 +929,6 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
     // A call that failed for the subscription while it was being made left the rest to be tried again from here
     private synchronized void releaseSubscriptionId(BeingMade beingMade) {
         subscriptionsBeingMade.remove(beingMade.key.subscriptionId());
-        // A loss recorded while the consumer was being made is kept only for one recorded since
-        if (!isKnown(beingMade.key)) {
-            leaseLostBeforeAGiveUp.remove(beingMade.key);
-        }
         if (beingMade.triedAgainOnceMade) {
             reconcileLater(beingMade.key, beingMade.triedAgainAtOnce, beingMade.callsWaitedBeforeALeaseCallback);
         }
@@ -1051,7 +1047,6 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
         pausedByAStopOfTheWrappedModel.removeIf(key -> key.subscriptionId().equals(subscriptionId));
         // A cancel gives up the lease at once, also while a give-up waits for what the wrapped model delivers
         pendingGiveUps.keySet().removeIf(key -> key.subscriptionId().equals(subscriptionId));
-        leaseLostBeforeAGiveUp.removeIf(key -> key.subscriptionId().equals(subscriptionId));
         findFirstCompetingConsumerMatching(cc -> cc.hasSubscriptionId(subscriptionId))
                 .ifPresent(cc -> unregisterCompetingConsumer(cc, __ -> {
                     // First, while the id is in use, since a subscribe of the same id puts its own delivery once it
@@ -1059,8 +1054,6 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
                     forgetTheDeliveriesOf(subscriptionId);
                     @Nullable StartRefusal startRefusal = startRefusals.remove(cc.subscriptionIdAndSubscriberId);
                     competingConsumers.remove(cc.subscriptionIdAndSubscriberId);
-                    // Again once the consumer is unknown, for a loss recorded since the one above
-                    leaseLostBeforeAGiveUp.remove(cc.subscriptionIdAndSubscriberId);
                     failing.remove(cc.subscriptionIdAndSubscriberId);
                     try {
                         onceACancelHasFreedTheId.run();
@@ -2402,10 +2395,9 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
                     if (askedForByTheUser && stopSeen != 0) {
                         mayRunUnderTheSameStop(competingConsumer.subscriptionIdAndSubscriberId, stopSeen);
                     }
-                    // The consumer competes again, so a give-up its pause left pending, and a loss of the lease that
-                    // give-up saw, no longer apply. A later pause waits for the deliveries running then
+                    // The consumer competes again, so a give-up its pause left pending no longer applies. A later pause
+                    // waits for the deliveries running then
                     pendingGiveUps.remove(competingConsumer.subscriptionIdAndSubscriberId);
-                    leaseLostBeforeAGiveUp.remove(competingConsumer.subscriptionIdAndSubscriberId);
                     if (competingConsumer.isPausedWhileWaiting()) {
                         // Restore the Waiting this consumer was paused from before anything else runs, so every
                         // branch below treats it exactly like a plain resume of a waiting consumer. The write has
@@ -4715,7 +4707,6 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
             addOnce(failures, e);
         } finally {
             competingConsumers.clear();
-            leaseLostBeforeAGiveUp.clear();
             registrations.clear();
         }
         return firstOf(failures);
@@ -4979,6 +4970,12 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
      * now, so the lock passes on rather than being held by a consumer that will never act on it.
      */
     private void handBackGrantedLock(CompetingConsumer cc) {
+        // A give-up pending until the deliveries running in the wrapped model end keeps the lease, and the drain ending
+        // gives it up
+        if (pendingGiveUps.containsKey(cc.subscriptionIdAndSubscriberId)) {
+            logDebug("Keeping the granted lock until the deliveries running in the wrapped model have ended (subscriberId={}, subscriptionId={})", cc.getSubscriberId(), cc.getSubscriptionId());
+            return;
+        }
         logDebug("Handing the granted lock back because CompetingConsumer is not allowed to consume right now (subscriberId={}, subscriptionId={})", cc.getSubscriberId(), cc.getSubscriptionId());
         try {
             unregisterCompetingConsumer(cc.getSubscriptionId(), cc.getSubscriberId());
@@ -5003,8 +5000,6 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
             logDebug("CompetingConsumer couldn't be found when calling onConsumeProhibited (subscriberId={}, subscriptionId={})", subscriberId, subscriptionId);
             return;
         }
-        // Acted on here, so no later give-up takes it for a loss of the lease it holds then
-        leaseLostBeforeAGiveUp.remove(subscriptionIdAndSubscriberId);
 
         if (competingConsumer.isRunning()) {
             logDebug("CompetingConsumer is running, will pause subscription and consumers (subscriberId={}, subscriptionId={})", subscriberId, subscriptionId);
@@ -5601,13 +5596,9 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
                 prohibitionsLeftToATry.remove(key);
                 replaysOwed.remove(key);
             }
-            if (competingConsumer != null && competes(competingConsumer)) {
-                // A loss this try decides for through prohibitionsLeftToATry, as for any consumer that competes
-                leaseLostBeforeAGiveUp.remove(key);
-            }
             call = competingConsumer != null && competes(competingConsumer)
                     ? nextCallToCompete(competingConsumer, runs, holdsLease)
-                    : nextCallToStopCompeting(key, competingConsumer, runs, stillRunsAfterItsPause);
+                    : nextCallToStopCompeting(key, competingConsumer, runs, holdsLease, stillRunsAfterItsPause);
             if (call == null && handedOverMeanwhile) {
                 return DECIDE_AGAIN;
             }
@@ -5711,7 +5702,7 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
 
     // Pauses the consumer in the wrapped model if that model runs it, as stop() does, and unregisters it. One the wrapped
     // model still runs after the pause keeps its registration and its lease, as with stop().
-    private @Nullable BooleanSupplier nextCallToStopCompeting(SubscriptionIdAndSubscriberId key, @Nullable CompetingConsumer cc, boolean runs, boolean stillRunsAfterItsPause) {
+    private @Nullable BooleanSupplier nextCallToStopCompeting(SubscriptionIdAndSubscriberId key, @Nullable CompetingConsumer cc, boolean runs, boolean holdsLease, boolean stillRunsAfterItsPause) {
         String subscriptionId = key.subscriptionId();
         if (cc != null && runs) {
             if (stillRunsAfterItsPause) {
@@ -5736,9 +5727,10 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
         }
         // A give-up pending until the deliveries running in the wrapped model end keeps the registration, and the drain
         // ending tries the consumer again. Once the lease is lost the registration keeps nothing, so it goes at once,
-        // also when the strategy has acquired the lease again since
+        // but only while the try finds the lease still lost. A lease the strategy has acquired again keeps another node
+        // from taking over while those deliveries run
         @Nullable PendingGiveUp pending = pendingGiveUps.get(key);
-        if (pending != null && !pending.leaseLost) {
+        if (pending != null && (!pending.leaseLost || holdsLease)) {
             return null;
         }
         return () -> {
@@ -5958,7 +5950,6 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
         failing.remove(key);
         heldAfterARefusal.remove(key);
         competingConsumers.remove(key);
-        leaseLostBeforeAGiveUp.remove(key);
     }
 
     // One step under the monitor that a subscribe reserves the id under and a status is read under, once giving the
@@ -6353,21 +6344,17 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
 
     // Keyed by consumer, the give-up that waits for the deliveries the wrapped model admitted before the pause or
     // stop. Compared by reference, so a drain that ends after a resume and a second pause gives up nothing. While one is
-    // pending a try keeps the registration, and with it the lease, see nextCallToStopCompeting, until the lease is lost.
-    // The registration then protects nothing, and kept it would let the strategy acquire the lease again and renew it
-    // for a consumer that delivers nothing. A resume drops it.
+    // pending a try keeps the registration, and with it the lease, see nextCallToStopCompeting, until the lease is lost
+    // and not acquired again. The registration then protects nothing, and kept it would let the strategy acquire the
+    // lease again and renew it for a consumer that delivers nothing. A resume drops it.
     private final ConcurrentMap<SubscriptionIdAndSubscriberId, PendingGiveUp> pendingGiveUps = new ConcurrentHashMap<>();
-    // A prohibition that came while no give-up was pending, kept for the give-up of a pause or stop under way. Dropped
-    // once the consumer is decided as one that competes, acted on at once, resumed or forgotten, so a later pause
-    // doesn't give up a lease it won since
-    private final Set<SubscriptionIdAndSubscriberId> leaseLostBeforeAGiveUp = ConcurrentHashMap.newKeySet();
     private volatile Duration giveUpOverdueAfter = GIVE_UP_OVERDUE_AFTER;
 
     private static final class PendingGiveUp {
         private final CompletableFuture<Void> drained;
         private final long since = System.nanoTime();
-        // Set by a prohibition, which can come before the lease is acquired again, so the try that comes after both
-        // still gives the lease up
+        // Set by a prohibition. The try that comes after it gives the lease up only if it finds the lease still lost,
+        // since a lease acquired again meanwhile keeps another node from taking over while the deliveries run
         private volatile boolean leaseLost;
 
         private PendingGiveUp(CompletableFuture<Void> drained) {
@@ -6389,8 +6376,7 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
     // pending give-up keeps the lease however long the delivery runs, with a warning every giveUpOverdueAfter.
     private void giveUpOnceDrained(SubscriptionIdAndSubscriberId key, Runnable giveUp) {
         @Nullable CompletableFuture<Void> drained = delegate instanceof DrainingSubscriptions draining ? draining.drained(key.subscriptionId()).orElse(null) : null;
-        boolean lostMeanwhile = leaseLostBeforeAGiveUp.remove(key);
-        if (drained == null || drained.isDone() || lostMeanwhile || !holdsTheLeaseAsFarAsKnown(key)) {
+        if (drained == null || drained.isDone() || !holdsTheLeaseAsFarAsKnown(key)) {
             pendingGiveUps.remove(key);
             giveUp.run();
             return;
@@ -6419,27 +6405,21 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
     }
 
     // Recorded before the callback looks for the subscription's lock, so a try that the callback leaves it to, or one
-    // already under way, sees it however the strategy has granted the lease since. With no give-up pending yet, such as
-    // during the pause that records one, the loss is kept for that give-up, see giveUpOnceDrained. Kept only for a
-    // consumer still known once it is added, so one removed meanwhile, such as by a cancel whose unregister the
-    // strategy answers with a prohibition, keeps nothing
+    // already under way, sees it. With no give-up pending yet, such as during the pause that records one, the give-up
+    // asks the strategy itself, see giveUpOnceDrained
     private void markTheLeaseLostWhileAGiveUpWaits(SubscriptionIdAndSubscriberId key) {
         @Nullable PendingGiveUp pending = pendingGiveUps.get(key);
         if (pending != null) {
             pending.leaseLost = true;
-        } else {
-            leaseLostBeforeAGiveUp.add(key);
-            if (!isKnown(key)) {
-                leaseLostBeforeAGiveUp.remove(key);
-            }
         }
     }
 
-    // Under the subscription's lock. True when the consumer had a give-up pending and does not compete, which then
-    // unregisters it, since the lease it waited to give up is gone
+    // Under the subscription's lock. True when the consumer had a give-up pending, does not compete and still has no
+    // lease, which then unregisters it, since the lease it waited to give up is gone. A lease the strategy has acquired
+    // again is kept until the deliveries the give-up waits for end, so no other node takes over while they run
     private boolean giveUpALostLeaseAtOnce(SubscriptionIdAndSubscriberId key) {
         @Nullable PendingGiveUp pending = pendingGiveUps.get(key);
-        if (pending == null || competesNow(key) || !pendingGiveUps.remove(key, pending)) {
+        if (pending == null || competesNow(key) || holdsTheLeaseAsFarAsKnown(key) || !pendingGiveUps.remove(key, pending)) {
             return false;
         }
         unregisterOrAtLeastGiveUpTheLease(key);

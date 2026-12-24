@@ -61,9 +61,11 @@ document, which is no longer renewed and expires after the lease time, and its c
 
 A system pause after the strategy prohibited the consumer still releases at once. The strategy prohibits once the lease
 is lost or may have expired, so another node can already hold it and keeping it would protect nothing. For the same
-reason a prohibition ends a pending give-up and unregisters the consumer, also when it comes during the pause that
-records the give-up and when the strategy has acquired the lease again before the try runs, so a paused consumer doesn't
-take a lost lease back and renew it while its action is blocked.
+reason a prohibition ends a pending give-up and unregisters the consumer, so a paused consumer doesn't take a lost lease
+back and renew it while its action is blocked.
+The model unregisters early only if `hasLock` still answers `false` when it acts. If the strategy has acquired the lease
+again by then, the consumer keeps it until the delivery has ended, since unregistering would let another node deliver
+the same event while this node still handles it.
 A consumer paused while it holds no lease is unregistered at once. A cancel also
 gives the lease up at once, since it removes the subscription.
 
