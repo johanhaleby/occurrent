@@ -102,7 +102,8 @@ import static org.occurrent.subscription.CheckpointAwareCloudEvent.getCheckpoint
  * because another node stored a newer checkpoint for the id is not retried, since no later attempt can succeed. This
  * can happen after a subscribe took over the checkpoint delete of a cancel of the id. The subscription then stops
  * running, the wrapped model logs the refusal at ERROR with the id, the write condition and the stored version, and the
- * id can be subscribed to again. Its life cycle is the wrapped model's life cycle, so pausing, resuming, cancelling, stopping and
+ * id can be subscribed to again. This model also cancels the subscription in the wrapped model, so one paused when the
+ * refusal comes in cannot be resumed. Its life cycle is the wrapped model's life cycle, so pausing, resuming, cancelling, stopping and
  * starting are all forwarded, and so is {@link #shutdown()}. Give each durable model its own wrapped model on this
  * path: two durable models sharing one would stop and shut down each other's subscriptions.
  * <p>
@@ -2657,13 +2658,22 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
 
     // A save of the writer was refused by a newer stored checkpoint. Retires that writer and no other, before the wrapped
     // model ends the run, so its generation saves nothing more and a subscribe of the id that reacts to the failure is
-    // not refused as a duplicate.
+    // not refused as a duplicate. Cancels its subscription in the wrapped model too, since a pause can have cancelled
+    // the delivery the refusal fails, and the wrapped model would then keep the paused subscription and resume it with
+    // an action that skips every event. A subscription of the id with another writer is left alone, see
+    // cancelUnlessHandedOverAgain. Unless a hand-over of the id is under way, the cancel ends before the failure goes
+    // on, so a subscribe that reacts to the failure is not refused while the cancel is in flight.
     private void retireRefused(String subscriptionId, PositionWriter writer) {
+        boolean removed;
         synchronized (positionLock) {
             writer.retired = true;
-            if (positionWriters.remove(subscriptionId, writer)) {
+            removed = positionWriters.remove(subscriptionId, writer);
+            if (removed) {
                 delegatedSubscriptionIds.remove(subscriptionId);
             }
+        }
+        if (removed && delegate != null) {
+            cancelUnlessHandedOverAgain(delegate, subscriptionId, writer);
         }
     }
 
