@@ -41,6 +41,7 @@ import org.occurrent.subscription.api.blocking.IntrospectableSubscriptions;
 import org.occurrent.subscription.api.blocking.RepositionableSubscriptions;
 import org.occurrent.subscription.api.blocking.StartRefusalReportingSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
+import org.occurrent.subscription.api.blocking.internal.DrainingSubscriptions;
 import org.occurrent.subscription.api.blocking.internal.RetryExhaustingSubscriptions;
 import org.occurrent.subscription.internal.ExecutorShutdown;
 import org.occurrent.subscription.mongodb.blocking.changestream.internal.ChangeStreamSubscriptions;
@@ -58,8 +59,10 @@ import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.StringJoiner;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
@@ -86,7 +89,7 @@ import static org.occurrent.subscription.mongodb.spring.blocking.SpringMongoSubs
  * the position can resolve to a checkpoint, and its start is refused if it resolves to the present.
  */
 @NullMarked
-public class SpringMongoSubscriptionModel implements CheckpointAwareSubscriptionModel, IntrospectableSubscriptions, RepositionableSubscriptions, HistoryLossReportingSubscriptions, QuietPositionReportingSubscriptions, StartRefusalReportingSubscriptions, CommitOrderedSubscriptions, RedeliveringSubscriptions, RetryExhaustingSubscriptions, SmartLifecycle {
+public class SpringMongoSubscriptionModel implements CheckpointAwareSubscriptionModel, IntrospectableSubscriptions, RepositionableSubscriptions, HistoryLossReportingSubscriptions, QuietPositionReportingSubscriptions, StartRefusalReportingSubscriptions, CommitOrderedSubscriptions, RedeliveringSubscriptions, RetryExhaustingSubscriptions, DrainingSubscriptions, SmartLifecycle {
 
     /**
      * {@code true} while {@code restartSubscriptionsOnChangeStreamHistoryLost} is off. With it on, the answer is
@@ -565,6 +568,11 @@ public class SpringMongoSubscriptionModel implements CheckpointAwareSubscription
     @Override
     public boolean hasStoppedOpening(String subscriptionId, Subscription resumed) {
         return subscriptions.hasStoppedOpening(subscriptionId, resumed);
+    }
+
+    @Override
+    public Optional<CompletableFuture<Void>> drained(String subscriptionId) {
+        return subscriptions.drained(subscriptionId);
     }
 
     // SmartLifecycle

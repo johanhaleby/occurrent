@@ -65,10 +65,12 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.WeakHashMap;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -1485,6 +1487,27 @@ public final class ChangeStreamSubscriptions {
         return running != run || run.hasStoppedRestarting();
     }
 
+    // Completes once every action call the subscription's runs had under way when called has returned, together with
+    // what the run does after it, the checkpoint a wrapping model saves and the quiet position handed over. Never
+    // blocks, and on the delivering thread completes once that call returns. Empty for an id the model doesn't hold
+    public Optional<CompletableFuture<Void>> drained(String subscriptionId) {
+        @Nullable Held entry = held.get(subscriptionId);
+        if (entry == null) {
+            return Optional.empty();
+        }
+        List<CompletableFuture<Void>> drains = new ArrayList<>();
+        // A resume keeps the run it replaced until that run's call returned, and a call of any run before it can still
+        // be under way
+        for (InternalSubscription run = entry.run(); run != null; run = run.previous) {
+            CompletableFuture<Void> drained = run.drained();
+            if (!drained.isDone()) {
+                drains.add(drained);
+            }
+        }
+        // A new future, so a caller that completes or cancels it can't end the wait of another
+        return Optional.of(CompletableFuture.allOf(drains.toArray(new CompletableFuture[0])));
+    }
+
     // Reads the one entry of the id without the model's monitor, so it waits for no pause, resume, start or stop
     public boolean isPaused(String subscriptionId) {
         return !shutdown && pausedRun(subscriptionId) != null;
@@ -2231,6 +2254,8 @@ public final class ChangeStreamSubscriptions {
         // or handing over a quiet position right now.
         private @Nullable MongoChangeStreamCursor<ChangeStreamDocument<Document>> cursor;
         private @Nullable Thread delivering;
+        // Read and written under lock. Created by the first drained() during a delivery, completed when it ends
+        private @Nullable CompletableFuture<Void> drainedFuture;
         // The run a resume replaced to create this run, until this run has waited for it and every run before it to
         // stop delivering
         private volatile @Nullable InternalSubscription previous;
@@ -2502,10 +2527,32 @@ public final class ChangeStreamSubscriptions {
         }
 
         void stoppedDelivering() {
+            CompletableFuture<Void> drained;
             lock.lock();
             try {
                 delivering = null;
+                drained = drainedFuture;
+                drainedFuture = null;
                 stoppedDelivering.signalAll();
+            } finally {
+                lock.unlock();
+            }
+            if (drained != null) {
+                drained.complete(null);
+            }
+        }
+
+        // Completes once the action running on this run when called has returned, at once when none is running
+        CompletableFuture<Void> drained() {
+            lock.lock();
+            try {
+                if (delivering == null) {
+                    return CompletableFuture.completedFuture(null);
+                }
+                if (drainedFuture == null) {
+                    drainedFuture = new CompletableFuture<>();
+                }
+                return drainedFuture;
             } finally {
                 lock.unlock();
             }

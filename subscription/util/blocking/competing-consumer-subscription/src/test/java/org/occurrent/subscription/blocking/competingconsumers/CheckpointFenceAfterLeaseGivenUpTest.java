@@ -22,6 +22,7 @@ import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
@@ -32,6 +33,9 @@ import org.occurrent.eventstore.mongodb.spring.blocking.SpringMongoEventStore;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 import org.occurrent.subscription.CheckpointAwareCloudEvent;
 import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.SubscriptionFilter;
+import org.occurrent.subscription.api.blocking.Subscription;
+import org.occurrent.subscription.api.blocking.SubscriptionModel;
 import org.occurrent.subscription.blocking.durable.DurableSubscriptionModel;
 import org.occurrent.subscription.mongodb.spring.blocking.SpringMongoCheckpointStorage;
 import org.occurrent.subscription.mongodb.spring.blocking.SpringMongoLeaseCompetingConsumerStrategy;
@@ -52,6 +56,7 @@ import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 
 import static java.time.ZoneOffset.UTC;
 import static java.util.Objects.requireNonNull;
@@ -64,6 +69,9 @@ import static org.occurrent.time.TimeConversion.toLocalDateTime;
 /**
  * A checkpoint write from a handler that was still running when its node gave the lease up is fenced with the token
  * that node last held, so it cannot move the stored checkpoint back behind the one the new holder wrote.
+ * <p>
+ * A node keeps the lease until a running delivery ends when its wrapped model can report that end. Node A therefore
+ * wraps a model that cannot, so that it gives the lease up at once while its handler is still running.
  */
 @Testcontainers
 @DisplayNameGeneration(ReplaceUnderscores.class)
@@ -93,7 +101,7 @@ class CheckpointFenceAfterLeaseGivenUpTest {
         SpringMongoCheckpointStorage storage = new SpringMongoCheckpointStorage(template, checkpoints);
         SpringMongoLeaseCompetingConsumerStrategy strategyA = new SpringMongoLeaseCompetingConsumerStrategy.Builder(template).leaseTime(Duration.ofSeconds(30)).collectionName(locks).build();
         SpringMongoLeaseCompetingConsumerStrategy strategyB = new SpringMongoLeaseCompetingConsumerStrategy.Builder(template).leaseTime(Duration.ofSeconds(30)).collectionName(locks).build();
-        nodeA = new CompetingConsumerSubscriptionModel(new DurableSubscriptionModel(spring(template), storage, strategyA::fencingToken), strategyA);
+        nodeA = new CompetingConsumerSubscriptionModel(new WithoutDraining(new DurableSubscriptionModel(spring(template), storage, strategyA::fencingToken)), strategyA);
         nodeB = new CompetingConsumerSubscriptionModel(new DurableSubscriptionModel(spring(template), new SpringMongoCheckpointStorage(template, checkpoints), strategyB::fencingToken), strategyB);
 
         AtomicBoolean holdNext = new AtomicBoolean(false);
@@ -120,7 +128,7 @@ class CheckpointFenceAfterLeaseGivenUpTest {
         String e1 = write();
         assertThat(handlerEntered.await(5, SECONDS)).isTrue();
 
-        // A gives the lease up while its handler for e1 is still running
+        // A gives the lease up while its handler for e1 is still running, since its wrapped model hides when a delivery ends
         nodeA.pauseSubscription("X");
 
         nodeB.subscribe("b", "X", null, StartAt.subscriptionModelDefault(), onB::add).waitUntilStarted();
@@ -145,5 +153,58 @@ class CheckpointFenceAfterLeaseGivenUpTest {
                 .withType(NameDefined.class.getName()).withTime(toLocalDateTime(event.timestamp()).atOffset(UTC)).withSubject(event.name())
                 .withDataContentType("application/json").withData(unchecked(new ObjectMapper()::writeValueAsBytes).apply(event)).build()));
         return event.eventId();
+    }
+
+    // A plain forwarder, so the competing consumer cannot see that the model it wraps reports when a delivery ends
+    private record WithoutDraining(SubscriptionModel delegate) implements SubscriptionModel {
+        @Override
+        public Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
+            return delegate.subscribe(subscriptionId, filter, startAt, action);
+        }
+
+        @Override
+        public void cancelSubscription(String subscriptionId) {
+            delegate.cancelSubscription(subscriptionId);
+        }
+
+        @Override
+        public void stop() {
+            delegate.stop();
+        }
+
+        @Override
+        public void start(boolean resumeSubscriptionsAutomatically) {
+            delegate.start(resumeSubscriptionsAutomatically);
+        }
+
+        @Override
+        public boolean isRunning() {
+            return delegate.isRunning();
+        }
+
+        @Override
+        public boolean isRunning(String subscriptionId) {
+            return delegate.isRunning(subscriptionId);
+        }
+
+        @Override
+        public boolean isPaused(String subscriptionId) {
+            return delegate.isPaused(subscriptionId);
+        }
+
+        @Override
+        public Subscription resumeSubscription(String subscriptionId) {
+            return delegate.resumeSubscription(subscriptionId);
+        }
+
+        @Override
+        public void pauseSubscription(String subscriptionId) {
+            delegate.pauseSubscription(subscriptionId);
+        }
+
+        @Override
+        public void shutdown() {
+            delegate.shutdown();
+        }
     }
 }

@@ -21,6 +21,7 @@ import org.occurrent.subscription.api.blocking.*;
 import org.occurrent.subscription.api.blocking.StartRefusalReportingSubscriptions.StartRefusalListener;
 import org.occurrent.subscription.blocking.competingconsumers.CompetingConsumerSubscription.StartRefusal;
 import org.occurrent.subscription.api.blocking.CompetingConsumerStrategy.CompetingConsumerListener;
+import org.occurrent.subscription.api.blocking.internal.DrainingSubscriptions;
 import org.occurrent.subscription.internal.HistoryLossMessages;
 import org.occurrent.subscription.internal.SharedStorageMessages;
 import org.occurrent.subscription.internal.LostStartHold;
@@ -36,7 +37,9 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Condition;
@@ -177,6 +180,18 @@ import static java.util.Objects.requireNonNull;
  * try that finds the pause not yet applied tries again after a backoff that starts at 100 milliseconds and doubles up
  * to 2 seconds, and a {@code WARN} is logged every fifth failed try. The first try that finds the pause applied gives
  * the lease up.
+ * <br>
+ * <br>
+ * {@link #pauseSubscription(String)} and {@link #stop()} give up the lease of a subscription only once the wrapped model
+ * has finished delivering the events it was delivering for it, the checkpoint save of a durable model included, so no
+ * other node delivers the same event at the same time. Both return without waiting for that, and the lease is given up
+ * on a thread of its own once the delivery has ended. A resume before then keeps the lease. An action that never
+ * returns keeps the lease, and a {@code WARN} is logged every 10 seconds while it runs. {@link #shutdown()} waits at
+ * most 5 seconds for those deliveries, and the lease of a subscription still delivering after that is not given up, so
+ * it expires after the lease time. This needs a wrapped model that can tell when its deliveries have ended. The MongoDB
+ * subscription models can, also wrapped in a durable model or in a catch-up model that has handed over to them. With
+ * any other wrapped model, and while a catch-up model replays, the lease is given up once the pause or stop of the
+ * wrapped model has returned.
  * <br>
  * <br>
  * While this model is started, a competing subscription that is neither cancelled nor paused by the user is registered
@@ -621,6 +636,10 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
     // How long shutdown() waits for the one attempt it makes to give up each lease. A lease it does not give up expires
     // on its own after the lease time.
     private static final Duration LEASE_RELEASE_TIMEOUT_ON_SHUTDOWN = Duration.ofSeconds(5);
+    // How long a give-up waits for the deliveries running in the wrapped model before it is warned about, and again each
+    // time this passes. It keeps waiting, since giving the lease up then lets another node deliver what this node still
+    // delivers.
+    private static final Duration GIVE_UP_OVERDUE_AFTER = Duration.ofSeconds(10);
     // One per subscription id while a thread holds or waits for it, always taken before the monitor. Every call for a
     // subscription holds it while it calls the lease strategy or the wrapped model, and none of them holds the monitor
     // then. A pause, resume or cancel of that subscription waits for it. A lease callback, start() and stop() take it
@@ -1017,6 +1036,8 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
         heldAfterARefusal.keySet().removeIf(key -> key.subscriptionId().equals(subscriptionId));
         pausedByTheUserBeforeAStartReturned.remove(subscriptionId);
         pausedByAStopOfTheWrappedModel.removeIf(key -> key.subscriptionId().equals(subscriptionId));
+        // A cancel gives up the lease at once, also while a give-up waits for what the wrapped model delivers
+        pendingGiveUps.keySet().removeIf(key -> key.subscriptionId().equals(subscriptionId));
         findFirstCompetingConsumerMatching(cc -> cc.hasSubscriptionId(subscriptionId))
                 .ifPresent(cc -> unregisterCompetingConsumer(cc, __ -> {
                     // First, while the id is in use, since a subscribe of the same id puts its own delivery once it
@@ -1042,6 +1063,9 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
      * Waits for a {@code start(..)} under way to return first, also while it waits for the wrapped model to start. It
      * does not wait for a resume of a competing subscription that a {@code start(..)} handed to a try, also when that
      * resume blocks in the wrapped model.
+     * <p>
+     * It returns without waiting for the events the wrapped model is still delivering, and the lease of each such
+     * subscription is given up once that delivery has ended.
      *
      * @see SubscriptionModelLifeCycle#stop()
      */
@@ -1786,7 +1810,10 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
             pausedByThisStop.accept(cc);
             reconcileLater(cc.subscriptionIdAndSubscriberId, false);
         } else {
-            unregisterCompetingConsumer(cc, pausedByThisStop);
+            // Once what the wrapped model delivers has ended, for the same reason
+            logDebug("Unregistering CompetingConsumer (subscriberId={}, subscriptionId={})", cc.getSubscriberId(), subscriptionId);
+            pausedByThisStop.accept(cc);
+            giveUpOnceDrained(cc.subscriptionIdAndSubscriberId, () -> unregisterCompetingConsumer(subscriptionId, cc.getSubscriberId()));
         }
     }
 
@@ -2423,6 +2450,11 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
     }
 
     /**
+     * Returns without waiting for the events the wrapped model is still delivering for the subscription, and the lease is
+     * given up once that delivery has ended, unless the subscription is resumed first. That includes a pause called from
+     * the subscription's own action, whose lease is given up once the action has returned. The class documentation says
+     * which wrapped models can tell when a delivery has ended.
+     *
      * @see SubscriptionModelLifeCycle#pauseSubscription(String)
      */
     @Override
@@ -4438,7 +4470,7 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
                 reconcileLater(competingConsumer.subscriptionIdAndSubscriberId, e);
                 throw e;
             }
-            unregisterCompetingConsumer(competingConsumer.getSubscriptionId(), competingConsumer.getSubscriberId());
+            giveUpOnceDrained(competingConsumer.subscriptionIdAndSubscriberId, () -> unregisterCompetingConsumer(competingConsumer.getSubscriptionId(), competingConsumer.getSubscriberId()));
             return;
         }
         // The state recorded here, not the delegate's, since a consumer that won its lease before the wrapped model
@@ -4470,8 +4502,9 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
                 competingConsumers.put(competingConsumer.subscriptionIdAndSubscriberId, competingConsumer.registerPausedWhileWaiting());
                 // Staying registered would mean competing for the lock while paused. The strategy's own refresh
                 // re-registers every consumer that lacks the lock, so a registered-but-paused consumer would win
-                // it back and sit on it, and every other node would stay locked out until this one is resumed.
-                unregisterCompetingConsumer(competingConsumer.getSubscriptionId(), competingConsumer.getSubscriberId());
+                // it back and sit on it, and every other node would stay locked out until this one is resumed. A
+                // subscription the wrapped model ran keeps it until what it delivers there has ended.
+                giveUpOnceDrained(competingConsumer.subscriptionIdAndSubscriberId, () -> unregisterCompetingConsumer(competingConsumer.getSubscriptionId(), competingConsumer.getSubscriberId()));
             } else {
                 try {
                     if (!isPausedInTheWrappedModel(subscriptionId)) {
@@ -4493,8 +4526,9 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
                 if (pausedByUser) {
                     logDebug("Will unregister competing consumer because subscription was paused explicitly by user (subscriptionId={}, subscriberId={})", subscriptionId, competingConsumer.getSubscriberId());
                     // A user-paused subscription needs an explicit resume to restart, so unregister the competing
-                    // consumer: it cannot become leader again until the subscription is explicitly resumed.
-                    unregisterCompetingConsumer(competingConsumer.getSubscriptionId(), competingConsumer.getSubscriberId());
+                    // consumer: it cannot become leader again until the subscription is explicitly resumed. Not before
+                    // what it delivers in the wrapped model has ended, so no other node delivers the same events.
+                    giveUpOnceDrained(competingConsumer.subscriptionIdAndSubscriberId, () -> unregisterCompetingConsumer(competingConsumer.getSubscriptionId(), competingConsumer.getSubscriberId()));
                 } else {
                     logDebug("Will release competing consumer because subscription was paused by system (subscriptionId={}, subscriberId={})", subscriptionId, competingConsumer.getSubscriberId());
                     // Not paused by the user, so just release the competing consumer so it can re-gain leader
@@ -4533,6 +4567,11 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
      * A {@code shutdown()} called while another one is under way returns at once, on any thread, without waiting for it.
      * It can return before this model is shut down, and it doesn't throw what the one under way throws. A caller that
      * needs the outcome calls {@code shutdown()} again once the one under way has returned.
+     * <p>
+     * The events the wrapped model is still delivering get at most 5 seconds from when this begins shutting the wrapped
+     * model down, its own wait for its threads included. The lease of a subscription still delivering after that is not
+     * given up, so it expires after the lease time and no other node delivers the same event meanwhile. Giving up the
+     * other leases then takes at most 5 seconds more.
      *
      * @see SubscriptionModelLifeCycle#shutdown()
      */
@@ -4600,6 +4639,10 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
         }
         Set<SubscriptionIdAndSubscriberId> leased = new HashSet<>(registrations.keySet());
         leased.addAll(competingConsumers.keySet());
+        // Asked while each event still waits for the lease, and before the wrapped model is shut down, which forgets
+        // what it runs. The wait for them counts from here, so the wrapped model's own wait for its executor counts too
+        Map<SubscriptionIdAndSubscriberId, CompletableFuture<Void>> drains = drainsOf(leased);
+        long drainedBy = System.nanoTime() + LEASE_RELEASE_TIMEOUT_ON_SHUTDOWN.toNanos();
         nonCompetingConsumersSubscriptions.clear();
         everyEventGoes = true;
         // Set before the call begins, so a held event is withdrawn without waiting for the call to return, which lasts
@@ -4620,6 +4663,7 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
             return firstOf(failures);
         }
         try {
+            leased.removeAll(stillDeliveringAt(drainedBy, drains));
             giveUpEveryLeaseOnce(leased);
         } catch (Throwable e) {
             addOnce(failures, e);
@@ -4664,6 +4708,51 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
         if (interrupted) {
             Thread.currentThread().interrupt();
         }
+    }
+
+    // The deliveries the wrapped model runs for each consumer, by consumer, leaving out a consumer with none running or
+    // one the wrapped model cannot tell about
+    private Map<SubscriptionIdAndSubscriberId, CompletableFuture<Void>> drainsOf(Set<SubscriptionIdAndSubscriberId> leased) {
+        Map<SubscriptionIdAndSubscriberId, CompletableFuture<Void>> drains = new HashMap<>();
+        if (!(delegate instanceof DrainingSubscriptions draining)) {
+            return drains;
+        }
+        for (SubscriptionIdAndSubscriberId key : leased) {
+            try {
+                draining.drained(key.subscriptionId()).filter(drained -> !drained.isDone()).ifPresent(drained -> drains.put(key, drained));
+            } catch (RuntimeException e) {
+                log.warn("Could not ask the wrapped subscription model whether CompetingConsumer still delivers, so its lease is given up on shutdown as before (subscriberId={}, subscriptionId={})", key.subscriberId(), key.subscriptionId(), e);
+            }
+        }
+        return drains;
+    }
+
+    // The consumers whose deliveries in the wrapped model have not ended by the deadline. Their leases are not given up,
+    // so no other node delivers what this node still delivers, and they expire on their own after the lease time.
+    private Set<SubscriptionIdAndSubscriberId> stillDeliveringAt(long deadline, Map<SubscriptionIdAndSubscriberId, CompletableFuture<Void>> drains) {
+        Set<SubscriptionIdAndSubscriberId> stillDelivering = new HashSet<>();
+        boolean interrupted = false;
+        for (Map.Entry<SubscriptionIdAndSubscriberId, CompletableFuture<Void>> drain : drains.entrySet()) {
+            if (!interrupted) {
+                try {
+                    drain.getValue().get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                } catch (TimeoutException | ExecutionException e) {
+                    // Not drained, or the drain failed, which isDone() below tells apart
+                }
+            }
+            if (!drain.getValue().isDone()) {
+                SubscriptionIdAndSubscriberId key = drain.getKey();
+                log.warn("CompetingConsumer still delivers in the wrapped subscription model {} after shutdown began, so its lease is not given up and expires after the lease time (subscriberId={}, subscriptionId={})",
+                        LEASE_RELEASE_TIMEOUT_ON_SHUTDOWN, key.subscriberId(), key.subscriptionId());
+                stillDelivering.add(key);
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
+        return stillDelivering;
     }
 
     // One attempt per lease, each on a thread of its own, since one hanging or throwing must not keep the rest. A lease
@@ -5540,8 +5629,13 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
         if (!registrations.containsKey(key)) {
             return null;
         }
+        // A give-up pending until the deliveries running in the wrapped model end keeps the registration, and the drain
+        // ending tries the consumer again
+        if (pendingGiveUps.containsKey(key)) {
+            return null;
+        }
         return () -> {
-            unregisterOrAtLeastGiveUpTheLease(key);
+            giveUpOnceDrained(key, () -> unregisterOrAtLeastGiveUpTheLease(key));
             return false;
         };
     }
@@ -6142,6 +6236,66 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
                 this.waiting = waiting;
             }
         }
+    }
+
+    // Keyed by consumer, the give-up that waits for the deliveries the wrapped model admitted before the pause or
+    // stop. Compared by reference, so a drain that ends after a resume and a second pause gives up nothing. While one is
+    // pending a try keeps the registration, and with it the lease, see nextCallToStopCompeting
+    private final ConcurrentMap<SubscriptionIdAndSubscriberId, PendingGiveUp> pendingGiveUps = new ConcurrentHashMap<>();
+    private volatile Duration giveUpOverdueAfter = GIVE_UP_OVERDUE_AFTER;
+
+    private static final class PendingGiveUp {
+        private final CompletableFuture<Void> drained;
+        private final long since = System.nanoTime();
+
+        private PendingGiveUp(CompletableFuture<Void> drained) {
+            this.drained = drained;
+        }
+    }
+
+    // Package-private for the test of the warning about a give-up still pending. Not public, and not part of this
+    // model's contract.
+    void warnAboutAPendingGiveUpAfter(Duration overdueAfter) {
+        this.giveUpOverdueAfter = requireNonNull(overdueAfter, "overdueAfter cannot be null");
+    }
+
+    // Gives up the lease, by unregistering or releasing, once no delivery the wrapped model admitted before its pause or
+    // stop returned is still running, so no other node delivers an event this node is still handling or storing the
+    // position of. Called once that pause or stop has returned. It never waits. When the wrapped model cannot tell, or
+    // nothing is running, it gives up at once, as before. Otherwise a try gives up once the drain ends, on a thread of
+    // its own, since the drain ends on the thread delivering, and only if the consumer still does not compete then. A
+    // pending give-up keeps the lease however long the delivery runs, with a warning every giveUpOverdueAfter.
+    private void giveUpOnceDrained(SubscriptionIdAndSubscriberId key, Runnable giveUp) {
+        @Nullable CompletableFuture<Void> drained = delegate instanceof DrainingSubscriptions draining ? draining.drained(key.subscriptionId()).orElse(null) : null;
+        if (drained == null || drained.isDone()) {
+            pendingGiveUps.remove(key);
+            giveUp.run();
+            return;
+        }
+        logDebug("CompetingConsumer gives up its lease once the deliveries running in the wrapped model have ended (subscriberId={}, subscriptionId={})", key.subscriberId(), key.subscriptionId());
+        PendingGiveUp pending = new PendingGiveUp(drained);
+        pendingGiveUps.put(key, pending);
+        warnOnceOverdue(key, pending);
+        drained.whenComplete((__, ___) -> {
+            if (pendingGiveUps.remove(key, pending) && !shutDown) {
+                startAThreadOfItsOwn("occurrent-competing-consumer-give-up-" + key.subscriptionId(), () -> reconcileLater(key, true));
+            }
+        });
+    }
+
+    private void warnOnceOverdue(SubscriptionIdAndSubscriberId key, PendingGiveUp pending) {
+        Duration overdueAfter = giveUpOverdueAfter;
+        CompletableFuture.delayedExecutor(overdueAfter.toNanos(), TimeUnit.NANOSECONDS, Runnable::run).execute(() -> {
+            if (pendingGiveUps.get(key) == pending && !shutDown) {
+                // A resume keeps the lease, and the entry stays until the delivery ends, so there is nothing to warn
+                // about while the consumer competes
+                if (!competesNow(key)) {
+                    log.warn("CompetingConsumer still holds its lease {} after it was paused or stopped, since a delivery in the wrapped model has not ended. It gives up the lease once that delivery ends (subscriberId={}, subscriptionId={})",
+                            Duration.ofNanos(System.nanoTime() - pending.since), key.subscriberId(), key.subscriptionId());
+                }
+                warnOnceOverdue(key, pending);
+            }
+        });
     }
 
     private void unregisterCompetingConsumer(CompetingConsumer cc, Consumer<CompetingConsumer> and) {

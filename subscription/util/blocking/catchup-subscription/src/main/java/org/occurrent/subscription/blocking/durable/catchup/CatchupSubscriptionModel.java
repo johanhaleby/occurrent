@@ -34,6 +34,7 @@ import org.occurrent.subscription.api.blocking.ReplayAwareSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.api.blocking.SubscriptionModel;
 import org.occurrent.subscription.api.blocking.SubscriptionModelCapability;
+import org.occurrent.subscription.api.blocking.internal.DrainingSubscriptions;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -42,6 +43,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.StringJoiner;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
@@ -141,7 +143,7 @@ import java.util.stream.Stream;
  * </p>
  */
 @NullMarked
-public class CatchupSubscriptionModel implements SubscriptionModel, SubscriptionModelWrapper, ReplayAwareSubscriptions, RepositionableSubscriptions, StartRefusalReportingSubscriptions, RedeliveringSubscriptions {
+public class CatchupSubscriptionModel implements SubscriptionModel, SubscriptionModelWrapper, ReplayAwareSubscriptions, RepositionableSubscriptions, StartRefusalReportingSubscriptions, RedeliveringSubscriptions, DrainingSubscriptions {
 
     private static final int DEFAULT_CACHE_SIZE = CatchupSubscriptionModelConfig.DEFAULT_HANDOVER_CACHE_SIZE;
 
@@ -636,6 +638,20 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
     public boolean isPaused(String subscriptionId) {
         return !anyCatchupModel().isRepositioning(subscriptionId) && (presentCatchupModels().anyMatch(model -> model.isPaused(subscriptionId))
                 || (presentCatchupModels().noneMatch(model -> model.isReplayingToResume(subscriptionId)) && getWrappedSubscriptionModel().isPaused(subscriptionId)));
+    }
+
+    // Every child wraps the same live delegate and answers for it, and empty while it replays or hands over for the
+    // subscription, so this is empty when any child is
+    @Override
+    public Optional<CompletableFuture<Void>> drained(String subscriptionId) {
+        Optional<CompletableFuture<Void>> drained = Optional.empty();
+        for (AbstractCatchupSubscriptionModel model : presentCatchupModels().toList()) {
+            drained = model.drained(subscriptionId);
+            if (drained.isEmpty()) {
+                return Optional.empty();
+            }
+        }
+        return drained;
     }
 
     /**
