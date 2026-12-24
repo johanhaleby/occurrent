@@ -1335,6 +1335,9 @@ public final class ChangeStreamSubscriptions {
      * Before the executor shuts down it waits, without the monitor, for each cursor close that a cancel, a pause or a
      * stop started earlier and still runs, so no such close is still running once it returns. The failures of those
      * closes are thrown to the calls that started them.
+     * <p>
+     * A shutdown called from inside such a close can't wait for that close. If another shutdown has already begun, it
+     * returns at once, and the first one closes the remaining cursors and shuts the executor down.
      */
     public void shutdown() {
         List<RuntimeException> failures = new ArrayList<>();
@@ -1368,6 +1371,11 @@ public final class ChangeStreamSubscriptions {
             }
         }
         if (!first) {
+            // Inside a cursor close, don't wait at all. The first shutdown may be waiting for this close, and two
+            // closes that both call shutdown() would wait for each other
+            if (isRunningAPendingClose()) {
+                return;
+            }
             awaitTheFirstShutdown();
         }
         try {
@@ -1422,15 +1430,20 @@ public final class ChangeStreamSubscriptions {
         return pending;
     }
 
-    // Runs each close still registered, or waits for the thread already running it, until none is left. An interrupt
-    // doesn't end the wait, as it didn't end the wait for the monitor a cancel held while it closed. A failure belongs
-    // to the caller that registered the close, so it isn't thrown here
+    // Runs each close still registered, or waits for the thread already running it, until only closes this thread is
+    // itself running are left. Those can't finish before this returns. An interrupt doesn't end the wait, as it didn't
+    // end the wait for the monitor a cancel held while it closed. A failure belongs to the caller that registered the
+    // close, so it isn't thrown here
     private void awaitPendingCloses() {
-        while (!pendingCloses.isEmpty()) {
-            for (PendingClose pending : List.copyOf(pendingCloses)) {
-                pending.closeOrAwait();
-            }
+        List<PendingClose> others;
+        while (!(others = pendingCloses.stream().filter(pending -> !pending.isRunningOnThisThread()).toList()).isEmpty()) {
+            others.forEach(PendingClose::closeOrAwait);
         }
+    }
+
+    // True inside a cursor close, for example in a MongoDB command listener
+    private boolean isRunningAPendingClose() {
+        return pendingCloses.stream().anyMatch(PendingClose::isRunningOnThisThread);
     }
 
     // Runs once, on whichever thread claims it first. The caller it was returned to waits for it either way and throws
@@ -1440,6 +1453,7 @@ public final class ChangeStreamSubscriptions {
         private final AtomicBoolean claimed = new AtomicBoolean();
         private final CountDownLatch done = new CountDownLatch(1);
         private volatile @Nullable RuntimeException failure;
+        private volatile @Nullable Thread runningThread;
 
         private PendingClose(Runnable close) {
             this.close = close;
@@ -1460,13 +1474,19 @@ public final class ChangeStreamSubscriptions {
                 return;
             }
             try {
+                runningThread = Thread.currentThread();
                 close.run();
             } catch (RuntimeException e) {
                 failure = e;
             } finally {
+                runningThread = null;
                 pendingCloses.remove(this);
                 done.countDown();
             }
+        }
+
+        private boolean isRunningOnThisThread() {
+            return runningThread == Thread.currentThread();
         }
     }
 

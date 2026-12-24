@@ -43,24 +43,30 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.BrokenBarrierException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
 /**
  * Closing a change stream cursor waits for the server. A pause and a cancel of one subscription must not keep a call for
  * another subscription waiting while that close is held. A shutdown does wait for the close of an earlier cancel or an
- * earlier shutdown.
+ * earlier shutdown. A shutdown called from inside a close returns, though, when waiting would be a wait for its own thread.
  */
 @Testcontainers
 @Timeout(60)
@@ -75,13 +81,14 @@ class SpringMongoSubscriptionModelStuckCursorCloseTest {
     private static final ReplicaSetReadyMongoDBContainer mongoDBContainer = ReplicaSetReadyMongoDBContainer.withDefaultVersion();
 
     private final AtomicBoolean holdTheCloseOfTheNextCursor = new AtomicBoolean();
-    // Only the close that this thread makes is held, never the one the run makes of its own cursor on its way out
-    private final AtomicReference<Thread> threadWhoseCloseIsHeld = new AtomicReference<>();
+    // Only a close made by one of these threads runs anything, never the one the run makes of its own cursor on its way out
+    private final Map<Thread, Runnable> whatACloseRunsOn = new ConcurrentHashMap<>();
     private final CountDownLatch closeEntered = new CountDownLatch(1);
     private final CountDownLatch closeMayReturn = new CountDownLatch(1);
     private final List<String> holdsThatTimedOut = new CopyOnWriteArrayList<>();
     private final ExecutorService subscriptionExecutor = Executors.newCachedThreadPool();
-    private final ExecutorService threads = Executors.newCachedThreadPool();
+    // Daemon threads, so a call that never returns doesn't keep the JVM alive
+    private final ExecutorService threads = Executors.newCachedThreadPool(Thread.ofPlatform().daemon().factory());
     private MongoClient mongoClient;
     private SpringMongoSubscriptionModel model;
 
@@ -102,10 +109,15 @@ class SpringMongoSubscriptionModelStuckCursorCloseTest {
     @AfterEach
     void shut_down() {
         closeMayReturn.countDown();
-        model.shutdown();
-        threads.shutdownNow();
-        subscriptionExecutor.shutdownNow();
-        mongoClient.close();
+        // Off this thread, since a test that failed on a deadlock leaves a shutdown that never returns
+        Future<?> shutdown = threads.submit(() -> model.shutdown());
+        try {
+            assertThat(shutdown).as("shutdown of the model after the test").succeedsWithin(HOW_LONG_SETUP_MAY_TAKE);
+        } finally {
+            threads.shutdownNow();
+            subscriptionExecutor.shutdownNow();
+            mongoClient.close();
+        }
         assertThat(holdsThatTimedOut).as("holds of a cursor that ran out of time instead of being let go by the test").isEmpty();
     }
 
@@ -205,6 +217,84 @@ class SpringMongoSubscriptionModelStuckCursorCloseTest {
         assertThat(cancel).as("the cancel once the close returned").succeedsWithin(HOW_LONG_SETUP_MAY_TAKE);
     }
 
+    @Test
+    void a_shutdown_called_from_inside_the_cursor_close_of_a_cancel_returns() throws Exception {
+        // Given
+        String held = UUID.randomUUID().toString();
+        subscribeWithACursorWhoseCloseIsHeld(held);
+        CountDownLatch shutdownInTheCloseReturned = new CountDownLatch(1);
+
+        // When
+        Future<?> cancel = onAThreadWhoseCloseRuns(() -> model.cancelSubscription(held), () -> {
+            model.shutdown();
+            shutdownInTheCloseReturned.countDown();
+        });
+
+        // Then
+        assertThat(shutdownInTheCloseReturned.await(HOW_LONG_A_CALL_MAY_TAKE.toSeconds(), TimeUnit.SECONDS))
+                .as("shutdown() called inside the close of the cancel returned").isTrue();
+        assertThat(cancel).as("the cancel whose close shut the model down").succeedsWithin(HOW_LONG_A_CALL_MAY_TAKE);
+    }
+
+    @Test
+    void a_shutdown_called_from_inside_a_cursor_close_that_another_shutdown_waits_for_returns() throws Exception {
+        // Given
+        String held = UUID.randomUUID().toString();
+        subscribeWithACursorWhoseCloseIsHeld(held);
+        CountDownLatch otherShutdownIsWaiting = new CountDownLatch(1);
+        CountDownLatch shutdownInTheCloseReturned = new CountDownLatch(1);
+        Future<?> cancel = onAThreadWhoseCloseRuns(() -> model.cancelSubscription(held), () -> {
+            awaitTheTest(otherShutdownIsWaiting);
+            model.shutdown();
+            shutdownInTheCloseReturned.countDown();
+        });
+        assertThatTheCloseIsHeld(cancel);
+        AtomicReference<Thread> otherThread = new AtomicReference<>();
+        Future<?> otherShutdown = threads.submit(() -> {
+            otherThread.set(Thread.currentThread());
+            model.shutdown();
+        });
+        // No longer running means its shutdown has begun, and a waiting thread then means it waits for the close
+        await("other shutdown waiting for the close").atMost(HOW_LONG_SETUP_MAY_TAKE)
+                .until(() -> !model.isRunning() && otherThread.get().getState() == Thread.State.WAITING);
+        assertThat(otherShutdown.isDone()).as("other shutdown returned while the close is held").isFalse();
+
+        // When
+        otherShutdownIsWaiting.countDown();
+
+        // Then
+        assertThat(shutdownInTheCloseReturned.await(HOW_LONG_A_CALL_MAY_TAKE.toSeconds(), TimeUnit.SECONDS))
+                .as("shutdown() called inside the close returned").isTrue();
+        assertThat(cancel).as("the cancel whose close shut the model down").succeedsWithin(HOW_LONG_A_CALL_MAY_TAKE);
+        assertThat(otherShutdown).as("the shutdown that waited for the close").succeedsWithin(HOW_LONG_A_CALL_MAY_TAKE);
+    }
+
+    @Test
+    void shutdowns_called_from_inside_two_concurrent_cursor_closes_all_return() throws Exception {
+        // Given
+        String first = UUID.randomUUID().toString();
+        String second = UUID.randomUUID().toString();
+        subscribeWithACursorWhoseCloseIsHeld(first);
+        subscribeWithACursorWhoseCloseIsHeld(second);
+        CyclicBarrier bothInsideTheirClose = new CyclicBarrier(2);
+        CountDownLatch shutdownsInTheClosesReturned = new CountDownLatch(2);
+        Runnable shutDownOnceBothAreInside = () -> {
+            awaitTheOtherClose(bothInsideTheirClose);
+            model.shutdown();
+            shutdownsInTheClosesReturned.countDown();
+        };
+
+        // When
+        Future<?> firstCancel = onAThreadWhoseCloseRuns(() -> model.cancelSubscription(first), shutDownOnceBothAreInside);
+        Future<?> secondCancel = onAThreadWhoseCloseRuns(() -> model.cancelSubscription(second), shutDownOnceBothAreInside);
+
+        // Then
+        assertThat(shutdownsInTheClosesReturned.await(HOW_LONG_A_CALL_MAY_TAKE.toSeconds(), TimeUnit.SECONDS))
+                .as("both shutdown() calls made inside the closes returned").isTrue();
+        assertThat(firstCancel).as("the first cancel").succeedsWithin(HOW_LONG_A_CALL_MAY_TAKE);
+        assertThat(secondCancel).as("the second cancel").succeedsWithin(HOW_LONG_A_CALL_MAY_TAKE);
+    }
+
     private void subscribeWithACursorWhoseCloseIsHeld(String subscriptionId) {
         holdTheCloseOfTheNextCursor.set(true);
         Subscription subscription = model.subscribe(subscriptionId, StartAt.now(), __ -> {
@@ -214,10 +304,36 @@ class SpringMongoSubscriptionModelStuckCursorCloseTest {
     }
 
     private Future<?> onTheThreadWhoseCloseIsHeld(Runnable call) {
+        return onAThreadWhoseCloseRuns(call, () -> awaitTheTest(closeMayReturn));
+    }
+
+    private Future<?> onAThreadWhoseCloseRuns(Runnable call, Runnable inTheClose) {
         return threads.submit(() -> {
-            threadWhoseCloseIsHeld.set(Thread.currentThread());
-            call.run();
+            whatACloseRunsOn.put(Thread.currentThread(), inTheClose);
+            try {
+                call.run();
+            } finally {
+                whatACloseRunsOn.remove(Thread.currentThread());
+            }
         });
+    }
+
+    private void awaitTheTest(CountDownLatch latch) {
+        try {
+            if (!latch.await(30, TimeUnit.SECONDS)) {
+                holdsThatTimedOut.add("close()");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static void awaitTheOtherClose(CyclicBarrier barrier) {
+        try {
+            barrier.await(HOW_LONG_SETUP_MAY_TAKE.toSeconds(), TimeUnit.SECONDS);
+        } catch (InterruptedException | BrokenBarrierException | TimeoutException e) {
+            throw new IllegalStateException("The other close was never entered", e);
+        }
     }
 
     private void assertThatTheCloseIsHeld(Future<?> call) throws InterruptedException {
@@ -260,18 +376,19 @@ class SpringMongoSubscriptionModelStuckCursorCloseTest {
     }
 
     private MongoChangeStreamCursor<?> cursorWhoseCloseIsHeld(MongoChangeStreamCursor<?> cursor) {
+        CountDownLatch thisCloseEntered = new CountDownLatch(1);
         return (MongoChangeStreamCursor<?>) Proxy.newProxyInstance(MongoChangeStreamCursor.class.getClassLoader(), new Class<?>[]{MongoChangeStreamCursor.class}, (proxy, method, args) -> {
-            if (method.getName().equals("close") && Thread.currentThread() == threadWhoseCloseIsHeld.get()) {
+            Runnable inTheClose = method.getName().equals("close") ? whatACloseRunsOn.get(Thread.currentThread()) : null;
+            if (inTheClose != null) {
                 closeEntered.countDown();
-                if (!closeMayReturn.await(30, TimeUnit.SECONDS)) {
-                    holdsThatTimedOut.add("close()");
-                }
+                thisCloseEntered.countDown();
+                inTheClose.run();
             }
             Object result = invoke(cursor, method, args);
             // The run closes its own cursor once it sees it was closed. Keeping its read from returning until the call under
-            // test is inside close() makes that call, not the run, the one whose close is held
-            if (method.getName().equals("tryNext") && threadWhoseCloseIsHeld.get() != null) {
-                closeEntered.await(HOW_LONG_SETUP_MAY_TAKE.toSeconds(), TimeUnit.SECONDS);
+            // test is inside close() of this cursor makes that call, not the run, the one whose close is held
+            if (method.getName().equals("tryNext") && !whatACloseRunsOn.isEmpty()) {
+                thisCloseEntered.await(HOW_LONG_SETUP_MAY_TAKE.toSeconds(), TimeUnit.SECONDS);
             }
             return result;
         });
