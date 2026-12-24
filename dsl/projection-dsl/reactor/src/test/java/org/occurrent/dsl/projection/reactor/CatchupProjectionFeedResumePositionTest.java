@@ -51,6 +51,7 @@ import java.util.function.BiFunction;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.awaitility.Awaitility.await;
 import static org.occurrent.dsl.projection.reactor.ResumePositionFixtures.converter;
 
 /**
@@ -181,6 +182,9 @@ class CatchupProjectionFeedResumePositionTest {
         CompletableFuture<Void> liveCopyOfReplayed = first.acceptAndWait(new Counted("2")).toFuture();
         first.catchUp().block(TIMEOUT);
         assertThat(liveCopyOfReplayed).succeedsWithin(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        // The marker is confirmed after the buffered payload's delivery is acknowledged, so a restart before that reads an unconfirmed marker
+        await().atMost(TIMEOUT).untilAsserted(() -> assertThat(marker.read("counter").block(TIMEOUT))
+                .extracting(Checkpoint::asString).isEqualTo(GlobalCheckpoint.of(2).asString()));
 
         log.append("3");
         RecordingReplayAwareView afterTheMarker = new RecordingReplayAwareView();
