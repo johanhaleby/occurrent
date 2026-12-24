@@ -25,6 +25,7 @@ import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.occurrent.subscription.CatchupListener;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
@@ -40,6 +41,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -48,7 +50,8 @@ import static org.awaitility.Awaitility.await;
 
 /**
  * A resume of x runs its parked replay on a thread of its own. When that thread can't be started, x stays paused with its
- * replay parked, so a later resume runs it and a cancel ends it.
+ * replay parked, so a later resume runs it and a cancel ends it. That also holds when a failure strikes while the launch
+ * is rolled back, or before any thread is asked for. A first launch that fails this way leaves its id not running.
  */
 @DisplayName("StreamCatchupParkedReplayWhoseThreadCannotBeStarted")
 @DisplayNameGeneration(ReplaceUnderscores.class)
@@ -60,7 +63,7 @@ class StreamCatchupParkedReplayWhoseThreadCannotBeStartedTest {
     private final CopyOnWriteArrayList<String> idsDeliveredToX = new CopyOnWriteArrayList<>();
     private InMemorySubscriptionModel inMemory;
     private InMemoryEventStore eventStore;
-    private StreamCatchupSubscriptionModel model;
+    private ModelWhoseHandoverLockCanFail model;
     private ThreadFactory workingThreads;
     private List<CloudEvent> history;
     private Subscription handle;
@@ -69,7 +72,7 @@ class StreamCatchupParkedReplayWhoseThreadCannotBeStartedTest {
     void create_a_running_model_with_a_parked_replay_of_x() {
         inMemory = new InMemorySubscriptionModel();
         eventStore = new InMemoryEventStore(inMemory).withoutStreamPosition();
-        model = new StreamCatchupSubscriptionModel(new HookedSubscriptionModel(inMemory), eventStore, new CatchupSubscriptionModelConfig(100));
+        model = new ModelWhoseHandoverLockCanFail(new HookedSubscriptionModel(inMemory), eventStore);
         workingThreads = model.replayThreads;
         history = List.of(write(), write(), write());
         model.stop();
@@ -80,6 +83,9 @@ class StreamCatchupParkedReplayWhoseThreadCannotBeStartedTest {
 
     @AfterEach
     void shut_down() throws Exception {
+        model.handoverLockFailure = null;
+        model.runBeforeThePark(() -> {
+        });
         CompletableFuture.runAsync(() -> {
             model.shutdown();
             inMemory.shutdown();
@@ -106,12 +112,7 @@ class StreamCatchupParkedReplayWhoseThreadCannotBeStartedTest {
         assertThatCode(() -> model.resumeSubscription(X)).as("a second resume of x, once threads can be started").doesNotThrowAnyException();
 
         // Then
-        assertThat(handle.waitUntilStarted(Duration.ofSeconds(10))).as("whether the handle of x started").isTrue();
-        CloudEvent writtenAfterwards = write();
-        List<String> expected = new ArrayList<>(history.stream().map(CloudEvent::getId).toList());
-        expected.add(writtenAfterwards.getId());
-        await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
-                assertThat(idsDeliveredToX).as("the history and the live event delivered to x").containsExactlyElementsOf(expected));
+        assertThatXReplaysTheHistoryAndGoesLive();
     }
 
     @Test
@@ -133,11 +134,113 @@ class StreamCatchupParkedReplayWhoseThreadCannotBeStartedTest {
                         .containsExactlyElementsOf(history.stream().map(CloudEvent::getId).toList()));
     }
 
+    @Test
+    void x_stays_paused_and_can_be_resumed_when_parking_it_again_fails_after_the_thread_start_failed() {
+        // Given
+        OutOfMemoryError threadFailure = new OutOfMemoryError("unable to create native thread");
+        model.runBeforeThePark(() -> {
+            throw new OutOfMemoryError("no memory to park the replay");
+        });
+
+        // When
+        Throwable thrown = resumeWithoutAThread(threadFailure);
+
+        // Then
+        assertThatXIsLeftPaused(thrown, threadFailure);
+
+        // When
+        model.runBeforeThePark(() -> {
+        });
+        model.replayThreads = workingThreads;
+        assertThatCode(() -> model.resumeSubscription(X)).as("a second resume of x, once nothing fails").doesNotThrowAnyException();
+
+        // Then
+        assertThatXReplaysTheHistoryAndGoesLive();
+    }
+
+    @Test
+    void x_stays_paused_and_can_be_resumed_when_the_rollback_cannot_take_the_handover_lock() {
+        // Given
+        OutOfMemoryError threadFailure = new OutOfMemoryError("unable to create native thread");
+        failTheThreadStartAndThenTheHandoverLock(threadFailure);
+
+        // When
+        Throwable thrown = catchThrowable(() -> model.resumeSubscription(X));
+
+        // Then
+        assertThatXIsLeftPaused(thrown, threadFailure);
+
+        // When
+        model.handoverLockFailure = null;
+        model.replayThreads = workingThreads;
+        assertThatCode(() -> model.resumeSubscription(X)).as("a second resume of x, once nothing fails").doesNotThrowAnyException();
+
+        // Then
+        assertThatXReplaysTheHistoryAndGoesLive();
+    }
+
+    @Test
+    void a_first_subscribe_leaves_its_id_not_running_when_the_rollback_cannot_take_the_handover_lock() {
+        // Given
+        String y = "y";
+        OutOfMemoryError threadFailure = new OutOfMemoryError("unable to create native thread");
+        failTheThreadStartAndThenTheHandoverLock(threadFailure);
+
+        // When
+        Throwable thrown = catchThrowable(() -> model.subscribe(y, StartAtTime.beginningOfTime(), event -> {
+        }));
+
+        // Then
+        assertThat(thrown).as("what the subscribe of y threw").isNotNull();
+        assertThat(model.isRunning(y)).as("whether y runs when no thread replays it").isFalse();
+    }
+
+    @Test
+    void x_stays_paused_and_can_be_resumed_when_its_catchup_listener_throws_and_parking_it_fails() {
+        // Given
+        AtomicBoolean listenerFails = new AtomicBoolean(true);
+        model.listenForCatchup(X, new CatchupListener() {
+            @Override
+            public void catchupStarted(Object episode) {
+                if (listenerFails.get()) {
+                    throw new IllegalStateException("the listener fails as the replay starts");
+                }
+            }
+
+            @Override
+            public void historyRead(Object episode) {
+            }
+        });
+        model.runBeforeThePark(() -> {
+            throw new OutOfMemoryError("no memory to park the replay");
+        });
+
+        // When
+        catchThrowable(() -> model.resumeSubscription(X));
+
+        // Then
+        assertThat(model.isRunning(X)).as("whether x runs when no thread replays it").isFalse();
+        assertThat(model.isPaused(X)).as("whether x is paused").isTrue();
+
+        // When
+        listenerFails.set(false);
+        model.runBeforeThePark(() -> {
+        });
+        assertThatCode(() -> model.resumeSubscription(X)).as("a second resume of x, once nothing fails").doesNotThrowAnyException();
+
+        // Then
+        assertThatXReplaysTheHistoryAndGoesLive();
+    }
+
     private void assertThatAFailedResumeLeavesXPaused(Throwable failure) {
         // When
         Throwable thrown = resumeWithoutAThread(failure);
 
         // Then
+        assertThatXIsLeftPaused(thrown, failure);
+    }
+
+    private void assertThatXIsLeftPaused(Throwable thrown, Throwable failure) {
         assertThat(thrown).as("what the resume of x threw").isSameAs(failure);
         assertThat(model.isRunning(X)).as("whether x runs when no thread replays it").isFalse();
         assertThat(model.isPaused(X)).as("whether x is paused").isTrue();
@@ -155,10 +258,45 @@ class StreamCatchupParkedReplayWhoseThreadCannotBeStartedTest {
         return catchThrowable(() -> model.resumeSubscription(X));
     }
 
+    private void assertThatXReplaysTheHistoryAndGoesLive() {
+        assertThat(handle.waitUntilStarted(Duration.ofSeconds(10))).as("whether the handle of x started").isTrue();
+        CloudEvent writtenAfterwards = write();
+        List<String> expected = new ArrayList<>(history.stream().map(CloudEvent::getId).toList());
+        expected.add(writtenAfterwards.getId());
+        await().atMost(10, TimeUnit.SECONDS).untilAsserted(() ->
+                assertThat(idsDeliveredToX).as("the history and the live event delivered to x").containsExactlyElementsOf(expected));
+    }
+
+    // The handover lock fails from the failed thread start on, so the launch can take it and its rollback cannot
+    private void failTheThreadStartAndThenTheHandoverLock(Error threadFailure) {
+        model.replayThreads = runnable -> {
+            model.handoverLockFailure = new OutOfMemoryError("no memory to take the handover lock");
+            throw threadFailure;
+        };
+    }
+
     private CloudEvent write() {
         CloudEvent event = CloudEventBuilder.v1().withId(UUID.randomUUID().toString()).withSource(URI.create("urn:test")).withType("test.event").withTime(OffsetDateTime.now()).build();
         eventStore.write(UUID.randomUUID().toString(), List.of(event));
         return event;
+    }
+
+    private static final class ModelWhoseHandoverLockCanFail extends StreamCatchupSubscriptionModel {
+
+        private volatile Error handoverLockFailure;
+
+        private ModelWhoseHandoverLockCanFail(HookedSubscriptionModel subscriptionModel, InMemoryEventStore eventStore) {
+            super(subscriptionModel, eventStore, new CatchupSubscriptionModelConfig(100));
+        }
+
+        @Override
+        protected HandoverLock lockHandover(String subscriptionId) {
+            Error failure = handoverLockFailure;
+            if (failure != null) {
+                throw failure;
+            }
+            return super.lockHandover(subscriptionId);
+        }
     }
 
     private static Executor daemonExecutor(String name) {
