@@ -23,6 +23,7 @@ import org.occurrent.cloudevents.EventMetadata;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.Subscription;
+import org.occurrent.subscription.api.blocking.SubscriptionModel;
 import org.occurrent.subscription.blocking.durable.DurableSubscriptionModel;
 
 import java.util.function.Consumer;
@@ -52,15 +53,31 @@ import static java.util.Objects.requireNonNull;
  * such as {@link StartAt#now()} restarts from there again after a crash rather than resuming, and whatever failed
  * to publish just before the crash is skipped. Pass an explicit {@code startAt} only when the caller tracks its own
  * resume position durably, or accept that restarting loses that guarantee.
+ * <p>
+ * You can also pass a model that wraps a {@code DurableSubscriptionModel}, such as a competing consumer model. See
+ * {@link CloudEventForwarder} for what that requires.
  */
 public class DomainEventForwarder<E> {
 
-    private final DurableSubscriptionModel subscriptionModel;
+    private final SubscriptionModel subscriptionModel;
     private final CloudEventConverter<E> converter;
     private final DomainEventSink<E> sink;
 
     public DomainEventForwarder(DurableSubscriptionModel subscriptionModel, CloudEventConverter<E> converter, DomainEventSink<E> sink) {
         this.subscriptionModel = requireNonNull(subscriptionModel, DurableSubscriptionModel.class.getSimpleName() + " cannot be null");
+        this.converter = requireNonNull(converter, CloudEventConverter.class.getSimpleName() + " cannot be null");
+        this.sink = requireNonNull(sink, DomainEventSink.class.getSimpleName() + " cannot be null");
+    }
+
+    /**
+     * Forward from a subscription model that wraps a {@link DurableSubscriptionModel}.
+     *
+     * @throws IllegalArgumentException if {@code subscriptionModel} is not a {@link DurableSubscriptionModel} and its
+     *                                  {@code SubscriptionModelWrapper} chain has none, which includes a chain that
+     *                                  loops back on itself
+     */
+    public DomainEventForwarder(SubscriptionModel subscriptionModel, CloudEventConverter<E> converter, DomainEventSink<E> sink) {
+        this.subscriptionModel = CloudEventForwarder.requireDurable(subscriptionModel);
         this.converter = requireNonNull(converter, CloudEventConverter.class.getSimpleName() + " cannot be null");
         this.sink = requireNonNull(sink, DomainEventSink.class.getSimpleName() + " cannot be null");
     }
