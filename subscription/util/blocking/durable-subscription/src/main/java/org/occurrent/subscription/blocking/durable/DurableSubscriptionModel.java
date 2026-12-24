@@ -33,6 +33,7 @@ import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.UnsupportedStartAtException;
 import org.occurrent.subscription.api.blocking.*;
 import org.occurrent.subscription.api.blocking.StartRefusalReportingSubscriptions.StartRefusalListener;
+import org.occurrent.subscription.api.blocking.internal.DrainingSubscriptions;
 import org.occurrent.subscription.util.predicate.EveryN;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -269,7 +270,7 @@ import static org.occurrent.subscription.util.predicate.EveryN.everyEvent;
  */
 @NullMarked
 public class DurableSubscriptionModel implements CheckpointAwareSubscriptionModel, SubscriptionModelWrapper, RepositionableSubscriptions, PreparedResumeSubscriptions, CommitOrderedSubscriptions,
-        RedeliveringSubscriptions, StartRefusalReportingSubscriptions {
+        RedeliveringSubscriptions, StartRefusalReportingSubscriptions, DrainingSubscriptions {
 
     private static final Logger log = LoggerFactory.getLogger(DurableSubscriptionModel.class);
 
@@ -2090,6 +2091,12 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
     @Override
     public void pauseSubscription(String subscriptionId) {
         getWrappedSubscriptionModel().pauseSubscription(subscriptionId);
+    }
+
+    // The checkpoint is saved inside the wrapped model's delivery, so its drain covers the save
+    @Override
+    public Optional<CompletableFuture<Void>> drained(String subscriptionId) {
+        return getWrappedSubscriptionModel() instanceof DrainingSubscriptions wrapped ? wrapped.drained(subscriptionId) : Optional.empty();
     }
 
     /**
