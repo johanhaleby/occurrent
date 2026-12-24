@@ -19,6 +19,7 @@ package org.occurrent.subscription.push.reactor;
 import io.cloudevents.CloudEvent;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
+import org.occurrent.cloudevents.OccurrentCloudEventExtension;
 import org.occurrent.eventstore.api.PositionRange;
 import org.occurrent.eventstore.api.reactor.PositionOrderedReader;
 import org.occurrent.filter.Filter;
@@ -161,7 +162,10 @@ import java.util.function.Supplier;
  * again in this process deletes it once more and replays from the beginning. A catch-up that failed because the
  * checkpoint stored under the id is not a catch-up marker, such as a durable subscription's, does not delete that
  * checkpoint, but a cancel deletes it, even when something else still uses it. After a restart a catch-up that reads a
- * marker the store still holds resumes after it and does not replay a failed event at or below it. The marker is
+ * marker the store still holds resumes after it. An event at or below the marker that the write path offered and the
+ * subscription did not apply, such as one whose handler failed, makes the subscription store the marker as unconfirmed
+ * again, unless a delete of it succeeded first, so the next catch-up replays the whole history. When that write
+ * and every delete fail, a catch-up that reads the marker does not replay that event. The marker is
  * written twice, first as unconfirmed, which a catch-up in any process reads as no marker and so replays the whole
  * history, and then as the marker itself once the first write succeeded. An error from the first write fails the
  * catch-up, and an error from the second is logged and does not. Deleting the marker
@@ -306,6 +310,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         Filter replayFilter = ReplayFilters.replayFilterFor(filter);
 
         ReactiveHandover<CloudEvent, CloudEventKey> handover = ReactiveHandover.create(action, CloudEventKey::of, options, "subscription");
+        UnhandledLiveEvents unhandled = new UnhandledLiveEvents();
 
         // Register on the live feed first, so events committing during the replay are buffered in the sink, not
         // lost. PushSubscriptionModel.accept(..), the write path, buffers through acceptReportingDelivery(..).
@@ -316,8 +321,10 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         // decides, and DELIVERED for a handler's own exception. The blocking stack refuses any
         // RuntimeException once its catch-up has failed for good, and reports REFUSED only while the handover is still
         // registered for the id.
+        // The write path offers an event once, so one it does not get handled is noted against the marker, since a
+        // replay can still bring back one at or below the head. A broker offers it again, so its outcomes are not.
         RegisteringSubscribable.RoutingAction routingAction = (cloudEvent, bufferIfNotLive) ->
-                (bufferIfNotLive ? handover.acceptReportingDelivery(cloudEvent) : handover.acceptIfLive(cloudEvent))
+                (bufferIfNotLive ? notingUnhandled(subscriptionId, unhandled, cloudEvent, handover.acceptReportingDelivery(cloudEvent)) : handover.acceptIfLive(cloudEvent))
                 .onErrorMap(ReactiveHandover.PreDispatchRefusalException.class, e -> e.thrownBy(handover)
                         ? new RegisteringSubscribable.RoutingAction.Refusal(e, handover.refusesPermanently())
                         // A different handover refused, which this handler reached by calling into it. This
@@ -332,7 +339,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         // it by identity, which keeps a finishing replay from evicting the launcher a cancelSubscription(id) plus
         // subscribe(id, ..) already put there for a different attempt.
         AtomicReference<Supplier<Sinks.One<Boolean>>> ownLaunch = new AtomicReference<>();
-        Supplier<Sinks.One<Boolean>> launch = () -> launchReplay(subscriptionId, handover, replayFilter, ownLaunch);
+        Supplier<Sinks.One<Boolean>> launch = () -> launchReplay(subscriptionId, handover, replayFilter, unhandled, ownLaunch);
         ownLaunch.set(launch);
         Sinks.One<Boolean> replay;
         // Held across the live-feed registration and everything this subscribe installs, so a cancelSubscription
@@ -353,7 +360,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     // a stop errors the pipeline before that, so an interrupted replay left it untouched. A replay that finished is
     // never relaunched, which is the case that would fail.
     private Sinks.One<Boolean> launchReplay(String subscriptionId, ReactiveHandover<CloudEvent, CloudEventKey> handover, Filter replayFilter,
-                                            AtomicReference<Supplier<Sinks.One<Boolean>>> ownLaunch) {
+                                            UnhandledLiveEvents unhandled, AtomicReference<Supplier<Sinks.One<Boolean>>> ownLaunch) {
         // Registered before the replay is handed to the handover, which subscribes it on boundedElastic straight away.
         // isRunning(id) and keepReplaying() therefore answer for this subscription from the moment subscribe returns,
         // rather than from whenever that pipeline happens to get scheduled.
@@ -447,7 +454,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
             public Mono<Void> confirmCaughtUp() {
                 // Queued behind the marker write and ahead of any forget a later failure queues, so that forget
                 // deletes what this stores
-                return Mono.defer(() -> afterTheLastMarkerOperation(subscriptionId, confirmMarker(subscriptionId, attempt, attemptStart.get().head())));
+                return Mono.defer(() -> confirmUnlessUnhandled(subscriptionId, unhandled, attempt, attemptStart.get().head()));
             }
 
             @Override
@@ -1085,6 +1092,77 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
                     log.warn("Could not confirm the catch-up marker of subscription {}, so the next catch-up of it may replay its whole history", subscriptionId, error);
                     return Mono.empty();
                 });
+    }
+
+    // Live events at or below the head that the write path offered and this subscription did not handle, and the
+    // marker that was confirmed over them, read and changed only under this model's monitor. One per subscribe, since its handover
+    // confirms at most one attempt. A replay that finished is never launched again.
+    private static final class UnhandledLiveEvents {
+        private long lowestPosition = Long.MAX_VALUE;
+        private long confirmedAttempt = -1;
+        private long confirmedHead = -1;
+        private boolean reopened;
+    }
+
+    // Counts an error and a false alike, since neither handled the event and the write path does not offer it again
+    private Mono<Boolean> notingUnhandled(String subscriptionId, UnhandledLiveEvents unhandled, CloudEvent event, Mono<Boolean> delivery) {
+        return delivery
+                .doOnNext(delivered -> {
+                    if (!delivered) {
+                        noteUnhandled(subscriptionId, unhandled, event);
+                    }
+                })
+                .doOnError(__ -> noteUnhandled(subscriptionId, unhandled, event));
+    }
+
+    // Decided and queued under the monitor noteUnhandled takes, so an event noted first keeps the marker unconfirmed
+    // and an event noted after it is queued reopens it after the confirmation
+    private synchronized Mono<Void> confirmUnlessUnhandled(String subscriptionId, UnhandledLiveEvents unhandled, long attempt, long head) {
+        if (unhandled.lowestPosition <= head) {
+            log.warn("A live event at or below the catch-up marker of subscription {} was not handled, so the marker stays unconfirmed and the next catch-up of it replays its whole history", subscriptionId);
+            return Mono.empty();
+        }
+        unhandled.confirmedAttempt = attempt;
+        unhandled.confirmedHead = head;
+        return afterTheLastMarkerOperation(subscriptionId, confirmMarker(subscriptionId, attempt, head));
+    }
+
+    // An event at or below a confirmed head that was not handled is one a later catch-up resuming after that head never
+    // replays, and the delete a failure or a cancel runs can fail, so the marker goes back to unconfirmed first. An
+    // event without a readable position counts as at or below it. Subscribed outside the monitor, which only decides
+    // and queues.
+    private void noteUnhandled(String subscriptionId, UnhandledLiveEvents unhandled, CloudEvent event) {
+        reopenIfConfirmedOver(subscriptionId, unhandled, readablePosition(event))
+                .subscribe(null, error -> log.error("Could not store the catch-up marker of subscription {} as unconfirmed after a live event at or "
+                        + "below it was not handled. If deleting the marker fails too, the next catch-up of it resumes after the marker and never "
+                        + "delivers that event.", subscriptionId, error));
+    }
+
+    private synchronized Mono<Void> reopenIfConfirmedOver(String subscriptionId, UnhandledLiveEvents unhandled, long position) {
+        unhandled.lowestPosition = Math.min(unhandled.lowestPosition, position);
+        if (unhandled.confirmedAttempt < 0 || unhandled.reopened || position > unhandled.confirmedHead) {
+            return Mono.empty();
+        }
+        unhandled.reopened = true;
+        return afterTheLastMarkerOperation(subscriptionId, reopenMarker(subscriptionId, unhandled.confirmedAttempt, unhandled.confirmedHead));
+    }
+
+    // Run only as a queued marker operation. Stores nothing once a later attempt wrote its own marker or a delete
+    // succeeded. Stores it after a delete that failed, so a restart after that delete replays the whole history.
+    private Mono<Void> reopenMarker(String subscriptionId, long attempt, long head) {
+        CheckpointStorage marker = catchupMarker;
+        return marker == null ? Mono.empty() : Mono.defer(() -> {
+            Long newestWriter = newestMarkerWriteAttempts.get(subscriptionId);
+            return newestWriter == null || newestWriter != attempt ? Mono.<Void>empty() : marker.save(subscriptionId, CatchupMarkers.unconfirmed(head)).then();
+        });
+    }
+
+    private static long readablePosition(CloudEvent event) {
+        try {
+            return OccurrentCloudEventExtension.getPosition(event);
+        } catch (RuntimeException e) {
+            return 0;
+        }
     }
 
     // The stored position a catch-up resumes after, null when there is none, and the head read before its replay
