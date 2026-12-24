@@ -1597,16 +1597,9 @@ public class SpringMongoSubscriptionModelTest {
 
         @Test
         void start_throws_the_refusal_of_a_subscription_made_while_stopped_whose_position_answers_a_global_checkpoint() {
-            // Given a stopped model whose resume holds its monitor until the run is gone
+            // Given a stopped model
             String subscriptionId = UUID.randomUUID().toString();
-            SpringMongoSubscriptionModel model = new SpringMongoSubscriptionModel(mongoTemplate, eventCollectionName, timeRepresentation, RetryStrategy.none()) {
-                @Override
-                public synchronized Subscription resumeSubscription(String id) {
-                    Subscription resumed = super.resumeSubscription(id);
-                    await().atMost(FIVE_SECONDS).with().pollInterval(Duration.of(10, MILLIS)).until(() -> !isRunning(id));
-                    return resumed;
-                }
-            };
+            SpringMongoSubscriptionModel model = new SpringMongoSubscriptionModel(mongoTemplate, eventCollectionName, timeRepresentation, RetryStrategy.none());
             try {
                 model.stop();
                 model.subscribePaused(subscriptionId, null, StartAt.dynamic(ctx -> StartAt.checkpoint(GlobalCheckpoint.of(7))), __ -> {
@@ -1615,7 +1608,7 @@ public class SpringMongoSubscriptionModelTest {
                 // When it starts and resumes the subscription
                 Throwable thrown = catchThrowable(() -> model.start(true));
 
-                // Then the run was already gone when the resume returned, and start throws the refusal it recorded
+                // Then start throws the refusal it recorded
                 assertThat(thrown).isExactlyInstanceOf(UnsupportedStartAtException.class)
                         .hasMessageContaining("subscription \"" + subscriptionId + "\"");
             } finally {
@@ -1625,22 +1618,14 @@ public class SpringMongoSubscriptionModelTest {
 
         @Test
         void stop_does_not_throw_when_the_refusal_of_a_run_races_the_pause_of_it() throws Exception {
-            // Given a refusal held between the check and the removal, and a model whose first pause releases it and
-            // waits until the run is gone
+            // Given a refusal held between the check and the removal, and held subscriptions whose first pause on the
+            // stopping thread releases it and waits until the run is gone
             String subscriptionId = UUID.randomUUID().toString();
             HoldsTheFirstRefusal holdsTheRefusal = new HoldsTheFirstRefusal();
             ch.qos.logback.classic.Logger modelLogger = (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(SpringMongoSubscriptionModel.class);
-            AtomicBoolean firstPause = new AtomicBoolean(true);
-            SpringMongoSubscriptionModel model = new SpringMongoSubscriptionModel(mongoTemplate, eventCollectionName, timeRepresentation, RetryStrategy.none()) {
-                @Override
-                public void pauseSubscription(String id) {
-                    if (firstPause.getAndSet(false)) {
-                        holdsTheRefusal.release.countDown();
-                        await().atMost(FIVE_SECONDS).with().pollInterval(Duration.of(10, MILLIS)).until(() -> !isRunning(id));
-                    }
-                    super.pauseSubscription(id);
-                }
-            };
+            SpringMongoSubscriptionModel model = new SpringMongoSubscriptionModel(mongoTemplate, eventCollectionName, timeRepresentation, RetryStrategy.none());
+            LetsTheRunGoBeforeTheFirstPause held = new LetsTheRunGoBeforeTheFirstPause(holdsTheRefusal.release);
+            replaceRunningSubscriptionsOf(model, held);
             Level previousLevel = modelLogger.getLevel();
             modelLogger.setLevel(Level.DEBUG);
             modelLogger.addAppender(holdsTheRefusal);
@@ -1648,11 +1633,13 @@ public class SpringMongoSubscriptionModelTest {
                 model.subscribe(subscriptionId, StartAt.dynamic(ctx -> StartAt.checkpoint(GlobalCheckpoint.of(7))), __ -> {
                 });
                 assertThat(holdsTheRefusal.held.await(10, SECONDS)).isTrue();
+                held.pausingOn(Thread.currentThread());
 
                 // When the model is stopped
                 Throwable thrown = catchThrowable(model::stop);
 
                 // Then the pause of a run the refusal was about to remove doesn't fail
+                assertThat(held.runWasGoneAtTheFirstPause()).isTrue();
                 assertThat(thrown).isNull();
             } finally {
                 holdsTheRefusal.release.countDown();
@@ -1663,17 +1650,10 @@ public class SpringMongoSubscriptionModelTest {
         }
 
         @Test
-        void start_throws_the_refusal_of_a_subscription_made_while_stopped_when_the_resume_waits_for_the_handle_to_start() throws Exception {
-            // Given a stopped model whose resume waits for the subscription to start, while start holds the monitor
+        void start_ends_and_throws_the_refusal_of_a_subscription_made_while_stopped() throws Exception {
+            // Given a stopped model
             String subscriptionId = UUID.randomUUID().toString();
-            SpringMongoSubscriptionModel model = new SpringMongoSubscriptionModel(mongoTemplate, eventCollectionName, timeRepresentation, RetryStrategy.none()) {
-                @Override
-                public Subscription resumeSubscription(String id) {
-                    Subscription resumed = super.resumeSubscription(id);
-                    resumed.waitUntilStarted();
-                    return resumed;
-                }
-            };
+            SpringMongoSubscriptionModel model = new SpringMongoSubscriptionModel(mongoTemplate, eventCollectionName, timeRepresentation, RetryStrategy.none());
             ExecutorService starter = Executors.newSingleThreadExecutor();
             try {
                 model.stop();
@@ -1713,24 +1693,12 @@ public class SpringMongoSubscriptionModelTest {
         }
 
         @Test
-        void the_run_of_a_refused_subscription_ends_while_stop_holds_the_monitor_and_a_pause_waits_for_it() throws Exception {
-            // Given a refusal held between the check and the removal, and a model whose first pause releases it and
-            // waits for the run to end
+        void the_run_of_a_refused_subscription_ends_while_the_thread_that_stopped_the_model_holds_its_monitor() throws Exception {
+            // Given a refusal held between the check and the removal
             String subscriptionId = UUID.randomUUID().toString();
             HoldsTheFirstRefusal holdsTheRefusal = new HoldsTheFirstRefusal();
             ch.qos.logback.classic.Logger modelLogger = (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(SpringMongoSubscriptionModel.class);
-            AtomicBoolean firstPause = new AtomicBoolean(true);
-            AtomicBoolean runEndedDuringThePause = new AtomicBoolean();
-            SpringMongoSubscriptionModel model = new SpringMongoSubscriptionModel(mongoTemplate, eventCollectionName, timeRepresentation, RetryStrategy.none()) {
-                @Override
-                public void pauseSubscription(String id) {
-                    super.pauseSubscription(id);
-                    if (firstPause.getAndSet(false)) {
-                        holdsTheRefusal.release.countDown();
-                        runEndedDuringThePause.set(becomesTrueWithinFiveSeconds(() -> activeSubscriptionThreads(this) == 0));
-                    }
-                }
-            };
+            SpringMongoSubscriptionModel model = new SpringMongoSubscriptionModel(mongoTemplate, eventCollectionName, timeRepresentation, RetryStrategy.none());
             Level previousLevel = modelLogger.getLevel();
             modelLogger.setLevel(Level.DEBUG);
             modelLogger.addAppender(holdsTheRefusal);
@@ -1739,11 +1707,16 @@ public class SpringMongoSubscriptionModelTest {
                 });
                 assertThat(holdsTheRefusal.held.await(10, SECONDS)).isTrue();
 
-                // When the model is stopped
-                model.stop();
+                // When a thread that holds the monitor of the model stops it and then lets the refusal go
+                boolean runEndedWhileTheMonitorWasHeld;
+                synchronized (model) {
+                    model.stop();
+                    holdsTheRefusal.release.countDown();
+                    runEndedWhileTheMonitorWasHeld = becomesTrueWithinFiveSeconds(() -> activeSubscriptionThreads(model) == 0);
+                }
 
-                // Then the refusal let go of the run while the pause waited for it
-                assertThat(runEndedDuringThePause).isTrue();
+                // Then the refusal let go of the run without the monitor
+                assertThat(runEndedWhileTheMonitorWasHeld).isTrue();
             } finally {
                 holdsTheRefusal.release.countDown();
                 modelLogger.detachAppender(holdsTheRefusal);
@@ -1754,18 +1727,13 @@ public class SpringMongoSubscriptionModelTest {
 
         @Test
         void start_throws_the_refusal_of_a_run_that_stops_restarting_after_start_found_it_running() {
-            // Given a stopped model whose resume makes the first check of whether the run stopped restarting wait for the
-            // position to answer and the refusal to end the run
+            // Given a stopped model where the run that start resumes makes the first check of whether it stopped restarting
+            // wait for the position to answer and the refusal to end the run
             String subscriptionId = UUID.randomUUID().toString();
             CountDownLatch positionMayAnswer = new CountDownLatch(1);
-            SpringMongoSubscriptionModel model = new SpringMongoSubscriptionModel(mongoTemplate, eventCollectionName, timeRepresentation, RetryStrategy.none()) {
-                @Override
-                public synchronized Subscription resumeSubscription(String id) {
-                    Subscription resumed = super.resumeSubscription(id);
-                    replaceLatchOfTheRunOf(this, id, "stoppedRestartingLatch", own -> new RunsEndsBeforeTheFirstRead(own, positionMayAnswer));
-                    return resumed;
-                }
-            };
+            SpringMongoSubscriptionModel model = new SpringMongoSubscriptionModel(mongoTemplate, eventCollectionName, timeRepresentation, RetryStrategy.none());
+            ReplacesTheStoppedRestartingLatchOfTheNextRun held = new ReplacesTheStoppedRestartingLatchOfTheNextRun(own -> new RunsEndsBeforeTheFirstRead(own, positionMayAnswer));
+            replaceRunningSubscriptionsOf(model, held);
             try {
                 model.stop();
                 model.subscribePaused(subscriptionId, null, StartAt.dynamic(ctx -> {
@@ -1773,6 +1741,7 @@ public class SpringMongoSubscriptionModelTest {
                     return StartAt.checkpoint(GlobalCheckpoint.of(7));
                 }), __ -> {
                 });
+                held.arm();
 
                 // When it starts and resumes the subscription
                 Throwable thrown = catchThrowable(() -> model.start(true));
@@ -2670,6 +2639,77 @@ public class SpringMongoSubscriptionModelTest {
                     t -> assertThat(t).isNull(), t -> assertThat(t).isInstanceOf(ExecutionException.class).hasCauseInstanceOf(UnsupportedStartAtException.class));
         }
 
+    }
+
+    // The held subscriptions, where the first pause on the pausing thread lets the run go and waits until it has removed
+    // itself, so a stop pauses a subscription that was running when it listed it and is gone when it pauses it
+    private static final class LetsTheRunGoBeforeTheFirstPause extends ConcurrentHashMap<String, Object> {
+        private final CountDownLatch letTheRunGo;
+        private final AtomicBoolean first = new AtomicBoolean(true);
+        private volatile Thread pausing;
+        private volatile boolean runWasGone;
+
+        private LetsTheRunGoBeforeTheFirstPause(CountDownLatch letTheRunGo) {
+            this.letTheRunGo = letTheRunGo;
+        }
+
+        void pausingOn(Thread thread) {
+            pausing = thread;
+        }
+
+        boolean runWasGoneAtTheFirstPause() {
+            return runWasGone;
+        }
+
+        @Override
+        public Object computeIfPresent(String key, BiFunction<? super String, ? super Object, ?> remappingFunction) {
+            if (Thread.currentThread() == pausing && first.compareAndSet(true, false)) {
+                letTheRunGo.countDown();
+                runWasGone = becomesTrueWithinTenSeconds(() -> !containsKey(key));
+            }
+            return super.computeIfPresent(key, remappingFunction);
+        }
+
+        private static boolean becomesTrueWithinTenSeconds(Callable<Boolean> condition) {
+            try {
+                await().atMost(Duration.ofSeconds(10)).with().pollInterval(Duration.of(10, MILLIS)).until(condition);
+                return true;
+            } catch (ConditionTimeoutException bound) {
+                return false;
+            }
+        }
+    }
+
+    // The held subscriptions, where the first run put in once armed has its stoppedRestartingLatch replaced before it is,
+    // so a run that start(true) resumes has the replacement before start waits on it
+    private static final class ReplacesTheStoppedRestartingLatchOfTheNextRun extends ConcurrentHashMap<String, Object> {
+        private final UnaryOperator<CountDownLatch> replacement;
+        private final AtomicBoolean armed = new AtomicBoolean();
+
+        private ReplacesTheStoppedRestartingLatchOfTheNextRun(UnaryOperator<CountDownLatch> replacement) {
+            this.replacement = replacement;
+        }
+
+        void arm() {
+            armed.set(true);
+        }
+
+        @Override
+        public Object put(String key, Object value) {
+            if (armed.compareAndSet(true, false)) {
+                try {
+                    Method runOf = value.getClass().getDeclaredMethod("run");
+                    runOf.setAccessible(true);
+                    Object run = runOf.invoke(value);
+                    Field latch = run.getClass().getDeclaredField("stoppedRestartingLatch");
+                    latch.setAccessible(true);
+                    latch.set(run, replacement.apply((CountDownLatch) latch.get(run)));
+                } catch (ReflectiveOperationException e) {
+                    throw new IllegalStateException(e);
+                }
+            }
+            return super.put(key, value);
+        }
     }
 
     // Holds the thread that logs the first refusal of a start position until released
