@@ -259,7 +259,8 @@ public final class ChangeStreamSubscriptions {
             // Without the monitor, since both call the checkpoint's own asString()
             MongoCommons.checkStartPosition(startAt, subscriptionModelContext());
             MongoCommons.refuseCatchupPosition(startAt);
-        } catch (RuntimeException | Error e) {
+        } catch (Throwable e) {
+            // Throwable, since a checkpoint written in Kotlin can throw a checked exception that nothing here declares
             synchronized (monitor) {
                 claimed.remove(subscriptionId, claim);
             }

@@ -52,6 +52,7 @@ import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
+import java.io.IOException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -219,6 +220,34 @@ class NativeMongoSubscriptionModelCustomCheckpointOutsideTheMonitorTest {
         // When, and then
         assertThatThrownBy(() -> subscriptionModel.subscribe("another-id", StartAt.checkpoint(GlobalCheckpoint.of(7)), __ -> {
         })).isExactlyInstanceOf(UnsupportedStartAtException.class);
+    }
+
+    @Test
+    void a_subscribe_whose_custom_checkpoints_string_throws_a_checked_exception_leaves_the_id_free() {
+        // Given a checkpoint whose string throws a checked exception, which a checkpoint written in Kotlin can do
+        String eventCollection = "events-" + UUID.randomUUID();
+        subscriptionModel.shutdown();
+        // Shutting the model down shut its executor down too
+        executor = Executors.newCachedThreadPool();
+        subscriptionModel = new NativeMongoSubscriptionModel(database, eventCollection, TimeRepresentation.RFC_3339_STRING, executor);
+        IOException failure = new IOException("cannot read the position");
+        Checkpoint custom = () -> sneakyThrow(failure);
+
+        // When
+        Throwable thrown = catchThrowable(() -> subscriptionModel.subscribe(SUBSCRIPTION_ID, StartAt.checkpoint(custom), __ -> {
+        }));
+
+        // Then the caller gets that exception, and the id can be used again
+        assertThat(thrown).isSameAs(failure);
+        List<CloudEvent> received = new CopyOnWriteArrayList<>();
+        assertThat(subscriptionModel.subscribe(SUBSCRIPTION_ID, StartAt.now(), received::add).waitUntilStarted(Duration.ofSeconds(10))).isTrue();
+        writeAnEventTo(eventCollection);
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(received).hasSize(1));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T extends Throwable> String sneakyThrow(Throwable throwable) throws T {
+        throw (T) throwable;
     }
 
     @Test
