@@ -157,7 +157,7 @@ class SagaAnnotationRegistrar {
         SagaRunner<E, C> configured = stream ? SagaRunner.stream(subscribable, converter) : SagaRunner.agnostic(subscribable, converter);
         CompetingConsumerStrategy competingConsumerStrategy = resolveSagaCompetingConsumerStrategy();
         SagaRunner<E, C> withStrategy = competingConsumerStrategy == null ? configured : configured.competingConsumerStrategy(competingConsumerStrategy);
-        rejectStoreThatCannotQuarantine(id, config, stateStore);
+        rejectStoreThatCannotRunSaga(id, config, stateStore);
         // Effectively final, so a withheld push saga can close over it and run the same registration later.
         final SagaRunner<E, C> runner = withStrategy;
 
@@ -642,18 +642,15 @@ class SagaAnnotationRegistrar {
         return (CommandDispatcher<C>) dispatcherBean;
     }
 
-    // The runner refuses such a store too, but names only SagaRunnerConfig.disableQuarantine(), which an application on
-    // the starter does not call. The atomic transitions are asked here too, since a push saga under manual mode runs
-    // the runner only when the application starts it, long after the context has started
-    private static void rejectStoreThatCannotQuarantine(String id, SagaRunnerConfig config, SagaStateStore<?> stateStore) {
-        if (config.quarantineAfter().isEmpty()) {
-            return;
+    // Also checked by the runner, but a push saga under manual mode reaches the runner only when the application starts
+    // it, long after the context has started
+    private static void rejectStoreThatCannotRunSaga(String id, SagaRunnerConfig config, SagaStateStore<?> stateStore) {
+        if (!(stateStore instanceof SagaStateStoreSkippedInputs skippedInputs)) {
+            throw new IllegalStateException("@Saga '%s' has a state store %s that does not implement SagaStateStoreSkippedInputs, so an instance could neither hold an event that arrives before its start event, nor record the inputs it skips while quarantined. Implement SagaStateStoreSkippedInputs on the store, as the in-memory and MongoDB stores do. A decorator around such a store has to implement it too and pass each call on.".formatted(id, stateStore.getClass().getName()));
         }
-        if (stateStore instanceof SagaStateStoreSkippedInputs skippedInputs) {
+        if (config.quarantineAfter().isPresent()) {
             skippedInputs.requireAtomicTransitions();
-            return;
         }
-        throw new IllegalStateException("@Saga '%s' quarantines an instance that keeps failing, and its state store %s does not implement SagaStateStoreSkippedInputs, so a quarantined instance could neither record the inputs it skips nor be released. Implement SagaStateStoreSkippedInputs on the store, as the in-memory and MongoDB stores do, or turn quarantine off with occurrent.saga.quarantine-enabled=false.".formatted(id, stateStore.getClass().getName()));
     }
 
     private Duration sagaTimerPollInterval() {

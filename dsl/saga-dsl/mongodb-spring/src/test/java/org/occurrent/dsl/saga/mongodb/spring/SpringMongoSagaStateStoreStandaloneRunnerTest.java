@@ -47,7 +47,9 @@ import org.occurrent.dsl.saga.blocking.SagaRunnerConfig;
 import org.occurrent.dsl.saga.blocking.SagaSubscription;
 import org.occurrent.dsl.saga.codec.SagaCodec;
 import org.occurrent.dsl.saga.internal.SagaEnvelopes;
+import org.occurrent.dsl.saga.internal.SagaExecutionSupport;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
+import org.occurrent.retry.RetryStrategy;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
 import org.slf4j.LoggerFactory;
 import org.springframework.data.mongodb.core.MongoTemplate;
@@ -66,6 +68,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -248,6 +251,47 @@ class SpringMongoSagaStateStoreStandaloneRunnerTest {
                 () -> assertThat(dispatched).as("no command is issued").isEmpty(),
                 () -> assertThat(envelopes().find(ORDER)).as("no instance is stored").isEmpty()
         ));
+    }
+
+    @Test
+    void deleting_an_instance_that_has_not_started_needs_no_transaction_on_a_standalone_server_and_leaves_nothing() {
+        assertThat(envelopes().compareAndSave(ORDER, SagaExecutionSupport.holding(saga(), ORDER, null, Instant.parse("2026-03-04T05:06:07Z")), 0))
+                .as("control: the instance is written").isTrue();
+        assertThat(envelopes().find(ORDER).map(SagaEnvelope::started)).as("control: it has not started").contains(false);
+
+        stateStore.delete(ORDER);
+
+        assertAll(
+                () -> assertThat(envelopes().find(ORDER)).as("the instance is gone").isEmpty(),
+                () -> assertThat(mongoTemplate.getCollectionNames())
+                        .allSatisfy(name -> assertThat(mongoTemplate.getCollection(name).countDocuments()).as("documents in %s", name).isZero())
+        );
+    }
+
+    @Test
+    void an_event_before_the_start_is_refused_on_a_standalone_server_and_not_acknowledged() {
+        List<Throwable> failures = new CopyOnWriteArrayList<>();
+        InMemorySubscriptionModel model = new InMemorySubscriptionModel(RetryStrategy.fixed(Duration.ofMillis(100)).onError((Consumer<Throwable>) failures::add));
+        InMemoryEventStore store = new InMemoryEventStore(model);
+        subscription = SagaRunner.<OrderEvent, OrderCommand>agnostic(model, converter)
+                .run(STREAM, saga(), stateStore, dispatched::add, null, SagaRunnerConfig.defaults().disableQuarantine().withTimerPollInterval(Duration.ofMillis(50)));
+        subscription.waitUntilStarted();
+        try {
+            store.write(ORDER, converter.toCloudEvents(List.of(new ItemAdded(ORDER, "book"))));
+
+            await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertThat(failures).hasSizeGreaterThanOrEqualTo(2));
+            assertAll(
+                    () -> assertThat(failures.getFirst())
+                            .isInstanceOf(IllegalStateException.class)
+                            .hasMessageContaining("cannot hold the event"),
+                    () -> assertThat(envelopes().find(ORDER).map(SagaEnvelope::started)).as("the failed delivery leaves an instance that has not started").contains(false),
+                    () -> assertThat(heldRecords()).as("no record is written").isEmpty(),
+                    () -> assertThat(dispatched).isEmpty()
+            );
+        } finally {
+            subscription.close();
+            model.shutdown();
+        }
     }
 
     @Test

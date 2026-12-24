@@ -20,6 +20,8 @@ import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.LoggerContext;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
+import io.cloudevents.CloudEvent;
+import io.cloudevents.core.builder.CloudEventBuilder;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
@@ -38,14 +40,17 @@ import org.occurrent.dsl.saga.internal.SagaExecutionSupport.FailureRecord;
 import org.occurrent.dsl.saga.internal.SagaExecutionSupport.Outcome;
 import org.slf4j.LoggerFactory;
 
+import java.net.URI;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.junit.jupiter.api.Assertions.assertAll;
 
 @DisplayName("SagaExecutionSupport")
@@ -167,7 +172,7 @@ class SagaExecutionSupportTest {
         }
 
         @Test
-        void skips_a_non_start_event_when_no_instance_exists() {
+        void does_not_process_a_non_start_event_when_no_instance_exists() {
             Outcome<OrderState, OrderCommand> outcome = SagaExecutionSupport.process(
                     orderFulfillment(), "o1", null, SagaInput.event(new PaymentReserved("o1")), EventMeta.NONE, NOW);
 
@@ -180,6 +185,216 @@ class SagaExecutionSupportTest {
                     orderFulfillment(), "o1", null, SagaInput.timeout(new SagaTimeout("o1", TimerName.parse(PAYMENT_TIMER))), EventMeta.NONE, NOW);
 
             assertThat(outcome.processed()).isFalse();
+        }
+    }
+
+    @Nested
+    @TestInstance(TestInstance.Lifecycle.PER_CLASS)
+    class AnInstanceThatHasNotStarted {
+
+        private static final String STREAM = "s1";
+        private static final String TYPE = "org.example.PaymentReserved";
+
+        Stream<Arguments> instances_that_hold_a_non_start_event() {
+            EventMeta streamEvent = new EventMeta(STREAM, 5L, null, TYPE);
+            return Stream.of(
+                    Arguments.of("no instance, no stream", null, EventMeta.NONE),
+                    Arguments.of("no instance, stream event", null, streamEvent),
+                    Arguments.of("unstarted, no stream", unstarted(SagaStatus.ACTIVE, null, Map.of()), EventMeta.NONE),
+                    Arguments.of("unstarted, stream event", unstarted(SagaStatus.ACTIVE, null, Map.of()), streamEvent),
+                    Arguments.of("quarantined as 0.34.0 stored it, without a quarantine id",
+                            unstarted(SagaStatus.QUARANTINED, failure(null), Map.of()), streamEvent),
+                    Arguments.of("quarantined with a quarantine id",
+                            unstarted(SagaStatus.QUARANTINED, failure("q1"), Map.of()), streamEvent)
+            );
+        }
+
+        @ParameterizedTest(name = "{0}")
+        @MethodSource("instances_that_hold_a_non_start_event")
+        void holds_a_non_start_event(String description, @Nullable SagaEnvelope<OrderState> current, EventMeta meta) {
+            Outcome<OrderState, OrderCommand> outcome = deliver(current, meta);
+
+            assertHeld(outcome);
+        }
+
+        @Test
+        void holds_a_non_start_event_whose_stream_version_the_stream_mark_of_its_type_is_already_past() {
+            SagaEnvelope<OrderState> current = unstarted(SagaStatus.ACTIVE, null,
+                    Map.of(STREAM, new StreamMarks(10, Map.of(TYPE, new TypeMark(30, List.of(), 26)))));
+            EventMeta meta = new EventMeta(STREAM, 5L, null, TYPE);
+            assertThat(SagaExecutionSupport.classify(current, meta, SagaExecutionSupport.DEFAULT_REORDER_WINDOW)).isNotEqualTo(Delivery.NEW);
+
+            Outcome<OrderState, OrderCommand> outcome = deliver(current, meta);
+
+            assertHeld(outcome);
+        }
+
+        @Test
+        void skips_a_timeout_without_holding_it() {
+            Outcome<OrderState, OrderCommand> outcome = SagaExecutionSupport.process(
+                    orderFulfillment(), "o1", unstarted(SagaStatus.ACTIVE, null, Map.of()),
+                    SagaInput.timeout(new SagaTimeout("o1", TimerName.parse(PAYMENT_TIMER))), EventMeta.NONE, NOW);
+
+            assertAll(
+                    () -> assertThat(outcome.processed()).isFalse(),
+                    () -> assertThat(outcome.held()).isFalse(),
+                    () -> assertThat(outcome.skipToRecord()).isNull()
+            );
+        }
+
+        @Test
+        void records_a_held_input_under_the_instance_version_and_its_cloud_event_key() {
+            SagaEnvelope<OrderState> current = envelopeAt(7);
+            CloudEvent event = cloudEvent("e:1");
+
+            SkippedInput held = SagaExecutionSupport.heldInput(current, event);
+
+            assertThat(held).isEqualTo(new SkippedInput(7, SkippedInputKey.cloudEventKey("e:1", "urn:orders"), event));
+        }
+
+        @Test
+        void records_a_held_input_under_seq_zero_when_no_instance_exists() {
+            CloudEvent event = cloudEvent("e:1");
+
+            SkippedInput held = SagaExecutionSupport.heldInput(null, event);
+
+            assertThat(held).isEqualTo(new SkippedInput(0, SkippedInputKey.cloudEventKey("e:1", "urn:orders"), event));
+        }
+
+        @Test
+        void folds_the_records_of_one_stream_in_stream_version_order() {
+            SkippedInput v3 = record(0, "a3");
+            SkippedInput v1 = record(1, "a1");
+            SkippedInput v2 = record(2, "a2");
+
+            List<SkippedInput> ordered = SagaExecutionSupport.inFoldOrder(List.of(v2, v3, v1),
+                    metaOf(Map.of("a3", at("a", 3), "a1", at("a", 1), "a2", at("a", 2))));
+
+            assertThat(ordered).containsExactly(v1, v2, v3);
+        }
+
+        @Test
+        void keeps_the_places_each_stream_took_when_two_streams_are_interleaved() {
+            SkippedInput a5 = record(0, "a5");
+            SkippedInput b2 = record(1, "b2");
+            SkippedInput a3 = record(2, "a3");
+            SkippedInput b1 = record(3, "b1");
+
+            List<SkippedInput> ordered = SagaExecutionSupport.inFoldOrder(List.of(a5, b2, a3, b1),
+                    metaOf(Map.of("a5", at("a", 5), "b2", at("b", 2), "a3", at("a", 3), "b1", at("b", 1))));
+
+            assertThat(ordered).containsExactly(a3, b1, a5, b2);
+        }
+
+        @Test
+        void keeps_the_place_of_a_record_without_a_stream() {
+            SkippedInput a3 = record(0, "a3");
+            SkippedInput none = record(1, "none");
+            SkippedInput a1 = record(2, "a1");
+
+            List<SkippedInput> ordered = SagaExecutionSupport.inFoldOrder(List.of(a3, none, a1),
+                    metaOf(Map.of("a3", at("a", 3), "none", EventMeta.NONE, "a1", at("a", 1))));
+
+            assertThat(ordered).containsExactly(a1, none, a3);
+        }
+
+        @Test
+        void applies_a_held_record_below_the_stream_mark_when_it_is_not_a_redelivery() {
+            SagaEnvelope<OrderState> current = startedWithMarks();
+            EventMeta meta = new EventMeta(STREAM, 12L, null, TYPE);
+            assertThat(SagaExecutionSupport.classify(current, meta, 4)).isEqualTo(Delivery.BEHIND_WINDOW);
+
+            Outcome<OrderState, OrderCommand> outcome = replayHeld(current, meta);
+
+            assertAll(
+                    () -> assertThat(outcome.processed()).isTrue(),
+                    () -> assertThat(outcome.envelope().state()).isEqualTo(new Paid("o1")),
+                    () -> assertThat(outcome.commands()).containsExactly(new ShipOrder("o1"))
+            );
+        }
+
+        @Test
+        void skips_a_held_record_the_instance_counts_as_a_redelivery() {
+            SagaEnvelope<OrderState> current = startedWithMarks();
+
+            Outcome<OrderState, OrderCommand> outcome = replayHeld(current, new EventMeta(STREAM, 28L, null, TYPE));
+
+            assertAll(
+                    () -> assertThat(outcome.processed()).isFalse(),
+                    () -> assertThat(outcome.held()).isFalse(),
+                    () -> assertThat(outcome.commands()).isEmpty()
+            );
+        }
+
+        @Test
+        void throws_IllegalStateException_when_folding_into_an_instance_that_has_not_started() {
+            SagaEnvelope<OrderState> current = unstarted(SagaStatus.ACTIVE, null, Map.of());
+
+            Throwable thrown = catchThrowable(() -> replayHeld(current, EventMeta.NONE));
+
+            assertThat(thrown).isInstanceOf(IllegalStateException.class).hasMessageContaining("has not started");
+        }
+
+        @Test
+        void throws_IllegalStateException_when_folding_into_a_quarantined_instance() {
+            SagaEnvelope<OrderState> current = new SagaEnvelope<>("o1", new AwaitingPayment("o1"), SagaStatus.QUARANTINED, 3, List.of(),
+                    Map.of(), null, NOW, NOW, null, null, true, failure("q1"), Map.of(), null);
+
+            Throwable thrown = catchThrowable(() -> replayHeld(current, EventMeta.NONE));
+
+            assertThat(thrown).isInstanceOf(IllegalStateException.class).hasMessageContaining("is quarantined");
+        }
+
+        private Outcome<OrderState, OrderCommand> deliver(@Nullable SagaEnvelope<OrderState> current, EventMeta meta) {
+            return SagaExecutionSupport.process(orderFulfillment(), "o1", current, SagaInput.event(new PaymentReserved("o1")), meta, NOW);
+        }
+
+        private Outcome<OrderState, OrderCommand> replayHeld(SagaEnvelope<OrderState> current, EventMeta meta) {
+            return SagaExecutionSupport.replayHeld(orderFulfillment(), "o1", current, record(1, "held"),
+                    SagaInput.event(new PaymentReserved("o1")), meta, NOW, 4);
+        }
+
+        private void assertHeld(Outcome<OrderState, OrderCommand> outcome) {
+            assertAll(
+                    () -> assertThat(outcome.held()).isTrue(),
+                    () -> assertThat(outcome.processed()).isFalse(),
+                    () -> assertThat(outcome.commands()).isEmpty(),
+                    () -> assertThat(outcome.skipToRecord()).isNull()
+            );
+        }
+
+        private SagaEnvelope<OrderState> unstarted(SagaStatus status, @Nullable SagaFailure failure, Map<String, StreamMarks> marks) {
+            return new SagaEnvelope<>("o1", null, status, 1, List.of(), Map.of(), null, NOW, NOW, null, null, false, failure, marks, null);
+        }
+
+        private SagaFailure failure(@Nullable String quarantineId) {
+            return new SagaFailure("o1@1", 1L, NOW, IllegalStateException.class.getName(), "boom", null, quarantineId);
+        }
+
+        private SagaEnvelope<OrderState> envelopeAt(long version) {
+            return activeEnvelope("o1", new AwaitingPayment("o1"), version, List.of(), Map.of(), null);
+        }
+
+        private SagaEnvelope<OrderState> startedWithMarks() {
+            return new SagaEnvelope<>("o1", new AwaitingPayment("o1"), SagaStatus.ACTIVE, 1, List.of(), Map.of(STREAM, 30L), null,
+                    NOW, NOW, null, null, true, null,
+                    Map.of(STREAM, new StreamMarks(10, Map.of(TYPE, new TypeMark(30, List.of(27L, 28L), 26)))), null);
+        }
+
+        private CloudEvent cloudEvent(String id) {
+            return CloudEventBuilder.v1().withId(id).withSource(URI.create("urn:orders")).withType(TYPE).build();
+        }
+
+        private SkippedInput record(long seq, String id) {
+            return new SkippedInput(seq, id, cloudEvent(id));
+        }
+
+        private EventMeta at(String stream, long version) {
+            return new EventMeta(stream, version, null, TYPE);
+        }
+
+        private Function<SkippedInput, EventMeta> metaOf(Map<String, EventMeta> byKey) {
+            return record -> byKey.get(record.key());
         }
     }
 

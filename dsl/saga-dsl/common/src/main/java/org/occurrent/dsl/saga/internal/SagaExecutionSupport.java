@@ -29,6 +29,7 @@ import org.slf4j.LoggerFactory;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
+import java.util.function.Function;
 import java.util.regex.Pattern;
 
 /**
@@ -156,22 +157,32 @@ public final class SagaExecutionSupport {
      * {@link #commands()} in order and then saves {@link #envelope()} with {@code compareAndSave(..., expectedVersion())},
      * after asking a store that implements {@code SagaStateStoreSkippedInputs} whether it can write {@link #envelope()}.
      * When that store can't, the attempt dispatches nothing and the executor records the failure instead.
+     * <p>
+     * When {@link #held()} is true the input is a non-start event of an instance that has not started, and the executor
+     * holds it, with {@link #heldInput} and {@link #holding} in one write under
+     * {@code SagaStateStoreSkippedInputs.HOLD_ID}, before the source may acknowledge it. Once the start applies, the
+     * executor folds every held input with {@link #replayHeld}.
      */
     public record Outcome<S extends @Nullable Object, C>(boolean processed,
                                                          @Nullable SagaEnvelope<S> envelope,
                                                          List<C> commands,
                                                          long expectedVersion,
-                                                         @Nullable SkipToRecord skipToRecord) {
+                                                         @Nullable SkipToRecord skipToRecord,
+                                                         boolean held) {
         static <S extends @Nullable Object, C> Outcome<S, C> skip() {
-            return new Outcome<>(false, null, List.of(), 0, null);
+            return new Outcome<>(false, null, List.of(), 0, null, false);
         }
 
         static <S extends @Nullable Object, C> Outcome<S, C> skipToRecord(SkipToRecord toRecord) {
-            return new Outcome<>(false, null, List.of(), 0, toRecord);
+            return new Outcome<>(false, null, List.of(), 0, toRecord, false);
+        }
+
+        static <S extends @Nullable Object, C> Outcome<S, C> hold() {
+            return new Outcome<>(false, null, List.of(), 0, null, true);
         }
 
         static <S extends @Nullable Object, C> Outcome<S, C> processed(SagaEnvelope<S> envelope, List<C> commands, long expectedVersion) {
-            return new Outcome<>(true, envelope, commands, expectedVersion, null);
+            return new Outcome<>(true, envelope, commands, expectedVersion, null, false);
         }
     }
 
@@ -215,9 +226,10 @@ public final class SagaExecutionSupport {
         boolean hasStarted = current != null && current.started();
         @Nullable E startEvent = startEventOrNull(saga, hasStarted, input);
         if (!hasStarted && startEvent == null) {
-            // A timeout never starts an instance, and a non-start event for an instance that has not started is skipped.
-            // An instance quarantined on its start event lands here first, and records the input like the skip below.
-            return current != null && current.isQuarantined() ? recordingSkip(current, meta, reorderWindow) : Outcome.skip();
+            // A timeout never starts an instance, and an instance that has not started arms none. A non-start event is
+            // held until the start applies, quarantined or not, whatever its key and whatever the marks say, since an
+            // instance that has not started has applied nothing it could be a redelivery of
+            return input instanceof SagaInput.Event<E> ? Outcome.hold() : Outcome.skip();
         }
         if (current != null && current.isCompleted()) {
             return Outcome.skip();
@@ -321,6 +333,95 @@ public final class SagaExecutionSupport {
         public SkippedInput of(CloudEvent event) {
             return new SkippedInput(seq, key, event);
         }
+    }
+
+    /**
+     * The record of {@code event}, a non-start event of an instance that has not started, which the executor holds
+     * under {@code SagaStateStoreSkippedInputs.HOLD_ID}. Its key is the exact CloudEvent id and source of the event, so
+     * a redelivery of it keeps the record there is, and its {@code seq} is the version of {@code current}, or 0 when the
+     * store holds no instance yet. Every hold raises the version, so no two held records share a {@code seq}, and the
+     * {@code seq} is the order the instance admitted them in.
+     */
+    public static <S extends @Nullable Object> SkippedInput heldInput(@Nullable SagaEnvelope<S> current, CloudEvent event) {
+        return new SkippedInput(current == null ? 0 : current.version(), SkippedInputKey.cloudEventKey(event.getId(), event.getSource().toString()), event);
+    }
+
+    /**
+     * The instance to save with {@link #heldInput}, in one write with
+     * {@code SagaStateStoreSkippedInputs.compareAndSaveSkipped(..., expectedVersion, HOLD_ID, ...)}, expecting the
+     * version of {@code current}, or 0 when it is {@code null}. That is {@code current} one version up and nothing else
+     * changed, or, for an instance the store does not hold, a new one at version 1 with the initial state that has not
+     * started, the way a failed first event inserts one.
+     */
+    public static <E, S extends @Nullable Object, C> SagaEnvelope<S> holding(Saga<E, S, C> saga, String sagaId, @Nullable SagaEnvelope<S> current, Instant now) {
+        if (current != null) {
+            return oneVersionUp(current);
+        }
+        return new SagaEnvelope<>(sagaId, saga.initialState(), SagaStatus.ACTIVE, 1, List.of(), Map.of(), null, now, now, null, null,
+                false, null, Map.of(), null);
+    }
+
+    /** Whether {@code input} is an event that starts an instance of {@code saga} that has not started. */
+    public static <E, S extends @Nullable Object, C> boolean isStartEvent(Saga<E, S, C> saga, SagaInput<E> input) {
+        return startEventOrNull(saga, false, input) != null;
+    }
+
+    /**
+     * {@code held}, the records of an instance's held inputs, in the order they fold in. That is the order the instance
+     * admitted them in, by {@code seq}, with the records of each stream sorted by stream version among the places the
+     * records of that stream take in it. A feed that reorders a stream's events then folds them in stream order all the
+     * same, and a record without a stream id or version keeps its place.
+     *
+     * @param metaOf the delivery metadata of a record's event
+     */
+    public static List<SkippedInput> inFoldOrder(List<SkippedInput> held, Function<SkippedInput, EventMeta> metaOf) {
+        List<SkippedInput> admitted = new ArrayList<>(held);
+        admitted.sort(SkippedInput.ORDER);
+        Map<String, List<Integer>> placesByStream = new LinkedHashMap<>();
+        Map<Integer, Long> versionAt = new HashMap<>();
+        for (int place = 0; place < admitted.size(); place++) {
+            EventMeta meta = metaOf.apply(admitted.get(place));
+            if (meta.streamId() != null && meta.streamVersion() != null) {
+                placesByStream.computeIfAbsent(meta.streamId(), stream -> new ArrayList<>()).add(place);
+                versionAt.put(place, meta.streamVersion());
+            }
+        }
+        List<SkippedInput> ordered = new ArrayList<>(admitted);
+        for (List<Integer> places : placesByStream.values()) {
+            // Sorted by version, and by admission for two records of the same version, since a sort keeps equal elements in order
+            List<Integer> byVersion = new ArrayList<>(places);
+            byVersion.sort(Comparator.comparingLong(versionAt::get));
+            for (int index = 0; index < places.size(); index++) {
+                ordered.set(places.get(index), admitted.get(byVersion.get(index)));
+            }
+        }
+        return List.copyOf(ordered);
+    }
+
+    /**
+     * Fold {@code record}, an input the active instance {@code current} held before it started, into it. The start has
+     * applied, so the record is applied whatever the watermarks say, since a watermark the start raised says nothing
+     * about an event that arrived before it. The one exception is a record whose exact stream version the marks show as
+     * applied of its type, which an earlier fold of the same record applied when its delete was lost, or a redelivery of
+     * its event that arrived after the start and before the fold. That record, and every record of a completed instance,
+     * which skips every input, comes back as an outcome that is not {@link Outcome#processed()}, and the executor deletes
+     * it in a write of {@link #oneVersionUp}. Save a processed outcome with
+     * {@code SagaStateStoreSkippedInputs.compareAndSaveReplayed(..., HOLD_ID, record)}.
+     * <p>
+     * A releasing instance folds its held records through {@link #replay} instead, under the same rule.
+     *
+     * @throws IllegalStateException when {@code current} has not started or is quarantined
+     */
+    public static <E, S extends @Nullable Object, C> Outcome<S, C> replayHeld(Saga<E, S, C> saga, String sagaId, SagaEnvelope<S> current,
+                                                                              SkippedInput record, SagaInput<E> input, EventMeta meta, Instant now,
+                                                                              int reorderWindow) {
+        if (!current.started() || current.isQuarantined()) {
+            throw new IllegalStateException("Saga instance '" + sagaId + "' has not started or is quarantined, so it cannot fold the input '" + record.key() + "' it held.");
+        }
+        if (current.isCompleted() || classify(current, meta, NO_REORDER_WINDOW) == Delivery.REDELIVERY) {
+            return Outcome.skip();
+        }
+        return apply(saga, sagaId, current, input, meta, now, OptionalInt.of(reorderWindow), true, null);
     }
 
     private static <S extends @Nullable Object, C> Outcome<S, C> recordingSkip(SagaEnvelope<S> current, EventMeta meta, int reorderWindow) {
@@ -487,9 +588,12 @@ public final class SagaExecutionSupport {
      * every record before it. So such a record is applied, and the version stays among the applied ones until the
      * release ends.
      * <p>
-     * A record whose input the marks show as applied, and a record that is not a start event of an instance that never started, which the instance would
-     * skip outside a release too, comes back as an outcome that is not {@link Outcome#processed()} and has no envelope,
-     * and the executor deletes the record in a write of {@link #oneVersionUp}.
+     * A record whose input the marks show as applied comes back as an outcome that is not {@link Outcome#processed()}
+     * and has no envelope, and the executor deletes the record in a write of {@link #oneVersionUp}. A record that is not
+     * a start event of an instance that never started comes back {@link Outcome#held()}, and the executor holds it under
+     * {@code SagaStateStoreSkippedInputs.HOLD_ID} before it deletes the record, so the input folds once the start
+     * applies. A releasing instance that has started folds the records it held the same way, with
+     * {@code compareAndSaveReplayed(..., HOLD_ID, record)}.
      *
      * @throws IllegalStateException when the instance is not releasing
      */
@@ -501,7 +605,10 @@ public final class SagaExecutionSupport {
         }
         boolean hasStarted = current.started();
         @Nullable E startEvent = startEventOrNull(saga, hasStarted, input);
-        if (!hasStarted && startEvent == null || classify(current, meta, NO_REORDER_WINDOW) == Delivery.REDELIVERY) {
+        if (!hasStarted && startEvent == null) {
+            return Outcome.hold();
+        }
+        if (classify(current, meta, NO_REORDER_WINDOW) == Delivery.REDELIVERY) {
             return Outcome.skip();
         }
         Outcome<S, C> applied = apply(saga, sagaId, current, input, meta, now, NO_REORDER_WINDOW, hasStarted, startEvent);

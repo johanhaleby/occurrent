@@ -112,6 +112,7 @@ import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 import static org.occurrent.dsl.saga.codec.SagaCodec.CREATED_AT;
+import static org.occurrent.dsl.saga.codec.SagaCodec.STARTED;
 import static org.springframework.data.mongodb.core.query.Criteria.where;
 
 /**
@@ -1848,6 +1849,10 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
      * when it has the same stored creation time.
      * If the read finds no instance, the store still sends a majority write that matches nothing.
      * <p>
+     * On a replica set the store deletes an instance that has not started in a transaction, with its records under
+     * {@link SagaStateStoreSkippedInputs#HOLD_ID}. A started instance without a quarantine id goes in a write of its own,
+     * and on a standalone server, which writes no record under {@code HOLD_ID}, so does one that has not started.
+     * <p>
      * For an instance with a quarantine id, the store logs a warning that names the instance, the quarantine id and the
      * number of records it deletes with it. Inside a MongoDB transaction of the caller's, it logs it before the caller
      * commits, so a rollback can leave a warning for a delete that was never kept. Outside such a transaction, it logs
@@ -1863,10 +1868,15 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
             Bson selectedInstance = selected == null
                     ? Filters.and(byId, Filters.exists(ID, false))
                     : Filters.and(byId, instanceOf(selected));
-            // An instance without a quarantine id has no skipped inputs, so it goes in a write of its own, which needs no
-            // replica set. A retry after a timed out attempt that deleted the document on the primary deletes nothing, and
-            // MongoDB still waits for a majority to have everything the primary has before it returns, that deletion included
-            Bson withoutQuarantineId = Filters.and(selectedInstance, Filters.eq(FAILURE_QUARANTINE_ID, null));
+            // A started instance without a quarantine id has no skipped inputs, so it goes in a write of its own, which needs
+            // no replica set. An instance that has not started can have records under HOLD_ID, so on a replica set the
+            // delete takes them in the transaction below. A standalone server writes no record under HOLD_ID, since that
+            // takes a transaction. A retry after a timed out attempt that deleted the document on the primary deletes
+            // nothing, and MongoDB still waits for a majority to have everything the primary has before it returns, that
+            // deletion included
+            Bson withoutQuarantineId = deployment == MongoDeployment.OTHER
+                    ? Filters.and(selectedInstance, Filters.eq(FAILURE_QUARANTINE_ID, null))
+                    : Filters.and(selectedInstance, Filters.eq(FAILURE_QUARANTINE_ID, null), Filters.ne(STARTED, false));
             if (retried(() -> writeDurably(collectionName, collection -> collection.deleteOne(withoutQuarantineId)).getDeletedCount()) > 0) {
                 return null;
             }
@@ -1882,6 +1892,10 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
                 String quarantineId = removed == null ? null : removed.getString(FAILURE_QUARANTINE_ID);
                 deletedQuarantineId.set(quarantineId);
                 deletedRecords.set(quarantineId == null ? 0 : deleteRecords(database, quarantineFilter(sagaId, quarantineId)));
+                // Only when the instance went, so a delete that lost to a newer incarnation leaves its held records alone
+                if (removed != null) {
+                    deleteRecords(database, quarantineFilter(sagaId, HOLD_ID));
+                }
                 return true;
             });
             // Inside a transaction of the caller's this logs a delete the caller may still roll back, so the message

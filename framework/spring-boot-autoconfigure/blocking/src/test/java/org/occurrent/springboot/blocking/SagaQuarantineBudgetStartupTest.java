@@ -18,6 +18,7 @@ package org.occurrent.springboot.blocking;
 
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
+import org.assertj.core.util.Throwables;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
@@ -99,15 +100,18 @@ class SagaQuarantineBudgetStartupTest {
     void refuses_to_start_a_saga_that_quarantines_when_its_state_store_cannot_record_skipped_inputs_naming_the_capability_and_the_way_out() {
         contextRunnerOn(StoreThatDoesNotRecordSkippedInputs.class)
                 .run(context -> assertThat(context).getFailure()
-                        .hasStackTraceContaining("@Saga 'saga-quarantine-budget'")
-                        .hasStackTraceContaining("SagaStateStoreSkippedInputs")
-                        .hasStackTraceContaining("occurrent.saga.quarantine-enabled=false"));
+                        .satisfies(failure -> assertThat(Throwables.getStackTrace(failure))
+                                .contains("@Saga 'saga-quarantine-budget'", "Implement SagaStateStoreSkippedInputs on the store")
+                                .doesNotContain("occurrent.saga.quarantine-enabled")));
     }
 
     @Test
-    void starts_a_saga_whose_state_store_cannot_record_skipped_inputs_when_quarantine_is_off() {
+    void refuses_to_start_a_saga_whose_state_store_cannot_hold_early_events_even_when_quarantine_is_off() {
         contextRunnerOn(StoreThatDoesNotRecordSkippedInputs.class).withPropertyValues("occurrent.saga.quarantine-enabled=false")
-                .run(context -> assertThat(context).hasNotFailed());
+                .run(context -> assertThat(context).getFailure()
+                        .satisfies(failure -> assertThat(Throwables.getStackTrace(failure))
+                                .contains("@Saga 'saga-quarantine-budget'", "SagaStateStoreSkippedInputs", "hold an event that arrives before its start event")
+                                .doesNotContain("occurrent.saga.quarantine-enabled")));
     }
 
     private static ApplicationContextRunner contextRunner() {

@@ -36,6 +36,7 @@ import org.occurrent.cloudevents.OccurrentCloudEventExtension;
 import org.occurrent.dsl.saga.Saga;
 import org.occurrent.dsl.saga.SagaEffect;
 import org.occurrent.dsl.saga.SagaEnvelope;
+import org.occurrent.dsl.saga.SagaStateStoreSkippedInputs;
 import org.occurrent.dsl.saga.SagaStatus;
 import org.occurrent.dsl.saga.SkippedInput;
 import org.occurrent.dsl.saga.blocking.SagaRunner;
@@ -43,6 +44,7 @@ import org.occurrent.dsl.saga.blocking.SagaRunnerConfig;
 import org.occurrent.dsl.saga.blocking.SagaSubscription;
 import org.occurrent.dsl.saga.blocking.SagaSubscription.ReleaseResult;
 import org.occurrent.dsl.saga.internal.SagaEnvelopes;
+import org.occurrent.dsl.saga.internal.SkippedInputKey;
 import org.occurrent.eventstore.mongodb.cloudevent.DocumentCloudEventReader;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
@@ -83,6 +85,10 @@ import static org.junit.jupiter.api.Assertions.assertAll;
  * event, with its data, its time and the extensions the event store gave it, reads back with the id, type, source,
  * data, time and extension names of the event the subscription delivered, and that the release applies what was read
  * back.
+ * <p>
+ * An instance that has not started holds its non-start events in the same collection. Checks that such a record reads
+ * back with its exact key and event, that deleting the instance removes it, and that the start applies the held events
+ * in stream version order.
  */
 @Testcontainers
 @DisplayNameGeneration(ReplaceUnderscores.class)
@@ -472,6 +478,97 @@ class SpringMongoSagaStateStoreHeldEventTest {
     }
 
     // Values and Java types of the extensions, with bytes by their contents
+    @Test
+    void an_event_delivered_before_the_start_is_held_with_its_exact_key_and_reads_back_equal() {
+        runSaga();
+        write(new ItemAdded(ORDER, "book", 2));
+        write(new ItemAdded(ORDER, "pen", 5));
+        CloudEvent book = stored().get(0);
+        CloudEvent pen = stored().get(1);
+
+        await().atMost(Duration.ofSeconds(20)).untilAsserted(() -> assertThat(heldBeforeTheStart(ORDER)).hasSize(2));
+        List<SkippedInput> held = heldBeforeTheStart(ORDER);
+
+        assertAll(
+                () -> assertThat(instance().started()).isFalse(),
+                () -> assertThat(held).extracting(SkippedInput::seq).containsExactly(0L, 1L),
+                () -> assertThat(held).extracting(SkippedInput::key).containsExactly(keyOf(book), keyOf(pen)),
+                () -> assertThat(held).extracting(input -> input.event().getId()).containsExactly(book.getId(), pen.getId()),
+                () -> assertThat(held).extracting(input -> input.event().getSource()).containsExactly(book.getSource(), pen.getSource()),
+                () -> assertThat(held).extracting(input -> input.event().getType()).containsExactly(book.getType(), pen.getType()),
+                () -> assertThat(held).extracting(input -> input.event().getExtensionNames()).containsExactly(book.getExtensionNames(), pen.getExtensionNames()),
+                () -> assertThat(held).extracting(input -> requireNonNull(input.event().getData()).toBytes()).containsExactly(requireNonNull(book.getData()).toBytes(), requireNonNull(pen.getData()).toBytes()),
+                () -> assertThat(held.get(1).event().getTime()).isEqualTo(HAPPENED_AT),
+                () -> assertThat(held.get(1).event().getExtension(OccurrentCloudEventExtension.STREAM_VERSION)).hasToString(String.valueOf(pen.getExtension(OccurrentCloudEventExtension.STREAM_VERSION))),
+                () -> assertThat(dispatched).isEmpty()
+        );
+    }
+
+    @Test
+    void deleting_an_instance_that_has_not_started_removes_its_held_records_and_keeps_those_of_another_instance() {
+        runSaga();
+        write(new ItemAdded(ORDER, "book", 2));
+        write(new ItemAdded(ORDER, "pen", 5));
+        write(new ItemAdded(OTHER_ORDER, "ink", 1));
+        await().atMost(Duration.ofSeconds(20)).untilAsserted(() -> {
+            assertThat(heldBeforeTheStart(ORDER)).hasSize(2);
+            assertThat(heldBeforeTheStart(OTHER_ORDER)).hasSize(1);
+        });
+        List<SkippedInput> otherHeld = heldBeforeTheStart(OTHER_ORDER);
+
+        stateStore.delete(ORDER);
+
+        assertAll(
+                () -> assertThat(stateStore.find(ORDER)).isEmpty(),
+                () -> assertThat(heldBeforeTheStart(ORDER)).isEmpty(),
+                () -> assertThat(stateStore.find(OTHER_ORDER)).isPresent(),
+                () -> assertThat(heldBeforeTheStart(OTHER_ORDER)).extracting(SkippedInput::key).containsExactlyElementsOf(otherHeld.stream().map(SkippedInput::key).toList())
+        );
+    }
+
+    @Test
+    void events_held_before_the_start_are_applied_in_stream_version_order_once_the_start_applies() {
+        // A store with no listener, so the test picks the delivery order
+        eventStore = new InMemoryEventStore();
+        runSaga();
+        write(new OrderPlaced(ORDER));
+        write(new ItemAdded(ORDER, "book", 2));
+        write(new ItemAdded(ORDER, "pen", 5));
+        CloudEvent placed = stored().get(0);
+        CloudEvent book = stored().get(1);
+        CloudEvent pen = stored().get(2);
+
+        subscriptionModel.accept(List.of(pen));
+        subscriptionModel.accept(List.of(book));
+        await().atMost(Duration.ofSeconds(20)).untilAsserted(() -> assertThat(heldBeforeTheStart(ORDER)).hasSize(2));
+        List<String> admitted = heldBeforeTheStart(ORDER).stream().map(SkippedInput::key).toList();
+        subscriptionModel.accept(List.of(placed));
+
+        await().atMost(Duration.ofSeconds(20)).untilAsserted(() -> {
+            assertThat(dispatched).hasSize(2);
+            assertThat(heldBeforeTheStart(ORDER)).isEmpty();
+        });
+        assertAll(
+                () -> assertThat(admitted).containsExactly(keyOf(pen), keyOf(book)),
+                () -> assertThat(dispatched).containsExactly(new Pack("book", 2), new Pack("pen", 5)),
+                () -> assertThat(instance().started()).isTrue(),
+                () -> assertThat(instance().status()).isEqualTo(SagaStatus.ACTIVE)
+        );
+    }
+
+    private void runSaga() {
+        subscription = SagaRunner.<OrderEvent, Pack>agnostic(subscriptionModel, converter)
+                .run("orders", saga(), stateStore, dispatched::add, null, SagaRunnerConfig.defaults().withTimerPollInterval(Duration.ofHours(1)));
+    }
+
+    private List<SkippedInput> heldBeforeTheStart(String sagaId) {
+        return stateStore.findSkippedInputs(sagaId, SagaStateStoreSkippedInputs.HOLD_ID, Integer.MAX_VALUE);
+    }
+
+    private static String keyOf(CloudEvent event) {
+        return SkippedInputKey.cloudEventKey(event.getId(), event.getSource().toString());
+    }
+
     private static Map<String, List<Object>> typedExtensions(CloudEvent event) {
         return event.getExtensionNames().stream().collect(Collectors.toMap(name -> name, name -> {
             Object value = requireNonNull(event.getExtension(name));

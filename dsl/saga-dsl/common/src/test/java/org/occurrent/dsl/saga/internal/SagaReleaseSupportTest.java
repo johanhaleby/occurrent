@@ -151,14 +151,16 @@ class SagaReleaseSupportTest {
         }
 
         @Test
-        void asks_to_record_it_too_when_it_was_quarantined_on_its_start_event_and_never_started() {
+        void holds_it_instead_when_it_was_quarantined_on_its_start_event_and_never_started() {
             SagaEnvelope<OrderState> current = instance(SagaStatus.QUARANTINED, false, failedOn(1), 2L);
 
             Outcome<OrderState, OrderCommand> outcome = deliver(current, at(11));
 
             assertAll(
                     () -> assertThat(outcome.processed()).isFalse(),
-                    () -> assertThat(outcome.skipToRecord()).isEqualTo(new SkipToRecord(2, "o1@11"))
+                    () -> assertThat(outcome.held()).isTrue(),
+                    () -> assertThat(outcome.envelope()).isNull(),
+                    () -> assertThat(outcome.skipToRecord()).isNull()
             );
         }
 

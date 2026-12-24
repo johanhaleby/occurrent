@@ -27,8 +27,9 @@ push saga, including one whose catch-up reads the event store. #918 found that a
 event back can't have both instance isolation and no lost events. A record now holds the event of the input it records,
 and the write that quarantines an instance records the input it was quarantined on as the first record. So a release
 replays the held events in order and reads nothing from the event store, and every push saga quarantines and releases
-like any other saga. The runner refuses quarantine only for a store that doesn't implement
-`SagaStateStoreSkippedInputs`, or one that can't write a transition atomically. A release reads the instance and its
+like any other saga. The runner refuses quarantine only for a store that can't write a transition
+atomically, and since [#1317](https://github.com/johanhaleby/occurrent/issues/1317) refuses any saga on a store that
+doesn't implement `SagaStateStoreSkippedInputs`, with quarantine on or off. A release reads the instance and its
 first record with `findWithFirstSkippedInput`, as one write left them, instead of reading the instance and then its
 records. Points 1 to 5 and 7 to 9, the
 consequences and the rejected alternatives are corrected in place. Point 6 points at
@@ -553,23 +554,25 @@ shipped it, and 0.35.0 removes it with nothing in its place.
 The default applies to a `SagaRunner.run` given no config or `SagaRunnerConfig.defaults()`, and to every `@Saga` in
 Spring Boot. The 3- and 4-argument `SagaRunnerConfig` constructors keep quarantine off.
 
-`SagaRunner.run` throws an `IllegalStateException` when quarantine is on and the saga's state store doesn't implement
-`SagaStateStoreSkippedInputs`, whether quarantine comes from the defaults or was configured explicitly. The message
-names the interface and `disableQuarantine()`. Such a store would quarantine an instance and skip its inputs without
-recording any of them, so `SagaStateStore.delete(sagaId)` would be the only way out, which is the situation ADR 134
-turned quarantine off for. The Spring Boot starter refuses a `@Saga` the same way on every subscription model, and its
-message names `occurrent.saga.quarantine-enabled=false`.
+`SagaRunner.run` throws an `IllegalStateException` when the saga's state store doesn't implement
+`SagaStateStoreSkippedInputs`, with quarantine on or off. The message names the interface. Such a store would
+quarantine an instance and skip its inputs without recording any of them, so `SagaStateStore.delete(sagaId)` would be
+the only way out, which is the situation ADR 134 turned quarantine off for. Since
+[#1317](https://github.com/johanhaleby/occurrent/issues/1317) an instance that hasn't started also keeps in that store
+every event that reaches it before its start event, so the runner needs the interface with quarantine off too. The
+Spring Boot starter refuses a `@Saga` on such a store at startup, with quarantine on or off, on every subscription model.
 
 Right after that check, `SagaRunner.run` calls `requireAtomicTransitions()` on the store, which throws when the store
 can't write a transition atomically in the database it is connected to. `SpringMongoSagaStateStore` throws on a
 standalone MongoDB server, which refuses transactions, and the message names
 `occurrent.saga.quarantine-enabled=false` and `SagaRunnerConfig.disableQuarantine()`. A saga on a standalone server
-runs with quarantine off, and
+runs with quarantine off, though every delivery of an event that reaches an instance before its start event fails
+there, since keeping it takes a transaction, and
 [ADR 182](0182-a-saga-instance-and-its-skipped-input-records-change-in-one-atomic-write.md) has the details. Both
 refusals happen at startup, so a saga fails before it receives its first input rather than when an instance is first
 quarantined.
 
-An instance quarantined while its data was on a store that records skips, and then moved to one that can't, isn't
+An instance quarantined while its data was on a replica set, and then moved to a standalone MongoDB server, isn't
 refused at startup, since quarantine is off there. It can't record the inputs it skips, so the delivery of an input it
 has to record as skipped fails and the input isn't acknowledged, since skipping it without a record would leave an
 input that no release replays. An input it needs no record for, such as a redelivery of one it applied before it was
@@ -794,18 +797,19 @@ The upgrade guide has the procedure for operators, in
 - An application that never configured quarantine starts quarantining on upgrade. One that set
   `occurrent.saga.quarantine-after` blank to keep it off fails at startup instead, with a message that names
   `occurrent.saga.quarantine-enabled=false`.
-- A saga with quarantine on fails at startup when its state store doesn't implement `SagaStateStoreSkippedInputs`, or
-  can't write a transition atomically. That includes a `SagaRunner` built in plain Java on the defaults, from
+- A saga fails at startup when its state store doesn't implement `SagaStateStoreSkippedInputs`, with quarantine on or
+  off, and with quarantine on when the store can't write a transition atomically. That includes a `SagaRunner` built in plain Java on the defaults, from
   `SagaRunnerConfig.defaults()` or from a `run` overload without a config, which started in 0.34.0, and a saga on a
-  standalone MongoDB server. The changelog and the upgrade guide name `disableQuarantine()` and
-  `occurrent.saga.quarantine-enabled=false` as the ways to turn quarantine off.
+  standalone MongoDB server with quarantine on. The changelog and the upgrade guide name `disableQuarantine()` and
+  `occurrent.saga.quarantine-enabled=false` as the ways to turn quarantine off, which lets a saga on a standalone
+  server start but not a store without the interface.
 - `HistoryRetainingSubscriptions`, which 0.34.0 shipped, is removed. A subscription model of your own that implements
   it stops compiling until the `implements` clause goes, together with its `retains` and `retainsEveryEvent`
   overrides.
 - `SagaFailure` gains two components, so a record pattern over it stops compiling. `SagaEnvelope` changes in 0.35.0
   already, and gains one more component.
-- A custom `SagaStateStore` with quarantine on has to implement `SagaStateStoreSkippedInputs`, keep each record's event
-  and return it unchanged, and delete the records in `delete(sagaId)`, or turn quarantine off. Without the interface the runner refuses to start, see point 7. The new
+- A custom `SagaStateStore` has to implement `SagaStateStoreSkippedInputs`, keep each record's event
+  and return it unchanged, and delete the records in `delete(sagaId)`, with quarantine on or off. Without the interface the runner refuses to start, see point 7. The new
   fields ask nothing of the store once ADR 180 has Occurrent encode them with the rest of the instance.
 
 ## Rejected alternatives
