@@ -929,6 +929,10 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
     // A call that failed for the subscription while it was being made left the rest to be tried again from here
     private synchronized void releaseSubscriptionId(BeingMade beingMade) {
         subscriptionsBeingMade.remove(beingMade.key.subscriptionId());
+        // A loss recorded while the consumer was being made is kept only for one recorded since
+        if (!isKnown(beingMade.key)) {
+            leaseLostBeforeAGiveUp.remove(beingMade.key);
+        }
         if (beingMade.triedAgainOnceMade) {
             reconcileLater(beingMade.key, beingMade.triedAgainAtOnce, beingMade.callsWaitedBeforeALeaseCallback);
         }
@@ -1055,6 +1059,8 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
                     forgetTheDeliveriesOf(subscriptionId);
                     @Nullable StartRefusal startRefusal = startRefusals.remove(cc.subscriptionIdAndSubscriberId);
                     competingConsumers.remove(cc.subscriptionIdAndSubscriberId);
+                    // Again once the consumer is unknown, for a loss recorded since the one above
+                    leaseLostBeforeAGiveUp.remove(cc.subscriptionIdAndSubscriberId);
                     failing.remove(cc.subscriptionIdAndSubscriberId);
                     try {
                         onceACancelHasFreedTheId.run();
@@ -4709,6 +4715,7 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
             addOnce(failures, e);
         } finally {
             competingConsumers.clear();
+            leaseLostBeforeAGiveUp.clear();
             registrations.clear();
         }
         return firstOf(failures);
@@ -5951,6 +5958,7 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
         failing.remove(key);
         heldAfterARefusal.remove(key);
         competingConsumers.remove(key);
+        leaseLostBeforeAGiveUp.remove(key);
     }
 
     // One step under the monitor that a subscribe reserves the id under and a status is read under, once giving the
@@ -6350,7 +6358,7 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
     // for a consumer that delivers nothing. A resume drops it.
     private final ConcurrentMap<SubscriptionIdAndSubscriberId, PendingGiveUp> pendingGiveUps = new ConcurrentHashMap<>();
     // A prohibition that came while no give-up was pending, kept for the give-up of a pause or stop under way. Dropped
-    // once the consumer is decided as one that competes, acted on at once, resumed or cancelled, so a later pause
+    // once the consumer is decided as one that competes, acted on at once, resumed or forgotten, so a later pause
     // doesn't give up a lease it won since
     private final Set<SubscriptionIdAndSubscriberId> leaseLostBeforeAGiveUp = ConcurrentHashMap.newKeySet();
     private volatile Duration giveUpOverdueAfter = GIVE_UP_OVERDUE_AFTER;
@@ -6412,13 +6420,18 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
 
     // Recorded before the callback looks for the subscription's lock, so a try that the callback leaves it to, or one
     // already under way, sees it however the strategy has granted the lease since. With no give-up pending yet, such as
-    // during the pause that records one, the loss is kept for that give-up, see giveUpOnceDrained
+    // during the pause that records one, the loss is kept for that give-up, see giveUpOnceDrained. Kept only for a
+    // consumer still known once it is added, so one removed meanwhile, such as by a cancel whose unregister the
+    // strategy answers with a prohibition, keeps nothing
     private void markTheLeaseLostWhileAGiveUpWaits(SubscriptionIdAndSubscriberId key) {
         @Nullable PendingGiveUp pending = pendingGiveUps.get(key);
         if (pending != null) {
             pending.leaseLost = true;
         } else {
             leaseLostBeforeAGiveUp.add(key);
+            if (!isKnown(key)) {
+                leaseLostBeforeAGiveUp.remove(key);
+            }
         }
     }
 

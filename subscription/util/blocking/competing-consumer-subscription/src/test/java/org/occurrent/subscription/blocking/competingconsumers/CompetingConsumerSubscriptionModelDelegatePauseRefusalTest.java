@@ -42,6 +42,7 @@ import org.occurrent.subscription.api.blocking.SubscriptionModel;
 import org.occurrent.subscription.api.blocking.internal.DrainingSubscriptions;
 import org.slf4j.LoggerFactory;
 
+import java.lang.reflect.Field;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -476,6 +477,19 @@ class CompetingConsumerSubscriptionModelDelegatePauseRefusalTest {
             );
         }
 
+        @Test
+        void cancelling_a_subscription_whose_unregistration_reports_the_lease_lost_keeps_no_record_of_it() {
+            // Given
+            CompetingConsumerSubscriptionModel model = subscribedModel(draining, SUBSCRIPTION_ID);
+            recording.reportTheLeaseLostWhenUnregistering();
+
+            // When
+            returnsInTime(() -> model.cancelSubscription(SUBSCRIPTION_ID));
+
+            // Then
+            assertThat(leasesRecordedAsLost(model)).isEmpty();
+        }
+
         private CompetingConsumerSubscriptionModel subscribedModel(SubscriptionModel wrapped, String... subscriptionIds) {
             CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(wrapped, recording);
             models.add(model);
@@ -484,6 +498,17 @@ class CompetingConsumerSubscriptionModelDelegatePauseRefusalTest {
                 });
             }
             return model;
+        }
+
+        // No public method shows this set, and a leftover entry only costs memory
+        private Set<?> leasesRecordedAsLost(CompetingConsumerSubscriptionModel model) {
+            try {
+                Field field = CompetingConsumerSubscriptionModel.class.getDeclaredField("leaseLostBeforeAGiveUp");
+                field.setAccessible(true);
+                return (Set<?>) field.get(model);
+            } catch (ReflectiveOperationException e) {
+                throw new IllegalStateException(e);
+            }
         }
 
         private List<String> givenUp(String subscriptionId) {
@@ -757,9 +782,15 @@ class CompetingConsumerSubscriptionModelDelegatePauseRefusalTest {
         private final Set<String> registered = ConcurrentHashMap.newKeySet();
         // Subscriptions whose lease this node does not hold
         private final Set<String> notHeld = ConcurrentHashMap.newKeySet();
+        private volatile boolean reportsTheLeaseLostWhenUnregistering;
 
         void holdTheLeaseElsewhere(String subscriptionId) {
             notHeld.add(subscriptionId);
+        }
+
+        // Like the Mongo strategy, tells listeners of a prohibition from within unregister
+        void reportTheLeaseLostWhenUnregistering() {
+            reportsTheLeaseLostWhenUnregistering = true;
         }
 
         void loseTheLease(String subscriptionId, String subscriberId) {
@@ -786,6 +817,9 @@ class CompetingConsumerSubscriptionModelDelegatePauseRefusalTest {
         public void unregisterCompetingConsumer(String subscriptionId, String subscriberId) {
             calls.add("unregister:" + subscriptionId + ":" + subscriberId);
             registered.remove(subscriptionId);
+            if (reportsTheLeaseLostWhenUnregistering) {
+                loseTheLease(subscriptionId, subscriberId);
+            }
         }
 
         @Override
