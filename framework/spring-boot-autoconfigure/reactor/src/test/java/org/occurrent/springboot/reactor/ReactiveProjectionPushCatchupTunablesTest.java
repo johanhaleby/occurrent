@@ -42,12 +42,14 @@ import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
 import java.net.URI;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
 /**
  * The reactor twin of the blocking {@code ProjectionPushCatchupTunablesTest}: proves that
@@ -59,10 +61,9 @@ import static org.assertj.core.api.Assertions.assertThat;
  * names its cap. The reader pushes three live events into the feed while the replay is being consumed, so with a cap of
  * two the third overflows. Container-free, because it needs only a fake reader and the real push model.
  * <p>
- * Where this differs from the blocking twin: there, {@code accept} throws into the caller, so the overflow travels up
- * the replay and fails context startup. Here {@code accept} returns a {@link Mono} and the engine routes the overflow
- * to that payload's ack, so the context starts fine and the pusher is the only one who sees it. The fake reader
- * therefore records what its own acks report.
+ * Where this differs from the blocking twin: there, {@code accept} throws into the caller. Here {@code accept} returns a
+ * {@link Mono} and the overflow arrives on that payload's ack, so the fake reader records what its own acks report. The
+ * overflow also fails the catch-up for good, which refuses the other buffered events and fails context startup.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 class ReactiveProjectionPushCatchupTunablesTest {
@@ -83,13 +84,14 @@ class ReactiveProjectionPushCatchupTunablesTest {
     @Test
     void the_configured_buffer_cap_reaches_the_catch_up_then_live_model_that_the_push_projection_is_bootstrapped_with() {
         runner.withPropertyValues("occurrent.subscription.catchup-then-live.max-buffered-events=2").run(context -> {
-            // "cap 2" rather than just "buffer overflowed": the default cap is 100000, so naming the number is what
-            // distinguishes the property having been applied from it having been dropped.
-            assertThat(ACK_FAILURES).hasSize(1);
-            assertThat(ACK_FAILURES.get(0))
-                    .isInstanceOf(IllegalStateException.class)
-                    .hasMessageContaining("buffer overflowed")
-                    .hasMessageContaining("(cap 2)");
+            // The overflow fails the catch-up, so the two events buffered before it are refused too.
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(ACK_FAILURES).hasSize(3));
+            // The default cap is 100000, so the number is what shows the property was applied
+            assertThat(ACK_FAILURES)
+                    .allSatisfy(failure -> assertThat(failure).isInstanceOf(IllegalStateException.class))
+                    .anySatisfy(failure -> assertThat(failure)
+                            .hasMessageContaining("buffer overflowed")
+                            .hasMessageContaining("(cap 2)"));
         });
     }
 
@@ -107,7 +109,9 @@ class ReactiveProjectionPushCatchupTunablesTest {
 
         @Bean
         PushSubscriptionModel pushModel() {
-            return new PushSubscriptionModel();
+            PushSubscriptionModel model = new PushSubscriptionModel();
+            model.liveFeedReady();
+            return model;
         }
 
         // A real fake, not a mock: the reactive catch-up calls hasElement() on what read() returns, and a mock's null

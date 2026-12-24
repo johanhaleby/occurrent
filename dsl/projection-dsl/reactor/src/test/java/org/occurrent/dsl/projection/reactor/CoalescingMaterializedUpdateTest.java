@@ -72,7 +72,7 @@ class CoalescingMaterializedUpdateTest {
         }
         CountingRepository repository = new CountingRepository();
         BiFunction<EventMetadata, Ticked, Mono<Void>> fold = Projections.reactiveUpdateWithMetadata(tickProjection(), repository);
-        CatchupProjectionFeed<Ticked> feed = CatchupProjectionFeed.create(
+        CatchupProjectionFeed<Ticked> feed = ReadyFeeds.create(
                 "ticks", fold, Filter.all(), reader(eventIds), tickedConverter(), Ticked::eventId, null);
 
         feed.catchUp().block(ofSeconds(5));
@@ -91,7 +91,7 @@ class CoalescingMaterializedUpdateTest {
         CountingRepository repository = new CountingRepository();
         BiFunction<EventMetadata, Ticked, Mono<Void>> fold = Projections.reactiveUpdateWithMetadata(
                 tickProjection(), repository, new MaterializedViewOptions(1));
-        CatchupProjectionFeed<Ticked> feed = CatchupProjectionFeed.create(
+        CatchupProjectionFeed<Ticked> feed = ReadyFeeds.create(
                 "ticks", fold, Filter.all(), reader(List.of("a-0", "b-0", "a-1")), tickedConverter(), Ticked::eventId, null);
 
         feed.catchUp().block(ofSeconds(5));
@@ -108,7 +108,7 @@ class CoalescingMaterializedUpdateTest {
         PartiallyFailingRepository repository = new PartiallyFailingRepository("b");
         InMemoryCheckpointStorage marker = new InMemoryCheckpointStorage();
         BiFunction<EventMetadata, Ticked, Mono<Void>> fold = Projections.reactiveUpdateWithMetadata(tickProjection(), repository);
-        CatchupProjectionFeed<Ticked> feed = CatchupProjectionFeed.create(
+        CatchupProjectionFeed<Ticked> feed = ReadyFeeds.create(
                 "ticks", fold, Filter.all(), reader(List.of("a-0", "b-0", "c-0")), tickedConverter(), Ticked::eventId, marker);
 
         assertThatThrownBy(() -> feed.catchUp().block(ofSeconds(5))).hasMessageContaining("simulated");
@@ -131,7 +131,7 @@ class CoalescingMaterializedUpdateTest {
         // A batch size larger than the whole history, so nothing flushes until replayCompleted() (which a stop skips).
         BiFunction<EventMetadata, Ticked, Mono<Void>> fold = Projections.reactiveUpdateWithMetadata(
                 tickProjection(), repository, new MaterializedViewOptions(100));
-        CatchupProjectionFeed<Ticked> feed = CatchupProjectionFeed.create(
+        CatchupProjectionFeed<Ticked> feed = ReadyFeeds.create(
                 "ticks", fold, Filter.all(), reader(List.of("a-0", "b-0", "a-1")), converter, Ticked::eventId, marker);
 
         Mono<Void> catchUpSignal = feed.catchUp();
@@ -148,7 +148,7 @@ class CoalescingMaterializedUpdateTest {
 
         // The feed stays usable: a later catch-up (with a converter that no longer parks) replays the whole history.
         BiFunction<EventMetadata, Ticked, Mono<Void>> restartedFold = Projections.reactiveUpdateWithMetadata(tickProjection(), repository);
-        CatchupProjectionFeed<Ticked> restarted = CatchupProjectionFeed.create(
+        CatchupProjectionFeed<Ticked> restarted = ReadyFeeds.create(
                 "ticks", restartedFold, Filter.all(), reader(List.of("a-0", "b-0", "a-1")), tickedConverter(), Ticked::eventId, marker);
         restarted.catchUp().block(ofSeconds(5));
 

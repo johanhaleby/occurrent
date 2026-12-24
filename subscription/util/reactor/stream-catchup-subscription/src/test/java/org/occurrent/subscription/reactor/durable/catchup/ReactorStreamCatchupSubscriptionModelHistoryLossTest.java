@@ -59,6 +59,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -541,9 +542,11 @@ class ReactorStreamCatchupSubscriptionModelHistoryLossTest {
                         }
                     }));
 
+            CompletableFuture<Void> started = subscription.waitUntilStarted().toFuture();
+            // The replay and its handover run on this thread, so the takeover is registered once this returns
             replayBlocked.tryEmitEmpty();
-            subscription.waitUntilStarted().block(Duration.ofSeconds(5));
 
+            assertThat(started).as("the start, while the takeover replay is blocked").isNotDone();
             assertThat(catchup.isCatchingUp(ID)).as("the replay that runs again is in flight").isTrue();
             assertThat(catchup.isPaused(ID)).as("paused as asked, while it replays again").isTrue();
             assertThat(catchup.isRunning(ID)).isFalse();
@@ -555,10 +558,12 @@ class ReactorStreamCatchupSubscriptionModelHistoryLossTest {
             assertThat(wrapped.resumedAt).as("not handed over while paused").isEmpty();
             assertThat(catchup.isPaused(ID)).isTrue();
             assertThat(catchup.isRunning(ID)).isFalse();
+            assertThat(started).as("the start, while the takeover replay is paused").isNotDone();
 
             catchup.resumeSubscription(ID);
             awaitNoReplayInFlight(catchup);
 
+            assertThat(started).as("the start, once the takeover handed over").succeedsWithin(Duration.ofSeconds(5));
             assertThat(received).as("the history again, now with the event written in the gap").containsExactly("e1", "e2", "e3", "e1", "e2", "e3", "e4");
             assertThat(wrapped.resumedAt).as("resumed at a live start read for the replay that ran again")
                     .containsExactly(wrapped.issued.get(1));
@@ -588,7 +593,9 @@ class ReactorStreamCatchupSubscriptionModelHistoryLossTest {
         try {
             Subscription subscription = catchup.subscribe(ID, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)),
                     cloudEvent -> Mono.fromRunnable(() -> received.add(cloudEvent.getId())));
-            subscription.waitUntilStarted().block(Duration.ofSeconds(5));
+            // The replay and its handover ran during the subscribe
+            CompletableFuture<Void> started = subscription.waitUntilStarted().toFuture();
+            assertThat(started).as("the start, while the takeover replay is blocked").isNotDone();
             assertThat(catchup.isCatchingUp(ID)).as("the takeover replay is in flight").isTrue();
 
             Disposable delivery = wrapped.actionOf(ID).apply(liveEvent("lost", 5)).subscribe();
@@ -598,6 +605,7 @@ class ReactorStreamCatchupSubscriptionModelHistoryLossTest {
             delivery.dispose();
             takeoverReplayBlocked.get().tryEmitEmpty();
 
+            assertThat(started).as("the start, once the takeover handed over").succeedsWithin(Duration.ofSeconds(5));
             assertThat(received).as("the history again, now with the event written in the gap").containsExactly("e1", "e2", "e3", "e1", "e2", "e3", "e4");
             assertThat(catchup.isRunning(ID)).isTrue();
             assertThat(catchup.isCatchingUp(ID)).as("the takeover replay is over").isFalse();
@@ -1305,7 +1313,8 @@ class ReactorStreamCatchupSubscriptionModelHistoryLossTest {
     }
 
     // The start runs after the takeover paused the subscription for its resume at the new live start, and the
-    // subscription it resumes loses the history again once that resume has been asked for
+    // subscription it resumes loses the history again once that resume has been asked for. The wrapped model refuses
+    // that first resume, so the takeover resumes later on another thread
     private void verifiesAStartThatResumesTheLostLiveStartJustBeforeTheTakeoverResumesTheSubscriptionSkipsNothing(LosingLiveStartModel wrapped) {
         ReactorStreamCatchupSubscriptionModel catchup = catchupOver(wrapped);
         try {
@@ -1316,6 +1325,7 @@ class ReactorStreamCatchupSubscriptionModelHistoryLossTest {
 
             wrapped.opensAndLosesTheLiveStart();
             wrapped.oplogLoses(lost);
+            org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(wrapped.positionOf(ID)).as("the takeover's resume landed").isEqualTo(wrapped.issued.get(1)));
 
             assertThat(wrapped.restartedFromThePresent).as("restarts from the present").isEmpty();
             assertThat(wrapped.ended).as("subscriptions the wrapped model ended").isEmpty();
@@ -1606,6 +1616,9 @@ class ReactorStreamCatchupSubscriptionModelHistoryLossTest {
         volatile @Nullable RuntimeException nextCancelThrows;
         volatile Runnable beforeTheNextResumeAtAPosition = () -> {
         };
+        // While set, every resume at a position throws this before it resumes anything and leaves the subscription held
+        volatile @Nullable RuntimeException everyResumeAtAPositionThrows;
+        final AtomicInteger refusedResumesAtAPosition = new AtomicInteger();
         // Runs once, on the thread of the next resumeSubscription(id) before it resumes anything
         volatile Runnable beforeTheNextResume = () -> {
         };
@@ -1846,6 +1859,11 @@ class ReactorStreamCatchupSubscriptionModelHistoryLossTest {
             beforeTheNextResumeAtAPosition = () -> {
             };
             beforeThisResume.run();
+            RuntimeException refusal = everyResumeAtAPositionThrows;
+            if (refusal != null) {
+                refusedResumesAtAPosition.incrementAndGet();
+                throw refusal;
+            }
             Checkpoint position = ((StartAt.StartAtCheckpoint) startAt).checkpoint;
             resumedAt.add(position);
             Held current = held.get(subscriptionId);

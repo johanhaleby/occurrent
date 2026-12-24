@@ -316,7 +316,12 @@ class ReactiveHandoverOwedStopTest {
                         if (!Boolean.FALSE.equals(fedAfter.get(3, TimeUnit.SECONDS))) {
                             violations.add("a payload fed once no catch-up ran was not answered as not applied, round " + round);
                         }
-                    } catch (ExecutionException | TimeoutException e) {
+                    } catch (ExecutionException e) {
+                        // A payload the buffer had no room for fails the handover, since nobody offers it again
+                        if (!refusedAfterAnOverflow(e)) {
+                            violations.add("a payload fed once no catch-up ran ended with " + e + ", round " + round);
+                        }
+                    } catch (TimeoutException e) {
                         violations.add("a payload fed once no catch-up ran ended with " + e + ", round " + round);
                     }
                 }
@@ -353,6 +358,18 @@ class ReactiveHandoverOwedStopTest {
         }
         System.out.println("ReactiveHandoverOwedStopTest race: " + rounds + " rounds, " + roundsWithNoCatchUpLeft + " checked with no catch-up left");
         assertThat(violations).as("violations after " + rounds + " rounds").isEmpty();
+    }
+
+    private static boolean refusedAfterAnOverflow(ExecutionException e) {
+        if (!(e.getCause() instanceof ReactiveHandover.PreDispatchRefusalException)) {
+            return false;
+        }
+        for (Throwable cause = e.getCause(); cause != null; cause = cause.getCause()) {
+            if (String.valueOf(cause.getMessage()).contains("buffer overflowed")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private enum CatchUpKind {

@@ -452,14 +452,20 @@ public class ReactorCatchupSubscriptionModel implements CheckpointAwareSubscript
 
     // Resuming one subscription starts a stopped model without resuming the others, as the life-cycle contract says.
     // Started here rather than by the owner, which would start only its own inner model and keep a subscription routed
-    // to another one paused. An inner model that was shut down starts nothing, and the owner refuses the resume.
+    // to another one paused. An inner model that was shut down starts nothing, and the owner refuses the resume. A
+    // subscribe of the id on another route can register and hand over after the owner was read, or after a cancel the
+    // owner was read before, so the owner has every route answer the resume, and every route counts one that goes to
+    // the wrapped model, as each counts a start(true).
     @Override
     public Subscription resumeSubscription(String subscriptionId) {
         SubscriptionModel owner = ownerOf(subscriptionId);
         if (anyInnerModelStopped() && owner.isPaused(subscriptionId)) {
             start(false);
         }
-        return owner.resumeSubscription(subscriptionId);
+        NamedCatchupSupport owning = namedSupportOf(owner);
+        List<NamedCatchupSupport> routes = new ArrayList<>(List.of(owning));
+        namedSupports().filter(support -> support != owning).forEach(routes::add);
+        return owning.resumeSubscription(subscriptionId, routes);
     }
 
     private boolean anyInnerModelStopped() {

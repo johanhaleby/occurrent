@@ -155,7 +155,9 @@ class DomainEventFeedProjectionMaterializedViewMetadataTest {
                     return true;
                 }
             };
-            return new DomainEventFeed<>(reader, converter, TestEvent::eventId);
+            var feed = new DomainEventFeed<>(reader, converter, TestEvent::eventId);
+            feed.liveFeedReady();
+            return feed;
         }
 
         @Bean

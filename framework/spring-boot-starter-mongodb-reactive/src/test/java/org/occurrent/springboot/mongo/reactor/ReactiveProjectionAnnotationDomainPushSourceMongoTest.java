@@ -130,7 +130,9 @@ class ReactiveProjectionAnnotationDomainPushSourceMongoTest {
 
         @Bean
         DomainEventFeed<TestEvent> ordersFeed(PositionOrderedReader reader, CloudEventConverter<TestEvent> converter, CheckpointStorage checkpointStorage) {
-            return new DomainEventFeed<>(reader, converter, TestEvent::eventId, checkpointStorage);
+            var feed = new DomainEventFeed<>(reader, converter, TestEvent::eventId, checkpointStorage);
+            feed.liveFeedReady();
+            return feed;
         }
 
         @Bean

@@ -27,6 +27,7 @@ import org.occurrent.subscription.api.reactor.Pushable;
 import org.occurrent.subscription.api.reactor.RegisteringSubscribable;
 import org.occurrent.subscription.api.reactor.Subscribable;
 import org.occurrent.subscription.api.reactor.Subscription;
+import org.occurrent.subscription.api.reactor.internal.LiveFeedFence;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Flux;
@@ -90,6 +91,7 @@ public class PushSubscriptionModel extends RegisteringSubscribable implements Pu
     // how "nobody is observing" is told from "an observer that happens to do nothing", so the match check this model
     // does purely for the observer's benefit is skipped for every existing caller that configured none.
     private final boolean observing;
+    private final LiveFeedFence liveFeedFence = new LiveFeedFence();
 
     /**
      * Creates a model that refuses a subscription filter on a {@code data} payload field, which is what it has always
@@ -118,6 +120,42 @@ public class PushSubscriptionModel extends RegisteringSubscribable implements Pu
         super(Consumers.ONE, dataFieldReader);
         this.observer = Objects.requireNonNull(observer, PushObserver.class.getSimpleName() + " cannot be null");
         this.observing = observer != PushObserver.noop();
+    }
+
+    /**
+     * Records that whatever feeds this model is in place, so every event published from now on reaches this model.
+     * Occurrent ships no reactor source, so the feeder you write yourself, such as a broker listener or an HTTP
+     * endpoint, calls it once, as soon as it is ready to receive events. Calling it again does nothing, until a
+     * catch-up in front of this model has been let through to read the event store.
+     * <p>
+     * From then on every call throws an {@link IllegalStateException}, because an event stored after that read and
+     * routed only to the feeder making the call would reach neither the catch-up nor the feeder. So every feeder of
+     * this model makes its call before the catch-up starts. The exception's message says how to recover.
+     * <p>
+     * A {@link CatchupThenPushSubscriptionModel} in front of this model doesn't read the event store until this call
+     * has been made, so an event that its replay doesn't read is one the feeder receives. The catch-up waits without
+     * parking a thread. Until this call it logs a warning every 10 seconds that names this method, and a stop, a cancel
+     * or a shutdown ends the wait without a replay. Meanwhile {@link #accept(CloudEvent)} buffers the events for that
+     * catch-up, and {@link #acceptOrDefer(CloudEvent)} reports them {@link RoutingOutcome#DEFERRED}. Once the buffer
+     * holds the {@code maxBufferedEvents} that catch-up was built with, 100,000 by default, the next event fails the
+     * catch-up for good, and the {@link Mono} {@link #accept(CloudEvent)} returns errors for that event and every later
+     * one the subscription would receive.
+     */
+    public final void liveFeedReady() {
+        liveFeedFence.open();
+    }
+
+    /**
+     * @return {@code true} once {@link #liveFeedReady()} has been called successfully. It stays {@code true}.
+     */
+    public final boolean isLiveFeedReady() {
+        return liveFeedFence.isOpen();
+    }
+
+    // Package-private, so CatchupThenPushSubscriptionModel can wait for liveFeedReady() before it replays. Final, so
+    // the fence a replay passes is the one liveFeedReady() opens
+    final LiveFeedFence liveFeedFence() {
+        return liveFeedFence;
     }
 
     /**

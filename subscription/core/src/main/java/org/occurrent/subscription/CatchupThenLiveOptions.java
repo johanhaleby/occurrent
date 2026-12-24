@@ -51,11 +51,13 @@ package org.occurrent.subscription;
  * {@code NOT_DELIVERABLE} goes to the listener's own failure policy instead. A
  * {@code CatchupThenPushSubscriptionModel}'s {@code accept(..)} is supported only from the in-memory event store's
  * write path. There the write call throws although the store has kept the event, and the push model's
- * {@code accept(Iterable)} stops at that event, so it routes none of the write's later events either. On the blocking
- * stack the catch-up then fails, writes no marker and refuses every later event until the subscription is cancelled
- * and subscribed again, and the replay of the new subscription delivers the events it missed from the store. A write
- * that reaches the cap before the replay has started fails the catch-up the same way. On the reactor stack the
- * catch-up goes on, and the subscription can miss that event and every later event of the write.
+ * {@code accept(Iterable)} stops at that event, so it routes none of the write's later events either. The catch-up
+ * then fails, writes no marker and refuses every later event until the subscription is cancelled and subscribed
+ * again, and the replay of the new subscription delivers the events it missed from the store. A write that reaches
+ * the cap before the replay has started fails the catch-up the same way. On the reactor stack a write that reaches the
+ * cap after the catch-up has finished makes the subscription delete the marker that catch-up wrote and fail the same
+ * way, so the new subscription replays from the beginning. A marker that still can't be deleted after 3 retries stays
+ * stored and the failure is logged, and the new subscription can then miss those events.
  *
  * @param dedupCacheSize    Recently delivered event ids retained to de-duplicate the replay-to-live overlap, per
  *                          cache, of which a handover keeps two.
