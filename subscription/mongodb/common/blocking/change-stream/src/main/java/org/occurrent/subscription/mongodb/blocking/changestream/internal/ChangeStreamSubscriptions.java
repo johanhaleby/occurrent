@@ -2362,8 +2362,18 @@ public final class ChangeStreamSubscriptions {
         // A cancel or a shutdown ends a hold, since no resume can start the subscription any more. One that had
         // started answers true again, as after a stop. One that never started goes on throwing, since its waiters were
         // given the hold already, now with what a caller can still do
+        //
+        // Nothing can start the subscription once it is cancelled, so every waiter that no run answered is released
+        // here, without waiting for the reader to reach failed(..). Released last, once the hold and the cancel are
+        // final, so a released waiter reads its answer only once
         synchronized void cancelled(String subscriptionId) {
             recordCancel(subscriptionId);
+            endHold(subscriptionId);
+            latch.countDown();
+            answerRunsUpTo(Integer.MAX_VALUE);
+        }
+
+        private void endHold(String subscriptionId) {
             Hold heldFor = hold;
             if (heldFor == null || cancelledWhileHeld) {
                 return;
@@ -2379,9 +2389,9 @@ public final class ChangeStreamSubscriptions {
             cancelledWhileHeld = true;
         }
 
-        // Nothing can start the subscription once it is cancelled, so every waiter that no run answered is released,
-        // and told it was cancelled rather than started. A waiter of a run that started keeps its answer, and so does a
-        // waiter of the held run or one before it, since its handle can throw the hold before failed(..) answers the run
+        // A waiter is told it was cancelled rather than started only for a run after the held one. A waiter of a run
+        // that started keeps its answer, and so does a waiter of the held run or one before it, since its handle can
+        // throw the hold before failed(..) answers the run. None when every unanswered run is the held one or earlier
         private void recordCancel(String subscriptionId) {
             if (cancelledFromRun == null) {
                 // The id first, since a timed wait can read the run before the latch is released
@@ -2392,10 +2402,6 @@ public final class ChangeStreamSubscriptions {
                     Hold heldFor = hold;
                     cancelledFromRun = runsNotYetAnswered.higherKey(heldFor == null ? Integer.MIN_VALUE : heldFor.run);
                 }
-            }
-            if (cancelledFromRun != null) {
-                latch.countDown();
-                answerRunsUpTo(Integer.MAX_VALUE);
             }
         }
 
