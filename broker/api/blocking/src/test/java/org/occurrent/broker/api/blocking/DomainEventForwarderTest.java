@@ -19,6 +19,7 @@ package org.occurrent.broker.api.blocking;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.occurrent.cloudevents.OccurrentCloudEventExtension;
 import org.occurrent.eventstore.api.EventStoreCloudEventExtensions;
 import org.occurrent.subscription.CheckpointAwareCloudEvent;
@@ -33,6 +34,7 @@ import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
 
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -131,6 +133,31 @@ class DomainEventForwarderTest {
         assertThatThrownBy(() -> new DomainEventForwarder<>(wrapper, new FakeStringCloudEventConverter(), sink))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("requires a DurableSubscriptionModel");
+    }
+
+    @Test
+    @Timeout(value = 10, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void refuses_a_wrapper_that_wraps_itself() {
+        AtomicReference<SubscriptionModel> wrapper = new AtomicReference<>();
+        wrapper.set(FakeSubscriptionModelWrapper.wrapping(wrapper::get));
+
+        assertThatThrownBy(() -> new DomainEventForwarder<>(wrapper.get(), new FakeStringCloudEventConverter(), sink))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("loops back on itself")
+                .hasMessageContaining(wrapper.get().getClass().getName());
+    }
+
+    @Test
+    @Timeout(value = 10, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void refuses_two_wrappers_that_wrap_each_other() {
+        AtomicReference<SubscriptionModel> first = new AtomicReference<>();
+        SubscriptionModel second = FakeSubscriptionModelWrapper.wrapping(first::get);
+        first.set(FakeSubscriptionModelWrapper.wrapping(() -> second));
+
+        assertThatThrownBy(() -> new DomainEventForwarder<>(first.get(), new FakeStringCloudEventConverter(), sink))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("loops back on itself")
+                .hasMessageContaining(first.get().getClass().getName());
     }
 
     private static CloudEvent checkpointAwareEvent(String data, long position) {

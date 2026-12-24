@@ -24,6 +24,10 @@ import org.occurrent.subscription.api.blocking.SubscriptionModel;
 import org.occurrent.subscription.api.blocking.SubscriptionModelWrapper;
 import org.occurrent.subscription.blocking.durable.DurableSubscriptionModel;
 
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.Set;
+
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -63,7 +67,8 @@ public class CloudEventForwarder {
      * Forward from a subscription model that wraps a {@link DurableSubscriptionModel}.
      *
      * @throws IllegalArgumentException if {@code subscriptionModel} is not a {@link DurableSubscriptionModel} and its
-     *                                  {@link SubscriptionModelWrapper} chain has none
+     *                                  {@link SubscriptionModelWrapper} chain has none, which includes a chain that
+     *                                  loops back on itself
      */
     public CloudEventForwarder(SubscriptionModel subscriptionModel, CloudEventSink sink) {
         this.subscriptionModel = requireDurable(subscriptionModel);
@@ -72,11 +77,16 @@ public class CloudEventForwarder {
 
     static SubscriptionModel requireDurable(SubscriptionModel subscriptionModel) {
         requireNonNull(subscriptionModel, SubscriptionModel.class.getSimpleName() + " cannot be null");
+        Set<SubscriptionModel> passed = Collections.newSetFromMap(new IdentityHashMap<>());
         SubscriptionModel model = subscriptionModel;
         while (!(model instanceof DurableSubscriptionModel)) {
             if (!(model instanceof SubscriptionModelWrapper wrapper)) {
                 throw new IllegalArgumentException("Forwarding requires a " + DurableSubscriptionModel.class.getSimpleName()
                         + ", but " + subscriptionModel.getClass().getName() + " neither is one nor wraps one");
+            }
+            if (!passed.add(model)) {
+                throw new IllegalArgumentException("Forwarding requires a " + DurableSubscriptionModel.class.getSimpleName()
+                        + ", but the wrapper chain of " + model.getClass().getName() + " loops back on itself without reaching one");
             }
             model = wrapper.getWrappedSubscriptionModel();
         }

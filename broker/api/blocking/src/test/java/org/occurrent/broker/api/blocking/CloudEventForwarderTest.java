@@ -20,6 +20,7 @@ import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.occurrent.cloudevents.OccurrentCloudEventExtension;
 import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.CheckpointAwareCloudEvent;
@@ -35,6 +36,7 @@ import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -164,6 +166,31 @@ class CloudEventForwarderTest {
         assertThatThrownBy(() -> new CloudEventForwarder(wrapper, sink))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("requires a DurableSubscriptionModel");
+    }
+
+    @Test
+    @Timeout(value = 10, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void refuses_a_wrapper_that_wraps_itself() {
+        AtomicReference<SubscriptionModel> wrapper = new AtomicReference<>();
+        wrapper.set(FakeSubscriptionModelWrapper.wrapping(wrapper::get));
+
+        assertThatThrownBy(() -> new CloudEventForwarder(wrapper.get(), sink))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("loops back on itself")
+                .hasMessageContaining(wrapper.get().getClass().getName());
+    }
+
+    @Test
+    @Timeout(value = 10, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void refuses_two_wrappers_that_wrap_each_other() {
+        AtomicReference<SubscriptionModel> first = new AtomicReference<>();
+        SubscriptionModel second = FakeSubscriptionModelWrapper.wrapping(first::get);
+        first.set(FakeSubscriptionModelWrapper.wrapping(() -> second));
+
+        assertThatThrownBy(() -> new CloudEventForwarder(first.get(), sink))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("loops back on itself")
+                .hasMessageContaining(first.get().getClass().getName());
     }
 
     private CompetingConsumerSubscriptionModel competingConsumer(SubscriptionModel model, boolean holdsLease) {

@@ -73,7 +73,8 @@ public class DomainEventForwarder<E> {
      * Forward from a subscription model that wraps a {@link DurableSubscriptionModel}.
      *
      * @throws IllegalArgumentException if {@code subscriptionModel} is not a {@link DurableSubscriptionModel} and its
-     *                                  {@code SubscriptionModelWrapper} chain has none
+     *                                  {@code SubscriptionModelWrapper} chain has none, which includes a chain that
+     *                                  loops back on itself
      */
     public DomainEventForwarder(SubscriptionModel subscriptionModel, CloudEventConverter<E> converter, DomainEventSink<E> sink) {
         this.subscriptionModel = CloudEventForwarder.requireDurable(subscriptionModel);
