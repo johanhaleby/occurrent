@@ -1836,7 +1836,7 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
         return condition == null ? storage.save(subscriptionId, checkpoint)
                 : storage.save(subscriptionId, checkpoint, condition)
                 .onErrorMap(e -> NewerCheckpointRefusal.refuses(e, subscriptionId, condition), NewerCheckpointRefusal::of)
-                .doOnError(NewerCheckpointRefusal.class, __ -> retireRefused(subscriptionId, writer));
+                .doOnError(NewerCheckpointRefusal.class, refusal -> retireRefused(subscriptionId, writer, refusal));
     }
 
     // The reactor counterpart of the blocking DurableSubscriptionModel#generateStartAtPositionFrom, for the
@@ -2663,7 +2663,11 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
     // an action that skips every event. A subscription of the id with another writer is left alone, see
     // cancelUnlessHandedOverAgain. Unless a hand-over of the id is under way, the cancel ends before the failure goes
     // on, so a subscribe that reacts to the failure is not refused while the cancel is in flight.
-    private void retireRefused(String subscriptionId, PositionWriter writer) {
+    //
+    // Logs the refusal before the cancel, since the cancel can detach the wrapped model from the run before the failure
+    // reaches it, and that model then logs nothing. When the cancel comes later, that model can also log the end of its
+    // run.
+    private void retireRefused(String subscriptionId, PositionWriter writer, NewerCheckpointRefusal refusal) {
         boolean removed;
         synchronized (positionLock) {
             writer.retired = true;
@@ -2672,8 +2676,11 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
                 delegatedSubscriptionIds.remove(subscriptionId);
             }
         }
-        if (removed && delegate != null) {
-            cancelUnlessHandedOverAgain(delegate, subscriptionId, writer);
+        if (removed) {
+            log.error("Delivery of subscription {} ends, since its checkpoint save was refused", subscriptionId, refusal);
+            if (delegate != null) {
+                cancelUnlessHandedOverAgain(delegate, subscriptionId, writer);
+            }
         }
     }
 

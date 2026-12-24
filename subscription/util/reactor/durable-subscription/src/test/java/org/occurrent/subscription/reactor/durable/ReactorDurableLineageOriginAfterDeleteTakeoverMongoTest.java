@@ -17,6 +17,7 @@
 
 package org.occurrent.subscription.reactor.durable;
 
+import ch.qos.logback.classic.Level;
 import com.mongodb.ConnectionString;
 import com.mongodb.reactivestreams.client.MongoClient;
 import com.mongodb.reactivestreams.client.MongoClients;
@@ -243,6 +244,33 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
 
             // Then
             await().atMost(TIMEOUT).untilAsserted(() -> assertThat(model.isRunning(SUBSCRIPTION_ID)).as("whether the subscription whose checkpoint save was refused runs").isFalse());
+        }
+
+        @Test
+        void an_active_subscription_whose_checkpoint_save_is_refused_receives_no_more_events_and_the_end_of_its_delivery_is_logged() {
+            try (LoggedByTheModel logged = new LoggedByTheModel()) {
+                // Given
+                List<CloudEvent> delivered = new CopyOnWriteArrayList<>();
+                ReactorDurableSubscriptionModel model = node = eventSavingNode();
+                takeOverADeleteOfTheId(model, null, recording(delivered));
+                storeANewerVersionThanTheSubscribeWrote();
+                Object newerVersion = storedDocument().get(MongoCommons.WRITE_VERSION);
+
+                // When
+                eventStore.write("stream-e2", Flux.just(event("e2"))).block(TIMEOUT);
+                await().atMost(TIMEOUT).until(() -> holdingStorage.refusedSaves() > 0 && !model.isRunning(SUBSCRIPTION_ID));
+                eventStore.write("stream-e3", Flux.just(event("e3"))).block(TIMEOUT);
+                await().pollDelay(MANY_BACKOFFS).atMost(MANY_BACKOFFS.plusSeconds(1)).until(() -> true);
+
+                // Then
+                String ended = "Delivery of subscription " + SUBSCRIPTION_ID + " ends, since its checkpoint save was refused";
+                assertSoftly(softly -> {
+                    softly.assertThat(delivered).as("the events the action received").extracting(CloudEvent::getId).containsExactly("e2");
+                    softly.assertThat(logged.at(Level.ERROR)).as("the errors the model logged").containsExactly(ended);
+                    softly.assertThat(logged.thrownWith(ended)).as("the refusal logged with the end of the delivery")
+                            .satisfiesExactly(refusal -> assertThat(refusal).hasMessageContaining(SUBSCRIPTION_ID).hasMessageContaining("stored version was " + newerVersion));
+                });
+            }
         }
 
         @Test
