@@ -1926,7 +1926,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             Subscription resumed = liveResume.subscription();
             @Nullable HandedOver atTheResume = liveResume.handedOverAtTheResume();
             @Nullable RetryExhaustingSubscriptions runs = RetryExhaustingSubscriptions.findIn(liveDelegate).orElse(null);
-            while (!resumed.waitUntilStarted(Duration.ofMillis(100))) {
+            long pollNanos = Duration.ofMillis(100).toNanos();
+            while (!resumed.waitUntilStarted(Duration.ofNanos(runs != null ? pollNanos : Math.clamp(openDeadline - System.nanoTime(), 0L, pollNanos)))) {
                 if (shutDownSince(model, shutdownsBegunBefore) || !liveDelegate.isRunning(subscriptionId) || handedOver.get(subscriptionId) != atTheResume
                         || runs != null && runs.hasStoppedOpening(subscriptionId, resumed)
                         || atTheResume != null && (atTheResume.takeOverAsked().get() || atTheResume.takingOver().get())) {
