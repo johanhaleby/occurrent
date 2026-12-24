@@ -719,7 +719,8 @@ class ProjectionAnnotationRegistrar {
 
     // Wrap a domain-feed replay so an application can see where it is. A DomainEventFeed is not a subscription model,
     // so unlike the push-model path there is nothing to ask afterwards and the state has to be recorded as it happens.
-    // A stopped replay returns normally without going live, so only the feed can say which of the two to record.
+    // A stopped replay returns normally without going live, so only the feed can say which of the two to record. The
+    // NotStarted record keeps asking the feed, since a later catchUpAll() by the application does not pass through here.
     // A replay that throws records neither, leaving runInBackground to record the failure instead.
     private Runnable recordingProgress(String id, DomainEventFeed<?> feed, Runnable replay) {
         return () -> {
@@ -730,7 +731,7 @@ class ProjectionAnnotationRegistrar {
                 if (live) {
                     status.recordLive(id);
                 } else {
-                    status.recordNotStarted(id);
+                    status.recordNotStarted(id, feed::isReadyForLiveDelivery);
                 }
             });
         };

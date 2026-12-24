@@ -46,6 +46,8 @@ public final class PushCatchupStatusImpl implements PushCatchupStatus {
     // Ids whose state has to be recorded instead: a failure, which no model reports, and the DomainEventFeed path,
     // which has no model to ask.
     private final Map<String, CatchupStatus> recorded = new LinkedHashMap<>();
+    // Readiness of the feeds recorded as NotStarted, which the application can make ready without the framework seeing.
+    private final Map<String, BooleanSupplier> readyForLiveDelivery = new LinkedHashMap<>();
 
     /**
      * Track {@code id} by asking the model it runs on where it is. Public only because the annotation processors that
@@ -104,11 +106,20 @@ public final class PushCatchupStatusImpl implements PushCatchupStatus {
     }
 
     /**
-     * Record that the catch-up of {@code id} returned without the feed going live, for a feed that cannot be asked.
-     * Processor-facing, see {@link #register}.
+     * Record that the catch-up of {@code id} returned without the feed going live. The application can still catch the
+     * feed up itself, so {@link #of} asks {@code ready} each time and answers {@link Live} once it is true, until
+     * something else is recorded for the id. Processor-facing, see {@link #register}.
+     *
+     * @param id    The projection or saga id.
+     * @param ready Answers whether the feed is ready for live delivery.
      */
-    public void recordNotStarted(String id) {
-        record(id, new NotStarted(id));
+    public void recordNotStarted(String id, BooleanSupplier ready) {
+        Objects.requireNonNull(id, "id cannot be null");
+        Objects.requireNonNull(ready, "ready cannot be null");
+        synchronized (lock) {
+            recorded.put(id, new NotStarted(id));
+            readyForLiveDelivery.put(id, ready);
+        }
     }
 
     /**
@@ -125,6 +136,7 @@ public final class PushCatchupStatusImpl implements PushCatchupStatus {
         Objects.requireNonNull(id, "id cannot be null");
         synchronized (lock) {
             recorded.put(id, status);
+            readyForLiveDelivery.remove(id);
         }
     }
 
@@ -139,13 +151,18 @@ public final class PushCatchupStatusImpl implements PushCatchupStatus {
             if (recordedStatus instanceof Failed) {
                 return recordedStatus;
             }
-            asked = liveness.get(id);
-            if (asked == null) {
-                return recordedStatus == null ? new Unknown(id) : recordedStatus;
+            Liveness found = liveness.get(id);
+            if (found == null) {
+                BooleanSupplier ready = readyForLiveDelivery.get(id);
+                if (ready == null) {
+                    return recordedStatus == null ? new Unknown(id) : recordedStatus;
+                }
+                found = new Liveness(() -> false, ready);
             }
+            asked = found;
         }
-        // Asked outside the lock, since these read a subscription model and holding this lock across them would tie
-        // every reader of this bean to whatever that model synchronizes on.
+        // Asked outside the lock, since these read a subscription model or a feed and holding this lock across them
+        // would tie every reader of this bean to whatever that synchronizes on.
         if (asked.catchingUp().getAsBoolean()) {
             return new CatchingUp(id);
         }

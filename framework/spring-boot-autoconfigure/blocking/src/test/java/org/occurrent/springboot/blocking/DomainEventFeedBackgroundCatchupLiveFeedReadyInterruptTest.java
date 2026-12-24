@@ -148,6 +148,17 @@ class DomainEventFeedBackgroundCatchupLiveFeedReadyInterruptTest {
                     assertThat(status.of(ID)).as("status after the catch-up was stopped").isInstanceOf(PushCatchupStatus.NotStarted.class);
                     assertThat(feed.isReadyForLiveDelivery()).as("feed ready for live delivery").isFalse();
                     assertThat(reader.reads.get()).as("reads of the event store").isZero();
+
+                    // When the application releases the fence and retries the replay on this thread
+                    feed.liveFeedReady();
+                    feed.catchUpAll();
+
+                    // Then
+                    @SuppressWarnings("unchecked")
+                    ViewStateRepository<Integer, String> views = context.getBean(ViewStateRepository.class);
+                    assertThat(views.findById("k")).as("events the retried catch-up folded").contains(2);
+                    assertThat(feed.isReadyForLiveDelivery()).as("feed ready for live delivery after the retry").isTrue();
+                    assertThat(status.of(ID)).as("status after the retried catch-up").isInstanceOf(PushCatchupStatus.Live.class);
                 });
     }
 
