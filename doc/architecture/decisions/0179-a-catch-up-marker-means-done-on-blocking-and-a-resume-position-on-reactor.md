@@ -53,18 +53,23 @@ have delivered every event, and a catch-up or a delivery that fails does not tou
 
 ### The blocking stack keeps the 0.34.0 marker
 
-On the blocking `CatchupThenPushSubscriptionModel`, `CatchupProjectionFeed` and `DomainEventFeed`, a stored marker
-means the id has caught up. A start that finds it skips its replay and goes live, and the broker delivers what the
-subscription missed while it was down. A start that finds none replays the whole history, and stores the marker once
-the replay and the drain are done. The stored value is not read as a position.
+On the blocking `CatchupThenPushSubscriptionModel`, `CatchupProjectionFeed` and `DomainEventFeed`, a stored
+`position:<n>` marker means the id has caught up. A start that finds it skips its replay and goes live, and the broker
+delivers what the subscription missed while it was down. A start that finds none replays the whole history, and stores
+the marker once the replay and the drain are done. The stored value is not read as a position.
 
 The blocking `CatchupThenPushSubscriptionModel` writes the marker twice, first as `unconfirmed:position:<n>` and then as
 `position:<n>`, and a start that finds the unconfirmed form replays the whole history. A save can store the marker and
-still throw, and the failed catch-up then refuses every live event fed after the failure. Without the unconfirmed
-form, a delete of that marker that also fails would make the next start skip its replay, and those events would never
-be delivered. An error from the first write fails the catch-up. An error from the second is logged and doesn't, since
-by the first write the drain has delivered every live event the catch-up held. `CatchupProjectionFeed` and
-`DomainEventFeed` still read any stored value as done.
+still throw, and the failed catch-up then refuses every live event fed after the failure. The blocking stack deletes no
+marker when a catch-up fails, so without the unconfirmed form the next start would skip its replay and could miss those
+events. An exception from the first write fails the catch-up. An exception from the second is logged and doesn't, since
+by the first write the drain has delivered every live event the catch-up held. When the second write stored nothing,
+the next start replays the whole history, and the handler applies those events again. The blocking
+`CatchupProjectionFeed` and `DomainEventFeed` write the marker once and read any stored value as done.
+
+A 0.34.0 node reads the unconfirmed form as a finished catch-up.
+[Unconfirmed catch-up markers and 0.34.0 nodes](../../migration/upgrading-to-0.35.0.md#unconfirmed-catch-up-markers-and-0340-nodes)
+in the upgrade guide says when the value stays stored, and what a rolling upgrade and a rollback need.
 
 The blocking push model deletes the marker only in `cancelSubscription(id)`. The delete and the marker write take the
 same per-id lock (`markerLocks`), and a write checks under that lock that its replay still owns the id and saves the
@@ -130,7 +135,8 @@ when it used the id before, fails a reactor catch-up that reads it with an `Ille
 and says to subscribe under a new id, or to delete the checkpoint when nothing else uses it. Reading it as no marker
 would replay from the beginning
 and then write H over a checkpoint that something else owns, so that catch-up fails instead, and the checkpoint stays
-stored. On the blocking stack any stored checkpoint still reads as a finished catch-up, as in 0.34.0.
+stored. On the blocking stack a checkpoint that a durable subscription stored still reads as a finished catch-up, as in
+0.34.0.
 
 The check looks at the stored value, not at who stored it. A durable subscription that stores a global position, such
 as the reactor catch-up subscription while it catches up, stores a checkpoint that a reactor catch-up which reads it
@@ -192,7 +198,7 @@ reactor catch-up start replays" says when a stored position makes a start skip a
 
 ### Markers that 0.34.0 stored
 
-On the blocking stack a 0.34.0 marker keeps its meaning, so the upgrade changes nothing there.
+On the blocking stack a 0.34.0 marker keeps its meaning, so it needs no change.
 
 On the reactor stack a 0.34.0 marker holds the head read at mark time, which is at or above that start's H. 0.34.0 read
 it as a finished catch-up and skipped the replay, so a 0.35.0 start that resumes after it replays at least as much as
@@ -203,7 +209,8 @@ triggered it is delivered again, see "Fed-back events on the reactor stack". Wit
 0.35.0 start that resumes after the marker does not bring it back. A rebuild under a new subscription id applies such an
 event, since it replays the whole history.
 Stored markers need no migration. A 0.34.0 node that reads a marker a 0.35.0 node wrote skips its replay, as 0.34.0
-always did.
+always did. That includes the `unconfirmed:position:<n>` form, so a rolling upgrade and a rollback need the steps in
+[Unconfirmed catch-up markers and 0.34.0 nodes](../../migration/upgrading-to-0.35.0.md#unconfirmed-catch-up-markers-and-0340-nodes).
 
 A 0.34.0 marker is written only after a replay from the beginning, so the first 0.35.0 reactor start that reads it
 can replay most of the history. That replay is after a stored position, so it sends no `replayStarted()`, and a view
@@ -223,14 +230,15 @@ Storing the marker during the replay would shorten the replay after such a resta
 `cancelSubscription(id)` keeps deleting the marker on both push models, the same clean-up a cancel does for a durable
 subscription's checkpoint, so that the next subscribe of the id can replay from the beginning. It no longer promises
 that. A delete the store loses, or a marker write the store applies after the delete, means a marker is stored. On the
-blocking stack a subscribe that finds it skips its replay, and on the reactor stack a subscribe that reads it resumes
-after it. A delete that throws on the reactor push model works as in 0.34.0, and "What a reactor catch-up start
+blocking stack a subscribe that finds a `position:<n>` marker skips its replay, and on the reactor stack a subscribe
+that reads a position resumes after it. A delete that throws on the reactor push model works as in 0.34.0, and "What a reactor catch-up start
 replays" says what a subscribe of the id in the same process then replays. The blocking push model still deletes
 first and cancels nothing when the delete throws.
 
 An application that needs a guaranteed rebuild, or that changes the filter or the projection, subscribes under a new
 subscription id. The marker is keyed by the id alone, so a subscribe that reuses an id with another filter or another
-projection skips the replay on the blocking stack, and can resume after a stored position on the reactor stack. A
+projection skips the replay on the blocking stack when a `position:<n>` marker is stored, and can resume after a
+stored position on the reactor stack. A
 start that does either misses the earlier events that only the new filter matches. Under a new id the subscription
 starts from the beginning of the history and repeats everything its handler does, the records it writes, the commands
 it dispatches and the messages it sends. Every instance on the old id stops before the first one on the new id starts.
@@ -412,18 +420,19 @@ every third-party `CheckpointStorage` and needed a rolling-upgrade precondition.
 
 * The two stacks give the same `CheckpointStorage` entry two meanings. Code that reads a catch-up marker has to know
   which stack wrote it.
-* On the blocking stack the marker and the code that reads and writes it stay as in 0.34.0. What changes is the cancel
-  contract in the next bullet. A cancel delete that the store loses, after a Redis failover or on a MongoDB member with
-  the in-memory engine, or a marker write the store applies after that delete, makes a later subscribe of the same id
-  skip its replay. 0.34.0 had the same gap and promised a rebuild anyway. Once a rebuild means a new subscription id,
-  the same id is only ever subscribed again to resume, and the gap costs nothing.
+* On the blocking stack a `position:<n>` marker means what it did in 0.34.0. The push model saves the unconfirmed form
+  before it and replays the history when it finds that form. The cancel contract in the next bullet changes too. A cancel
+  delete that the store loses, after a Redis failover or on a MongoDB member with the in-memory engine, or a marker write
+  the store applies after that delete, makes a later subscribe of the same id skip its replay when a `position:<n>`
+  marker is what stays stored. 0.34.0 had the same gap and promised a rebuild anyway. Once a rebuild means a new
+  subscription id, the same id is only ever subscribed again to resume, and the gap costs nothing.
 * On the reactor stack a start that reads a marker replays after it, per event, without the replay callbacks. After a
   restart a view can apply again events the live feed delivered before the restart, since the de-duplication cache is
   in memory. The at-least-once contract already allows that, and a projection has to tolerate it. The first 0.35.0 start
   that reads a 0.34.0 marker can replay most of the history.
 * `cancelSubscription(id)` no longer guarantees a full replay on the next subscribe, on either stack. The cancel still
   deletes the marker as clean-up, and a delete that is lost makes the next subscribe skip its replay on the blocking
-  stack, and a reactor subscribe that reads the marker resumes after it. That is a breaking change for the changelog
+  stack when a `position:<n>` marker stays, and a reactor subscribe that reads a position resumes after it. That is a breaking change for the changelog
   on both stacks, and the 0.35.0 migration guide has to tell users to take a new subscription id for a rebuild, with the
   push `@Saga` caveat from "Cancel". The javadoc that promises the rebuild changes with it: `CancellableSubscriptions`
   on both stacks and the class javadoc of both `CatchupThenPushSubscriptionModel`s, and on the documentation site the

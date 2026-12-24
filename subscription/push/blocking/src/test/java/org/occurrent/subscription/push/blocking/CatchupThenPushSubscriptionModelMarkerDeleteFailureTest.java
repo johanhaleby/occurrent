@@ -13,13 +13,16 @@ import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
 import java.net.URI;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import java.util.OptionalLong;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.assertj.core.api.Assertions.entry;
 import static org.awaitility.Awaitility.await;
 
 class CatchupThenPushSubscriptionModelMarkerDeleteFailureTest {
@@ -192,9 +195,13 @@ class CatchupThenPushSubscriptionModelMarkerDeleteFailureTest {
         store.write("stream", List.of(event("1"), event("2")));
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, marker);
         List<String> first = new CopyOnWriteArrayList<>();
+        Map<String, Integer> handlerInvocations = new ConcurrentHashMap<>();
 
         // When
-        Throwable failure = catchThrowable(() -> model.subscribe("projection", null, StartAt.subscriptionModelDefault(), e -> first.add(e.getId())).waitUntilStarted());
+        Throwable failure = catchThrowable(() -> model.subscribe("projection", null, StartAt.subscriptionModelDefault(), e -> {
+            handlerInvocations.merge(e.getId(), 1, Integer::sum);
+            first.add(e.getId());
+        }).waitUntilStarted());
 
         // Then
         assertThat(failure).as("failure of the catch-up whose marker confirmation save failed").isNull();
@@ -207,8 +214,14 @@ class CatchupThenPushSubscriptionModelMarkerDeleteFailureTest {
         restartedFeed.liveFeedReady();
         CatchupThenPushSubscriptionModel restarted = new CatchupThenPushSubscriptionModel(store, restartedFeed, marker);
         List<String> afterTheRestart = new CopyOnWriteArrayList<>();
-        restarted.subscribe("projection", null, StartAt.subscriptionModelDefault(), e -> afterTheRestart.add(e.getId())).waitUntilStarted();
+        restarted.subscribe("projection", null, StartAt.subscriptionModelDefault(), e -> {
+            handlerInvocations.merge(e.getId(), 1, Integer::sum);
+            afterTheRestart.add(e.getId());
+        }).waitUntilStarted();
 
+        assertThat(handlerInvocations)
+                .as("handler invocations per event across the restart, where the replay applies already applied events again")
+                .containsOnly(entry("1", 2), entry("2", 2), entry("3", 2));
         assertThat(afterTheRestart).as("events delivered after the restart").containsExactly("1", "2", "3");
     }
 
