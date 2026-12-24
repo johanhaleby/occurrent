@@ -5615,20 +5615,34 @@ during a rolling deploy is enough to skip a replay.
 
 To roll back to 0.34.0:
 
-1. Stop every 0.35.0 node that runs these subscriptions and feeds, so no new unconfirmed value is saved.
-2. Delete each marker whose value starts with `unconfirmed:`.
-3. Start the 0.34.0 nodes. A catch-up whose marker you deleted replays the whole history, and the handler applies those
+1. Stop every 0.35.0 node that runs these subscriptions and feeds, and wait until each of those processes has exited.
+2. Establish that your store has applied or dropped every write those processes sent. A store can apply a write after the
+   process that sent it has exited. If you can't establish this, don't continue with these steps. Rebuild under new
+   subscription ids instead, as described after the list of stores below.
+3. Delete each marker whose value starts with `unconfirmed:`.
+4. Right before you start the first 0.34.0 node, look for `unconfirmed:` values again. Delete any you find.
+5. Start the 0.34.0 nodes. A catch-up whose marker you deleted replays the whole history, and the handler applies those
    events again.
 
 Where to find the markers depends on your `CheckpointStorage`:
 
 - `NativeMongoCheckpointStorage`, `SpringMongoCheckpointStorage` and `ReactorCheckpointStorage` keep one document per
-  subscription id, with the id in `_id` and the value in `checkpoint`. The Spring Boot starters use the collection
-  `subscriptions` unless you set `occurrent.subscription.mongodb.collection`.
+  subscription id, with the id in `_id` and the value in `checkpoint`. In the commands below, replace `COLLECTION` with
+  the name of the collection your storage uses. When you create the storage yourself, that's the collection you give it.
+  The Spring Boot starters create a storage only when your application has no `CheckpointStorage` bean, so a bean of your
+  own decides where the markers are. The starter's storage picks its collection from two properties:
+
+  | `occurrent.subscription.mongodb.collection` | `occurrent.subscription.collection` (deprecated) | Collection                          |
+  |---------------------------------------------|--------------------------------------------------|-------------------------------------|
+  | not set                                     | not set                                          | `subscriptions`                     |
+  | set                                         | not set                                          | the `mongodb.collection` value      |
+  | not set                                     | set                                              | the deprecated property's value     |
+  | set                                         | set to the same value                            | that value                          |
+  | set                                         | set to another value                             | none (`IllegalStateException`)      |
 
   ```javascript
-  db.getCollection("subscriptions").find({ checkpoint: /^unconfirmed:/ })
-  db.getCollection("subscriptions").deleteMany({ checkpoint: /^unconfirmed:/ })
+  db.getCollection("COLLECTION").find({ checkpoint: /^unconfirmed:/ })
+  db.getCollection("COLLECTION").deleteMany({ checkpoint: /^unconfirmed:/ })
   ```
 
 - `SpringRedisCheckpointStorage` keeps the value under a key named after the subscription id. Call
@@ -5636,6 +5650,14 @@ Where to find the markers depends on your `CheckpointStorage`:
   `unconfirmed:`.
 - `InMemoryCheckpointStorage` keeps the markers in the memory of one process, so there's nothing to delete.
 - With a `CheckpointStorage` of your own, do what you do for Redis, and check `asString()` of what `read` returns.
+
+When you can't establish that every write has been applied or dropped, rebuild each of these read models on 0.34.0 under
+a new subscription id, as in
+[Fresh state under a new subscription id](../runbooks/mongodb-subscription-refused-rewind.md#fresh-state-under-a-new-subscription-id).
+Register only the new ids on the 0.34.0 nodes. A marker written late under an old id then isn't read, so you don't have
+to wait for the old markers where the runbook's first step asks you to verify that checkpoint writes have finished. The
+runbook covers read models. For a `@Saga`, or another subscription that doesn't build a read model, don't roll back
+until you can establish that the writes are done.
 
 ## A blocking catch-up holds live events until it has delivered what it held
 
