@@ -650,8 +650,13 @@ class SpringMongoSagaStateStoreHeldEventTest {
         return stateStore.findSkippedInputs(sagaId, SagaStateStoreSkippedInputs.HOLD_ID, Integer.MAX_VALUE);
     }
 
+    // A held record is keyed by the stream key, and by the CloudEvent key only when the event has no stream
     private static String keyOf(CloudEvent event) {
-        return SkippedInputKey.cloudEventKey(event.getId(), event.getSource().toString());
+        Object streamId = event.getExtension("streamid");
+        Object streamVersion = event.getExtension("streamversion");
+        return streamId != null && streamVersion != null
+                ? streamId + "@" + streamVersion
+                : SkippedInputKey.cloudEventKey(event.getId(), event.getSource().toString());
     }
 
     private static Map<String, List<Object>> typedExtensions(CloudEvent event) {

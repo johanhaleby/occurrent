@@ -1694,6 +1694,11 @@ with the same JSON value for data that was one, and a `BytesCloudEventData` with
 class. A number in the JSON keeps its value but may come back as another node class, such as `1.10` as `1.1`. A store whose
 writes have a size limit splits a record that goes over it. A store throws an `IllegalStateException` from
 `compareAndSaveSkipped` before it writes anything for an event it can't hold even so.
+`findSkippedInputKeys` lists the records by their seq and key alone, and `findSkippedInput` reads one record by its
+key. The runner picks the next held event with the first and reads it with the second, so a held event that no longer
+decodes counts towards the instance's quarantine budget and the held events ahead of it still apply. Both have
+defaults that read through `findSkippedInputs`. A store whose records can fail to decode overrides them, so the first
+reads no event, and a decorator passes both on.
 `SpringMongoSagaStateStore` finds out what it can hold with a round trip, as
 [Stored saga state for a release](#stored-saga-state-for-a-release) describes. Apart from `delete(sagaId)`, it changes the records only in three
 compare-and-sets on the instance, `compareAndSaveSkipped`, `compareAndSaveReplayed` and

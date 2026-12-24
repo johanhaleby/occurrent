@@ -255,7 +255,7 @@ class SpringMongoSagaStateStoreStandaloneRunnerTest {
 
     @Test
     void deleting_an_instance_that_has_not_started_needs_no_transaction_on_a_standalone_server_and_leaves_nothing() {
-        assertThat(envelopes().compareAndSave(ORDER, SagaExecutionSupport.holding(saga(), ORDER, null, Instant.parse("2026-03-04T05:06:07Z")), 0))
+        assertThat(envelopes().compareAndSave(ORDER, SagaExecutionSupport.holding(saga(), ORDER, null, SagaExecutionSupport.EventMeta.NONE, Instant.parse("2026-03-04T05:06:07Z")), 0))
                 .as("control: the instance is written").isTrue();
         assertThat(envelopes().find(ORDER).map(SagaEnvelope::started)).as("control: it has not started").contains(false);
 

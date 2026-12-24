@@ -155,6 +155,34 @@ public interface SagaStateStoreSkippedInputs {
     List<SkippedInput> findSkippedInputs(String sagaId, String quarantineId, int limit);
 
     /**
+     * As {@link #findSkippedInputs(String, String, int)}, but with only the {@code seq} and {@code key} of each record,
+     * and without reading its event. The runner picks the record an instance folds next from what it held before it
+     * started this way, and reads that record alone with {@link #findSkippedInput(String, String, String)}. So a record
+     * whose event no longer decodes, such as one whose chunks are missing, is charged with its own failure, and the
+     * records ahead of it still fold.
+     * <p>
+     * The default reads the records with their events, which suits a store whose records always decode. A store whose
+     * records can fail to decode reads only the two, and a decorator passes the call on.
+     *
+     * @param limit how many records to return at most, at least 1
+     */
+    default List<StoredSagaWithFirstSkippedInputKey.RecordKey> findSkippedInputKeys(String sagaId, String quarantineId, int limit) {
+        return findSkippedInputs(sagaId, quarantineId, limit).stream().map(StoredSagaWithFirstSkippedInputKey.RecordKey::of).toList();
+    }
+
+    /**
+     * The record of {@code key} under the quarantine {@code quarantineId} of {@code sagaId}, with its event, or empty
+     * when there is none. Records under any other quarantine id are left out. Reading it reads no other record, so an
+     * event of another record that no longer decodes doesn't fail it.
+     * <p>
+     * The default reads every record under {@code quarantineId} with its event, which suits a store whose records
+     * always decode. A store whose records can fail to decode reads the one record, and a decorator passes the call on.
+     */
+    default Optional<SkippedInput> findSkippedInput(String sagaId, String quarantineId, String key) {
+        return findSkippedInputs(sagaId, quarantineId, Integer.MAX_VALUE).stream().filter(record -> record.key().equals(key)).findFirst();
+    }
+
+    /**
      * The whole instance {@code sagaId} and the first record under its quarantine id, in {@link SkippedInput#ORDER},
      * as one write left them. The record is the one {@link #findSkippedInputs(String, String, int)} would have returned
      * first at the moment the instance had the version this returns, and {@code null} when the instance had no quarantine

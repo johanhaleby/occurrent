@@ -23,13 +23,13 @@ import org.occurrent.dsl.saga.*;
 import org.occurrent.dsl.saga.SagaEnvelope.StreamMarks;
 import org.occurrent.dsl.saga.SagaEnvelope.TimerEntry;
 import org.occurrent.dsl.saga.SagaEnvelope.TypeMark;
+import org.occurrent.dsl.saga.StoredSagaWithFirstSkippedInputKey.RecordKey;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
-import java.util.function.Function;
 import java.util.regex.Pattern;
 
 /**
@@ -337,28 +337,38 @@ public final class SagaExecutionSupport {
 
     /**
      * The record of {@code event}, a non-start event of an instance that has not started, which the executor holds
-     * under {@code SagaStateStoreSkippedInputs.HOLD_ID}. Its key is the exact CloudEvent id and source of the event, so
-     * a redelivery of it keeps the record there is, and its {@code seq} is the version of {@code current}, or 0 when the
-     * store holds no instance yet. Every hold raises the version, so no two held records share a {@code seq}, and the
-     * {@code seq} is the order the instance admitted them in.
+     * under {@code SagaStateStoreSkippedInputs.HOLD_ID}. Its key is {@link EventMeta#skipKey()} of {@code meta}, the
+     * delivery metadata of {@code event}, so a redelivery of it keeps the record there is. That is the stream id and
+     * version when the event has them, so the key alone gives the order the record folds in and the input its failure
+     * counts against, and a record whose event no longer decodes is folded and charged in its place. Its {@code seq} is
+     * the version of {@code current}, or 0 when the store holds no instance yet. Every hold raises the version, so no
+     * two held records share a {@code seq}, and the {@code seq} is the order the instance admitted them in.
      */
-    public static <S extends @Nullable Object> SkippedInput heldInput(@Nullable SagaEnvelope<S> current, CloudEvent event) {
-        return new SkippedInput(current == null ? 0 : current.version(), SkippedInputKey.cloudEventKey(event.getId(), event.getSource().toString()), event);
+    public static <S extends @Nullable Object> SkippedInput heldInput(@Nullable SagaEnvelope<S> current, EventMeta meta, CloudEvent event) {
+        return new SkippedInput(current == null ? 0 : current.version(), Objects.requireNonNull(meta.skipKey(), "skipKey"), event);
     }
 
     /**
      * The instance to save with {@link #heldInput}, in one write with
      * {@code SagaStateStoreSkippedInputs.compareAndSaveSkipped(..., expectedVersion, HOLD_ID, ...)}, expecting the
-     * version of {@code current}, or 0 when it is {@code null}. That is {@code current} one version up and nothing else
-     * changed, or, for an instance the store does not hold, a new one at version 1 with the initial state that has not
-     * started, the way a failed first event inserts one.
+     * version of {@code current}, or 0 when it is {@code null}. That is {@code current} one version up, or, for an
+     * instance the store does not hold, a new one at version 1 with the initial state that has not started, the way a
+     * failed first event inserts one. Either way the stream version {@code meta} describes is listed as pending among
+     * the versions of its type, with no instant, since nothing failed yet. That is the evidence the held event is not
+     * applied, and the save that applies it removes it, whether a fold applies it or a live delivery of the same event
+     * does. So the fold skips a record whose version is no longer pending however far the reorder window has moved.
      */
-    public static <E, S extends @Nullable Object, C> SagaEnvelope<S> holding(Saga<E, S, C> saga, String sagaId, @Nullable SagaEnvelope<S> current, Instant now) {
-        if (current != null) {
-            return oneVersionUp(current);
-        }
-        return new SagaEnvelope<>(sagaId, saga.initialState(), SagaStatus.ACTIVE, 1, List.of(), Map.of(), null, now, now, null, null,
+    public static <E, S extends @Nullable Object, C> SagaEnvelope<S> holding(Saga<E, S, C> saga, String sagaId, @Nullable SagaEnvelope<S> current,
+                                                                             EventMeta meta, Instant now) {
+        SagaEnvelope<S> up = current != null ? oneVersionUp(current)
+                : new SagaEnvelope<>(sagaId, saga.initialState(), SagaStatus.ACTIVE, 1, List.of(), Map.of(), null, now, now, null, null,
                 false, null, Map.of(), null);
+        if (meta.redeliveryKey() == null) {
+            return up;
+        }
+        return new SagaEnvelope<>(up.sagaId(), up.state(), up.status(), up.version(), up.timers(), up.streamWatermarks(), null,
+                up.createdAt(), up.updatedAt(), up.completedAt(), up.currentStep(), up.started(), up.failure(),
+                withPending(up.streamMarks(), up.streamWatermarks(), meta, Integer.MAX_VALUE, null), up.quarantineSkipCount());
     }
 
     /** Whether {@code input} is an event that starts an instance of {@code saga} that has not started. */
@@ -367,26 +377,24 @@ public final class SagaExecutionSupport {
     }
 
     /**
-     * {@code held}, the records of an instance's held inputs, in the order they fold in. That is the order the instance
-     * admitted them in, by {@code seq}, with the records of each stream sorted by stream version among the places the
-     * records of that stream take in it. A feed that reorders a stream's events then folds them in stream order all the
-     * same, and a record without a stream id or version keeps its place.
-     *
-     * @param metaOf the delivery metadata of a record's event
+     * {@code held}, the {@code seq} and {@code key} of an instance's held records, in the order they fold in. That is
+     * the order the instance admitted them in, by {@code seq}, with the records of each stream sorted by stream version
+     * among the places the records of that stream take in it. A feed that reorders a stream's events then folds them in
+     * stream order all the same. The key of a record whose event has a stream id and version names the two, see
+     * {@link #heldInput}, so the order needs no event, and a record keyed by its CloudEvent id and source keeps its place.
      */
-    public static List<SkippedInput> inFoldOrder(List<SkippedInput> held, Function<SkippedInput, EventMeta> metaOf) {
-        List<SkippedInput> admitted = new ArrayList<>(held);
-        admitted.sort(SkippedInput.ORDER);
+    public static List<RecordKey> inFoldOrder(List<RecordKey> held) {
+        List<RecordKey> admitted = new ArrayList<>(held);
+        admitted.sort(Comparator.comparingLong(RecordKey::seq).thenComparing(RecordKey::key));
         Map<String, List<Integer>> placesByStream = new LinkedHashMap<>();
         Map<Integer, Long> versionAt = new HashMap<>();
         for (int place = 0; place < admitted.size(); place++) {
-            EventMeta meta = metaOf.apply(admitted.get(place));
-            if (meta.streamId() != null && meta.streamVersion() != null) {
-                placesByStream.computeIfAbsent(meta.streamId(), stream -> new ArrayList<>()).add(place);
-                versionAt.put(place, meta.streamVersion());
+            if (SkippedInputKey.parse(admitted.get(place).key()) instanceof SkippedInputKey.StreamKey(String streamId, long streamVersion)) {
+                placesByStream.computeIfAbsent(streamId, stream -> new ArrayList<>()).add(place);
+                versionAt.put(place, streamVersion);
             }
         }
-        List<SkippedInput> ordered = new ArrayList<>(admitted);
+        List<RecordKey> ordered = new ArrayList<>(admitted);
         for (List<Integer> places : placesByStream.values()) {
             // Sorted by version, and by admission for two records of the same version, since a sort keeps equal elements in order
             List<Integer> byVersion = new ArrayList<>(places);
@@ -401,14 +409,14 @@ public final class SagaExecutionSupport {
     /**
      * Fold {@code record}, an input the active instance {@code current} held before it started, into it. The start has
      * applied, so the record is applied whatever the watermarks say, since a watermark the start raised says nothing
-     * about an event that arrived before it. The one exception is a record whose exact stream version the marks show as
-     * applied of its type, which an earlier fold of the same record applied when its delete was lost, or a redelivery of
-     * its event that arrived after the start and before the fold. That record, and every record of a completed instance,
-     * which skips every input, comes back as an outcome that is not {@link Outcome#processed()}, and the executor deletes
-     * it in a write of {@link #oneVersionUp}. Save a processed outcome with
+     * about an event that arrived before it. The one exception is a record the instance applied already, see
+     * {@link #heldApplied}, which an earlier fold of the same record applied when its delete was lost, or a live delivery
+     * of its event after the start applied. That record, and every record of a completed instance, which skips every
+     * input, comes back as an outcome that is not {@link Outcome#processed()}, and the executor deletes it in a write of
+     * {@link #oneVersionUp}. Save a processed outcome with
      * {@code SagaStateStoreSkippedInputs.compareAndSaveReplayed(..., HOLD_ID, record)}.
      * <p>
-     * A releasing instance folds its held records through {@link #replay} instead, under the same rule.
+     * A releasing instance folds its held records through {@link #replayHeldInRelease} instead, under the same rule.
      *
      * @throws IllegalStateException when {@code current} has not started or is quarantined
      */
@@ -418,10 +426,32 @@ public final class SagaExecutionSupport {
         if (!current.started() || current.isQuarantined()) {
             throw new IllegalStateException("Saga instance '" + sagaId + "' has not started or is quarantined, so it cannot fold the input '" + record.key() + "' it held.");
         }
-        if (current.isCompleted() || classify(current, meta, NO_REORDER_WINDOW) == Delivery.REDELIVERY) {
+        if (current.isCompleted() || heldApplied(current, meta)) {
             return Outcome.skip();
         }
         return apply(saga, sagaId, current, input, meta, now, OptionalInt.of(reorderWindow), true, null);
+    }
+
+    /**
+     * Whether the instance {@code current} applied the held input {@code meta} describes. {@link #holding} lists the
+     * stream version of a held event as pending, and only the save that applies that version takes it off, so a stream
+     * version that is no longer pending was applied, by a fold or by a live delivery, however far the reorder window
+     * has moved past it since. An event without a stream id and version leaves no mark, so it counts as not applied.
+     * The version is looked up under the event's type, as the marks keep versions per type. A record whose event no
+     * longer decodes is known by its key alone, which has no type, so its version is looked up under every type.
+     */
+    public static <S extends @Nullable Object> boolean heldApplied(SagaEnvelope<S> current, EventMeta meta) {
+        if (meta.redeliveryKey() == null) {
+            return false;
+        }
+        StreamMarks marks = current.streamMarks().get(meta.streamId());
+        if (marks == null) {
+            return true;
+        }
+        if (meta.eventType() != null) {
+            return !marks.pending().getOrDefault(typeKey(meta), List.of()).contains(meta.streamVersion());
+        }
+        return marks.pending().values().stream().noneMatch(versions -> versions.contains(meta.streamVersion()));
     }
 
     private static <S extends @Nullable Object, C> Outcome<S, C> recordingSkip(SagaEnvelope<S> current, EventMeta meta, int reorderWindow) {
@@ -623,6 +653,23 @@ public final class SagaExecutionSupport {
                 next.streamWatermarks(), null, next.createdAt(), next.updatedAt(), next.completedAt(), next.currentStep(), next.started(),
                 current.failure(), next.streamMarks(), current.quarantineSkipCount());
         return Outcome.processed(releasing, applied.commands(), applied.expectedVersion());
+    }
+
+    /**
+     * As {@link #replay}, for {@code record}, an input the releasing instance {@code current} held before it started.
+     * A record {@link #heldApplied} counts as applied comes back as an outcome that is not {@link Outcome#processed()},
+     * even when the marks trimmed its version before the instance was quarantined, which {@link #replay} would apply
+     * again.
+     *
+     * @throws IllegalStateException when the instance is not releasing
+     */
+    public static <E, S extends @Nullable Object, C> Outcome<S, C> replayHeldInRelease(Saga<E, S, C> saga, String sagaId, SagaEnvelope<S> current,
+                                                                                       SkippedInput record, SagaInput<E> input, EventMeta meta, Instant now,
+                                                                                       int reorderWindow) {
+        if (current.isReleasing() && heldApplied(current, meta)) {
+            return Outcome.skip();
+        }
+        return replay(saga, sagaId, current, record, input, meta, now, reorderWindow);
     }
 
     /**
@@ -969,9 +1016,9 @@ public final class SagaExecutionSupport {
 
     /**
      * As {@link #onFailure(Saga, String, SagaEnvelope, EventMeta, Throwable, Instant, Duration, int)}, for a held input
-     * that {@link #replayHeld} folded and that failed. The fold skips only a version the marks show as applied, so the
-     * failure is recorded under that rule too. A held input that a later event of its type has left behind the window
-     * still gets its record and starts the instance's failure budget.
+     * that {@link #replayHeld} folded and that failed. The fold skips only an input {@link #heldApplied} counts as
+     * applied, so the failure is recorded under that rule too. A held input that a later event of its type has left
+     * behind the window still gets its record and starts the instance's failure budget.
      */
     public static <E, S extends @Nullable Object, C> @Nullable FailureRecord<S> onHeldFailure(Saga<E, S, C> saga,
                                                                                               String sagaId,
@@ -1132,20 +1179,23 @@ public final class SagaExecutionSupport {
 
     // The stream marks after the version meta describes has failed. It is listed as pending among the versions of its
     // type, ascending, with the instant it first failed. Nothing but the save that applies a version removes it, because
-    // dropping one acknowledged an event whose reaction never ran once the instance moved the window past it.
+    // dropping one acknowledged an event whose reaction never ran once the instance moved the window past it. A null
+    // failingSince lists a held version, which has not failed, so its budget starts at its first failure
     private static Map<String, StreamMarks> withPending(Map<String, StreamMarks> streamMarks, Map<String, Long> streamWatermarks,
-                                                       EventMeta meta, int reorderWindow, Instant failingSince) {
+                                                       EventMeta meta, int reorderWindow, @Nullable Instant failingSince) {
         String streamId = Objects.requireNonNull(meta.streamId());
         StreamMarks marks = streamMarks.get(streamId);
         String type = typeKey(meta);
         TreeSet<Long> versions = new TreeSet<>(marks == null ? List.of() : marks.pending().getOrDefault(type, List.of()));
-        if (versions.add(Objects.requireNonNull(meta.streamVersion())) && versions.size() == reorderWindow + 1) {
+        if (versions.add(Objects.requireNonNull(meta.streamVersion())) && failingSince != null && versions.size() == reorderWindow + 1) {
             log.warn("Stream {} has more than {} failed versions of type '{}' outstanding, the reorder window. Each one is kept until it applies, "
                      + "so the instance grows with every further failure until the versions are replayed.",
                     streamId, reorderWindow, type);
         }
         Map<Long, Instant> pendingSince = marks == null ? new LinkedHashMap<>() : new LinkedHashMap<>(marks.pendingSince());
-        pendingSince.putIfAbsent(meta.streamVersion(), failingSince);
+        if (failingSince != null) {
+            pendingSince.putIfAbsent(meta.streamVersion(), failingSince);
+        }
         Map<String, List<Long>> pending = marks == null ? new LinkedHashMap<>() : new LinkedHashMap<>(marks.pending());
         pending.put(type, List.copyOf(versions));
         Map<String, StreamMarks> updated = new LinkedHashMap<>(streamMarks);
@@ -1334,11 +1384,11 @@ public final class SagaExecutionSupport {
     }
 
     // Whether the instance counts the input meta describes as handled, under the rule that picked it. A live delivery is
-    // handled unless it classifies as new within the reorder window. A held input is handled only when the marks show
-    // its exact version applied, the one case replayHeld skips it for, so one the window has passed by still fails as itself
+    // handled unless it classifies as new within the reorder window. A held input is handled only when heldApplied says
+    // so, the one case replayHeld skips it for, so one the window has passed by still fails as itself
     private static <S extends @Nullable Object> boolean handledAlready(SagaEnvelope<S> current, EventMeta meta, int reorderWindow, boolean held) {
         return held
-                ? classify(current, meta, NO_REORDER_WINDOW) == Delivery.REDELIVERY
+                ? heldApplied(current, meta)
                 : classify(current, meta, reorderWindow) != Delivery.NEW;
     }
 
@@ -1453,16 +1503,19 @@ public final class SagaExecutionSupport {
             applied.removeIf(earlier -> earlier <= horizon);
         }
         byType.put(typeKey(meta), new TypeMark(mark, List.copyOf(applied), horizon));
-        // Applying a version settles it, so it stops being outstanding.
-        Map<String, List<Long>> pending = marks == null ? new LinkedHashMap<>() : new LinkedHashMap<>(marks.pending());
-        List<Long> outstanding = pending.getOrDefault(typeKey(meta), List.of());
-        if (outstanding.contains(version)) {
-            List<Long> remaining = outstanding.stream().filter(v -> v != version).toList();
-            if (remaining.isEmpty()) {
-                pending.remove(typeKey(meta));
-            } else {
-                pending.put(typeKey(meta), remaining);
-            }
+        // Applying a version settles it, so it stops being outstanding under its type. A failure recorded from the key of
+        // a held record that did not read has no type and lists the version under the empty type, so it goes from there
+        // too. Another type keeps a version with the same number
+        String appliedType = typeKey(meta);
+        Map<String, List<Long>> pending = new LinkedHashMap<>();
+        if (marks != null) {
+            marks.pending().forEach((type, outstanding) -> {
+                boolean settles = type.equals(appliedType) || type.isEmpty();
+                List<Long> remaining = outstanding.stream().filter(v -> !settles || v != version).toList();
+                if (!remaining.isEmpty()) {
+                    pending.put(type, remaining);
+                }
+            });
         }
         List<Long> legacy = marks == null ? List.of() : marks.legacyFailed().stream().filter(v -> v != version).toList();
         Map<Long, Instant> pendingSince = marks == null ? new LinkedHashMap<>() : new LinkedHashMap<>(marks.pendingSince());

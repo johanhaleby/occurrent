@@ -337,7 +337,7 @@ class SagaReleaseTest {
             deliver(a);
             assertAll(
                     () -> assertThat(recordedKeys()).containsExactly(streamKey(start)),
-                    () -> assertThat(recordedKeysOf(SagaStateStoreSkippedInputs.HOLD_ID)).containsExactly(cloudEventKey(a))
+                    () -> assertThat(recordedKeysOf(SagaStateStoreSkippedInputs.HOLD_ID)).containsExactly(streamKey(a))
             );
             failing.clear();
 

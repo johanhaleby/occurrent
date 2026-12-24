@@ -805,17 +805,54 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
                 // A Mongo limit of 0 means no limit
                 throw new IllegalArgumentException("limit must be positive, was " + limit);
             }
-            Query query = Query.query(where(SKIPPED_SAGA_ID).is(Objects.requireNonNull(sagaId, "sagaId cannot be null"))
-                            .and(SKIPPED_QUARANTINE_ID).is(Objects.requireNonNull(quarantineId, "quarantineId cannot be null")))
-                    .with(Sort.by(Sort.Direction.ASC, SKIPPED_SEQ, SKIPPED_KEY))
-                    .limit(limit);
+            Query query = recordsQuery(sagaId, quarantineId).limit(limit);
             Supplier<List<Document>> read = () -> mongoOperations.find(majorityRead(query), Document.class, skippedInputsCollectionName);
             CodecRegistry codecs = skippedInputCodecs();
-            ChunkReader chunks = (keyFilter, count) -> retried(() -> mongoOperations.find(majorityRead(Query.query(where(SKIPPED_SAGA_ID).is(keyFilter.get(SKIPPED_SAGA_ID))
-                            .and(SKIPPED_QUARANTINE_ID).is(keyFilter.get(SKIPPED_QUARANTINE_ID)).and(SKIPPED_KEY).is(keyFilter.get(SKIPPED_KEY)).and(CHUNK_INDEX).lt(count))
-                    .with(Sort.by(Sort.Direction.ASC, CHUNK_INDEX))), Document.class, skippedInputChunksCollectionName));
-            return retried(read).stream().map(record -> toSkippedInput(whole(record, chunks, codecs))).toList();
+            return retried(read).stream().map(record -> toSkippedInput(whole(record, chunkReader(), codecs))).toList();
         });
+    }
+
+    // Only the seq and key of each record are read, so a record whose chunks are missing or whose event doesn't decode
+    // is listed as well
+    @Override
+    public List<StoredSagaWithFirstSkippedInputKey.RecordKey> findSkippedInputKeys(String sagaId, String quarantineId, int limit) {
+        return joiningCallersTransaction(() -> {
+            if (limit < 1) {
+                // A Mongo limit of 0 means no limit
+                throw new IllegalArgumentException("limit must be positive, was " + limit);
+            }
+            Query query = recordsQuery(sagaId, quarantineId).limit(limit);
+            query.fields().include(SKIPPED_SEQ, SKIPPED_KEY);
+            Supplier<List<Document>> read = () -> mongoOperations.find(majorityRead(query), Document.class, skippedInputsCollectionName);
+            return retried(read).stream()
+                    .map(record -> new StoredSagaWithFirstSkippedInputKey.RecordKey(((Number) record.get(SKIPPED_SEQ)).longValue(), record.getString(SKIPPED_KEY)))
+                    .toList();
+        });
+    }
+
+    @Override
+    public Optional<SkippedInput> findSkippedInput(String sagaId, String quarantineId, String key) {
+        return joiningCallersTransaction(() -> {
+            Query query = Query.query(where(SKIPPED_SAGA_ID).is(Objects.requireNonNull(sagaId, "sagaId cannot be null"))
+                    .and(SKIPPED_QUARANTINE_ID).is(Objects.requireNonNull(quarantineId, "quarantineId cannot be null"))
+                    .and(SKIPPED_KEY).is(Objects.requireNonNull(key, "key cannot be null"))).limit(1);
+            Supplier<List<Document>> read = () -> mongoOperations.find(majorityRead(query), Document.class, skippedInputsCollectionName);
+            CodecRegistry codecs = skippedInputCodecs();
+            return retried(read).stream().findFirst().map(record -> toSkippedInput(whole(record, chunkReader(), codecs)));
+        });
+    }
+
+    // The records of sagaId under quarantineId, in SkippedInput.ORDER
+    private static Query recordsQuery(String sagaId, String quarantineId) {
+        return Query.query(where(SKIPPED_SAGA_ID).is(Objects.requireNonNull(sagaId, "sagaId cannot be null"))
+                        .and(SKIPPED_QUARANTINE_ID).is(Objects.requireNonNull(quarantineId, "quarantineId cannot be null")))
+                .with(Sort.by(Sort.Direction.ASC, SKIPPED_SEQ, SKIPPED_KEY));
+    }
+
+    private ChunkReader chunkReader() {
+        return (keyFilter, count) -> retried(() -> mongoOperations.find(majorityRead(Query.query(where(SKIPPED_SAGA_ID).is(keyFilter.get(SKIPPED_SAGA_ID))
+                        .and(SKIPPED_QUARANTINE_ID).is(keyFilter.get(SKIPPED_QUARANTINE_ID)).and(SKIPPED_KEY).is(keyFilter.get(SKIPPED_KEY)).and(CHUNK_INDEX).lt(count))
+                .with(Sort.by(Sort.Direction.ASC, CHUNK_INDEX))), Document.class, skippedInputChunksCollectionName));
     }
 
     // Reads the chunks under keyFilter whose index is below count, in the order of their index
