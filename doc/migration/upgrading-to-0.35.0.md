@@ -4951,8 +4951,9 @@ call has returned the catch-up model itself resumes each subscription the wrappe
   for example from a listener or a `StartAt.dynamic(..)` function that the start calls.
 * A wrapped subscription model of your own whose `start(true)` does more than resume the subscriptions it holds
   paused.
-* Code that pauses a subscription registered directly on a wrapped model that doesn't implement
-  `IntrospectableSubscriptions`, and relies on the catch-up model's `start(true)` to resume it.
+* Code that registers a subscription directly on a wrapped model that doesn't implement
+  `IntrospectableSubscriptions`, and relies on the catch-up model's `start(true)` to resume it after a
+  `pauseSubscription(id)` or a `stop()` paused it there.
 
 ### What changes
 
@@ -4982,10 +4983,13 @@ call has returned the catch-up model itself resumes each subscription the wrappe
 
 ### What to do
 
-Nothing, unless you wrote the wrapped subscription model yourself. If its `start(true)` does work beyond resuming its
-paused subscriptions, move that work into `start(false)`, or into `resumeSubscription(id)` when it belongs to one
-subscription. If it doesn't implement `IntrospectableSubscriptions` and you register subscriptions directly on it,
-implement the interface or resume those subscriptions on it after the start.
+Nothing, unless you wrote the wrapped subscription model yourself, or register subscriptions directly on a wrapped
+model that doesn't implement `IntrospectableSubscriptions`. If the wrapped model's `start(true)` does work beyond
+resuming its paused subscriptions, move that work into `start(false)`, or into `resumeSubscription(id)` when it belongs
+to one subscription. If you register subscriptions directly on a wrapped model without `IntrospectableSubscriptions`,
+whether you wrote that model or another library did, implement the interface on it, or call `resumeSubscription(id)`
+on it for each of those subscriptions once the catch-up model's `start(true)` has returned. That holds after a
+`stop()` too, since it pauses them.
 
 ## A blocking catch-up's start, stop and resume from inside an action take effect once the action has returned
 
