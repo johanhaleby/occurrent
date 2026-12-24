@@ -58,13 +58,21 @@ means the id has caught up. A start that finds it skips its replay and goes live
 subscription missed while it was down. A start that finds none replays the whole history, and stores the marker once
 the replay and the drain are done. The stored value is not read as a position.
 
+The blocking `CatchupThenPushSubscriptionModel` writes the marker twice, first as `unconfirmed:position:<n>` and then as
+`position:<n>`, and a start that finds the unconfirmed form replays the whole history. A save can store the marker and
+still throw, and the failed catch-up then refuses every live event fed after the failure. Without the unconfirmed
+form, a delete of that marker that also fails would make the next start skip its replay, and those events would never
+be delivered. An error from the first write fails the catch-up. An error from the second is logged and doesn't, since
+by the first write the drain has delivered every live event the catch-up held. `CatchupProjectionFeed` and
+`DomainEventFeed` still read any stored value as done.
+
 The blocking push model deletes the marker only in `cancelSubscription(id)`. The delete and the marker write take the
 same per-id lock (`markerLocks`), and a write checks under that lock that its replay still owns the id and saves the
 marker under it too. ADR 177 replaces `markerLocks` with the replay turn
 ([#1293](https://github.com/johanhaleby/occurrent/issues/1293) item 33), and the save has to stay inside it. So a write
 that is running when a cancel arrives finishes before the delete, and a write that comes after the cancel finds its
 replay gone and writes nothing. What the lock cannot order is the store applying a write late, after the delete has
-returned. The next subscribe of the id then skips its replay, see "Cancel".
+returned. When that write stored `position:<n>`, the next subscribe of the id then skips its replay, see "Cancel".
 
 ### What a reactor catch-up start replays
 

@@ -4649,7 +4649,8 @@ In 0.34.0 the javadoc said that `cancelSubscription(id)` deletes the marker, so 
 the history. The cancel still deletes the marker before anything else, and the code is the same as in 0.34.0, but that
 promise is gone. A delete that a Redis failover loses, or that a MongoDB member with the in-memory storage engine rolls
 back, leaves the marker stored. So does a marker write the store applies after the delete. The next subscribe of the id
-then skips its replay. 0.34.0 had the same gap.
+then skips its replay, unless what is left stored is the `unconfirmed:position:<n>` form that
+`CatchupThenPushSubscriptionModel` writes before the marker itself. 0.34.0 had the same gap.
 
 ### What to do
 
@@ -4660,7 +4661,8 @@ then skips its replay. 0.34.0 had the same gap.
   `DomainEventFeed` the same subscription id in the same `CheckpointStorage`. Any checkpoint stored under the id counts
   as the marker, so a checkpoint the durable subscription stored makes the blocking catch-up skip its replay.
 
-The code compiles unchanged, and there is no OpenRewrite recipe, because no signature changes. Nothing stored changes.
+The code compiles unchanged, and there is no OpenRewrite recipe, because no signature changes. A marker 0.34.0 stored
+still means the catch-up finished, so nothing stored needs changing.
 [ADR 179](../architecture/decisions/0179-a-catch-up-marker-means-done-on-blocking-and-a-resume-position-on-reactor.md)
 has the reasoning.
 
