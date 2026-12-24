@@ -59,7 +59,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * Closing a change stream cursor waits for the server. A pause and a cancel of one subscription must not keep a call for
- * another subscription waiting while that close is held. A second shutdown does wait for the close of the first.
+ * another subscription waiting while that close is held. A shutdown does wait for the close of an earlier cancel or an
+ * earlier shutdown.
  */
 @Testcontainers
 @Timeout(60)
@@ -172,6 +173,36 @@ class SpringMongoSubscriptionModelStuckCursorCloseTest {
         closeMayReturn.countDown();
         assertThat(firstShutdown).as("the first shutdown once the close returned").succeedsWithin(HOW_LONG_SETUP_MAY_TAKE);
         assertThat(secondShutdown).as("the second shutdown once the close returned").succeedsWithin(HOW_LONG_SETUP_MAY_TAKE);
+    }
+
+    @Test
+    void a_shutdown_does_not_return_while_an_earlier_cancel_still_closes_a_cursor() throws Exception {
+        // Given
+        String held = UUID.randomUUID().toString();
+        subscribeWithACursorWhoseCloseIsHeld(held);
+        Future<?> cancel = onTheThreadWhoseCloseIsHeld(() -> model.cancelSubscription(held));
+        assertThatTheCloseIsHeld(cancel);
+        CountDownLatch shutdownCalled = new CountDownLatch(1);
+        CountDownLatch shutdownReturned = new CountDownLatch(1);
+
+        // When
+        Future<?> shutdown = threads.submit(() -> {
+            shutdownCalled.countDown();
+            model.shutdown();
+            shutdownReturned.countDown();
+        });
+
+        // Then
+        assertThat(shutdownCalled.await(HOW_LONG_SETUP_MAY_TAKE.toSeconds(), TimeUnit.SECONDS)).as("shutdown called").isTrue();
+        assertThat(shutdownReturned.await(HOW_LONG_A_SHUTDOWN_IS_WATCHED.toSeconds(), TimeUnit.SECONDS))
+                .as("shutdown returned while the close of the cancel is held").isFalse();
+        Future<Set<String>> idsWhileTheShutdownWaits = threads.submit(() -> model.subscriptionIds());
+        assertThat(idsWhileTheShutdownWaits).as("subscriptionIds() while the shutdown waits for the close of the cancel")
+                .succeedsWithin(HOW_LONG_A_CALL_MAY_TAKE)
+                .isEqualTo(Set.of());
+        closeMayReturn.countDown();
+        assertThat(shutdown).as("the shutdown once the close returned").succeedsWithin(HOW_LONG_SETUP_MAY_TAKE);
+        assertThat(cancel).as("the cancel once the close returned").succeedsWithin(HOW_LONG_SETUP_MAY_TAKE);
     }
 
     private void subscribeWithACursorWhoseCloseIsHeld(String subscriptionId) {

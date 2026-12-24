@@ -185,6 +185,10 @@ public final class ChangeStreamSubscriptions {
     // shutdown waits for it without the monitor, so it returns only then, as when the first one closed with the monitor
     // held
     private final CountDownLatch firstShutdownDone = new CountDownLatch(1);
+    // The cursor closes a cancel, a pause or a stop runs once it has let go of the monitor. Each is added under the
+    // monitor where its run is marked closed, so a shutdown that takes the monitor afterwards waits for it before it
+    // returns
+    private final Set<PendingClose> pendingCloses = ConcurrentHashMap.newKeySet();
     // Whether the model reaches MongoDB through a mongos, unknown until a run first opens at a position of the past
     private volatile @Nullable Boolean throughAMongos;
     private volatile boolean running;
@@ -1069,6 +1073,7 @@ public final class ChangeStreamSubscriptions {
 
     // beforeItLeaves runs only when the run is paused, while it is still in the map
     private boolean pausedOnThisRun(String subscriptionId, InternalSubscription internalSubscription, Runnable beforeItLeaves) {
+        Runnable close;
         synchronized (monitor) {
             if (shutdown || runningRun(subscriptionId) != internalSubscription) {
                 return false;
@@ -1077,8 +1082,9 @@ public final class ChangeStreamSubscriptions {
             // The executor thread only removes a running run, so under the monitor this is still the run's entry
             pauseRunning(subscriptionId, internalSubscription);
             internalSubscription.markClosed();
+            close = pendingClose(internalSubscription::closeCursors);
         }
-        internalSubscription.closeCursors();
+        close.run();
         return true;
     }
 
@@ -1316,7 +1322,7 @@ public final class ChangeStreamSubscriptions {
             return () -> {
             };
         }
-        return cancelled.run().cancel(subscriptionId);
+        return pendingClose(cancelled.run().cancel(subscriptionId));
     }
 
     /**
@@ -1326,6 +1332,9 @@ public final class ChangeStreamSubscriptions {
      * they are all done, with the rest added as suppressed.
      * A shutdown that starts while an earlier one still closes cursors or shuts the executor down returns only once
      * that one has, and throws only its own failures, not the earlier one's.
+     * Before the executor shuts down it waits, without the monitor, for each cursor close that a cancel, a pause or a
+     * stop started earlier and still runs, so no such close is still running once it returns. The failures of those
+     * closes are thrown to the calls that started them.
      */
     public void shutdown() {
         List<RuntimeException> failures = new ArrayList<>();
@@ -1370,6 +1379,7 @@ public final class ChangeStreamSubscriptions {
                     failures.add(e);
                 }
             }
+            awaitPendingCloses();
             try {
                 model.shutdownExecutor();
             } catch (RuntimeException e) {
@@ -1386,10 +1396,14 @@ public final class ChangeStreamSubscriptions {
     // An interrupt doesn't end the wait, as it didn't end the wait for the monitor the first shutdown held while it
     // closed, and is set again on the thread afterwards
     private void awaitTheFirstShutdown() {
+        awaitUninterruptibly(firstShutdownDone);
+    }
+
+    private static void awaitUninterruptibly(CountDownLatch latch) {
         boolean interrupted = false;
         while (true) {
             try {
-                firstShutdownDone.await();
+                latch.await();
                 break;
             } catch (InterruptedException e) {
                 interrupted = true;
@@ -1397,6 +1411,62 @@ public final class ChangeStreamSubscriptions {
         }
         if (interrupted) {
             Thread.currentThread().interrupt();
+        }
+    }
+
+    // Registers a cursor close to run after the caller lets go of the monitor. The caller holds the monitor in the
+    // section that marks the run closed, so a shutdown that takes it later finds the close
+    private Runnable pendingClose(Runnable close) {
+        PendingClose pending = new PendingClose(close);
+        pendingCloses.add(pending);
+        return pending;
+    }
+
+    // Runs each close still registered, or waits for the thread already running it, until none is left. An interrupt
+    // doesn't end the wait, as it didn't end the wait for the monitor a cancel held while it closed. A failure belongs
+    // to the caller that registered the close, so it isn't thrown here
+    private void awaitPendingCloses() {
+        while (!pendingCloses.isEmpty()) {
+            for (PendingClose pending : List.copyOf(pendingCloses)) {
+                pending.closeOrAwait();
+            }
+        }
+    }
+
+    // Runs once, on whichever thread claims it first. The caller it was returned to waits for it either way and throws
+    // what the close threw
+    private final class PendingClose implements Runnable {
+        private final Runnable close;
+        private final AtomicBoolean claimed = new AtomicBoolean();
+        private final CountDownLatch done = new CountDownLatch(1);
+        private volatile @Nullable RuntimeException failure;
+
+        private PendingClose(Runnable close) {
+            this.close = close;
+        }
+
+        @Override
+        public void run() {
+            closeOrAwait();
+            RuntimeException thrown = failure;
+            if (thrown != null) {
+                throw thrown;
+            }
+        }
+
+        private void closeOrAwait() {
+            if (!claimed.compareAndSet(false, true)) {
+                awaitUninterruptibly(done);
+                return;
+            }
+            try {
+                close.run();
+            } catch (RuntimeException e) {
+                failure = e;
+            } finally {
+                pendingCloses.remove(this);
+                done.countDown();
+            }
         }
     }
 
@@ -1416,6 +1486,7 @@ public final class ChangeStreamSubscriptions {
     public void stop() {
         List<RuntimeException> failures = new ArrayList<>();
         Map<String, InternalSubscription> paused = new LinkedHashMap<>();
+        List<Runnable> closes = new ArrayList<>();
         synchronized (monitor) {
             if (shutdown) {
                 return;
@@ -1432,13 +1503,14 @@ public final class ChangeStreamSubscriptions {
                     InternalSubscription pausedRun = pauseIfRunning(subscriptionId);
                     if (pausedRun != null) {
                         paused.put(subscriptionId, pausedRun);
+                        closes.add(pendingClose(pausedRun::closeCursors));
                     }
                 } catch (RuntimeException e) {
                     failures.add(e);
                 }
             }
         }
-        paused.values().forEach(InternalSubscription::closeCursors);
+        closes.forEach(Runnable::run);
         // One second for all of them together rather than one each
         long waitsUntil = System.nanoTime() + WAIT_FOR_A_RUNNING_ACTION.toNanos();
         paused.forEach((subscriptionId, internalSubscription) -> waitForTheActionOf(subscriptionId, internalSubscription, waitsUntil));
@@ -1822,8 +1894,9 @@ public final class ChangeStreamSubscriptions {
             return () -> {
             };
         }
+        Runnable close = pendingClose(internalSubscription::closeCursors);
         return () -> {
-            internalSubscription.closeCursors();
+            close.run();
             waitForTheActionOf(subscriptionId, internalSubscription, System.nanoTime() + WAIT_FOR_A_RUNNING_ACTION.toNanos());
         };
     }
