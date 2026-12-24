@@ -4951,6 +4951,8 @@ call has returned the catch-up model itself resumes each subscription the wrappe
   for example from a listener or a `StartAt.dynamic(..)` function that the start calls.
 * A wrapped subscription model of your own whose `start(true)` does more than resume the subscriptions it holds
   paused.
+* Code that pauses a subscription registered directly on a wrapped model that doesn't implement
+  `IntrospectableSubscriptions`, and relies on the catch-up model's `start(true)` to resume it.
 
 ### What changes
 
@@ -4971,16 +4973,19 @@ call has returned the catch-up model itself resumes each subscription the wrappe
   10 seconds in all. `start(true)` then logs a `WARN` for each subscription that still hasn't opened and returns, and
   that subscription keeps running.
 * The subscriptions the catch-up model resumes are those the wrapped model lists through `IntrospectableSubscriptions`,
-  or, for a wrapped model without it, those made through the catch-up model. A wrapped model of your own without
-  `IntrospectableSubscriptions` resumes a subscription registered directly on it itself. In 0.34.0 its own
-  `start(true)` resumed such a subscription, except when a subscription of the catch-up model was to replay on its
-  resume, was being taken over or was being cancelled, since the catch-up model then resumed only its own.
+  or, for a wrapped model without it, those made through the catch-up model. A subscription registered directly on a
+  wrapped model without `IntrospectableSubscriptions`, and paused there, now stays paused after `start(true)`. In
+  0.34.0 the wrapped model's own `start(true)` resumed it, except when a subscription of the catch-up model was to
+  replay on its resume, was being taken over or was being cancelled, since the catch-up model then resumed only its
+  own. To run it, implement `IntrospectableSubscriptions` on the wrapped model, or call `resumeSubscription(id)` on the
+  wrapped model after the start.
 
 ### What to do
 
-Nothing, unless you wrote the wrapped subscription model yourself and its `start(true)` does work beyond resuming its
-paused subscriptions. Move that work into `start(false)`, or into `resumeSubscription(id)` when it belongs to one
-subscription.
+Nothing, unless you wrote the wrapped subscription model yourself. If its `start(true)` does work beyond resuming its
+paused subscriptions, move that work into `start(false)`, or into `resumeSubscription(id)` when it belongs to one
+subscription. If it doesn't implement `IntrospectableSubscriptions` and you register subscriptions directly on it,
+implement the interface or resume those subscriptions on it after the start.
 
 ## A blocking catch-up's start, stop and resume from inside an action take effect once the action has returned
 

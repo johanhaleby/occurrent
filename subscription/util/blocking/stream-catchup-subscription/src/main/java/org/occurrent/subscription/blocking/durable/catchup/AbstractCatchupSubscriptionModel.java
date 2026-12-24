@@ -1213,7 +1213,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * <p>
      * The subscriptions the live delegate holds paused are those it lists through
      * {@link org.occurrent.subscription.api.blocking.IntrospectableSubscriptions}, or, for a delegate without it, those
-     * made through this model. Such a delegate resumes a subscription registered directly on it itself.
+     * made through this model. A subscription registered directly on a delegate without it, and paused there, stays
+     * paused after this {@code start(true)}. To run it, implement {@code IntrospectableSubscriptions} on the delegate, or
+     * call {@code resumeSubscription(..)} on the delegate for it after the start.
      * The start resumes each paused subscription and each subscription whose cancel is in progress when it lists them.
      * A parked replay runs again from the position it already holds, so preparing its resume needs no checkpoint read.
      * If a replay parks while the start waits for a checkpoint outside the model lock, the start stops waiting for
