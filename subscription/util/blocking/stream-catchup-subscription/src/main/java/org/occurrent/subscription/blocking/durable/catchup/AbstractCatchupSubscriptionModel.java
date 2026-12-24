@@ -1252,7 +1252,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * {@code start(..)}, starts each checkpoint read on a separate thread. A subscription whose read has returned can
      * resume while other reads are still blocked. A resume with a pending read or a busy claim continues once the
      * outer call releases the lock. A synchronous outer {@code start(true)} waits for these resumes before returning. If another
-     * call ends a pending resume, the outer start can return while its checkpoint read is still blocked.
+     * call ends a pending resume, the outer start can return while its checkpoint read is still blocked. With a wrapped
+     * model that neither is nor wraps one of the MongoDB models, {@code start(true)} waits at most 10 seconds in all for
+     * the resumed subscriptions to open. It then logs a {@code WARN} for each one that hasn't opened and returns, and
+     * that subscription keeps running.
      * <p>
      * It runs alone, as {@link #runInTurn} describes, and waits with no deadline for a {@link #stop()},
      * {@code shutdown()} or {@link #resumeSubscription(String)} under way, unless code a caller supplied holds it up as
@@ -1901,8 +1904,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         }
 
         // As the live delegate's own start(true) waits for what it resumes, so this start returns once each change stream
-        // has opened or no longer runs, and throws the first refusal with the others added as suppressed
+        // has opened or no longer runs, and throws the first refusal with the others added as suppressed. A live delegate
+        // that can't say whether a run stopped opening is waited for at most LIFECYCLE_WAIT in all
         private void waitForTheLiveResumes() {
+            long openDeadline = System.nanoTime() + LIFECYCLE_WAIT.toNanos();
             Map<String, LiveResume> resumed;
             synchronized (resumedLive) {
                 resumed = new LinkedHashMap<>(resumedLive);
@@ -1911,7 +1916,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             List<RuntimeException> failures = new ArrayList<>();
             resumed.forEach((subscriptionId, liveResume) -> {
                 try {
-                    waitUntilStartedOrNoLongerRunning(liveDelegate, subscriptionId, liveResume);
+                    waitUntilStartedOrNoLongerRunning(liveDelegate, subscriptionId, liveResume, openDeadline);
                 } catch (RuntimeException e) {
                     failures.add(e);
                 }
@@ -1931,16 +1936,25 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         // too, as it does for a MongoDB delegate's own start(true). That delegate is asked about the run it returned this
         // handle for, since a pause and a resume of the id on another thread replace that run, and the wait then ends
         // as the delegate's own does rather than lasting until the new run opens or gives up. Asked once more then,
-        // since a refused handle throws its refusal by the time the live delegate no longer runs it
-        private void waitUntilStartedOrNoLongerRunning(SubscriptionModel liveDelegate, String subscriptionId, LiveResume liveResume) {
+        // since a refused handle throws its refusal by the time the live delegate no longer runs it. A delegate that can't
+        // be asked about the run also gets that last ask once openDeadline has passed
+        private void waitUntilStartedOrNoLongerRunning(SubscriptionModel liveDelegate, String subscriptionId, LiveResume liveResume, long openDeadline) {
             Subscription resumed = liveResume.subscription();
             @Nullable HandedOver atTheResume = liveResume.handedOverAtTheResume();
             @Nullable RetryExhaustingSubscriptions runs = RetryExhaustingSubscriptions.findIn(liveDelegate).orElse(null);
-            while (!resumed.waitUntilStarted(Duration.ofMillis(100))) {
+            long pollNanos = Duration.ofMillis(100).toNanos();
+            while (!resumed.waitUntilStarted(Duration.ofNanos(runs != null ? pollNanos : Math.clamp(openDeadline - System.nanoTime(), 0L, pollNanos)))) {
                 if (shutDownSince(model, shutdownsBegunBefore) || !liveDelegate.isRunning(subscriptionId) || handedOver.get(subscriptionId) != atTheResume
                         || runs != null && runs.hasStoppedOpening(subscriptionId, resumed)
                         || atTheResume != null && (atTheResume.takeOverAsked().get() || atTheResume.takingOver().get())) {
                     resumed.waitUntilStarted(Duration.ZERO);
+                    return;
+                }
+                if (runs == null && System.nanoTime() - openDeadline >= 0) {
+                    if (!resumed.waitUntilStarted(Duration.ZERO)) {
+                        log.warn("start(true) stopped waiting for subscription {} to open, since it waits at most {} ms in all and the wrapped model {} can't say whether it still opens it. The subscription keeps running in that model.",
+                                subscriptionId, LIFECYCLE_WAIT.toMillis(), liveDelegate.getClass().getName());
+                    }
                     return;
                 }
             }
