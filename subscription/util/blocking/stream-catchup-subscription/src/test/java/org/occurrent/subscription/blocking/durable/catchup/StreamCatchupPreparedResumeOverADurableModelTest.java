@@ -34,14 +34,19 @@ import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionAlreadyRunningException;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.IntrospectableSubscriptions;
+import org.occurrent.subscription.api.blocking.PreparedResumeSubscriptions;
 import org.occurrent.subscription.api.blocking.RepositionableSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.blocking.durable.DurableSubscriptionModel;
 import org.occurrent.subscription.blocking.durable.DurableSubscriptionModelConfig;
 import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
+import org.occurrent.subscription.internal.CatchupCheckpoints;
 
+import java.lang.reflect.Field;
 import java.net.URI;
 import java.time.Duration;
+import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -60,9 +65,11 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.fail;
 import static org.occurrent.subscription.blocking.durable.catchup.CheckpointStorageConfig.useCheckpointStorage;
@@ -82,6 +89,11 @@ class StreamCatchupPreparedResumeOverADurableModelTest {
     private static final Checkpoint EVENT_OF_THE_RUNNING_HANDLER = new StringBasedCheckpoint("event-of-the-running-handler");
     private static final Checkpoint STORED_BY_ANOTHER_NODE = new StringBasedCheckpoint("stored-by-another-node");
     private static final long THIS_NODES_VERSION = 2;
+    private static final long BOUND_SECONDS = 25;
+    private static final String X = "x";
+    private static final String D = "d";
+    // Replays from position 1 of the three events, then goes on live at token-1
+    private static final Checkpoint X_REPLAYS_FROM_POSITION_ONE = new StringBasedCheckpoint(CatchupCheckpoints.format(1, 1, 3, new StringBasedCheckpoint("token-1")));
 
     private final CountingStorage storage = new CountingStorage();
     private final PausableRepositionableModel wrapped = new PausableRepositionableModel();
@@ -98,6 +110,7 @@ class StreamCatchupPreparedResumeOverADurableModelTest {
     @AfterEach
     void release_the_handler_and_shut_down() {
         handlerMayReturn.countDown();
+        storage.readMayAnswer.countDown();
         threads.shutdownNow();
         if (catchup != null) {
             catchup.shutdown();
@@ -197,6 +210,55 @@ class StreamCatchupPreparedResumeOverADurableModelTest {
         }
     }
 
+    @Nested
+    @DisplayNameGeneration(ReplaceUnderscores.class)
+    class A_resume_a_start_owes_a_subscription_made_directly_on_the_durable_model {
+
+        @Test
+        void a_replacement_of_d_subscribed_paused_after_the_turn_stays_paused() throws Exception {
+            // Given x, made through the catch-up, whose resume replays from its stored position, and d, made directly on
+            // a durable model that cancels d and subscribes it again paused when the start's resume owed after its turn
+            // is about to resume d as prepared
+            AtomicInteger replacements = new AtomicInteger();
+            DurableSubscriptionModel durable = new DurableSubscriptionModel(wrapped, storage, new DurableSubscriptionModelConfig(everyEvent()), id -> OptionalLong.of(THIS_NODES_VERSION)) {
+                @Override
+                public Optional<Subscription> resumeAsPrepared(String subscriptionId, PreparedResumeSubscriptions.PreparedResume prepared) {
+                    if (D.equals(subscriptionId) && onAStartResumeThread() && replacements.get() == 0) {
+                        cancelSubscription(D);
+                        subscribePaused(D, null, StartAt.now(), event -> {
+                        });
+                        replacements.incrementAndGet();
+                    }
+                    return super.resumeAsPrepared(subscriptionId, prepared);
+                }
+            };
+            catchup = new StreamCatchupSubscriptionModel(durable, eventStoreWithThreeEvents(), new CatchupSubscriptionModelConfig(100, useCheckpointStorage(storage)));
+            StreamCatchupSubscriptionModel model = catchup;
+            model.subscribe(X, null, StartAt.now(), event -> {
+            });
+            durable.subscribe(D, null, StartAt.now(), event -> {
+            });
+            model.stop();
+            storage.save(X, X_REPLAYS_FROM_POSITION_ONE);
+            // And a start whose read of d is held past its turn, so it owes d the resume
+            storage.holdTheNextReadOf.set(D);
+            Future<?> start = threads.submit(() -> model.start(true));
+            assertThat(storage.readHeld.await(BOUND_SECONDS, TimeUnit.SECONDS)).as("whether the start read the storage for d").isTrue();
+            await().atMost(BOUND_SECONDS, TimeUnit.SECONDS).untilAsserted(() -> assertThat(theResumeOwedFor(model, D)).as("whether the start owes d the resume it left until after its turn").isTrue());
+
+            // When the read of d answers, and the start runs the resume it owes d, which returns the start
+            storage.readMayAnswer.countDown();
+            Throwable thrown = outcomeOf(start);
+
+            // Then the replacement of d stays as its subscribe left it
+            assertAll(
+                    () -> assertThat(thrown).as("thrown by the start").isNull(),
+                    () -> assertThat(replacements).as("replacements of d made before the owed resume of d").hasValue(1),
+                    () -> assertThat(durable.isPaused(D)).as("whether the replacement of d, subscribed paused after the turn, is paused").isTrue()
+            );
+        }
+    }
+
     private StreamCatchupSubscriptionModel catchupSubscribingAndDeliveringBeforeAPause(DurableSubscriptionModelConfig config) {
         DurableSubscriptionModel durable = new DurableSubscriptionModel(wrapped, storage, config, id -> OptionalLong.of(THIS_NODES_VERSION));
         catchup = new StreamCatchupSubscriptionModel(durable, new InMemoryEventStore(), new CatchupSubscriptionModelConfig(100, useCheckpointStorage(storage)));
@@ -219,6 +281,28 @@ class StreamCatchupPreparedResumeOverADurableModelTest {
         } else {
             storage.save(ID, STORED_BY_ANOTHER_NODE);
         }
+    }
+
+    private static InMemoryEventStore eventStoreWithThreeEvents() {
+        InMemoryEventStore eventStore = new InMemoryEventStore();
+        for (int i = 0; i < 3; i++) {
+            CloudEvent event = CloudEventBuilder.v1().withId(UUID.randomUUID().toString()).withSource(URI.create("urn:test")).withType("type").withTime(OffsetDateTime.now()).build();
+            eventStore.write(UUID.randomUUID().toString(), List.of(event));
+        }
+        return eventStore;
+    }
+
+    private static boolean theResumeOwedFor(StreamCatchupSubscriptionModel model, String subscriptionId) throws Exception {
+        Field owedResumes = AbstractCatchupSubscriptionModel.class.getDeclaredField("owedResumes");
+        owedResumes.setAccessible(true);
+        synchronized (owedResumes.get(model)) {
+            return ((Map<?, ?>) owedResumes.get(model)).containsKey(subscriptionId);
+        }
+    }
+
+    // Whether the calling thread runs a resume a start owes after its turn
+    private static boolean onAStartResumeThread() {
+        return Thread.currentThread().getName().startsWith("occurrent-catchup-start-resume");
     }
 
     // What the call threw, or null when it returned. A call still running after the bound fails the test
@@ -244,6 +328,23 @@ class StreamCatchupPreparedResumeOverADurableModelTest {
 
     private static final class CountingStorage extends InMemoryCheckpointStorage {
         final AtomicInteger storeWriteVersionCalls = new AtomicInteger();
+        final AtomicReference<@Nullable String> holdTheNextReadOf = new AtomicReference<>();
+        final CountDownLatch readHeld = new CountDownLatch(1);
+        final CountDownLatch readMayAnswer = new CountDownLatch(1);
+
+        // Held past the time a start waits for a read before it ends its turn
+        @Override
+        public @Nullable Checkpoint read(String subscriptionId) {
+            if (holdTheNextReadOf.compareAndSet(subscriptionId, null)) {
+                readHeld.countDown();
+                try {
+                    readMayAnswer.await(BOUND_SECONDS, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            return super.read(subscriptionId);
+        }
 
         @Override
         public Optional<Checkpoint> storeWriteVersion(String subscriptionId, long writeVersion) {
@@ -254,7 +355,7 @@ class StreamCatchupPreparedResumeOverADurableModelTest {
 
     // A wrapped model that can be paused and resumed at a position, restarts at any checkpoint, delivers when the test says,
     // and returns from a pause at once, as a model does that stops waiting for a handler that is still running
-    private static final class PausableRepositionableModel implements CheckpointAwareSubscriptionModel, RepositionableSubscriptions {
+    private static final class PausableRepositionableModel implements CheckpointAwareSubscriptionModel, RepositionableSubscriptions, IntrospectableSubscriptions {
         private final Map<String, Consumer<CloudEvent>> actions = new ConcurrentHashMap<>();
         private final Set<String> paused = ConcurrentHashMap.newKeySet();
         final List<Checkpoint> resumedAt = new CopyOnWriteArrayList<>();
@@ -272,6 +373,12 @@ class StreamCatchupPreparedResumeOverADurableModelTest {
         }
 
         @Override
+        public Subscription subscribePaused(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
+            paused.add(subscriptionId);
+            return subscribe(subscriptionId, filter, startAt, action);
+        }
+
+        @Override
         public Subscription resumeSubscription(String subscriptionId) {
             paused.remove(subscriptionId);
             plainResumes.incrementAndGet();
@@ -283,6 +390,11 @@ class StreamCatchupPreparedResumeOverADurableModelTest {
             paused.remove(subscriptionId);
             resumedAt.add(((StartAt.StartAtCheckpoint) startAt).checkpoint);
             return subscription(subscriptionId);
+        }
+
+        @Override
+        public Set<String> subscriptionIds() {
+            return Set.copyOf(actions.keySet());
         }
 
         @Override
@@ -329,10 +441,14 @@ class StreamCatchupPreparedResumeOverADurableModelTest {
 
         @Override
         public void start(boolean resumeSubscriptionsAutomatically) {
+            if (resumeSubscriptionsAutomatically) {
+                paused.clear();
+            }
         }
 
         @Override
         public void stop() {
+            paused.addAll(actions.keySet());
         }
 
         @Override
