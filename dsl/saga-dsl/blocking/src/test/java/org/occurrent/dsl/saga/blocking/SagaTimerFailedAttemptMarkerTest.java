@@ -51,6 +51,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
@@ -358,6 +360,40 @@ class SagaTimerFailedAttemptMarkerTest {
                 () -> assertThat(store.markerWrites.get()).as("one refused write per failed fire, not maxCasAttempts").isEqualTo(2),
                 () -> assertThat(markerWarnings()).as("names the refusing store").allSatisfy(message -> assertThat(message)
                         .contains("a-failing", "refuses a save that keeps the version").doesNotContain("kept changing"))
+        );
+    }
+
+    @Test
+    void leaves_a_timer_that_another_writer_re_armed_during_the_dispatch_for_a_later_poll_to_fire() throws Exception {
+        // Given
+        seed("first", List.of(new TimerEntry(TIMER, FIRES_AT)));
+        TimerEntry reArmed = new TimerEntry(TIMER, FIRES_AT + 1);
+        CompletableFuture<Void> dispatching = new CompletableFuture<>();
+        CompletableFuture<Void> mayFinish = new CompletableFuture<>();
+        onReaction = sagaId -> {
+        };
+        onDispatch = () -> {
+            if (dispatching.complete(null)) {
+                mayFinish.join();
+            }
+        };
+        SagaExecution<OrderEvent, String, CancelOrder> execution = execution(backing, () -> POLL);
+        Thread poller = new Thread(execution::pollTimers);
+
+        // When
+        try {
+            poller.start();
+            dispatching.get(10, TimeUnit.SECONDS);
+            replaceTimers("first", List.of(reArmed));
+        } finally {
+            mayFinish.complete(null);
+        }
+        assertThat(poller.join(Duration.ofSeconds(30))).as("poll ended").isTrue();
+
+        // Then
+        assertAll(
+                () -> assertThat(dispatched).containsExactly(new CancelOrder("first")),
+                () -> assertThat(SagaEnvelopes.of(backing, null).find("first").orElseThrow().timers()).containsExactly(reArmed)
         );
     }
 

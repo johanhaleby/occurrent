@@ -399,8 +399,13 @@ public class NativeMongoSubscriptionModel implements CheckpointAwareSubscription
     }
 
     @Override
-    public synchronized void cancelSubscription(String subscriptionId) {
-        subscriptions.cancelSubscription(subscriptionId);
+    public void cancelSubscription(String subscriptionId) {
+        Runnable closeTheCursor;
+        synchronized (this) {
+            closeTheCursor = subscriptions.cancelSubscription(subscriptionId);
+        }
+        // Without the monitor, so a call for another subscription doesn't wait for a close that waits for the server
+        closeTheCursor.run();
     }
 
     // Takes the monitor itself while it cancels, and waits for the executor without it

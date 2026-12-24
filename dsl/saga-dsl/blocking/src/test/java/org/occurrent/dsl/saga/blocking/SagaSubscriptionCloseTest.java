@@ -297,8 +297,51 @@ class SagaSubscriptionCloseTest {
             );
         }
 
-        // Returns once the poll thread has ended, so whatever the poll was going to fire has been fired
+        @Test
+        void leaves_a_timer_that_the_new_holder_re_armed_at_a_later_instant_for_the_new_holder_to_fire() throws InterruptedException {
+            // Given
+            seed("first", new TimerEntry("expiry", 1));
+
+            // When
+            closeWhileTheFirstFireIsDispatching(() -> fireAndReArmAsTheNewHolder("first", new TimerEntry("expiry", 2)));
+
+            // Then
+            assertAll(
+                    () -> assertThat(dispatched).containsExactly(new CancelOrder("first", "expiry")),
+                    () -> assertThat(timersOf("first")).containsExactly(new TimerEntry("expiry", 2))
+            );
+        }
+
+        @Test
+        void leaves_a_timer_that_the_new_holder_re_armed_at_the_same_instant_for_the_new_holder_to_fire() throws InterruptedException {
+            // Given
+            seed("first", new TimerEntry("expiry", 1));
+
+            // When
+            closeWhileTheFirstFireIsDispatching(() -> fireAndReArmAsTheNewHolder("first", new TimerEntry("expiry", 1)));
+
+            // Then
+            assertAll(
+                    () -> assertThat(dispatched).containsExactly(new CancelOrder("first", "expiry")),
+                    () -> assertThat(timersOf("first")).containsExactly(new TimerEntry("expiry", 1))
+            );
+        }
+
         private void closeWhileTheFirstFireIsDispatching() throws InterruptedException {
+            closeWhileTheFirstFireIsDispatching(() -> {
+            });
+        }
+
+        // Replaces the instance the way another timer lease holder does when it fires the due timer and arms a new one
+        private void fireAndReArmAsTheNewHolder(String sagaId, TimerEntry reArmed) {
+            SagaEnvelope<String> current = SagaEnvelopes.of(store, null).find(sagaId).orElseThrow();
+            SagaEnvelopes.of(store, null).compareAndSave(sagaId, new SagaEnvelope<>(sagaId, "expired", SagaStatus.ACTIVE, current.version() + 1, List.of(reArmed),
+                    Map.of(), null, current.createdAt(), current.updatedAt(), null, null, true, null, Map.of(), null), current.version());
+        }
+
+        // Returns once the poll thread has ended, so whatever the poll was going to fire has been fired.
+        // The other writer runs while the first dispatch is blocked and close is already waiting for the poll.
+        private void closeWhileTheFirstFireIsDispatching(Runnable otherWriter) throws InterruptedException {
             CountDownLatch dispatching = new CountDownLatch(1);
             CountDownLatch mayFinish = new CountDownLatch(1);
             AtomicReference<Thread> pollThread = new AtomicReference<>();
@@ -320,6 +363,7 @@ class SagaSubscriptionCloseTest {
                 assertThat(dispatching.await(10, TimeUnit.SECONDS)).as("first timer fired").isTrue();
                 closer.start();
                 awaitTimedWaitingOrTerminated(closer);
+                otherWriter.run();
                 mayFinish.countDown();
                 assertThat(closer.join(Duration.ofSeconds(30))).as("close returned").isTrue();
                 assertThat(pollThread.get().join(Duration.ofSeconds(10))).as("poll ended").isTrue();
