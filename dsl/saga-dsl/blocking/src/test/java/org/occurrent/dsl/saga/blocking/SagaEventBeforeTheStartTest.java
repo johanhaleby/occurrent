@@ -93,6 +93,8 @@ class SagaEventBeforeTheStartTest {
     private boolean startFailsOnce = false;
     private boolean itemFails = false;
     private boolean crashOnNextHeldFold = false;
+    private boolean loseNextFailureRecord = false;
+    private String failingItem = "";
     private boolean stateUnreadable = false;
     private boolean writesAreNotAtomic = false;
     private final AtomicReference<Instant> now = new AtomicReference<>(Instant.parse("2026-01-01T00:00:00Z"));
@@ -118,7 +120,7 @@ class SagaEventBeforeTheStartTest {
                 })
                 .evolve(ItemAdded.class, (state, e) -> state.with(e.item()))
                 .react(ItemAdded.class, (state, e) -> {
-                    if (itemFails) {
+                    if (itemFails || e.item().equals(failingItem)) {
                         throw new IllegalStateException("cannot pack " + e.item());
                     }
                     return List.of(SagaEffect.issue(new Pack(e.orderId(), e.item())));
@@ -314,6 +316,67 @@ class SagaEventBeforeTheStartTest {
     }
 
     @Test
+    void a_release_whose_held_event_keeps_failing_quarantines_the_instance_again_once_the_release_budget_is_used_up() {
+        SagaExecution<OrderEvent, Order, Object> execution = execution(inMemory);
+        CloudEvent placed = append(ORDER, placed());
+        CloudEvent item = append(ORDER, added("a"));
+        execution.onCloudEvent(item);
+        itemFails = true;
+        catchThrowable(() -> execution.onCloudEvent(placed));
+        now.set(now.get().plus(BUDGET.multipliedBy(2)));
+        execution.onCloudEvent(placed);
+
+        AtomicReference<ReleaseResult> insideTheBudget = new AtomicReference<>();
+        Throwable firstRelease = catchThrowable(() -> insideTheBudget.set(execution.release(ORDER)));
+        boolean releasingInsideTheBudget = instance().isReleasing();
+        now.set(now.get().plus(BUDGET));
+        AtomicReference<ReleaseResult> pastTheBudget = new AtomicReference<>();
+        Throwable secondRelease = catchThrowable(() -> pastTheBudget.set(execution.release(ORDER)));
+
+        assertAll(
+                () -> assertThat(firstRelease).isNull(),
+                () -> assertThat(insideTheBudget).hasValue(ReleaseResult.STILL_RELEASING),
+                () -> assertThat(releasingInsideTheBudget).isTrue(),
+                () -> assertThat(secondRelease).isNull(),
+                () -> assertThat(pastTheBudget).hasValue(ReleaseResult.QUARANTINED_AGAIN),
+                () -> assertThat(instance().isQuarantined()).isTrue(),
+                () -> assertThat(instance().isReleasing()).isFalse(),
+                () -> assertThat(heldKeys()).containsExactly(keyOf(item)),
+                () -> assertThat(dispatched).containsExactly(open()));
+    }
+
+    @Test
+    void a_failing_held_event_left_behind_the_reorder_window_by_later_events_still_quarantines_the_instance() {
+        SagaExecution<OrderEvent, Order, Object> execution = execution(new FaultyStore(), CONFIG.withReorderWindow(1));
+        CloudEvent placed = append(ORDER, placed());
+        CloudEvent held = append(ORDER, added("a"));
+        execution.onCloudEvent(held);
+        // The process dies before the fold is saved, so no failure of the held event is recorded either
+        crashOnNextHeldFold = true;
+        loseNextFailureRecord = true;
+        Throwable crash = catchThrowable(() -> execution.onCloudEvent(placed));
+        SagaEnvelope<Order> afterTheCrash = instance();
+        execution.onCloudEvent(append(ORDER, added("b")));
+        execution.onCloudEvent(append(ORDER, added("c")));
+        execution.onCloudEvent(append(ORDER, added("d")));
+        failingItem = "a";
+
+        Throwable withinTheBudget = catchThrowable(() -> execution.onCloudEvent(placed));
+        now.set(now.get().plus(BUDGET.multipliedBy(2)));
+        Throwable pastTheBudget = catchThrowable(() -> execution.onCloudEvent(placed));
+
+        assertAll(
+                () -> assertThat(crash).hasMessage("crashed before the fold was saved"),
+                () -> assertThat(afterTheCrash.failure()).isNull(),
+                () -> assertThat(withinTheBudget).hasStackTraceContaining("cannot pack a"),
+                () -> assertThat(pastTheBudget).isNull(),
+                () -> assertThat(instance().isQuarantined()).isTrue(),
+                () -> assertThat(instance().failure()).isNotNull().extracting(SagaFailure::input).isEqualTo(ORDER + "@2"),
+                () -> assertThat(items()).containsExactly("b", "c", "d"),
+                () -> assertThat(heldKeys()).containsExactly(keyOf(held)));
+    }
+
+    @Test
     void an_event_reaching_an_unstarted_instance_whose_state_cannot_be_loaded_is_held_and_applies_after_the_start() {
         SagaExecution<OrderEvent, Order, Object> execution = execution(new FaultyStore());
         CloudEvent placed = append(ORDER, placed());
@@ -376,7 +439,11 @@ class SagaEventBeforeTheStartTest {
     }
 
     private SagaExecution<OrderEvent, Order, Object> execution(SagaStateStore<Order> store) {
-        return new SagaExecution<>("orders", saga(), store, dispatched::add, converter, CONFIG, now::get);
+        return execution(store, CONFIG);
+    }
+
+    private SagaExecution<OrderEvent, Order, Object> execution(SagaStateStore<Order> store, SagaRunnerConfig config) {
+        return new SagaExecution<>("orders", saga(), store, dispatched::add, converter, config, now::get);
     }
 
     private OrderPlaced placed() {
@@ -474,6 +541,10 @@ class SagaEventBeforeTheStartTest {
 
         @Override
         public boolean compareAndSaveWithoutState(StoredSaga saga, long expectedVersion) {
+            if (loseNextFailureRecord) {
+                loseNextFailureRecord = false;
+                throw new IllegalStateException("crashed before the failure was recorded");
+            }
             return inMemory.compareAndSaveWithoutState(saga, expectedVersion);
         }
 

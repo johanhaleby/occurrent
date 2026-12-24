@@ -18,11 +18,17 @@ package org.occurrent.dsl.saga.mongodb.spring;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mongodb.ConnectionString;
+import com.mongodb.MongoClientSettings;
+import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
+import com.mongodb.event.CommandListener;
+import com.mongodb.event.CommandStartedEvent;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
 import io.cloudevents.core.data.PojoCloudEventData;
 import io.cloudevents.jackson.JsonFormat;
+import org.bson.BsonBoolean;
+import org.bson.BsonDocument;
 import org.bson.Document;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -557,6 +563,51 @@ class SpringMongoSagaStateStoreHeldEventTest {
                 () -> assertThat(heldAfterDelete).isEmpty(),
                 () -> assertThat(dispatched).containsExactly(new Pack("ink", 1)),
                 () -> assertThat(heldBeforeTheStart(ORDER)).isEmpty()
+        );
+    }
+
+    // A local read finding no held record can see a deletion that an election later rolls back, so the delete must not
+    // depend on it. No test here can make an election roll a write back. This shows only that the delete is transactional.
+    // A retryable single delete also sends a txnNumber, so autocommit: false is what tells the two apart.
+    @Test
+    void deleting_a_started_instance_that_holds_no_records_deletes_it_in_a_transaction() {
+        runSaga();
+        write(new OrderPlaced(ORDER));
+        await().atMost(Duration.ofSeconds(20)).untilAsserted(() -> assertThat(instance().started()).isTrue());
+        assertAll(
+                () -> assertThat(instance().quarantineId()).isNull(),
+                () -> assertThat(heldBeforeTheStart(ORDER)).isEmpty()
+        );
+        subscription.close();
+        List<BsonDocument> sent = new CopyOnWriteArrayList<>();
+        String database = template.getDb().getName();
+
+        try (MongoClient watched = MongoClients.create(MongoClientSettings.builder()
+                .applyConnectionString(new ConnectionString(mongoDBContainer.getReplicaSetUrl()))
+                .addCommandListener(new CommandListener() {
+                    @Override
+                    public void commandStarted(CommandStartedEvent event) {
+                        sent.add(BsonDocument.parse(event.getCommand().toJson()));
+                    }
+                }).build())) {
+            SpringMongoSagaStateStore<String> watchedStore = new SpringMongoSagaStateStore<>(new MongoTemplate(watched, database), COLLECTION, String.class);
+            sent.clear();
+            watchedStore.delete(ORDER);
+        }
+
+        // A delete of its own is sent as "delete", the delete in a transaction as "findAndModify"
+        List<BsonDocument> instanceDeletes = sent.stream()
+                .filter(command -> command.getFirstKey().equals("delete") || command.getFirstKey().equals("findAndModify"))
+                .filter(command -> command.getString(command.getFirstKey()).getValue().equals(COLLECTION))
+                .toList();
+        assertThat(instanceDeletes).as("delete commands on the instances").hasSize(1);
+        BsonDocument instanceDelete = instanceDeletes.getFirst();
+        assertThat(instanceDelete.get("autocommit")).as("autocommit of the instance delete").isEqualTo(BsonBoolean.FALSE);
+        assertAll(
+                () -> assertThat(sent.subList(sent.indexOf(instanceDelete) + 1, sent.size()))
+                        .as("commit of the instance delete's transaction")
+                        .anyMatch(command -> command.getFirstKey().equals("commitTransaction") && command.get("txnNumber").equals(instanceDelete.get("txnNumber"))),
+                () -> assertThat(stateStore.find(ORDER)).isEmpty()
         );
     }
 

@@ -2264,8 +2264,8 @@ majority read on the new primary can miss an instance the old primary wrote, and
 addressed to it. So the first input of a new instance costs a second read. A standalone server has no failover and
 refuses read concern `linearizable`, so there the store skips the second read.
 
-The three writes of `SagaStateStoreSkippedInputs`, and the `delete` of a quarantined instance or, on a replica set, of
-an instance that still keeps an event that reached it before its start event, run in a transaction that
+The three writes of `SagaStateStoreSkippedInputs`, the `delete` of a quarantined instance, and on a replica set the
+`delete` of any instance, run in a transaction that
 commits at `majority` with `j: true` and reads at read concern `snapshot`. A commit that a majority doesn't acknowledge
 fails after 10 seconds, or after your `timeoutMS` when it is above 0. On a client with a `timeoutMS` of 0 the commit
 waits without limit, since the driver then sends no `wtimeout` and `MongoTransactionManager` passes it no transaction

@@ -699,7 +699,8 @@ public final class SagaExecutionSupport {
     /**
      * What to write when the record {@code key} a release was applying failed, or {@code null} when nothing needs writing
      * and the release simply stops for now. Save it with {@code compareAndSaveWithoutState(..., expectedVersion())}. The
-     * caller checks that {@code key} is still the first record of the instance.
+     * caller checks that {@code key} is still the first record of the instance, or, for a record the instance held
+     * before it started, that the instance still holds it.
      * <p>
      * The failure is recorded the way {@link #onFailure} records one, measured from when the input first failed, except
      * that the instance stays {@link SagaStatus#QUARANTINED} and releasing. When the input's budget has run out, the
@@ -963,6 +964,35 @@ public final class SagaExecutionSupport {
                                                                                           Instant now,
                                                                                           Duration quarantineAfter,
                                                                                           int reorderWindow) {
+        return onFailure(saga, sagaId, current, meta, failure, now, quarantineAfter, reorderWindow, false);
+    }
+
+    /**
+     * As {@link #onFailure(Saga, String, SagaEnvelope, EventMeta, Throwable, Instant, Duration, int)}, for a held input
+     * that {@link #replayHeld} folded and that failed. The fold skips only a version the marks show as applied, so the
+     * failure is recorded under that rule too. A held input that a later event of its type has left behind the window
+     * still gets its record and starts the instance's failure budget.
+     */
+    public static <E, S extends @Nullable Object, C> @Nullable FailureRecord<S> onHeldFailure(Saga<E, S, C> saga,
+                                                                                              String sagaId,
+                                                                                              SagaEnvelope<S> current,
+                                                                                              EventMeta meta,
+                                                                                              Throwable failure,
+                                                                                              Instant now,
+                                                                                              Duration quarantineAfter,
+                                                                                              int reorderWindow) {
+        return onFailure(saga, sagaId, current, meta, failure, now, quarantineAfter, reorderWindow, true);
+    }
+
+    private static <E, S extends @Nullable Object, C> @Nullable FailureRecord<S> onFailure(Saga<E, S, C> saga,
+                                                                                           String sagaId,
+                                                                                           @Nullable SagaEnvelope<S> current,
+                                                                                           EventMeta meta,
+                                                                                           Throwable failure,
+                                                                                           Instant now,
+                                                                                           Duration quarantineAfter,
+                                                                                           int reorderWindow,
+                                                                                           boolean held) {
         String input = meta.redeliveryKey();
         if (input == null) {
             // Nothing here tells one delivery of this input from the next, so a record written now could never be
@@ -975,7 +1005,7 @@ public final class SagaExecutionSupport {
             // the instance again, and another writer may have completed or quarantined it in between
             return null;
         }
-        if (current != null && classify(current, meta, reorderWindow) != Delivery.NEW) {
+        if (current != null && handledAlready(current, meta, reorderWindow, held)) {
             // The save committed and its response was lost on the way back, so the reloaded instance already counts
             // this input as handled. A record written here is never cleared, because the redelivery that would clear it
             // is skipped as one, so keep the committed outcome instead.
@@ -998,7 +1028,7 @@ public final class SagaExecutionSupport {
             // failing does get written, because the record has to name the input the instance is failing on now. A
             // record written before pending existed names the input without listing it as pending, so the retry lists it,
             // and an input that is pending already writes nothing.
-            return pendingRecord(saga, sagaId, current, meta, now, reorderWindow);
+            return pendingRecord(saga, sagaId, current, meta, now, reorderWindow, held);
         }
         // Name the input failing now, with the instant it first failed and what it is failing with. An input that fails
         // one way and then another is still the same input failing, and the later exception is the more useful one to
@@ -1272,6 +1302,24 @@ public final class SagaExecutionSupport {
                                                                                               @Nullable SagaEnvelope<S> current,
                                                                                               EventMeta meta, Instant now,
                                                                                               int reorderWindow) {
+        return pendingRecord(saga, sagaId, current, meta, now, reorderWindow, false);
+    }
+
+    /**
+     * As {@link #pendingRecord(Saga, String, SagaEnvelope, EventMeta, Instant, int)}, for a held input that
+     * {@link #replayHeld} folded and that failed, under the rule {@link #onHeldFailure} records it by.
+     */
+    public static <E, S extends @Nullable Object, C> @Nullable FailureRecord<S> heldPendingRecord(Saga<E, S, C> saga, String sagaId,
+                                                                                                  SagaEnvelope<S> current,
+                                                                                                  EventMeta meta, Instant now,
+                                                                                                  int reorderWindow) {
+        return pendingRecord(saga, sagaId, current, meta, now, reorderWindow, true);
+    }
+
+    private static <E, S extends @Nullable Object, C> @Nullable FailureRecord<S> pendingRecord(Saga<E, S, C> saga, String sagaId,
+                                                                                               @Nullable SagaEnvelope<S> current,
+                                                                                               EventMeta meta, Instant now,
+                                                                                               int reorderWindow, boolean held) {
         if (meta.redeliveryKey() == null) {
             return null;
         }
@@ -1279,10 +1327,19 @@ public final class SagaExecutionSupport {
             return null;
         }
         // Already pending classifies as NEW too, so it is told apart here and there is nothing to write for it.
-        if (current != null && (classify(current, meta, reorderWindow) != Delivery.NEW || isPending(current.streamMarks().get(meta.streamId()), meta))) {
+        if (current != null && (handledAlready(current, meta, reorderWindow, held) || isPending(current.streamMarks().get(meta.streamId()), meta))) {
             return null;
         }
         return failureRecord(saga, sagaId, current, current == null ? null : current.failure(), currentStatus(current), now, false, meta, null, reorderWindow);
+    }
+
+    // Whether the instance counts the input meta describes as handled, under the rule that picked it. A live delivery is
+    // handled unless it classifies as new within the reorder window. A held input is handled only when the marks show
+    // its exact version applied, the one case replayHeld skips it for, so one the window has passed by still fails as itself
+    private static <S extends @Nullable Object> boolean handledAlready(SagaEnvelope<S> current, EventMeta meta, int reorderWindow, boolean held) {
+        return held
+                ? classify(current, meta, NO_REORDER_WINDOW) == Delivery.REDELIVERY
+                : classify(current, meta, reorderWindow) != Delivery.NEW;
     }
 
     /**

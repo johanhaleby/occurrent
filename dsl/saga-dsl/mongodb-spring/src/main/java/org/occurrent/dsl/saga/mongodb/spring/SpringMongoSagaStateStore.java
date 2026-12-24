@@ -112,7 +112,6 @@ import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 import static org.occurrent.dsl.saga.codec.SagaCodec.CREATED_AT;
-import static org.occurrent.dsl.saga.codec.SagaCodec.STARTED;
 import static org.springframework.data.mongodb.core.query.Criteria.where;
 
 /**
@@ -1849,10 +1848,10 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
      * when it has the same stored creation time.
      * If the read finds no instance, the store still sends a majority write that matches nothing.
      * <p>
-     * On a replica set the store deletes an instance that has records under
-     * {@link SagaStateStoreSkippedInputs#HOLD_ID} in a transaction with them, whether it has started or not. A started
-     * instance without a quarantine id and without such records goes in a write of its own, and on a standalone server,
-     * which writes no record under {@code HOLD_ID}, so does any instance without a quarantine id.
+     * On a replica set the store deletes every instance in a transaction with its records under
+     * {@link SagaStateStoreSkippedInputs#HOLD_ID}, whether it has started or not, so an election that rolls back a fold
+     * of those records cannot bring them back for an instance that is gone. On a standalone server, which writes no
+     * record under {@code HOLD_ID}, an instance without a quarantine id goes in a write of its own.
      * <p>
      * For an instance with a quarantine id, the store logs a warning that names the instance, the quarantine id and the
      * number of records it deletes with it. Inside a MongoDB transaction of the caller's, it logs it before the caller
@@ -1869,25 +1868,27 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
             Bson selectedInstance = selected == null
                     ? Filters.and(byId, Filters.exists(ID, false))
                     : Filters.and(byId, instanceOf(selected));
-            // An instance without a quarantine id and without records under HOLD_ID goes in a write of its own, which needs
-            // no replica set. A started instance still has held records when the fold of its held events had not
-            // committed, so on a replica set it goes in the write of its own only when it was started at the read and
-            // holds none after it. Nothing holds an event for an instance that has started, so none can appear later. Any
-            // other instance takes its held records in the transaction below. A standalone server writes no record under
-            // HOLD_ID, since that takes a transaction. A retry after a timed out attempt that deleted the document on the
-            // primary deletes nothing, and MongoDB still waits for a majority to have everything the primary has before
-            // it returns, that deletion included
-            boolean ownWrite = deployment == MongoDeployment.OTHER || selected == null
-                               || (!Boolean.FALSE.equals(selected.get(STARTED)) && !holdsRecords(sagaId));
-            if (ownWrite) {
-                Bson withoutQuarantineId = deployment == MongoDeployment.OTHER
-                        ? Filters.and(selectedInstance, Filters.eq(FAILURE_QUARANTINE_ID, null))
-                        : Filters.and(selectedInstance, Filters.eq(FAILURE_QUARANTINE_ID, null), Filters.ne(STARTED, false));
+            // On a replica set every instance goes in the transaction below, with its records under HOLD_ID, started or
+            // not. A started instance can still hold records when the fold of its held events had not committed. A check
+            // that it holds none can read a fold that committed on the primary alone, and an election can then roll that
+            // fold back and bring its records back for an instance that is gone. A transaction that commits at majority
+            // has every earlier write of its primary at majority too, so the fold it read can no longer be rolled back.
+            // One that runs on a new primary after such a rollback reads the records the rollback restored and deletes
+            // them with the instance. A standalone server
+            // writes no record under HOLD_ID, since that takes a transaction, so there an instance without a quarantine
+            // id goes in a write of its own. So does a delete whose read found no instance. A retry after a timed out
+            // attempt that deleted the document on the primary deletes nothing, and MongoDB still waits for a majority
+            // to have everything the primary has before it returns, that deletion included
+            if (deployment == MongoDeployment.OTHER || selected == null) {
+                Bson withoutQuarantineId = Filters.and(selectedInstance, Filters.eq(FAILURE_QUARANTINE_ID, null));
                 if (retried(() -> writeDurably(collectionName, collection -> collection.deleteOne(withoutQuarantineId)).getDeletedCount()) > 0) {
                     return null;
                 }
             }
-            if (selected == null || findOnPrimary(selectedInstance) == null) {
+            // On a replica set a second read that finds the instance gone could read another delete that only the
+            // primary has, and return before a majority has it. The transaction's commit waits for a majority to have
+            // what its snapshot read, so it runs even when the instance is gone by then
+            if (selected == null || (deployment == MongoDeployment.OTHER && findOnPrimary(selectedInstance) == null)) {
                 return null;
             }
             FindOneAndDeleteOptions quarantineIdOnly = new FindOneAndDeleteOptions().projection(Projections.include(FAILURE_QUARANTINE_ID));
@@ -1919,14 +1920,7 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
         // Read at local concern so an insert that only the primary has can still be deleted, and fits sees it too.
         return retried(() -> mongoOperations.execute(database -> instances(database)
                 .withReadPreference(ReadPreference.primary()).withReadConcern(ReadConcern.LOCAL)
-                .find(filter).projection(Projections.include(INSTANCE_ID, CREATED_AT, STARTED)).first()));
-    }
-
-    // Whether sagaId has a record under HOLD_ID, read on the primary at local concern like findOnPrimary
-    private boolean holdsRecords(String sagaId) {
-        return retried(() -> mongoOperations.execute(database -> skippedInputs(database)
-                .withReadPreference(ReadPreference.primary()).withReadConcern(ReadConcern.LOCAL)
-                .find(quarantineFilter(sagaId, HOLD_ID)).projection(Projections.include(ID)).first() != null));
+                .find(filter).projection(Projections.include(INSTANCE_ID, CREATED_AT)).first()));
     }
 
     // Every write after the insert keeps the instance id, so an update made after the read still matches, and an
