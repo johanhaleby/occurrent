@@ -100,6 +100,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -1849,7 +1850,7 @@ class NativeMongoSubscriptionModelNoOperationTimeTest {
     }
 
     @Test
-    void a_cancel_after_a_held_resume_handle_threw_the_hold_and_before_its_run_is_answered_makes_the_handle_answer_started() throws Exception {
+    void a_cancel_before_a_held_resume_run_is_answered_makes_its_handle_answer_that_it_was_cancelled_before_it_started() throws Exception {
         // Given: a subscription that started and is paused
         subscriptionModel = modelOver(databaseThatSendsNoOperationTime(), collectionThatAnswersThePresentRead(), RetryStrategy.fixed(100));
         String subscriptionId = UUID.randomUUID().toString();
@@ -1859,21 +1860,21 @@ class NativeMongoSubscriptionModelNoOperationTimeTest {
         subscriptionModel.pauseSubscription(subscriptionId);
         Object firstStart = firstStartOf(subscriptionId);
 
-        // When: the resume is held and cancelled before its reader records the failed run
+        // When: the resume is held and cancelled after the hold is recorded and before its reader answers the run
         FutureTask<Subscription> resumeHeldAndCancel = new FutureTask<>(() -> {
             synchronized (firstStart) {
                 presentRead.set(() -> cursorReading(null, null));
                 Subscription resumed = subscriptionModel.resumeSubscription(subscriptionId, StartAt.now());
-                assertThat(catchThrowable(() -> resumed.waitUntilStarted(Duration.ofSeconds(10)))).as("thrown by the held resume handle").isExactlyInstanceOf(UnsupportedStartAtException.class);
+                awaitTheHoldOf(firstStart);
                 subscriptionModel.cancelSubscription(subscriptionId);
                 return resumed;
             }
         });
         new Thread(resumeHeldAndCancel, "resume-held-and-cancel").start();
-        Subscription held = resumeHeldAndCancel.get(10, TimeUnit.SECONDS);
+        Subscription held = resumeHeldAndCancel.get(15, TimeUnit.SECONDS);
 
         // Then
-        assertThat(answerOf(held)).as("answer of the handle the held resume returned").isEqualTo(true);
+        assertIsTheCancelBeforeItStarted("answer of the handle the held resume returned", subscriptionId, releasedAnswerOf(held));
         assertThat(answerOf(subscribed)).as("answer of the handle subscribe returned").isEqualTo(true);
         assertThat(subscriptionModel.subscriptionIds()).as("known subscriptions").doesNotContain(subscriptionId);
         presentRead.set(null);
@@ -1882,7 +1883,54 @@ class NativeMongoSubscriptionModelNoOperationTimeTest {
     }
 
     @Test
-    void a_cancel_before_a_held_run_is_answered_releases_the_handle_of_an_earlier_resume_whose_run_never_started() throws Exception {
+    void a_cancel_after_a_held_resume_handle_threw_the_hold_makes_the_handle_answer_started() throws Exception {
+        // Given: a subscription that started and is paused
+        subscriptionModel = modelOver(databaseThatSendsNoOperationTime(), collectionThatAnswersThePresentRead(), RetryStrategy.fixed(100));
+        String subscriptionId = UUID.randomUUID().toString();
+        Subscription subscribed = subscriptionModel.subscribe(subscriptionId, filter(), StartAt.now(), cloudEvent -> {
+        });
+        subscribed.waitUntilStarted(Duration.ofSeconds(10));
+        subscriptionModel.pauseSubscription(subscriptionId);
+        Object firstStart = firstStartOf(subscriptionId);
+
+        // When: the resume is held and cancelled once its handle threw the hold, while the reader is kept from
+        // FirstStart.failed when the handle threw by then, and after the reader left it otherwise
+        AtomicReference<FutureTask<Throwable>> thrownByTheHandle = new AtomicReference<>();
+        FutureTask<Subscription> resumeHeldAndCancel = new FutureTask<>(() -> {
+            Subscription resumed;
+            synchronized (firstStart) {
+                presentRead.set(() -> cursorReading(null, null));
+                resumed = subscriptionModel.resumeSubscription(subscriptionId, StartAt.now());
+                awaitTheHoldOf(firstStart);
+                thrownByTheHandle.set(new FutureTask<>(() -> catchThrowable(() -> resumed.waitUntilStarted(Duration.ofSeconds(30)))));
+                new Thread(thrownByTheHandle.get(), "held-resume-handle").start();
+                try {
+                    thrownByTheHandle.get().get(1, TimeUnit.SECONDS);
+                    subscriptionModel.cancelSubscription(subscriptionId);
+                    return resumed;
+                } catch (TimeoutException answeredOnlyByFailed) {
+                    // Released only once the reader answers the run in FirstStart.failed
+                }
+            }
+            thrownByTheHandle.get().get(10, TimeUnit.SECONDS);
+            subscriptionModel.cancelSubscription(subscriptionId);
+            return resumed;
+        });
+        new Thread(resumeHeldAndCancel, "resume-held-and-cancel").start();
+        Subscription held = resumeHeldAndCancel.get(15, TimeUnit.SECONDS);
+
+        // Then
+        assertThat(thrownByTheHandle.get().get()).as("thrown by the held resume handle before the cancel").isExactlyInstanceOf(UnsupportedStartAtException.class);
+        assertThat(releasedAnswerOf(held)).as("answer of the handle the held resume returned").isEqualTo(true);
+        assertThat(answerOf(subscribed)).as("answer of the handle subscribe returned").isEqualTo(true);
+        assertThat(subscriptionModel.subscriptionIds()).as("known subscriptions").doesNotContain(subscriptionId);
+        presentRead.set(null);
+        assertThat(subscriptionModel.subscribe(subscriptionId, filter(), StartAt.now(), cloudEvent -> {
+        }).waitUntilStarted(Duration.ofSeconds(10))).as("the id is free to subscribe with again").isTrue();
+    }
+
+    @Test
+    void a_cancel_before_a_held_run_is_answered_makes_the_handle_of_an_earlier_resume_whose_run_never_started_answer_that_it_was_cancelled_before_it_started() throws Exception {
         // Given: a subscription that started and is paused, and a resume whose run is held after its first reply and then paused
         subscriptionModel = modelOver(databaseThatSendsNoOperationTimeAndCannotSayWhetherItIsAMongos(), collectionThatAnswersThePresentRead(), RetryStrategy.fixed(100));
         String subscriptionId = UUID.randomUUID().toString();
@@ -1898,24 +1946,23 @@ class NativeMongoSubscriptionModelNoOperationTimeTest {
         Object firstStart = firstStartOf(subscriptionId);
 
         try {
-            // When: a later resume is held and cancelled before its reader records the failed run
+            // When: a later resume is held and cancelled after the hold is recorded and before its reader answers the runs
             AtomicReference<Subscription> laterResume = new AtomicReference<>();
-            FutureTask<Boolean> resumeHeldAndCancel = new FutureTask<>(() -> {
+            FutureTask<Object> resumeHeldAndCancel = new FutureTask<>(() -> {
                 synchronized (firstStart) {
                     presentRead.set(() -> cursorReading(null, null));
-                    Subscription resumed = subscriptionModel.resumeSubscription(subscriptionId, StartAt.now());
-                    laterResume.set(resumed);
-                    assertThat(catchThrowable(() -> resumed.waitUntilStarted(Duration.ofSeconds(10)))).as("thrown by the held resume handle").isExactlyInstanceOf(UnsupportedStartAtException.class);
+                    laterResume.set(subscriptionModel.resumeSubscription(subscriptionId, StartAt.now()));
+                    awaitTheHoldOf(firstStart);
                     subscriptionModel.cancelSubscription(subscriptionId);
-                    return earlier.waitUntilStarted(Duration.ofSeconds(1));
+                    return releasedAnswerOf(earlier);
                 }
             });
             new Thread(resumeHeldAndCancel, "resume-held-and-cancel").start();
-            boolean earlierStartedBeforeTheHeldRunWasAnswered = resumeHeldAndCancel.get(15, TimeUnit.SECONDS);
+            Object earlierAnswerBeforeTheHeldRunWasAnswered = resumeHeldAndCancel.get(15, TimeUnit.SECONDS);
 
             // Then
-            assertThat(earlierStartedBeforeTheHeldRunWasAnswered).as("wait of the earlier resume handle, before the held run is answered").isTrue();
-            assertThat(answerOf(laterResume.get())).as("answer of the handle the held resume returned").isEqualTo(true);
+            assertIsTheCancelBeforeItStarted("answer of the earlier resume handle, before the held run is answered", subscriptionId, earlierAnswerBeforeTheHeldRunWasAnswered);
+            assertIsTheCancelBeforeItStarted("answer of the handle the held resume returned", subscriptionId, releasedAnswerOf(laterResume.get()));
             assertThat(answerOf(subscribed)).as("answer of the handle subscribe returned").isEqualTo(true);
             assertThat(subscriptionModel.subscriptionIds()).as("known subscriptions").doesNotContain(subscriptionId);
             presentRead.set(null);
@@ -1933,6 +1980,11 @@ class NativeMongoSubscriptionModelNoOperationTimeTest {
         Method runAccessor = held.getClass().getDeclaredMethod("run");
         runAccessor.setAccessible(true);
         return readField(runAccessor.invoke(held), "firstStart");
+    }
+
+    // The reader records the hold before it calls FirstStart.failed, which then waits for the monitor of firstStart
+    private static void awaitTheHoldOf(Object firstStart) {
+        await("the hold is recorded").atMost(TEN_SECONDS).until(() -> readField(firstStart, "hold") != null);
     }
 
     private static Object readField(Object owner, String name) throws ReflectiveOperationException {
@@ -1982,6 +2034,24 @@ class NativeMongoSubscriptionModelNoOperationTimeTest {
         } catch (RuntimeException e) {
             return e;
         }
+    }
+
+    // The answer of a wait the handle is released from within a second, since a timed wait reads an answer also when it times out
+    private static Object releasedAnswerOf(Subscription subscription) throws Exception {
+        FutureTask<Object> answer = new FutureTask<>(() -> answerOf(subscription, Duration.ofSeconds(30)));
+        Thread waiter = new Thread(answer, "released-answer");
+        waiter.setDaemon(true);
+        waiter.start();
+        try {
+            return answer.get(1, TimeUnit.SECONDS);
+        } catch (TimeoutException notReleased) {
+            throw new AssertionError("The handle was not released within a second", notReleased);
+        }
+    }
+
+    private static void assertIsTheCancelBeforeItStarted(String description, String subscriptionId, Object answer) {
+        assertThat(answer).as(description).isInstanceOfSatisfying(IllegalStateException.class, thrown ->
+                assertThat(thrown).as(description).hasMessage("Subscription \"" + subscriptionId + "\" was cancelled before it started."));
     }
 
     // A read of the present whose cursor blocks in tryNext() until it is closed, for far longer than any wait of the test

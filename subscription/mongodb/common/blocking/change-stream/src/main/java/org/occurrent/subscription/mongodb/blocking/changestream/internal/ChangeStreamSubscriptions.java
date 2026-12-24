@@ -2389,18 +2389,17 @@ public final class ChangeStreamSubscriptions {
             cancelledWhileHeld = true;
         }
 
-        // A waiter is told it was cancelled rather than started only for a run after the held one. A waiter of a run
-        // that started keeps its answer, and so does a waiter of the held run or one before it, since its handle can
-        // throw the hold before failed(..) answers the run. None when every unanswered run is the held one or earlier
+        // Every waiter that no run answered is told it was cancelled rather than started, the held run's too when the
+        // cancel comes before failed(..). A waiter of a run that started keeps its answer, and so does one whose run
+        // failed(..) answered with the hold before the cancel
         private void recordCancel(String subscriptionId) {
             if (cancelledFromRun == null) {
                 // The id first, since a timed wait can read the run before the latch is released
                 cancelledSubscriptionId = subscriptionId;
                 if (!started) {
                     cancelledFromRun = 0;
-                } else {
-                    Hold heldFor = hold;
-                    cancelledFromRun = runsNotYetAnswered.higherKey(heldFor == null ? Integer.MIN_VALUE : heldFor.run);
+                } else if (!runsNotYetAnswered.isEmpty()) {
+                    cancelledFromRun = runsNotYetAnswered.firstKey();
                 }
             }
         }
@@ -2864,11 +2863,12 @@ public final class ChangeStreamSubscriptions {
         }
 
         // Does nothing for a run that recorded no failure, because it had started or something else took it out of the map
-        // first
+        // first. The run is answered before its latch is released, so a handle released by the latch never reads the
+        // hold while a cancel can still count the run as unanswered
         void releaseWaitersOfAFailedStart() {
             if (startFailure != null) {
-                startedLatch.countDown();
                 firstStart.failed(number);
+                startedLatch.countDown();
             }
         }
 
