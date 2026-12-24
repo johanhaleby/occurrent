@@ -2377,14 +2377,17 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // Completes once the live delegate's deliveries and every replayed event let through to the action before the call
     // have ended, of any attempt and any child of a dispatcher, so a parked replay and one another attempt took the id
     // over from count too. A replayed event ends once its action and the checkpoint decision after it have ended, see
-    // deliverIfStillWanted. Empty when the live delegate can't tell
+    // deliverIfStillWanted. Waits for the replayed events also when the live delegate answers empty, as a MongoDB model
+    // does before the first handover since it holds no entry for the id then. Empty only when neither can tell
     @Override
     public Optional<CompletableFuture<Void>> drained(String subscriptionId) {
-        if (!(getWrappedSubscriptionModel() instanceof DrainingSubscriptions live)) {
-            return Optional.empty();
-        }
         CompletableFuture<?>[] replayed = replayDeliveriesUnderWay.getOrDefault(subscriptionId, Set.of()).toArray(CompletableFuture[]::new);
-        return live.drained(subscriptionId).map(liveDrained -> replayed.length == 0 ? liveDrained : CompletableFuture.allOf(CompletableFuture.allOf(replayed), liveDrained));
+        Optional<CompletableFuture<Void>> liveDrained = getWrappedSubscriptionModel() instanceof DrainingSubscriptions live ? live.drained(subscriptionId) : Optional.empty();
+        if (replayed.length == 0) {
+            return liveDrained;
+        }
+        CompletableFuture<Void> replayDrained = CompletableFuture.allOf(replayed);
+        return Optional.of(liveDrained.map(drained -> CompletableFuture.allOf(replayDrained, drained)).orElse(replayDrained));
     }
 
     // Whether a resume at a given position runs for subscriptionId, on this model or another child of the same dispatcher

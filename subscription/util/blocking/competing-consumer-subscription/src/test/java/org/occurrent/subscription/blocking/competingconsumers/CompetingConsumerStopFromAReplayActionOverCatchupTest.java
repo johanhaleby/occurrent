@@ -248,6 +248,48 @@ class CompetingConsumerStopFromAReplayActionOverCatchupTest {
 
     @Test
     @Timeout(60)
+    void a_pause_while_a_replay_action_runs_over_a_live_model_that_does_not_know_the_subscription_yet_keeps_the_lease_until_the_action_has_returned() throws InterruptedException {
+        // Given two nodes that share one lease over live models that hold nothing for the subscription during the replay, the first of which replays an event whose action is held open
+        SharedLease lease = new SharedLease();
+        List<Delivery> deliveries = new CopyOnWriteArrayList<>();
+        CountDownLatch theActionHandlesTheEvent = new CountDownLatch(1);
+        CountDownLatch letTheActionReturn = new CountDownLatch(1);
+        CountDownLatch theActionHasReturned = new CountDownLatch(1);
+        Node first = new Node("node-1", lease, 1, UnknownIdDrainingLiveModel::new, new CatchupSubscriptionModelConfig(100));
+        Node second = new Node("node-2", lease, 1, UnknownIdDrainingLiveModel::new, new CatchupSubscriptionModelConfig(100));
+        nodes.add(first);
+        nodes.add(second);
+        long begin = System.nanoTime();
+        first.competing.subscribe(first.name, ID, null, StartAtTime.beginningOfTime(), event -> {
+            long started = System.nanoTime();
+            theActionHandlesTheEvent.countDown();
+            try {
+                letTheActionReturn.await(20, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } finally {
+                deliveries.add(new Delivery(first.name, event.getId(), started, System.nanoTime()));
+                theActionHasReturned.countDown();
+            }
+        });
+        second.competing.subscribe(second.name, ID, null, StartAtTime.beginningOfTime(), event -> deliveries.add(new Delivery(second.name, event.getId(), System.nanoTime(), System.nanoTime())));
+        assertThat(theActionHandlesTheEvent.await(10, TimeUnit.SECONDS)).as("whether the first node's action began to handle the replayed event").isTrue();
+
+        // When the first node's subscription is paused, and its action is still handling the event once the bounded pause wait is over
+        first.competing.pauseSubscription(ID);
+        boolean theSecondNodeTookOverWhileTheActionRan = waitUpTo(PAST_THE_BOUNDED_PAUSE_WAIT, () -> lease.hasLock(ID, second.name) || deliveredBy(second, deliveries));
+        boolean theActionStillRan = theActionHasReturned.getCount() == 1;
+        letTheActionReturn.countDown();
+
+        // Then
+        String timeline = timeline(begin, deliveries, lease);
+        assertThat(theActionStillRan).as("whether the first node's action still handled the event when the second node was looked at. " + timeline).isTrue();
+        assertThat(theSecondNodeTookOverWhileTheActionRan).as("whether the second node got the lease or delivered while the first node's action still handled the event. " + timeline).isFalse();
+        await().atMost(EVENTUALLY).untilAsserted(() -> assertThat(lease.hasLock(ID, second.name)).as("whether the second node holds the lease once the first node's action has returned. " + timeline(begin, deliveries, lease)).isTrue());
+    }
+
+    @Test
+    @Timeout(60)
     void a_pause_while_the_checkpoint_decision_after_a_replay_action_runs_past_the_bounded_pause_wait_keeps_the_lease_until_the_decision_has_returned() throws InterruptedException {
         // Given two nodes that share one lease and one checkpoint storage, the first of which replays an event whose checkpoint decision is held open, and the second of which waits for the lease
         SharedLease lease = new SharedLease();
@@ -508,6 +550,18 @@ class CompetingConsumerStopFromAReplayActionOverCatchupTest {
         @Override
         public Optional<CompletableFuture<Void>> drained(String subscriptionId) {
             return Optional.of(CompletableFuture.completedFuture(null));
+        }
+    }
+
+    // A live model that answers as the MongoDB models do for a subscription it holds no entry for, which is the case until the replay hands over to it
+    private static final class UnknownIdDrainingLiveModel extends LiveModel implements DrainingSubscriptions {
+        private UnknownIdDrainingLiveModel(InMemorySubscriptionModel delegate) {
+            super(delegate);
+        }
+
+        @Override
+        public Optional<CompletableFuture<Void>> drained(String subscriptionId) {
+            return Optional.empty();
         }
     }
 
