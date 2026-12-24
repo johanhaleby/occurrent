@@ -205,6 +205,9 @@ other sections compile fine and behave differently, so read them first.
   A competing consumer over a MongoDB subscription model makes the action throw `AttemptNotMade` for an event that
   waits for the lease, where 0.34.0 ran it without the lease. A subscription model, a wrapper or a
   `CompetingConsumerStrategy` of your own needs a look. **Breaks the build** if you name `RetryExecution.AttemptNotMade`.
+- [A competing consumer keeps its lease until its delivery has ended](#a-competing-consumer-keeps-its-lease-until-its-delivery-has-ended).
+  Over a MongoDB subscription model the lease moves to another node once the event the node is delivering is handled
+  and its checkpoint stored, where 0.34.0 gave it up a second after a pause or stop. Compiles unchanged.
 - [The deprecated `accept(..)` on the projection feeds is removed](#the-deprecated-accept-on-the-projection-feeds-is-removed). Call `acceptAndWait(..)` instead, which
   `accept(..)` already forwarded to. `UpgradeToOccurrent_0_34` renames the calls, but only while the project still
   depends on 0.33.0 or 0.34.0. Breaks the build.
@@ -1211,6 +1214,52 @@ doesn't stop the action.
 
 The code compiles unchanged unless it names `RetryExecution.AttemptNotMade`. Nothing stored changes. See
 [ADR 161](../architecture/decisions/0161-a-held-event-is-withdrawn-instead-of-delivered-without-the-lease.md).
+
+## A competing consumer keeps its lease until its delivery has ended
+
+In 0.34.0 `CompetingConsumerSubscriptionModel` gave up the lease of a subscription as soon as the wrapped model's
+`pauseSubscription(..)` or `stop()` returned. Over `NativeMongoSubscriptionModel` or `SpringMongoSubscriptionModel` that
+is at most a second after the call, also when the action is still running or `DurableSubscriptionModel` is still storing
+the checkpoint. Another node then got the lease and ran the same event while the first node was still in it. A pause
+called from inside the action gave the lease up at once, and `shutdown()` gave up every lease whether or not an action
+was still running. [#1513](https://github.com/johanhaleby/occurrent/issues/1513) fixes that.
+
+### Who is affected
+
+* An application that runs competing consumers over a MongoDB subscription model, directly, under
+  `DurableSubscriptionModel` or under a blocking catch-up model, and pauses, stops or shuts them down while an action
+  can be running. The Spring Boot starter builds one.
+* Code that expects another node to take over a subscription within about a second of a pause or a stop.
+
+### What changes
+
+* `pauseSubscription(..)` and `stop()` return as fast as before. The node keeps the lease until the delivery the wrapped
+  model was running has ended, which covers the action, its retries and the checkpoint save, and gives it up then. Until
+  then the node goes on renewing the lease, and no other node gets the subscription while the renewals reach MongoDB.
+* A pause called from inside the action keeps the lease until that action has returned and the checkpoint is stored.
+* A `resumeSubscription(..)` before the delivery has ended keeps the lease, so the node goes on consuming.
+* The lease is kept for as long as the delivery runs. A WARN that says the competing consumer still holds its lease
+  after it was paused or stopped is logged every 10 seconds until then.
+* `shutdown()` waits at most 5 seconds for the deliveries, counted from when it begins shutting the wrapped model down,
+  and the MongoDB lease strategies go on renewing the leases while it waits. A subscription still delivering after that keeps its lease, which is
+  no longer renewed and expires after the lease time, so the subscription starts on another node only then. Giving up
+  the other leases takes at most 5 seconds more.
+* A pause after the lease was lost, and a cancel, give the lease up at once as before.
+* Over a wrapped model of your own, and while a catch-up model replays, hands over to the live model, repositions or
+  holds a parked replay for the subscription, a pause or stop gives the lease up once the pause or stop of the wrapped
+  model has returned, and `shutdown()` once the wrapped model's `shutdown()` has returned, as in 0.34.0. A slow action
+  there can still run on two nodes at once.
+
+### What to do
+
+* In a rolling upgrade, the node that gives a lease up is the one that waits, so the takeover changes only once the
+  departing node runs 0.35.0.
+* If an action can run for a long time, expect its node to keep the subscription that long after a pause or stop, and
+  watch for the WARN.
+* If you count on a quick takeover at shutdown, keep the actions short enough to end within the 5 seconds.
+
+The code compiles unchanged, and there is no OpenRewrite recipe, because no signature changes. Nothing stored changes.
+See [ADR 198](../architecture/decisions/0198-a-competing-consumer-gives-up-its-lease-once-its-delivery-has-ended.md).
 
 ## A saga applies a stream version that arrives after a higher one
 

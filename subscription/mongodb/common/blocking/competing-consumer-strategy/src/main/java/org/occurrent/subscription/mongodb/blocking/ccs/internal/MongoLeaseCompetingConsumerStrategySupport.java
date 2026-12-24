@@ -156,6 +156,8 @@ public class MongoLeaseCompetingConsumerStrategySupport {
     private final ReentrantLock[] consumerLocks;
 
     private volatile boolean running;
+    // Cleared by stopAcquiringLeases(), and by shutdown()
+    private volatile boolean acquiring = true;
 
     /**
      * Set by a refresh attempt that fails, keeping the {@code since} of the failure before it, and cleared by an
@@ -168,6 +170,9 @@ public class MongoLeaseCompetingConsumerStrategySupport {
      * attempts stops as soon as {@link #shutdown()} runs instead of sleeping out the rest of its backoff first.
      */
     private final Predicate<Throwable> whileRunning = __ -> running;
+    // For registering and giving a lease up, which stop retrying once stopAcquiringLeases() runs, while the refresh of
+    // the leases this node holds goes on retrying until shutdown()
+    private final Predicate<Throwable> whileAcquiring = __ -> running && acquiring;
 
     public MongoLeaseCompetingConsumerStrategySupport(Duration leaseTime, RetryStrategy retryStrategy) {
         this(leaseTime, retryStrategy, ScheduledRefresh.auto());
@@ -273,7 +278,7 @@ public class MongoLeaseCompetingConsumerStrategySupport {
         ConsumerState[] registered = new ConsumerState[1];
         long own = inConsumerLock(competingConsumer, () -> {
             ConsumerState mapped = competingConsumers.get(competingConsumer);
-            Optional<ListenerLock> lock = MongoListenerLockService.acquireOrRefreshFor(collection, retryStrategy, whileRunning, leaseTime, subscriptionId, subscriberId, clock);
+            Optional<ListenerLock> lock = MongoListenerLockService.acquireOrRefreshFor(collection, retryStrategy, whileAcquiring, leaseTime, subscriptionId, subscriberId, clock);
             // Reused when mapped, so a prohibition its record still owes is not lost with it. Put only once its status is
             // set, since fencingToken reads the status of every consumer in the map.
             ConsumerState c = mapped == null ? new ConsumerState(competingConsumer) : mapped;
@@ -401,7 +406,7 @@ public class MongoLeaseCompetingConsumerStrategySupport {
             logDebug("Failed to find consumer status (subscriberId={}, subscriptionId={})", subscriberId, subscriptionId);
             return OWN_NOTHING;
         }
-        MongoListenerLockService.remove(collection, cappedRetryStrategy, whileRunning, subscriptionId, subscriberId);
+        MongoListenerLockService.remove(collection, cappedRetryStrategy, whileAcquiring, subscriptionId, subscriberId);
         logDebug("Gave up the lease, status was {} (subscriberId={}, subscriptionId={})", status, subscriberId, subscriptionId);
         return status.isLockAcquired() ? -3 - c.losses : OWN_NOTHING;
     }
@@ -530,8 +535,19 @@ public class MongoLeaseCompetingConsumerStrategySupport {
         competingConsumerListeners.remove(listenerConsumer);
     }
 
+    /**
+     * Stops taking leases this node doesn't hold, ends a register or a removal of a lease waiting between two attempts,
+     * and makes each later one a single attempt. The refresh goes on extending the leases this node holds until
+     * {@link #shutdown()}.
+     */
+    public void stopAcquiringLeases() {
+        logDebug("Stopping to acquire leases");
+        acquiring = false;
+    }
+
     public void shutdown() {
         logDebug("Shutting down");
+        acquiring = false;
         running = false;
         scheduledRefresh.close();
     }
@@ -639,8 +655,13 @@ public class MongoLeaseCompetingConsumerStrategySupport {
                 logDebug("Consumer stood down for this round after releasing (subscriberId={}, subscriptionId={})", cc.subscriberId, cc.subscriptionId);
                 c.status = Status.LOCK_NOT_ACQUIRED;
             }
-            case LOCK_NOT_ACQUIRED -> recordLease(c, status,
-                    MongoListenerLockService.acquireOrRefreshFor(collection, cappedRetryStrategy, whileRunning, leaseTime, cc.subscriptionId, cc.subscriberId, clock));
+            case LOCK_NOT_ACQUIRED -> {
+                if (acquiring) {
+                    recordLease(c, status, MongoListenerLockService.acquireOrRefreshFor(collection, cappedRetryStrategy, whileRunning, leaseTime, cc.subscriptionId, cc.subscriberId, clock));
+                } else {
+                    logDebug("Not acquiring a lease once acquiring has stopped (subscriberId={}, subscriptionId={})", cc.subscriberId, cc.subscriptionId);
+                }
+            }
         }
     }
 

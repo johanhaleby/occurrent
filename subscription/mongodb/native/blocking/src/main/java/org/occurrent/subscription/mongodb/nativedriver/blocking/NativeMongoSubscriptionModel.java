@@ -42,6 +42,7 @@ import org.occurrent.subscription.api.blocking.RedeliveringSubscriptions;
 import org.occurrent.subscription.api.blocking.RepositionableSubscriptions;
 import org.occurrent.subscription.api.blocking.StartRefusalReportingSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
+import org.occurrent.subscription.api.blocking.internal.DrainingSubscriptions;
 import org.occurrent.subscription.api.blocking.internal.RetryExhaustingSubscriptions;
 import org.occurrent.subscription.internal.ExecutorShutdown;
 import org.occurrent.subscription.mongodb.MongoFilterSpecification;
@@ -81,7 +82,7 @@ import static java.util.Objects.requireNonNull;
  * the position can resolve to a checkpoint, and its start is refused if it resolves to the present.
  */
 @NullMarked
-public class NativeMongoSubscriptionModel implements CheckpointAwareSubscriptionModel, IntrospectableSubscriptions, RepositionableSubscriptions, HistoryLossReportingSubscriptions, QuietPositionReportingSubscriptions, StartRefusalReportingSubscriptions, CommitOrderedSubscriptions, RedeliveringSubscriptions, RetryExhaustingSubscriptions {
+public class NativeMongoSubscriptionModel implements CheckpointAwareSubscriptionModel, IntrospectableSubscriptions, RepositionableSubscriptions, HistoryLossReportingSubscriptions, QuietPositionReportingSubscriptions, StartRefusalReportingSubscriptions, CommitOrderedSubscriptions, RedeliveringSubscriptions, RetryExhaustingSubscriptions, DrainingSubscriptions {
 
     /**
      * {@code true} while {@code restartSubscriptionsOnChangeStreamHistoryLost} is off. With it on, the answer is
@@ -567,6 +568,11 @@ public class NativeMongoSubscriptionModel implements CheckpointAwareSubscription
     @Override
     public boolean hasStoppedOpening(String subscriptionId, Subscription resumed) {
         return subscriptions.hasStoppedOpening(subscriptionId, resumed);
+    }
+
+    @Override
+    public Optional<CompletableFuture<Void>> drained(String subscriptionId) {
+        return subscriptions.drained(subscriptionId);
     }
 
     /**
