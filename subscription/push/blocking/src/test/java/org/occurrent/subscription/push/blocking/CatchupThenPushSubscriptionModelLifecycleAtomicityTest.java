@@ -389,10 +389,11 @@ class CatchupThenPushSubscriptionModelLifecycleAtomicityTest {
 
             @Override
             public Checkpoint save(String subscriptionId, Checkpoint checkpoint, CheckpointWriteCondition condition) {
+                // The marker write is two saves. The first one is held here, and the latch stays open for the second.
                 saveEntered.countDown();
                 awaitLatch(releaseSave);
                 Checkpoint saved = backing.save(subscriptionId, checkpoint, condition);
-                order.add("marker write returned");
+                order.add(saved.asString().startsWith("unconfirmed:") ? "unconfirmed write returned" : "confirming write returned");
                 return saved;
             }
 
@@ -404,6 +405,7 @@ class CatchupThenPushSubscriptionModelLifecycleAtomicityTest {
             @Override
             public void delete(String subscriptionId) {
                 backing.delete(subscriptionId);
+                order.add("marker deleted");
             }
 
             @Override
@@ -419,7 +421,7 @@ class CatchupThenPushSubscriptionModelLifecycleAtomicityTest {
         });
 
         assertThat(saveEntered.await(10, TimeUnit.SECONDS))
-                .as("the attempt read its history and its marker write is running")
+                .as("the attempt read its history and the first save of its marker write is running")
                 .isTrue();
 
         Thread canceller = new Thread(() -> {
@@ -441,8 +443,8 @@ class CatchupThenPushSubscriptionModelLifecycleAtomicityTest {
         canceller.join(TimeUnit.SECONDS.toMillis(10));
 
         assertThat(order)
-                .as("the write the owning attempt started ran to completion before the cancel could take the id")
-                .containsExactly("marker write returned", "cancel returned");
+                .as("both saves of the owning attempt's marker write returned before the cancel could take the id and delete the marker")
+                .containsExactly("unconfirmed write returned", "confirming write returned", "marker deleted", "cancel returned");
     }
 
     /**

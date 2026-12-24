@@ -22,7 +22,8 @@ import org.occurrent.subscription.StringBasedCheckpoint;
 
 /**
  * Reads the position a catch-up resumes after out of the marker stored under its subscription id, for the reactor
- * projection feed and push subscription model. The blocking ones read a stored marker as done and skip the replay.
+ * projection feed and push subscription model. The blocking ones read a stored marker as done and skip the replay,
+ * and the blocking push subscription model reads an {@link #unconfirmed(long)} one as no marker.
  */
 public final class CatchupMarkers {
 

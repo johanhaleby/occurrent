@@ -37,6 +37,7 @@ import org.occurrent.subscription.api.blocking.SubscriptionModel;
 import org.occurrent.subscription.api.blocking.internal.BlockingHandover;
 import org.occurrent.subscription.api.blocking.internal.LiveFeedFence;
 import org.occurrent.subscription.CatchupListener;
+import org.occurrent.subscription.internal.CatchupMarkers;
 import org.occurrent.subscription.internal.HandoverMessages;
 import org.occurrent.subscription.internal.ReplayFilters;
 import org.occurrent.subscription.internal.SharedStorageMessages;
@@ -143,13 +144,16 @@ import java.util.stream.Stream;
  *       replay finished, so a restart skips it and lets the broker resume. The stored value marks completion, it is not
  *       a live resume position. Correctness across a restart then depends on the broker retaining the backlog for an
  *       offline consumer (a durable queue with a preserved offset). If the marker is lost or absent, the projection is
- *       caught up again. The marker is stored under the subscription id alone, and any checkpoint stored under that id
- *       counts as the marker, a durable subscription's for example, so do not give a durable subscription and this
- *       model the same id in the same storage.
+ *       caught up again. The marker is written twice, first as {@code unconfirmed:position:<n>}, which a start reads
+ *       as no marker and so replays the history, and then as {@code position:<n>}. An error from the first write fails
+ *       the catch-up, and an error from the second is logged and doesn't. The marker is stored under the subscription
+ *       id alone, and apart from the unconfirmed form any checkpoint stored under that id counts as the marker, a
+ *       durable subscription's for example, so do not give a durable subscription and this model the same id in the
+ *       same storage.
  *       {@link #cancelSubscription(String)} deletes the marker, as clean-up. It deletes the marker before anything
  *       else, so a delete that throws cancels nothing, and the cancel can be tried again. A delete the store loses, or
- *       a marker write it applies after the delete, leaves a marker stored, and the next subscribe of the id then skips
- *       its replay. So a projection that has to be rebuilt, or whose filter changes, subscribes under a new id.
+ *       a marker write it applies after the delete, can leave {@code position:<n>} stored, and the next subscribe of
+ *       the id then skips its replay. So a projection that has to be rebuilt, or whose filter changes, subscribes under a new id.
  *       Under a new id the subscription starts from the beginning of the history and repeats everything its handler
  *       does, the records it writes, the commands it dispatches and the messages it sends. Stop every instance on the
  *       old id before the first one on the new id starts. Stopping them doesn't prevent the repeats. With more than one
@@ -958,14 +962,28 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         this.betweenPauseCheckAndPause = Objects.requireNonNull(hook, "hook cannot be null");
     }
 
+    // An unconfirmed marker can be left by a catch-up that failed, so a start that finds one replays the history
     private boolean isAlreadyCaughtUp(String subscriptionId) {
-        return catchupMarker != null && catchupMarker.exists(subscriptionId);
+        if (catchupMarker == null) {
+            return false;
+        }
+        Checkpoint stored = catchupMarker.read(subscriptionId);
+        return stored != null && !CatchupMarkers.isUnconfirmed(stored);
     }
 
+    // Saved unconfirmed first, since a save that throws may still have stored the marker. The drain delivered every
+    // held live event before this runs, so an error from the confirming save is only logged.
     private void markCaughtUp(String subscriptionId) {
         if (catchupMarker != null) {
             // The stored position marks that the catch-up replay completed at this head, not a live resume watermark.
-            catchupMarker.save(subscriptionId, GlobalCheckpoint.of(reader.currentPosition()), writeConditionFor(subscriptionId));
+            long head = reader.currentPosition();
+            CheckpointWriteCondition writeCondition = writeConditionFor(subscriptionId);
+            catchupMarker.save(subscriptionId, CatchupMarkers.unconfirmed(head), writeCondition);
+            try {
+                catchupMarker.save(subscriptionId, GlobalCheckpoint.of(head), writeCondition);
+            } catch (Exception e) {
+                log.warn("Could not confirm the catch-up marker of subscription {}, so the next catch-up of it may replay its whole history.", subscriptionId, e);
+            }
         }
     }
 
