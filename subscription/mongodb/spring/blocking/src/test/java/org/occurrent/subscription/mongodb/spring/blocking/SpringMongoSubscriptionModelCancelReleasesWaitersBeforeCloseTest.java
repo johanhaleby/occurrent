@@ -44,9 +44,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.time.Duration;
 import java.util.List;
-import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -62,7 +60,6 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.stream.Stream;
 
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -73,10 +70,10 @@ import static org.awaitility.Awaitility.await;
  * of a subscription that has not started before it closes the cursor of the read of the present, since that close waits
  * for the server and the callers must not. The read is held in {@code tryNext()} and its close is held until the test lets
  * it return. A subscription that a {@code stop()} paused while its read of the present was in flight is held paused with
- * that read still open, since only a cancel closes it. A shutdown does so for every subscription before it closes any, so a close that stalls, or a
- * {@code cancelSubscription(..)} that throws, doesn't keep the callers of the subscriptions after it. A shutdown whose
- * {@code cancelSubscription(..)} throws still closes every run, cancels the question of a paused subscription for the
- * present, shuts the executor down and forgets every subscription, and then throws the failures.
+ * that read still open, since only a cancel closes it. A shutdown does so for every subscription before it closes any, so a close that stalls
+ * or throws doesn't keep the callers of the subscriptions after it. A shutdown whose close of a read of the present throws
+ * still closes every run, cancels the question of a paused subscription for the present, shuts the executor down and
+ * forgets every subscription, and throws nothing.
  */
 @Testcontainers
 @Timeout(60)
@@ -93,8 +90,7 @@ class SpringMongoSubscriptionModelCancelReleasesWaitersBeforeCloseTest {
     private final CountDownLatch readOfThePresentMayReturn = new CountDownLatch(1);
     private final CountDownLatch closingTheReadOfThePresent = new CountDownLatch(1);
     private final CountDownLatch closeOfTheReadMayReturn = new CountDownLatch(1);
-    private final Set<String> idsWhoseCancelThrows = ConcurrentHashMap.newKeySet();
-    private volatile RuntimeException failureEveryCancelThrows;
+    private final AtomicBoolean closingAReadOfThePresentThrows = new AtomicBoolean();
     // One entry for each read of the present that is held, in the order they were opened, set once its cursor is closed
     private final List<AtomicBoolean> readsOfThePresentThatWereClosed = new CopyOnWriteArrayList<>();
     private final List<String> holdsThatTimedOut = new CopyOnWriteArrayList<>();
@@ -133,27 +129,12 @@ class SpringMongoSubscriptionModelCancelReleasesWaitersBeforeCloseTest {
     // The executor of a model that is given none is its own, and the model shuts it down
     private SpringMongoSubscriptionModel modelRunningOn(Executor executor) {
         SpringMongoSubscriptionModelConfig config = SpringMongoSubscriptionModelConfig.withConfig("events", TimeRepresentation.RFC_3339_STRING);
-        return new SpringMongoSubscriptionModel(mongoTemplate, executor == null ? config : config.executor(executor)) {
-            @Override
-            public synchronized void cancelSubscription(String subscriptionId) {
-                if (idsWhoseCancelThrows.contains(subscriptionId)) {
-                    if (failureEveryCancelThrows != null) {
-                        throw failureEveryCancelThrows;
-                    }
-                    throw new IllegalStateException(cancelThrowsOnPurpose(subscriptionId));
-                }
-                super.cancelSubscription(subscriptionId);
-            }
-        };
-    }
-
-    private static String cancelThrowsOnPurpose(String subscriptionId) {
-        return "cancelSubscription(" + subscriptionId + ") throws on purpose";
+        return new SpringMongoSubscriptionModel(mongoTemplate, executor == null ? config : config.executor(executor));
     }
 
     @AfterEach
     void shut_down() {
-        idsWhoseCancelThrows.clear();
+        closingAReadOfThePresentThrows.set(false);
         readOfThePresentMayReturn.countDown();
         closeOfTheReadMayReturn.countDown();
         theBusyThreadMayReturn.countDown();
@@ -252,85 +233,69 @@ class SpringMongoSubscriptionModelCancelReleasesWaitersBeforeCloseTest {
     }
 
     @Test
-    void shutting_down_a_model_releases_the_waiting_caller_of_a_paused_subscription_although_cancelling_a_running_subscription_throws() throws Exception {
+    void shutting_down_a_model_releases_the_waiting_caller_of_a_paused_subscription_although_closing_the_read_of_the_present_of_a_running_subscription_throws() throws Exception {
         // Given
-        String failingSubscriptionId = UUID.randomUUID().toString();
-        model.subscribe(failingSubscriptionId, StartAt.now(), cloudEvent -> {
-        });
-        idsWhoseCancelThrows.add(failingSubscriptionId);
+        subscribeWhileTheModelReadsThePresent(UUID.randomUUID().toString());
+        closingAReadOfThePresentThrows.set(true);
+        closeOfTheReadMayReturn.countDown();
         Waiter waiter = startWaiting(subscribePaused(UUID.randomUUID().toString()));
 
         // When
         Future<?> shutdown = threads.submit(model::shutdown);
 
         // Then
-        assertThatTheWaiterWasReleased(waiter, "cancelSubscription() of another subscription throws during shutdown()");
+        assertThatTheWaiterWasReleased(waiter, "the close of the read of the present of another subscription throws during shutdown()");
+        await().atMost(10, TimeUnit.SECONDS).until(() -> readsOfThePresentThatWereClosed.get(0).get());
+        readOfThePresentMayReturn.countDown();
         await().atMost(10, TimeUnit.SECONDS).until(shutdown::isDone);
     }
 
     @Test
-    void shutting_down_a_model_throws_the_failure_of_a_cancel_that_throws_with_the_failure_of_the_other_added_as_suppressed() throws Exception {
+    void shutting_down_a_model_throws_nothing_although_closing_the_read_of_the_present_of_each_of_two_running_subscriptions_throws() throws Exception {
         // When
-        ShutdownWhoseCancelsThrow shutdown = shutDownWhileCancellingEachOfTwoRunningSubscriptionsThrows();
+        ShutdownWhoseClosesThrow shutdown = shutDownWhileClosingTheReadOfThePresentOfEachOfTwoRunningSubscriptionsThrows();
 
         // Then
-        assertThat(shutdown.thrown()).as("what shutdown() threw although cancelSubscription(..) threw for each of two running subscriptions").isInstanceOf(IllegalStateException.class);
-        List<String> messages = Stream.concat(Stream.of(shutdown.thrown()), Stream.of(shutdown.thrown().getSuppressed())).map(Throwable::getMessage).toList();
-        assertThat(messages).as("messages of what shutdown() threw, the first failure and the other one added as suppressed")
-                .containsExactlyInAnyOrder(cancelThrowsOnPurpose(shutdown.subscriptionIds().get(0)), cancelThrowsOnPurpose(shutdown.subscriptionIds().get(1)));
+        assertThat(shutdown.readsClosedByTheShutdown()).as("whether shutdown() reached the close of each of the two reads of the present").containsExactly(true, true);
+        assertThat(shutdown.thrown()).as("what shutdown() threw although the close of each of the two reads of the present threw").isNull();
     }
 
     @Test
-    void shutting_down_a_model_throws_that_failure_and_forgets_every_subscription_when_cancelling_each_of_two_running_subscriptions_throws_the_same_failure() throws Exception {
-        // Given
-        RuntimeException sharedFailure = new IllegalStateException("cancelSubscription(..) throws the same failure on purpose");
-        failureEveryCancelThrows = sharedFailure;
-
+    void shutting_down_a_model_closes_the_read_of_the_present_of_every_running_subscription_although_closing_each_throws() throws Exception {
         // When
-        ShutdownWhoseCancelsThrow shutdown = shutDownWhileCancellingEachOfTwoRunningSubscriptionsThrows();
+        ShutdownWhoseClosesThrow shutdown = shutDownWhileClosingTheReadOfThePresentOfEachOfTwoRunningSubscriptionsThrows();
 
         // Then
-        assertThat(shutdown.thrown()).as("what shutdown() threw although cancelSubscription(..) threw the same failure for each of two running subscriptions").isSameAs(sharedFailure);
-        assertThat(model.subscriptionIds()).as("subscriptions the model holds after shutdown() although cancelSubscription(..) threw the same failure for each").isEmpty();
+        assertThat(shutdown.readsClosedByTheShutdown()).as("whether shutdown() closed each of the two reads of the present although the close of each threw").containsExactly(true, true);
     }
 
     @Test
-    void shutting_down_a_model_closes_the_read_of_the_present_of_every_running_subscription_although_cancelling_each_throws() throws Exception {
-        // When
-        ShutdownWhoseCancelsThrow shutdown = shutDownWhileCancellingEachOfTwoRunningSubscriptionsThrows();
-
-        // Then
-        assertThat(shutdown.readsClosedByTheShutdown()).as("whether shutdown() closed each of the two reads of the present although cancelSubscription(..) threw for each").containsExactly(true, true);
-    }
-
-    @Test
-    void shutting_down_a_model_that_makes_its_own_executor_shuts_the_executor_down_although_cancelling_a_running_subscription_throws() throws Exception {
+    void shutting_down_a_model_that_makes_its_own_executor_shuts_the_executor_down_although_closing_the_read_of_the_present_of_a_running_subscription_throws() throws Exception {
         // Given
         model = modelRunningOn(null);
 
         // When
-        shutDownWhileCancellingEachOfTwoRunningSubscriptionsThrows();
+        shutDownWhileClosingTheReadOfThePresentOfEachOfTwoRunningSubscriptionsThrows();
 
         // Then
-        assertThat(SpringMongoSubscriptionModel.isShutDown(model.executor)).as("executor the model made, shut down by shutdown() although cancelSubscription(..) threw").isTrue();
+        assertThat(SpringMongoSubscriptionModel.isShutDown(model.executor)).as("executor the model made, shut down by shutdown() although the close of a read of the present threw").isTrue();
     }
 
     @Test
-    void shutting_down_a_model_forgets_every_subscription_although_cancelling_each_of_two_running_subscriptions_throws() throws Exception {
+    void shutting_down_a_model_forgets_every_subscription_although_closing_the_read_of_the_present_of_each_of_two_running_subscriptions_throws() throws Exception {
         // When
-        shutDownWhileCancellingEachOfTwoRunningSubscriptionsThrows();
+        shutDownWhileClosingTheReadOfThePresentOfEachOfTwoRunningSubscriptionsThrows();
 
         // Then
-        assertThat(model.subscriptionIds()).as("subscriptions the model holds after shutdown() although cancelSubscription(..) threw for each").isEmpty();
+        assertThat(model.subscriptionIds()).as("subscriptions the model holds after shutdown() although the close of each read of the present threw").isEmpty();
     }
 
     @Test
-    void shutting_down_a_model_never_asks_for_the_present_of_a_paused_subscription_whose_question_waits_for_an_executor_thread_although_cancelling_a_running_subscription_throws() throws Exception {
+    void shutting_down_a_model_never_asks_for_the_present_of_a_paused_subscription_whose_question_waits_for_an_executor_thread_although_closing_the_read_of_the_present_of_a_running_subscription_throws() throws Exception {
         // Given
         model = modelRunningOn(twoThreads);
-        String failingSubscriptionId = UUID.randomUUID().toString();
-        subscribeWhileTheModelReadsThePresent(failingSubscriptionId);
-        idsWhoseCancelThrows.add(failingSubscriptionId);
+        subscribeWhileTheModelReadsThePresent(UUID.randomUUID().toString());
+        closingAReadOfThePresentThrows.set(true);
         occupyTheOtherThreadOfTheExecutor();
         subscribePaused(UUID.randomUUID().toString());
         closeOfTheReadMayReturn.countDown();
@@ -345,22 +310,20 @@ class SpringMongoSubscriptionModelCancelReleasesWaitersBeforeCloseTest {
         await().atMost(10, TimeUnit.SECONDS).until(() -> twoThreads.getCompletedTaskCount() >= 2);
 
         // Then
-        assertThat(questionsForThePresent.get()).as("questions for the present asked once a thread was free, after shutdown() although cancelSubscription(..) threw").isEqualTo(questionsAskedWhileNoThreadIsFree);
+        assertThat(questionsForThePresent.get()).as("questions for the present asked once a thread was free, after shutdown() although the close of a read of the present threw").isEqualTo(questionsAskedWhileNoThreadIsFree);
     }
 
-    private record ShutdownWhoseCancelsThrow(List<String> subscriptionIds, List<Boolean> readsClosedByTheShutdown, Throwable thrown) {
+    private record ShutdownWhoseClosesThrow(List<Boolean> readsClosedByTheShutdown, Throwable thrown) {
     }
 
-    // The cancel of both throws, so what happens doesn't depend on which of the two the model cancels first. The reads
-    // are let go once shutdown() has closed them, so the shutdown doesn't wait for a thread that is held in a read.
+    // The close of both reads throws, so what happens doesn't depend on which of the two the model cancels first. The
+    // reads are let go once shutdown() has closed them, so the shutdown doesn't wait for a thread that is held in a read.
     // Whether they were closed is read within the time the shutdown waits for a thread held in a read, since it then
     // interrupts the thread and the run closes its own read, and that isn't what is tested.
-    private ShutdownWhoseCancelsThrow shutDownWhileCancellingEachOfTwoRunningSubscriptionsThrows() throws Exception {
-        List<String> subscriptionIds = List.of(UUID.randomUUID().toString(), UUID.randomUUID().toString());
-        for (String subscriptionId : subscriptionIds) {
-            subscribeWhileTheModelReadsThePresent(subscriptionId);
-            idsWhoseCancelThrows.add(subscriptionId);
-        }
+    private ShutdownWhoseClosesThrow shutDownWhileClosingTheReadOfThePresentOfEachOfTwoRunningSubscriptionsThrows() throws Exception {
+        subscribeWhileTheModelReadsThePresent(UUID.randomUUID().toString());
+        subscribeWhileTheModelReadsThePresent(UUID.randomUUID().toString());
+        closingAReadOfThePresentThrows.set(true);
         closeOfTheReadMayReturn.countDown();
 
         Future<?> shutdown = threads.submit(model::shutdown);
@@ -374,9 +337,9 @@ class SpringMongoSubscriptionModelCancelReleasesWaitersBeforeCloseTest {
 
         try {
             shutdown.get(10, TimeUnit.SECONDS);
-            return new ShutdownWhoseCancelsThrow(subscriptionIds, readsClosedByTheShutdown, null);
+            return new ShutdownWhoseClosesThrow(readsClosedByTheShutdown, null);
         } catch (ExecutionException e) {
-            return new ShutdownWhoseCancelsThrow(subscriptionIds, readsClosedByTheShutdown, e.getCause());
+            return new ShutdownWhoseClosesThrow(readsClosedByTheShutdown, e.getCause());
         }
     }
 
@@ -489,9 +452,14 @@ class SpringMongoSubscriptionModelCancelReleasesWaitersBeforeCloseTest {
                 readingThePresent.release();
                 recordIfTheHoldTimedOut("tryNext()", readOfThePresentMayReturn.await(30, TimeUnit.SECONDS));
             } else if (method.getName().equals("close")) {
-                closed.set(true);
+                boolean firstClose = closed.compareAndSet(false, true);
                 closingTheReadOfThePresent.countDown();
                 recordIfTheHoldTimedOut("close()", closeOfTheReadMayReturn.await(30, TimeUnit.SECONDS));
+                // Only the first close throws, the one the cancel makes, so the run's own later close of the read returns normally
+                if (firstClose && closingAReadOfThePresentThrows.get()) {
+                    invoke(cursor, method, args);
+                    throw new IllegalStateException("close() of the read of the present throws on purpose");
+                }
             }
             return invoke(cursor, method, args);
         });

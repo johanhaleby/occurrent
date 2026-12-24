@@ -244,7 +244,10 @@ public class RetryExecution {
      * once the full duration has elapsed without shutdown being observed.
      * <p>
      * An interrupted sleep restores the thread's interrupt status before rethrowing, so a caller's own interrupt
-     * handling (e.g. an executor shutting down its worker threads) is preserved rather than swallowed here.
+     * handling (e.g. an executor shutting down its worker threads) is preserved rather than swallowed here. An
+     * interrupt found after a chunk, before the predicate is polled or after the last poll, ends the retry with the
+     * same exception as an interrupted sleep. When no interrupt was found before a poll and the predicate answers
+     * stop, this returns {@code false}, whatever the interrupt status is by then.
      */
     private static boolean sleepObservingShutdown(Sleeper sleeper, long totalMillis, Predicate<Throwable> shutdownPredicate, Throwable lastError) {
         long remainingMillis = totalMillis;
@@ -257,11 +260,22 @@ public class RetryExecution {
                 throw new RuntimeException(lastError);
             }
             remainingMillis -= chunkMillis;
+            // Checked before the predicate is asked, so that an interrupt between two chunks is not read as a shutdown
+            // by a predicate that looks at the interrupt status
+            throwIfInterrupted(lastError);
             if (!shutdownPredicate.test(lastError)) {
                 return false;
             }
         }
+        // An interrupt can arrive during the last poll, after the predicate has read its state
+        throwIfInterrupted(lastError);
         return true;
+    }
+
+    private static void throwIfInterrupted(Throwable lastError) {
+        if (Thread.currentThread().isInterrupted()) {
+            throw new RuntimeException(lastError);
+        }
     }
 
     private static RetryInfoImpl evolveRetryInfo(RetryImpl retry, Iterator<Long> delay, int attempt) {

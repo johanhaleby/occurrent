@@ -132,9 +132,7 @@
                     <execution>
                         <id>default-test</id>
                         <configuration>
-                            <excludes>
-                                <exclude>**/*OnOneCarrierThreadTest.java</exclude>
-                            </excludes>
+                            <excludedGroups>one-carrier-thread</excludedGroups>
                         </configuration>
                     </execution>
                     <!-- A JVM of its own whose virtual threads share one carrier thread -->
@@ -143,10 +141,10 @@
                         <goals>
                             <goal>test</goal>
                         </goals>
+                        <!-- Selected by tag because a -Dtest on the command line replaces a test pattern but not a group filter -->
                         <configuration>
-                            <includes>
-                                <include>**/*OnOneCarrierThreadTest.java</include>
-                            </includes>
+                            <groups>one-carrier-thread</groups>
+                            <failIfNoSpecifiedTests>false</failIfNoSpecifiedTests>
                             <argLine>-Djdk.virtualThreadScheduler.parallelism=1 -Djdk.virtualThreadScheduler.maxPoolSize=1</argLine>
                         </configuration>
                     </execution>

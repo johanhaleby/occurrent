@@ -116,19 +116,6 @@ class ChangeStreamSubscriptionsCancelPublishedBeforeCloseTest {
         public Subscription subscription(String subscriptionId, CountDownLatch started, Supplier<RuntimeException> startFailure) {
             return null;
         }
-
-        @Override
-        public Subscription resumeSubscription(String subscriptionId) {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public void pauseSubscription(String subscriptionId) {
-        }
-
-        @Override
-        public void cancelSubscription(String subscriptionId) {
-        }
     }
 
     // The run is private to ChangeStreamSubscriptions, and so is what holds it

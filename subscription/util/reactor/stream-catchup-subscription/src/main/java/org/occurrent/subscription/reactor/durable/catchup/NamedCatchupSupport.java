@@ -232,6 +232,10 @@ final class NamedCatchupSupport {
     // that cancel runs after the per-id lock is released and would cancel the subscription the subscribe makes. A resume
     // of such an id that would go to the wrapped model is refused too, see resumeHoldingIdLock.
     private final ConcurrentMap<String, Integer> cancelsUnderWay = new ConcurrentHashMap<>();
+    // How many pauses by the id that a resume refused for a lost history asks of a wrapped model naming no run have not
+    // returned yet. A subscribe of such an id is refused, since that pause would pause the subscription the subscribe
+    // makes, see pauseByIdUnlessReplaced.
+    private final ConcurrentMap<String, Integer> correctivePausesUnderWay = new ConcurrentHashMap<>();
     // How many start(true)s have not returned yet. The wrapped start reopens every id it holds, including one this model
     // had no owner of when the start began, so every proposal waits for each of them, see startEnded.
     private final AtomicInteger startsUnderWay = new AtomicInteger();
@@ -240,8 +244,8 @@ final class NamedCatchupSupport {
     private final Object startsEndedLock = new Object();
     private Sinks.@Nullable Empty<Void> startsEnded;
     // How many resumes of each id that went to the wrapped model have not returned yet, whether or not the id had an
-    // owner when they began. The wrapped model reopens by id, so a resume can replace the run of a record put in after it
-    // began. Raised under the lock of the id, see resumeEnded.
+    // owner when they read it. The wrapped model resumes by id, so a subscribe of such an id is refused, see own(..).
+    // Raised under the lock of the id, see resumeEnded.
     private final ConcurrentMap<String, Integer> resumesUnderWay = new ConcurrentHashMap<>();
     // What each id's cancelled subscribes can still leave in the wrapped model, see Leftovers
     private final ConcurrentMap<String, Leftovers> leftovers = new ConcurrentHashMap<>();
@@ -455,7 +459,11 @@ final class NamedCatchupSupport {
     // and by the wrapped model once it has paused the subscription a takeover was registered for. Runs nothing when
     // the replay was cancelled or launched already. A start(true) unparks and launches every parked replay in
     // catchingUp, which holds no replay of a subscribe that own(..) has not accepted, so a stop() and a start(true)
-    // between the put and this run the first launch themselves.
+    // between the put and this run the first launch themselves. The calling thread subscribes the replay, so a reader
+    // and action that complete synchronously run on it. That is the subscriber's thread for a subscribe, the thread
+    // that committed or resumed for a decision made there, and a boundedElastic thread of its own for a decision made
+    // after a start(true), see decideAfterStart. A parked takeover, also one boundedElastic refused there, is instead
+    // subscribed by the thread of the start(true) or resume that unparks it.
     private void launchIfPending(CatchupState state) {
         Object launched;
         synchronized (state) {
@@ -929,10 +937,13 @@ final class NamedCatchupSupport {
 
     // Called under the per-id lock. Puts record for the id, replacing a record whose subscription is gone, which is one
     // with no replay in flight here that the wrapped model neither runs nor holds paused. False when
-    // the id has a live record, or a cancel of it has not had the wrapped model cancel yet. catchingUp is read first,
-    // since a handover registers the id in the wrapped model before it removes the id from catchingUp.
+    // the id has a live record, a cancel of it has not had the wrapped model cancel yet, a corrective pause of it by the
+    // id has not returned yet, or a resume of it that went to the wrapped model has not returned yet. That resume goes
+    // by id, so it could reopen a subscription put here after it read the record, also one paused since. catchingUp is
+    // read first, since a handover registers the id in the wrapped model before it removes the id from catchingUp.
     private boolean own(String subscriptionId, SubscriptionModel delegate, Owned record) {
-        if (cancelsUnderWay.containsKey(subscriptionId)) {
+        if (cancelsUnderWay.containsKey(subscriptionId) || correctivePausesUnderWay.containsKey(subscriptionId)
+                || resumesUnderWay.containsKey(subscriptionId)) {
             return false;
         }
         Owned existing = owned.putIfAbsent(subscriptionId, record);
@@ -1231,8 +1242,10 @@ final class NamedCatchupSupport {
             }
             // No replay of this model can take the loss over without skipping events, so the subscription stays paused.
             // Recorded in afterPause, which the wrapped model runs only for a run that is still current, so a late report
-            // never reaches a subscription made since. A resume before it is recorded reopens at the lost position and is
-            // paused again.
+            // never reaches a subscription made since. A resume whose wrapped resume ran before it is recorded reopens at
+            // the lost position and is paused again by the reopened run's own report. One that read no loss and whose
+            // wrapped resume ran after it, which reopens the run the record paused, is paused again and refused once it
+            // returned, see refuseIfHistoryLostDuringResume.
             return HistoryLossHandling.takeOver(() -> {
                 record.historyLost = new RecordedLoss(lostFrom, false);
                 String lost = lostFrom.asString();
@@ -1389,11 +1402,11 @@ final class NamedCatchupSupport {
     // Once the last start(true) under way returned, decides the proposal of every id, and still decides the other ids
     // when the decision of one throws. The exception the wrapped start threw stays the one the start throws, with each
     // distinct failure of a decision suppressed on it, and one exception thrown for several ids is attached once, since
-    // an exception cannot suppress itself. Adds the replays the decisions launch to launches, which the start runs once
-    // it released the pauses it held, and answers the failure as decideAfterStart does, or null when a start is still
-    // under way.
-    private @Nullable Throwable startEnded(@Nullable Throwable startFailure, List<Runnable> launches) {
-        return startEnds() ? decideAfterStart(startFailure, launches) : null;
+    // an exception cannot suppress itself. Adds the replays the decisions launch to takeOvers, which the start hands off
+    // its thread once it released the pauses it held, and answers the failure as decideAfterStart does, or null when a
+    // start is still under way.
+    private @Nullable Throwable startEnded(@Nullable Throwable startFailure, List<CatchupState> takeOvers) {
+        return startEnds() ? decideTakeOversAfterStart(startFailure, takeOvers::add) : null;
     }
 
     // A start of a model that runs several routes over one wrapped model, each with a support of its own. Every route's
@@ -1442,22 +1455,58 @@ final class NamedCatchupSupport {
         }
     }
 
-    // Decides the proposal of every id, and still decides the other ids when the decision of one throws. Adds the
-    // replays the decisions launch to launches instead of launching them, since a replay can run its reader on this
-    // thread and block it, and every route decides before launchAll runs the first. Answers failure, the first failure
-    // of a decision when failure is null, with each other distinct failure of a decision suppressed on it.
-    @Nullable Throwable decideAfterStart(@Nullable Throwable failure, List<Runnable> launches) {
+    // Decides the proposal of every id, and still decides the other ids when the decision of one throws. Gives the launch
+    // of each replay a decision launches to launchTakeOver as soon as that decision returns, never running it here, since
+    // a replay can run its reader on this thread and block it. Answers failure, the first failure of a decision or of
+    // launchTakeOver when failure is null, with each other distinct one suppressed on it. A takeover whose launch
+    // launchTakeOver refused is parked, see handOffTakeOver.
+    @Nullable Throwable decideAfterStart(@Nullable Throwable failure, Consumer<Runnable> launchTakeOver) {
+        return decideTakeOversAfterStart(failure, taking -> handOffTakeOver(taking, launchTakeOver));
+    }
+
+    // Decides as decideAfterStart does, and gives each takeover a decision launches to takeOver
+    private @Nullable Throwable decideTakeOversAfterStart(@Nullable Throwable failure, Consumer<CatchupState> takeOver) {
         for (String subscriptionId : owned.keySet()) {
             try {
                 CatchupState launched = decideAfterReopensWithoutLaunch(subscriptionId, null);
                 if (launched != null) {
-                    launches.add(() -> launchIfPending(launched));
+                    takeOver.accept(launched);
                 }
             } catch (RuntimeException | Error e) {
                 failure = withFailure(failure, e);
             }
         }
         return failure;
+    }
+
+    // Hands every takeover off this thread, and still hands off the others when one is refused. Answers failure as
+    // decideAfterStart does.
+    private @Nullable Throwable handOffTakeOvers(List<CatchupState> takeOvers, @Nullable Throwable failure) {
+        for (CatchupState taking : takeOvers) {
+            try {
+                handOffTakeOver(taking, NamedCatchupSupport::launchOffThisThread);
+            } catch (RuntimeException | Error e) {
+                failure = withFailure(failure, e);
+            }
+        }
+        return failure;
+    }
+
+    // Parks a takeover whose launch launchTakeOver refused, unless a launch claimed it meanwhile, so the next start(true)
+    // or a resume launches it. The monitor is taken only before the first launch, as pauseTakeOver takes it.
+    private void handOffTakeOver(CatchupState taking, Consumer<Runnable> launchTakeOver) {
+        try {
+            launchTakeOver.accept(() -> launchIfPending(taking));
+        } catch (RuntimeException | Error e) {
+            if (taking.launchPending) {
+                synchronized (taking) {
+                    if (taking.launchPending) {
+                        taking.parked.set(true);
+                    }
+                }
+            }
+            throw e;
+        }
     }
 
     // Runs every launch, and still runs the others when one throws. Answers failure as decideAfterStart does.
@@ -1470,6 +1519,13 @@ final class NamedCatchupSupport {
             }
         }
         return failure;
+    }
+
+    // On boundedElastic, where this module already runs a handover a start woke, so a reader that blocks holds only
+    // its own thread. What the launch throws there goes to Reactor's error handling of that thread, not to the start.
+    // Throws when boundedElastic refuses the task.
+    static void launchOffThisThread(Runnable launch) {
+        Schedulers.boundedElastic().schedule(launch);
     }
 
     static Throwable withFailure(@Nullable Throwable failure, Throwable e) {
@@ -1678,8 +1734,8 @@ final class NamedCatchupSupport {
         }
     }
 
-    // A start of one route of a model that runs several routes over one wrapped model. Adds the replays this start
-    // launches to launches instead of running them, so the model runs them once every route has started, since a replay
+    // A start of one route of a model that runs several routes over one wrapped model. Adds the parked replays this start
+    // unparks to launches instead of running them, so the model runs them once every route has started, since a replay
     // can run its reader or action on this thread and block it before a later route clears its stopped flag and claims
     // its parked replays.
     void startDeferringLaunches(boolean resumeSubscriptionsAutomatically, List<Runnable> launches) {
@@ -1698,8 +1754,9 @@ final class NamedCatchupSupport {
         Set<CatchupState> unpaused = Collections.newSetFromMap(new IdentityHashMap<>());
         // The handovers to wake once no start holds their pause
         List<Sinks.Empty<Void>> woken = new ArrayList<>();
-        // The takeover replays the decisions after this start launch, then the parked replays this start unparks, run once
-        // this start released every pause it held
+        // The takeover replays the decisions after this start launch, handed off this thread, then the parked replays
+        // this start unparks, run on it, both once this start released every pause it held
+        List<CatchupState> takeOvers = new ArrayList<>();
         List<Runnable> launches = new ArrayList<>();
         Throwable startFailure = null;
         Throwable decisionFailure = null;
@@ -1732,7 +1789,7 @@ final class NamedCatchupSupport {
                     throw e;
                 } finally {
                     if (resumeSubscriptionsAutomatically) {
-                        decisionFailure = startEnded(null, launches);
+                        decisionFailure = startEnded(null, takeOvers);
                     }
                 }
             } finally {
@@ -1752,14 +1809,16 @@ final class NamedCatchupSupport {
             }
         } finally {
             // Once every pause and proposal is decided and every launch claimed. A woken handover goes on on
-            // boundedElastic, so it doesn't wait for a replay launched below, and no launch waits for it. The launches
-            // run on this thread, one after the other, as in 0.34.0, so a replay whose reader or action blocks this
-            // thread holds the launch of the next one. Deferred, the model of several routes runs them the same way once
-            // every route has started.
+            // boundedElastic, so it doesn't wait for a replay launched below, and no launch waits for it. Each takeover
+            // decided after this start is handed to a thread of its own first, so one that blocks there holds up neither
+            // this start nor another takeover. The parked replays, parked takeovers included, then run on this thread,
+            // one after the other, as in 0.34.0, so a replay whose reader or action blocks this thread holds the launch
+            // of the next one. Deferred, the model of several routes runs them the same way once every route has started.
             woken.forEach(Sinks.Empty::tryEmitEmpty);
             // The wrapped start's own exception stays the one this start throws, with the others suppressed on it
             Throwable failure = startFailure == null || decisionFailure == null ? startFailure : withFailure(startFailure, decisionFailure);
             failure = failure == null ? decisionFailure : failure;
+            failure = handOffTakeOvers(takeOvers, failure);
             if (deferred == null) {
                 failure = launchAll(launches, failure);
             } else {
@@ -2057,7 +2116,8 @@ final class NamedCatchupSupport {
     // as a start(true) of the composition takes them. The first route that holds a replay of the id, or registers the
     // takeover of a lost live start, runs it instead of the wrapped resume, and the routes before it end the resume
     // they counted. Otherwise every route counts the resume until the one wrapped resume returned, so a loss reported
-    // on any route meanwhile waits to see whether the resume replaced the run.
+    // on any route meanwhile waits to see whether the resume replaced the run, and a loss recorded for good meanwhile
+    // pauses the subscription again and refuses the resume.
     Subscription resumeSubscription(String subscriptionId, List<NamedCatchupSupport> routes) {
         // A cold-only composition knows no subscription by id, whether it is shut down or not
         if (!managesNamedSubscriptions()) {
@@ -2070,6 +2130,9 @@ final class NamedCatchupSupport {
             throw new UnknownSubscriptionException(subscriptionId);
         }
         routes.forEach(route -> route.refuseIfHistoryLost(subscriptionId));
+        // The registration this resume is for on each route. Read before the start below, which a cancel and a subscribe
+        // of the id can overtake
+        List<@Nullable Owned> registrations = routes.stream().map(route -> route.registrationOf(subscriptionId)).toList();
         // Resuming one subscription starts a stopped model without resuming the others, as the life-cycle contract
         // says, whether its replay is parked or it has handed over. A start that throws resumes nothing.
         if (stopped && isPaused(subscriptionId) && !startUnlessShutdown(false, null)) {
@@ -2078,16 +2141,19 @@ final class NamedCatchupSupport {
         List<CountedResume> counted = new ArrayList<>();
         Resumed replay = null;
         try {
-            for (NamedCatchupSupport route : routes) {
-                Resumed resumed = route.underIdLock(subscriptionId, () -> route.resumeHoldingIdLock(subscriptionId));
+            for (int i = 0; i < routes.size(); i++) {
+                NamedCatchupSupport route = routes.get(i);
+                Owned registration = registrations.get(i);
+                Resumed resumed = route.underIdLock(subscriptionId, () -> route.resumeHoldingIdLock(subscriptionId, registration));
                 if (resumed.state() != null) {
                     replay = resumed;
                     break;
                 }
                 counted.add(new CountedResume(route, resumed));
             }
-        } catch (RuntimeException | Error refusal) {
-            // The refusal stays the one it throws, with a failure of a decision suppressed on it
+        } catch (Throwable refusal) {
+            // Throwable, since a wrapped model can throw a checked exception undeclared and a count left behind refuses the id
+            // for good. The refusal stays the one it throws, with a failure of a decision suppressed on it
             endResumes(subscriptionId, counted, true, refusal);
             throw refusal;
         }
@@ -2096,8 +2162,9 @@ final class NamedCatchupSupport {
             Subscription resumedInWrappedModel;
             try {
                 resumedInWrappedModel = named.resumeSubscription(subscriptionId);
-            } catch (RuntimeException | Error resumeFailure) {
-                // The resume's own failure stays the one it throws, with a failure of a decision suppressed on it
+            } catch (Throwable resumeFailure) {
+                // Throwable for the reason above. The resume's own failure stays the one it throws, with a failure of a
+                // decision suppressed on it
                 endResumes(subscriptionId, counted, true, resumeFailure);
                 throw resumeFailure;
             }
@@ -2109,6 +2176,7 @@ final class NamedCatchupSupport {
                     wake(asked.pauseAsked);
                 }
             }
+            refuseIfHistoryLostDuringResume(subscriptionId, counted);
             return resumedInWrappedModel;
         }
         // No route resumed the wrapped model, so a route counted before the one with the replay asked for nothing. A
@@ -2136,25 +2204,142 @@ final class NamedCatchupSupport {
             if (askedNothing) {
                 try {
                     resume.resumed().restorePauseAsked(subscriptionId, resume.route());
-                } catch (RuntimeException | Error e) {
+                } catch (Throwable e) {
                     failure = withFailure(failure, e);
                 }
             }
             try {
                 resume.route().resumeEnded(subscriptionId);
-            } catch (RuntimeException | Error e) {
+            } catch (Throwable e) {
                 failure = withFailure(failure, e);
             }
         }
         return failure;
     }
 
-    private void refuseIfHistoryLost(String subscriptionId) {
+    // The record that stands for the subscription of the id here, or null when there's none. A cancelled record stands
+    // for none, since it only holds the id until what its subscribe left is cancelled
+    private @Nullable Owned registrationOf(String subscriptionId) {
         Owned record = owned.get(subscriptionId);
-        RecordedLoss historyLost = record == null ? null : record.historyLost;
+        return record == null || record.cancelled ? null : record;
+    }
+
+    private void refuseIfHistoryLost(String subscriptionId) {
+        RecordedLoss historyLost = recordedLoss(subscriptionId);
         if (historyLost != null) {
             throw HistoryLossMessages.resumeRefused(subscriptionId, historyLost.lostFrom(), historyLost.liveStart());
         }
+    }
+
+    private @Nullable RecordedLoss recordedLoss(String subscriptionId) {
+        Owned record = owned.get(subscriptionId);
+        return record == null ? null : record.historyLost;
+    }
+
+    // Once the wrapped resume returned. The wrapped model can pause the run and record a loss for good after the routes
+    // read none and before the wrapped resume ran, and that resume then reopens the subscription where the history is
+    // lost. So the wrapped model pauses it again and the resume is refused with the loss, as one that came after the
+    // record. A loss the reopened run reported itself is refused the same way, since it is lost for good too. Only the
+    // record the resume counted itself in is read, so a subscription a cancel and a subscribe made under the id since
+    // is neither refused nor paused. The run is read with the record, and the wrapped model pauses only that run, so
+    // a subscription made between the read and the pause keeps running. A model that names no run is paused by the id,
+    // see pauseByIdUnlessReplaced.
+    private void refuseIfHistoryLostDuringResume(String subscriptionId, List<CountedResume> counted) {
+        boolean byId = runs == null;
+        LossOfRun found = null;
+        NamedCatchupSupport lossRoute = null;
+        for (CountedResume resume : counted) {
+            NamedCatchupSupport route = resume.route();
+            Owned record = resume.resumed().record();
+            if (record != null) {
+                found = route.underIdLock(subscriptionId, () -> {
+                    LossOfRun loss = route.lossOfCountedRecordHoldingIdLock(subscriptionId, record);
+                    // With the read, so no record replaces the record read on the route before the pause returned
+                    if (loss != null && byId) {
+                        route.correctivePausesUnderWay.merge(subscriptionId, 1, Integer::sum);
+                    }
+                    return loss;
+                });
+                if (found != null) {
+                    lossRoute = route;
+                    break;
+                }
+            }
+        }
+        if (found == null) {
+            return;
+        }
+        NativeRun run = found.run();
+        Throwable pauseFailure = null;
+        // With no lock held, since the wrapped pause runs the caller's code. Before the refusal is made, so nothing that
+        // throws runs between the count of a pause by the id and the end of that count in pauseByIdUnlessReplaced.
+        try {
+            if (byId) {
+                pauseByIdUnlessReplaced(subscriptionId, counted, requireNonNull(lossRoute));
+            } else if (run != null) {
+                // Pauses nothing when the run is closed already or another run started since, which a resume or a
+                // subscribe of its own started
+                runs.pauseRun(subscriptionId, run);
+            }
+        } catch (SubscriptionNotRunningException alreadyPaused) {
+            // The reopened run reported the loss and the wrapped model paused it already
+        } catch (RuntimeException | Error e) {
+            pauseFailure = e;
+        }
+        RecordedLoss historyLost = found.historyLost();
+        RuntimeException refusal = HistoryLossMessages.resumeRefused(subscriptionId, historyLost.lostFrom(), historyLost.liveStart());
+        if (pauseFailure != null) {
+            refusal.addSuppressed(pauseFailure);
+        }
+        throw refusal;
+    }
+
+    // Pauses a model that names no run by the id, unless a subscription a cancel and a subscribe made under the id since
+    // the loss was read on lossRoute could be the one paused. lossRoute counted the pause in correctivePausesUnderWay
+    // with that read, and every other route counts it here under its lock of the id, so from then on own(..) refuses a
+    // subscribe of the id on every route until the pause returned. A route with a live record of the id at its count
+    // holds such a subscription, as one made on that route before the count, and the wrapped model is then not paused.
+    private void pauseByIdUnlessReplaced(String subscriptionId, List<CountedResume> counted, NamedCatchupSupport lossRoute) {
+        List<NamedCatchupSupport> countedIn = new ArrayList<>(List.of(lossRoute));
+        try {
+            for (CountedResume resume : counted) {
+                NamedCatchupSupport route = resume.route();
+                if (countedIn.contains(route)) {
+                    continue;
+                }
+                boolean replaced = route.underIdLock(subscriptionId, () -> {
+                    route.correctivePausesUnderWay.merge(subscriptionId, 1, Integer::sum);
+                    Owned current = route.owned.get(subscriptionId);
+                    return current != null && !current.cancelled;
+                });
+                countedIn.add(route);
+                if (replaced) {
+                    return;
+                }
+            }
+            requireNonNull(named).pauseSubscription(subscriptionId);
+        } finally {
+            countedIn.forEach(route -> route.correctivePauseEnded(subscriptionId));
+        }
+    }
+
+    // Ends one corrective pause of subscriptionId in correctivePausesUnderWay
+    private void correctivePauseEnded(String subscriptionId) {
+        correctivePausesUnderWay.computeIfPresent(subscriptionId, (id, pauses) -> pauses == 1 ? null : pauses - 1);
+    }
+
+    // Called under the per-id lock. The loss of record with the run the wrapped model started last, or null when record
+    // has none, or is no longer the id's record or is cancelled, as one a cancel ended
+    private @Nullable LossOfRun lossOfCountedRecordHoldingIdLock(String subscriptionId, Owned record) {
+        RecordedLoss historyLost = record.historyLost;
+        if (historyLost == null || record.cancelled || owned.get(subscriptionId) != record) {
+            return null;
+        }
+        return new LossOfRun(historyLost, runs == null ? null : runs.latestRun(subscriptionId));
+    }
+
+    // A loss a resume reads once it returned, with the run of the wrapped model the corrective pause is for
+    private record LossOfRun(RecordedLoss historyLost, @Nullable NativeRun run) {
     }
 
     // The replay a resume runs, with the launch it runs once the lock of the id is released. A resume that goes to the
@@ -2184,7 +2369,11 @@ final class NamedCatchupSupport {
     // taking it over, for instance after the takeover replay failed or a cancel of the takeover was refused. Resuming
     // the wrapped model would open the subscription where it lost the history, so the takeover is registered instead,
     // and runs unless this model is stopped or shut down meanwhile.
-    private Resumed resumeHoldingIdLock(String subscriptionId) {
+    private Resumed resumeHoldingIdLock(String subscriptionId, @Nullable Owned registration) {
+        // First, so a resume refused here changes nothing of a replacement
+        if (registrationOf(subscriptionId) != registration) {
+            throw new UnknownSubscriptionException(subscriptionId);
+        }
         // Again under the lock, since a replay that loses its live start records the loss under it, and a resume that
         // read no loss before it took the lock would otherwise get the handle of the failed start
         refuseIfHistoryLost(subscriptionId);
@@ -2224,8 +2413,8 @@ final class NamedCatchupSupport {
         if (cancelsUnderWay.containsKey(subscriptionId)) {
             throw new UnknownSubscriptionException(subscriptionId);
         }
-        // Until resumeEnded, so a loss reported meanwhile waits to see whether this resume replaced the run, also one of a
-        // record put in after this resume read none
+        // Until resumeEnded, so a loss reported meanwhile waits to see whether this resume replaced the run, and own(..)
+        // puts no new record, which the wrapped resume by id would reach
         resumesUnderWay.merge(subscriptionId, 1, Integer::sum);
         waitForResume(subscriptionId);
         // Before the wrapped model reopens the run, whose report of the loss applies its takeover at once when the

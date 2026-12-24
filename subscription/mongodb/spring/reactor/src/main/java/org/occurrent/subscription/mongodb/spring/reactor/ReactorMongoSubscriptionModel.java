@@ -417,33 +417,32 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         @Nullable AcknowledgedEvents acknowledged = acknowledgedFor(subscriptionId, decoded);
         startAt = decoded.startAt();
 
+        // Checked first, so a cancelled registration, a duplicate id and a shut-down model answer as they would before a
+        // filter or a start position this model can't apply, unless another thread changes them meanwhile. Checked
+        // again under the monitor below
+        if (cancelledOrRefused(subscriptionId, cancelled)) {
+            return null;
+        }
+        // Validates the filter now, so an unsupported one is refused to the caller instead of failing later inside the
+        // deferred change stream pipeline, where nobody is listening and the retry above it would re-throw it forever.
+        // NativeMongoSubscriptionModel does the same. The plain Flux subscribe(filter, startAt) stays lazy on purpose,
+        // since a cold publisher delivers its failure to the subscriber. Without the monitor, since a filter stage can be
+        // the caller's own Bson
+        ApplyFilterToChangeStreamOptionsBuilder.applyFilter(timeRepresentation, filter, ChangeStreamOptions.builder());
+        // And the start position, for the same reason. A checkpoint this model cannot parse would fail
+        // inside the run, where shouldRestart sends it round the unbounded retry forever, so waitUntilStarted() never
+        // answers and isRunning(id) keeps saying yes. A dynamic position is a no-op in there, for a reason
+        // checkStartPosition documents. Without the monitor, since both call the checkpoint's own asString()
+        MongoCommons.checkStartPosition(startAt, new SubscriptionModelContext(ReactorMongoSubscriptionModel.class));
+        MongoCommons.refuseCatchupPosition(startAt);
+
         RunStart runStart;
         synchronized (this) {
             // Under the monitor that cancelSubscription(..) takes, so a cancel either finds the subscription or keeps it
-            // from being registered. A shut-down model throws instead, see CancellableRegistration.
-            if (cancelled.getAsBoolean()) {
-                if (shutdown) {
-                    throw new SubscriptionModelShutdownException();
-                }
+            // from being registered
+            if (cancelledOrRefused(subscriptionId, cancelled)) {
                 return null;
             }
-            if (runningSubscriptions.containsKey(subscriptionId) || pausedSubscriptions.containsKey(subscriptionId)) {
-                throw new DuplicateSubscriptionIdException(subscriptionId);
-            }
-            if (shutdown) {
-                throw new SubscriptionModelShutdownException();
-            }
-            // Validates the filter now, so an unsupported one is refused to the caller instead of failing later inside the
-            // deferred change stream pipeline, where nobody is listening and the retry above it would re-throw it forever.
-            // NativeMongoSubscriptionModel does the same. The plain Flux subscribe(filter, startAt) stays lazy on purpose,
-            // since a cold publisher delivers its failure to the subscriber.
-            ApplyFilterToChangeStreamOptionsBuilder.applyFilter(timeRepresentation, filter, ChangeStreamOptions.builder());
-            // And the start position, for the same reason. A checkpoint this model cannot parse would fail
-            // inside the run, where shouldRestart sends it round the unbounded retry forever, so waitUntilStarted() never
-            // answers and isRunning(id) keeps saying yes. A dynamic position is a no-op in there, for a reason
-            // checkStartPosition documents.
-            MongoCommons.checkStartPosition(startAt, new SubscriptionModelContext(ReactorMongoSubscriptionModel.class));
-            MongoCommons.refuseCatchupPosition(startAt);
             AtomicBoolean opened = new AtomicBoolean();
             StartAt subscribedAt = MongoCommons.refusingCatchupPositionUntilOpened(startAt, subscriptionId, opened::get);
             InternalSubscription internalSubscription = new InternalSubscription(subscriptionId, filter, new AtomicReference<>(subscribedAt), new AtomicReference<>(presentNow()), opened, new RefusedResumeTokens(), action);
@@ -457,6 +456,24 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
             runStart = startRun(internalSubscription);
         }
         return launch(runStart);
+    }
+
+    // True for a registration that was cancelled, which registers nothing. A shut-down model throws instead, see
+    // CancellableRegistration
+    private boolean cancelledOrRefused(String subscriptionId, BooleanSupplier cancelled) {
+        if (cancelled.getAsBoolean()) {
+            if (shutdown) {
+                throw new SubscriptionModelShutdownException();
+            }
+            return true;
+        }
+        if (runningSubscriptions.containsKey(subscriptionId) || pausedSubscriptions.containsKey(subscriptionId)) {
+            throw new DuplicateSubscriptionIdException(subscriptionId);
+        }
+        if (shutdown) {
+            throw new SubscriptionModelShutdownException();
+        }
+        return false;
     }
 
     // Holds the monitor. Registers the subscription as running before the run is subscribed to, so a run that fails
@@ -1278,6 +1295,8 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         GoverningCheckpoint.Decoded decoded = GoverningCheckpoint.decode(startAtWithEvidence, subscriptionId);
         StartAt startAt = decoded.startAt();
         MongoCommons.checkStartPosition(startAt, new SubscriptionModelContext(ReactorMongoSubscriptionModel.class));
+        // Before the monitor, since both this and the log line below can call the checkpoint's own asString()
+        boolean atACatchupPosition = MongoCommons.isCatchupPosition(startAt);
         RunStart runStart;
         synchronized (this) {
             if (shutdown) {
@@ -1293,8 +1312,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
                 throw new UnknownSubscriptionException(subscriptionId);
             }
             running = true;
-            if (MongoCommons.isCatchupPosition(startAt)) {
-                logResumingFromItsOwnPosition(subscriptionId, startAt);
+            if (atACatchupPosition) {
                 // As resumeSubscription(id) resumes it, sharing the position a step of the paused run that is still
                 // under way moves
                 runStart = startRun(paused);
@@ -1306,6 +1324,9 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
                 repositioned.acknowledged.set(acknowledgedFor(subscriptionId, decoded));
                 runStart = startRun(repositioned);
             }
+        }
+        if (atACatchupPosition) {
+            logResumingFromItsOwnPosition(subscriptionId, startAt);
         }
         return launch(runStart);
     }
@@ -1460,6 +1481,24 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
             internalSubscription = pausedSubscriptions.get(subscriptionId);
         }
         return shutdown || internalSubscription == null ? null : internalSubscription.latestRun;
+    }
+
+    /**
+     * Internal, not part of the public API, see {@link NativeRuns#pauseRun(String, NativeRun)}. Pauses as
+     * {@link #pauseSubscription(String)} does, with the run checked under the same monitor.
+     */
+    @Override
+    public boolean pauseRun(String subscriptionId, NativeRun run) {
+        Run paused;
+        synchronized (this) {
+            InternalSubscription internalSubscription = runningSubscriptions.get(subscriptionId);
+            if (shutdown || internalSubscription == null || internalSubscription.latestRun != run) {
+                return false;
+            }
+            paused = pause(subscriptionId);
+        }
+        closeOutsideTheMonitor(paused);
+        return true;
     }
 
     private boolean isKnown(String subscriptionId) {

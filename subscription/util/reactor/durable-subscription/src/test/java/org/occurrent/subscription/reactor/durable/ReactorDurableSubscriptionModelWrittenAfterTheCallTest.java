@@ -2381,6 +2381,7 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
                    + ", stored " + storage.stored.read(SUBSCRIPTION_ID).map(Checkpoint::asString).blockOptional(TIMEOUT).orElse("nothing");
         } finally {
             storage.deleteFails = false;
+            storage.releaseDelete.countDown();
             model.shutdown();
         }
     }

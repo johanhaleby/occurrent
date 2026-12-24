@@ -207,6 +207,95 @@ class RetryExecutionTest {
     }
 
     @Test
+    void an_interrupt_that_lands_between_two_backoff_chunks_ends_the_retry_like_an_interrupted_sleep() {
+        AtomicInteger attempts = new AtomicInteger();
+        IllegalStateException failure = new IllegalStateException("always fails");
+        // The chunk returns normally with the flag set, so the next poll of the predicate is what sees the interrupt.
+        RetryExecution.Sleeper sleeper = millis -> Thread.currentThread().interrupt();
+
+        RetryStrategy retryStrategy = RetryStrategy.fixed(20 * POLL_INTERVAL_MILLIS).maxAttempts(1000);
+        Runnable failingAction = () -> {
+            attempts.incrementAndGet();
+            throw failure;
+        };
+
+        Runnable retrying = RetryExecution.executeWithRetry(failingAction, __ -> !Thread.currentThread().isInterrupted(), retryStrategy, sleeper);
+
+        try {
+            assertThatThrownBy(retrying::run).isExactlyInstanceOf(RuntimeException.class).cause().isSameAs(failure);
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+            assertThat(attempts).hasValue(1);
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    void a_shutdown_answered_by_a_poll_that_also_sets_the_interrupt_status_still_applies_the_error_mapper() {
+        AtomicInteger attempts = new AtomicInteger();
+        AtomicBoolean running = new AtomicBoolean(true);
+        List<IllegalStateException> failures = new ArrayList<>();
+        RetryExecution.Sleeper sleeper = millis -> running.set(false);
+
+        RetryStrategy retryStrategy = RetryStrategy.fixed(20 * POLL_INTERVAL_MILLIS).maxAttempts(1000)
+                .mapError(e -> new IllegalArgumentException("mapped", e));
+
+        // The predicate only reads the lifecycle flag. The interrupt is set during the poll, after the retry has
+        // already checked the interrupt status for this chunk.
+        Runnable retrying = RetryExecution.executeWithRetry(failingAction(attempts, failures), __ -> {
+            boolean answer = running.get();
+            if (!answer) {
+                Thread.currentThread().interrupt();
+            }
+            return answer;
+        }, retryStrategy, sleeper);
+
+        try {
+            assertThatThrownBy(retrying::run)
+                    .isExactlyInstanceOf(IllegalArgumentException.class)
+                    .hasMessage("mapped")
+                    .hasCauseReference(failures.get(0));
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+            assertThat(attempts).hasValue(1);
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    void an_interrupt_that_lands_during_the_last_poll_of_a_backoff_ends_the_retry_without_a_further_attempt() {
+        AtomicInteger attempts = new AtomicInteger();
+        AtomicInteger sleptChunks = new AtomicInteger();
+        AtomicBoolean running = new AtomicBoolean(true);
+        List<IllegalStateException> failures = new ArrayList<>();
+        int chunksPerBackoff = 3;
+        RetryExecution.Sleeper sleeper = millis -> sleptChunks.incrementAndGet();
+
+        RetryStrategy retryStrategy = RetryStrategy.fixed(chunksPerBackoff * POLL_INTERVAL_MILLIS).maxAttempts(1000)
+                .mapError(e -> new IllegalArgumentException("mapped", e));
+
+        Runnable retrying = RetryExecution.executeWithRetry(failingAction(attempts, failures), __ -> {
+            boolean answer = running.get();
+            // The flag has been read, so the last poll still answers true although the interrupt lands during it
+            if (sleptChunks.get() == chunksPerBackoff) {
+                Thread.currentThread().interrupt();
+            }
+            return answer;
+        }, retryStrategy, sleeper);
+
+        try {
+            assertThatThrownBy(retrying::run)
+                    .isExactlyInstanceOf(RuntimeException.class)
+                    .cause().isSameAs(failures.get(0));
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+            assertThat(attempts).as("attempts made").hasValue(1);
+            assertThat(sleptChunks).hasValue(chunksPerBackoff);
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
     void an_attempt_the_function_does_not_make_ends_the_retry_without_telling_the_retry_strategy() {
         List<String> told = new ArrayList<>();
         AtomicInteger calls = new AtomicInteger();

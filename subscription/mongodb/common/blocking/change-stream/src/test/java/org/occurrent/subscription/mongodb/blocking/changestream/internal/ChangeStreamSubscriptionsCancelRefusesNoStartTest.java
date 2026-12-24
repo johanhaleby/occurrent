@@ -145,19 +145,6 @@ class ChangeStreamSubscriptionsCancelRefusesNoStartTest {
             this.startFailure.set(startFailure);
             return null;
         }
-
-        @Override
-        public Subscription resumeSubscription(String subscriptionId) {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public void pauseSubscription(String subscriptionId) {
-        }
-
-        @Override
-        public void cancelSubscription(String subscriptionId) {
-        }
     }
 
     // Runs whileMarked once, on the cancelling thread, before that thread removes a registration whose question for the

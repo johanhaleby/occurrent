@@ -23,15 +23,19 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.occurrent.cloudevents.OccurrentCloudEventExtension;
 import org.occurrent.filter.Filter;
+import org.occurrent.subscription.CatchupCannotResumeException;
 import org.occurrent.subscription.CatchupListener;
 import org.occurrent.subscription.Checkpoint;
+import org.occurrent.subscription.DuplicateSubscriptionIdException;
 import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.HistoryLossHandling;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StreamSubscriptionFilter;
 import org.occurrent.subscription.SubscriptionAlreadyRunningException;
+import org.occurrent.subscription.UnknownSubscriptionException;
 import org.occurrent.subscription.api.reactor.Subscription;
 import org.occurrent.subscription.api.reactor.internal.NativeRun;
 import org.occurrent.subscription.api.reactor.internal.NativeRuns;
@@ -478,6 +482,45 @@ class ReactorCatchupRunBoundHistoryLossTest {
     }
 
     @Test
+    @Timeout(20)
+    void a_resume_that_reads_a_loss_does_not_pause_a_subscription_made_under_the_id_before_its_pause_reaches_the_wrapped_model() {
+        // Given a paused subscription whose history is lost for good while the wrapped model resumes it, and which is
+        // cancelled and subscribed again before the pause that follows that resume reaches the wrapped model
+        catchup.pauseSubscription(ID);
+        List<String> replacementReceived = new CopyOnWriteArrayList<>();
+        AtomicBoolean replaced = new AtomicBoolean();
+        AtomicReference<Throwable> replacementFailure = new AtomicReference<>();
+        wrapped.beforeTheNextResume = () -> {
+            report(ID, GlobalCheckpoint.of(999), new Run()).afterPause().run();
+            wrapped.beforeTheNextPause = () -> replacementFailure.set(catchThrowable(() -> {
+                catchup.cancelSubscription(ID).block(Duration.ofSeconds(5));
+                catchup.subscribe(ID, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), cloudEvent -> {
+                            replacementReceived.add(cloudEvent.getId());
+                            return Mono.empty();
+                        })
+                        .waitUntilStarted().block(Duration.ofSeconds(5));
+                awaitNoReplayInFlight(catchup);
+                wrapped.latestRuns.put(ID, new Run());
+                replaced.set(true);
+            }));
+        };
+
+        // When the subscription is resumed, and an event is written afterwards
+        Throwable resume = catchThrowable(() -> catchup.resumeSubscription(ID));
+        wrapped.deliver(OccurrentCloudEventExtension.withPosition(CloudEventBuilder.v1().withId("e4").withSource(URI.create("urn:test")).withType("type").build(), 4));
+
+        // Then the old resume is refused with the loss, and the replacement runs and receives the event
+        assertAll(
+                () -> assertThat(replacementFailure.get()).as("what replacing the subscription throws").isNull(),
+                () -> assertThat(replaced).as("whether the subscription was replaced before the pause").isTrue(),
+                () -> assertThat(resume).as("what the old resume throws").isInstanceOf(CatchupCannotResumeException.class),
+                () -> assertThat(wrapped.isPaused(ID)).as("whether the wrapped model holds the replacement paused").isFalse(),
+                () -> assertThat(catchup.isRunning(ID)).as("whether the replacement runs").isTrue(),
+                () -> assertThat(replacementReceived).as("events the replacement received").contains("e4")
+        );
+    }
+
+    @Test
     void a_start_that_resumes_every_subscription_drops_a_pause_the_wrapped_model_refused_while_the_takeover_waits_after_a_resume_it_refused_during_that_start() {
         // Given a report of an open run, which the wrapped model then pauses for the takeover and refuses a pause of
         Run run = new Run();
@@ -768,7 +811,7 @@ class ReactorCatchupRunBoundHistoryLossTest {
     }
 
     @Test
-    void a_report_whose_run_a_start_replaced_takes_nothing_over_when_a_resume_of_the_cancelled_registration_returns_during_that_start() {
+    void a_subscribe_of_the_id_is_refused_while_a_resume_of_its_cancelled_registration_is_inside_the_wrapped_model_and_succeeds_once_it_returned() {
         // Given a resume of the paused subscription that stalls inside the wrapped model on another thread
         catchup.pauseSubscription(ID);
         CompletableFuture<Void> resumeEntered = new CompletableFuture<>();
@@ -781,42 +824,22 @@ class ReactorCatchupRunBoundHistoryLossTest {
         CompletableFuture<Void> staleResumeReturned = CompletableFuture.runAsync(() -> staleResume.set(catchThrowable(() -> catchup.resumeSubscription(ID))));
         resumeEntered.orTimeout(5, TimeUnit.SECONDS).join();
 
-        // And the subscription cancelled and subscribed again meanwhile
+        // And the subscription cancelled meanwhile
         catchup.cancelSubscription(ID).block(Duration.ofSeconds(5));
-        subscribeAndAwaitTheHandover();
 
-        // And a wrapped model that, as it starts, takes a report of the new registration's open run, lets the stalled
-        // resume return, then pauses and closes the reporting run, runs what it answered after the pause, and reopens the
-        // subscription in a run that replaces it
-        Run run = new Run();
-        wrapped.startResumesPausedSubscriptions = true;
-        wrapped.beforeTheNextStart = () -> {
-            HistoryLossHandling.TakeOver takeOver = report(run);
-            resumeReleased.complete(null);
-            staleResumeReturned.orTimeout(5, TimeUnit.SECONDS).join();
-            wrapped.pauseSubscription(ID);
-            run.open = false;
-            takeOver.afterPause().run();
-        };
-        Sinks.Empty<Void> reads = reader.blockReads();
-        int catchupsBeforeTheStart = catchupsStarted.size();
+        // When the id is subscribed while the resume is inside the wrapped model, and again once the resume returned
+        Throwable subscribeDuringTheResume = catchThrowable(this::subscribeAndAwaitTheHandover);
+        resumeReleased.complete(null);
+        staleResumeReturned.orTimeout(5, TimeUnit.SECONDS).join();
+        Throwable subscribeAfterTheResume = catchThrowable(this::subscribeAndAwaitTheHandover);
 
-        // When the model is started, resuming every subscription
-        catchup.start(true);
-
-        // Then the stalled resume reopened nothing, no replay takes the loss over, and the run that replaced the
-        // reporting one reads on uninterrupted
-        try {
-            assertAll(
-                    () -> assertThat(staleResume.get()).as("what the stalled resume throws").isInstanceOf(SubscriptionAlreadyRunningException.class),
-                    () -> assertThat(catchupsStarted).as("the replays started since the start").hasSize(catchupsBeforeTheStart),
-                    () -> assertThat(catchup.isCatchingUp(ID)).as("whether a replay of the id is in flight").isFalse(),
-                    () -> assertThat(wrapped.isRunning(ID)).as("whether the wrapped model runs the subscription").isTrue(),
-                    () -> assertThat(wrapped.resumedAt).as("where a takeover replay handed over").isEmpty()
-            );
-        } finally {
-            reads.tryEmitEmpty();
-        }
+        // Then only the second subscribe goes through
+        assertAll(
+                () -> assertThat(subscribeDuringTheResume).as("what a subscribe during the resume throws").isInstanceOf(DuplicateSubscriptionIdException.class),
+                () -> assertThat(staleResume.get()).as("what the stalled resume throws").isInstanceOf(UnknownSubscriptionException.class),
+                () -> assertThat(subscribeAfterTheResume).as("what a subscribe after the resume returned throws").isNull(),
+                () -> assertThat(wrapped.isRunning(ID)).as("whether the wrapped model runs the subscription").isTrue()
+        );
     }
 
     @Test
@@ -1352,6 +1375,21 @@ class ReactorCatchupRunBoundHistoryLossTest {
                 throw new IllegalStateException("latest run of " + subscriptionId + " unknown");
             }
             return latestRuns.get(subscriptionId);
+        }
+
+        // Runs beforeTheNextPause ahead of the run check, so a test can replace the subscription in between
+        @Override
+        public boolean pauseRun(String subscriptionId, NativeRun run) {
+            Runnable beforeThisPause = beforeTheNextPause;
+            beforeTheNextPause = () -> {
+            };
+            beforeThisPause.run();
+            // Reads the flag directly, since isOpen() runs the hook a test hangs on the catch-up asking
+            if (latestRuns.get(subscriptionId) != run || !((Run) run).open || !isRunning(subscriptionId)) {
+                return false;
+            }
+            pauseSubscription(subscriptionId);
+            return true;
         }
 
         @Override

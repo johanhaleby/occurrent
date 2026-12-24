@@ -233,7 +233,7 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
             // The full delivery metadata (stream id and version, position, and any CloudEvent extensions) rides on the
             // input so reactions can read it. The separate EventMeta drives redelivery dedup and is derived
             // independently above, so its null-tolerant watermark behaviour is unchanged.
-            process(sagaId, SagaInput.event(event, EventMetadata.from(cloudEvent)), meta, cloudEvent, null);
+            process(sagaId, SagaInput.event(event, EventMetadata.from(cloudEvent)), meta, cloudEvent);
         } catch (Throwable failure) {
             if (!letTheSubscriptionPast(sagaId, cloudEvent, meta, failure)) {
                 throw failure;
@@ -620,7 +620,7 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
                     }
                     String timerName = timer.name();
                     try {
-                        process(envelope.sagaId(), SagaInput.timeout(envelope.sagaId(), TimerName.parse(timerName)), EventMeta.NONE, null, timerName);
+                        process(envelope.sagaId(), SagaInput.timeout(envelope.sagaId(), TimerName.parse(timerName)), EventMeta.NONE, null, timer, stopped);
                     } catch (Throwable t) {
                         // Throwable rather than RuntimeException, because a StackOverflowError out of a recursive
                         // evolve or a NoClassDefFoundError out of a reaction used to unwind the loop into the catch
@@ -1362,7 +1362,12 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
         }
     }
 
-    private void process(String sagaId, SagaInput<E> input, EventMeta meta, @Nullable CloudEvent cloudEvent, @Nullable String requireTimerName) {
+    private void process(String sagaId, SagaInput<E> input, EventMeta meta, @Nullable CloudEvent cloudEvent) {
+        process(sagaId, input, meta, cloudEvent, null, () -> false);
+    }
+
+    private void process(String sagaId, SagaInput<E> input, EventMeta meta, @Nullable CloudEvent cloudEvent, @Nullable TimerEntry requireTimer,
+                         BooleanSupplier stopped) {
         // A lost compare-and-set is a retryable concurrency conflict: signal it with CasConflict so casRetry retries the
         // whole body, and map an exhausted retry to the public SagaConcurrencyException. Any other failure (a throwing
         // dispatcher or store) is not a CasConflict, so retryIf leaves it alone and it propagates on the first attempt.
@@ -1389,7 +1394,12 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
                         }
                         throw loadFailure;
                     }
-                    if (requireTimerName != null && !hasDueTimer(current, requireTimerName, now)) {
+                    if (requireTimer != null && !attempt.isFirstAttempt() && stopped.getAsBoolean()) {
+                        // A closed poller leaves the timer to the node that takes the lease over, which may have armed
+                        // it again at the instant this fire selected
+                        return null;
+                    }
+                    if (requireTimer != null && !hasDueTimer(current, requireTimer, now)) {
                         return null; // stale/superseded/rescheduled timer, or the instance completed: nothing to fire.
                     }
                     Outcome<S, C> outcome = SagaExecutionSupport.process(saga, sagaId, current, input, meta, now, config.reorderWindow());
@@ -1414,7 +1424,7 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
                     StoredSaga write = envelope == null ? null : envelopes.encode(sagaId, envelope, outcome.expectedVersion());
                     SagaStateStoreSkippedInputs records = skippedInputs;
                     if (write != null && records != null && !envelopes.fits(records, write)) {
-                        throw new IllegalStateException("Saga '" + subscriptionId + "' instance '" + sagaId + "' cannot apply " + inputName(meta, cloudEvent, requireTimerName)
+                        throw new IllegalStateException("Saga '" + subscriptionId + "' instance '" + sagaId + "' cannot apply " + inputName(meta, cloudEvent, requireTimer == null ? null : requireTimer.name())
                                                         + ", because its state store " + records.getClass().getName() + " cannot write the instance with it applied. "
                                                         + dispatchedBefore(earlierAttemptsThatDispatched.get(), dispatchedByEarlierAttempts.get(), cloudEvent == null));
                     }
@@ -1556,8 +1566,10 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
     }
 
     // Fence a timeout on due-ness, not just presence: if a concurrent event rescheduled the same timer to a later time
-    // (a reset-on-heartbeat pattern), the earlier poll must not fire it early.
-    private boolean hasDueTimer(@Nullable SagaEnvelope<S> envelope, String timerName, Instant now) {
+    // (a reset-on-heartbeat pattern), the earlier poll must not fire it early. The instant it fires at must match the
+    // selected timer too, so a retry after another node fired the timer and armed it again under the same name leaves
+    // the new timer to its own fire
+    private boolean hasDueTimer(@Nullable SagaEnvelope<S> envelope, TimerEntry selected, Instant now) {
         // Quarantined is checked as well as completed, and it is a separate check rather than a widening of that one:
         // a quarantined instance is not finished, it is suspended, and firing its timer would advance its state across
         // the event it stopped on. The store's due-timer query already asks for ACTIVE instances only, so this is a
@@ -1566,7 +1578,9 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
             return false;
         }
         long nowMillis = now.toEpochMilli();
-        return envelope.timers().stream().anyMatch(timer -> timer.name().equals(timerName) && timer.dueAtEpochMilli() <= nowMillis);
+        return envelope.timers().stream().anyMatch(timer -> timer.name().equals(selected.name())
+                                                      && timer.firesAtEpochMilli() == selected.firesAtEpochMilli()
+                                                      && timer.dueAtEpochMilli() <= nowMillis);
     }
 
     // An event without a stream id and a stream version leaves nothing to compare a redelivery against, so the reaction

@@ -259,8 +259,7 @@ public class NativeMongoSubscriptionModel implements CheckpointAwareSubscription
                 config.restartSubscriptionsOnChangeStreamHistoryLost, config.batchSize, config.maxAwaitTime, true);
     }
 
-    // What the subscriptions ask of this model. The three calls at the end go to this model's own methods, so a
-    // subclass that overrides one also sees the calls start(..), stop() and shutdown() make.
+    // What the subscriptions ask of this model
     private final class ChangeStreams implements ChangeStreamSubscriptions.Model {
         @Override
         public ChangeStreamIterable<Document> watch(List<Bson> pipeline) {
@@ -290,21 +289,6 @@ public class NativeMongoSubscriptionModel implements CheckpointAwareSubscription
         @Override
         public Subscription subscription(String subscriptionId, CountDownLatch started, Supplier<@Nullable RuntimeException> startFailure) {
             return new NativeMongoSubscription(subscriptionId, started, startFailure);
-        }
-
-        @Override
-        public Subscription resumeSubscription(String subscriptionId) {
-            return NativeMongoSubscriptionModel.this.resumeSubscription(subscriptionId);
-        }
-
-        @Override
-        public void pauseSubscription(String subscriptionId) {
-            NativeMongoSubscriptionModel.this.pauseSubscription(subscriptionId);
-        }
-
-        @Override
-        public void cancelSubscription(String subscriptionId) {
-            NativeMongoSubscriptionModel.this.cancelSubscription(subscriptionId);
         }
     }
 
@@ -416,8 +400,13 @@ public class NativeMongoSubscriptionModel implements CheckpointAwareSubscription
     }
 
     @Override
-    public synchronized void cancelSubscription(String subscriptionId) {
-        subscriptions.cancelSubscription(subscriptionId);
+    public void cancelSubscription(String subscriptionId) {
+        Runnable closeTheCursor;
+        synchronized (this) {
+            closeTheCursor = subscriptions.cancelSubscription(subscriptionId);
+        }
+        // Without the monitor, so a call for another subscription doesn't wait for a close that waits for the server
+        closeTheCursor.run();
     }
 
     // Takes the monitor itself while it cancels, and waits for the executor without it
@@ -506,17 +495,21 @@ public class NativeMongoSubscriptionModel implements CheckpointAwareSubscription
 
     /**
      * Start the model and, when {@code resumeSubscriptionsAutomatically} is {@code true}, resume every paused
-     * subscription through {@link #resumeSubscription(String)} and wait until the {@link Subscription} each call
-     * returns has started. Pausing, cancelling and listing subscriptions keep working while it waits.
+     * subscription and wait until each has started. Pausing, cancelling and listing subscriptions keep working while it
+     * waits.
+     * <p>
+     * The model resumes them itself, not through {@link #resumeSubscription(String)}, so an override of that method
+     * isn't called for them. A subclass that wants to see each resume overrides this method, calls
+     * {@code super.start(false)} and then calls {@code resumeSubscription(id)} for each paused id. Each resumed
+     * subscription is handed to the executor from a thread of its own, so an executor that runs a task on the thread
+     * that hands it over, such as one whose {@code RejectedExecutionHandler} is {@code CallerRunsPolicy}, runs that
+     * change stream on that thread rather than on the caller of this method.
      * <p>
      * The wait for a subscription ends early when it's paused or cancelled, when the model shuts down, or when its
-     * change stream won't open at all because its {@code RetryStrategy} gave up. Until one of those happens, a returned
-     * {@code Subscription} that never answers that it has started keeps this method waiting. A subscription whose change
-     * stream history was lost as it opened, and which then waits for an action call made before it was paused, counts as
-     * started, so this method returns also when that action call is the one that called it. A subscription that isn't
-     * running once {@code resumeSubscription(..)} returns, such as when an override doesn't call the super method,
-     * isn't waited for. A subscription that an override already resumed or cancelled while resuming an earlier one is
-     * left out.
+     * change stream won't open at all because its {@code RetryStrategy} gave up. Until one of those happens, a
+     * subscription whose change stream can't open keeps this method waiting. A subscription whose change stream history
+     * was lost as it opened, and which then waits for an action call made before it was paused, counts as started, so
+     * this method returns also when that action call is the one that called it.
      * <p>
      * A wait throws for a start position the model refuses, for a subscription at the present when MongoDB gives
      * neither an operation time nor a change stream position, and for a history-loss refusal as the stream opens
@@ -641,8 +634,9 @@ public class NativeMongoSubscriptionModel implements CheckpointAwareSubscription
      * @see #pauseSubscription(String)
      * @see #resumeSubscription(String, StartAt)
      */
+    // Takes the monitor itself while it resumes, and hands the resumed subscription to the executor without it
     @Override
-    public synchronized Subscription resumeSubscription(String subscriptionId) {
+    public Subscription resumeSubscription(String subscriptionId) {
         return subscriptions.resumeSubscription(subscriptionId, null);
     }
 
@@ -685,8 +679,10 @@ public class NativeMongoSubscriptionModel implements CheckpointAwareSubscription
      *
      * @see RepositionableSubscriptions#resumeSubscription(String, StartAt)
      */
+    // Checks startAt before it takes the monitor, takes the monitor itself while it resumes, and hands the resumed
+    // subscription to the executor without it
     @Override
-    public synchronized Subscription resumeSubscription(String subscriptionId, StartAt startAt) {
+    public Subscription resumeSubscription(String subscriptionId, StartAt startAt) {
         requireNonNull(startAt, StartAt.class.getSimpleName() + " cannot be null");
         subscriptions.checkResumePosition(subscriptionId, startAt);
         return subscriptions.resumeSubscription(subscriptionId, startAt);

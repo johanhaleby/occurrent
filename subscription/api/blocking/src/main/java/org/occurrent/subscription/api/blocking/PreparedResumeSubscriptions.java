@@ -17,6 +17,7 @@
 package org.occurrent.subscription.api.blocking;
 
 import org.jspecify.annotations.NullMarked;
+import org.jspecify.annotations.Nullable;
 import org.occurrent.subscription.SubscriptionAlreadyRunningException;
 import org.occurrent.subscription.UnknownSubscriptionException;
 
@@ -49,7 +50,8 @@ public interface PreparedResumeSubscriptions extends SubscriptionModelCapability
      * Resume a paused subscription as {@code prepared} says, without reading storage, where
      * {@link SubscriptionModelLifeCycle#resumeSubscription(String)} would have resumed it when the preparation read. If
      * a change by this model to what the preparation read has returned since, or a call for this subscription that can
-     * change it is under way on this model, nothing is resumed, the result is empty, and the caller prepares again. A
+     * change it is under way on this model, nothing is resumed, the result is empty, and the caller prepares again. That
+     * includes a cancel or subscribe of the id, which changes {@link #registrationOf(String)}. A
      * change made since by another node, or by another model instance over the same storage, isn't seen, so the
      * subscription resumes from what was read. Neither is a write this model still makes for an event it delivered
      * before the subscription was paused, as {@link SubscriptionModelLifeCycle#resumeSubscription(String)} wouldn't see
@@ -65,9 +67,28 @@ public interface PreparedResumeSubscriptions extends SubscriptionModelCapability
     Optional<Subscription> resumeAsPrepared(String subscriptionId, PreparedResume prepared);
 
     /**
+     * Which subscribe made the subscription with id {@code subscriptionId} on this model. The answer stays the same
+     * value, by identity, from a subscribe of the id until the next cancel or subscribe of it, and is never one an
+     * earlier subscribe of the id had. So a caller that keeps the answer can later tell whether the subscription it saw
+     * was cancelled or replaced since. It reads no storage and takes no lock, so it can be called under the caller's
+     * own locks.
+     *
+     * @param subscriptionId The id of the subscription.
+     * @return The registration of the subscription with that id, or {@code null} when this model has none.
+     */
+    @Nullable Registration registrationOf(String subscriptionId);
+
+    /**
      * What {@link #prepareResume(String)} read, opaque to the caller.
      */
     interface PreparedResume {
+    }
+
+    /**
+     * One subscribe of a subscription id on a model, as {@link #registrationOf(String)} answers it, opaque to the
+     * caller and compared by identity.
+     */
+    interface Registration {
     }
 
     /**
