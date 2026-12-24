@@ -86,26 +86,24 @@ class NativeMongoSubscriptionModelStatusReadsTest {
     }
 
     @Test
-    void a_start_whose_resume_waits_for_isRunning_from_another_thread_throws_the_refusal_instead_of_waiting_for_the_resume() {
-        // Given a model whose resume waits, from another thread, for the subscription it resumes to stop running
+    void a_resume_whose_caller_holds_the_monitor_and_waits_for_isRunning_from_another_thread_sees_the_run_end_with_the_refusal() {
+        // Given a paused subscription whose dynamic position answers a global checkpoint
         String subscriptionId = UUID.randomUUID().toString();
-        NativeMongoSubscriptionModel model = new NativeMongoSubscriptionModel(database, eventCollection, TimeRepresentation.RFC_3339_STRING, subscriptionExecutor, NativeMongoSubscriptionModelConfig.withConfig()) {
-            @Override
-            public synchronized Subscription resumeSubscription(String id) {
-                Subscription resumed = super.resumeSubscription(id);
-                await().atMost(FIVE_SECONDS).pollInterval(Duration.ofMillis(10)).until(() -> !isRunning(id));
-                return resumed;
-            }
-        };
+        NativeMongoSubscriptionModel model = new NativeMongoSubscriptionModel(database, eventCollection, TimeRepresentation.RFC_3339_STRING, subscriptionExecutor, NativeMongoSubscriptionModelConfig.withConfig());
         try {
             model.stop();
             model.subscribePaused(subscriptionId, null, StartAt.dynamic(ctx -> StartAt.checkpoint(GlobalCheckpoint.of(7))), cloudEvent -> {
             });
 
-            // When
-            Throwable thrown = catchThrowable(() -> model.start(true));
+            // When a thread that holds the monitor of the model resumes it and waits, from another thread, for it to stop running
+            Subscription resumed;
+            synchronized (model) {
+                resumed = model.resumeSubscription(subscriptionId);
+                await().atMost(FIVE_SECONDS).pollInterval(Duration.ofMillis(10)).until(() -> !model.isRunning(subscriptionId));
+            }
 
             // Then
+            Throwable thrown = catchThrowable(() -> resumed.waitUntilStarted(Duration.ofSeconds(5)));
             assertThat(thrown).isExactlyInstanceOf(UnsupportedStartAtException.class).hasMessageContaining("subscription \"" + subscriptionId + "\"");
         } finally {
             model.shutdown();

@@ -579,12 +579,16 @@ public class ReactorMongoSubscriptionLifecycleTest {
     class SubscribingWithWhetherTheCallWasCancelled {
 
         @Test
-        void registers_nothing_and_returns_null_when_the_call_was_cancelled() {
-            // Given
+        void registers_nothing_and_returns_null_when_the_call_was_cancelled_after_the_model_first_asked() {
+            // Given a call that answers not cancelled the first time it is asked and cancelled every time after that
+            AtomicInteger asks = new AtomicInteger();
             AtomicBoolean askedHoldingTheMonitor = new AtomicBoolean();
 
             // When
             Subscription subscription = subscriptionModel.subscribe("someSubscription", null, StartAt.now(), __ -> Mono.empty(), () -> {
+                if (asks.getAndIncrement() == 0) {
+                    return false;
+                }
                 askedHoldingTheMonitor.set(Thread.holdsLock(subscriptionModel));
                 return true;
             });
@@ -596,6 +600,17 @@ public class ReactorMongoSubscriptionLifecycleTest {
                     () -> assertThat(subscriptionModel.subscriptionIds()).as("the ids the model holds").isEmpty(),
                     () -> assertThat(subscriptionModel.subscribe("someSubscription", __ -> Mono.empty()).waitUntilStarted().block(Duration.ofSeconds(10)))
                             .as("what waiting for a subscribe of the id afterwards gives").isNull());
+        }
+
+        @Test
+        void registers_nothing_and_returns_null_when_the_call_was_already_cancelled() {
+            // When
+            Subscription subscription = subscriptionModel.subscribe("someSubscription", null, StartAt.now(), __ -> Mono.empty(), () -> true);
+
+            // Then
+            assertAll(
+                    () -> assertThat(subscription).as("the subscription returned").isNull(),
+                    () -> assertThat(subscriptionModel.subscriptionIds()).as("the ids the model holds").isEmpty());
         }
 
         @Test

@@ -197,6 +197,10 @@ other sections compile fine and behave differently, so read them first.
 - [A `CompetingConsumerListener` can be told the same thing twice, and after the call returns](#a-competingconsumerlistener-can-be-told-the-same-thing-twice-and-after-the-call-returns).
   A listener of your own on a MongoDB lease strategy can hear the same answer twice, a prohibition with no grant
   before it, and the change of a register, release or unregister after that call returned. Compiles unchanged.
+- [`start(true)`, `stop()` and `shutdown()` of a blocking MongoDB model no longer call your overrides](#starttrue-stop-and-shutdown-of-a-blocking-mongodb-model-no-longer-call-your-overrides).
+  An override of `resumeSubscription(String)`, `pauseSubscription(String)` or `cancelSubscription(String)` on
+  `NativeMongoSubscriptionModel` or `SpringMongoSubscriptionModel` is called only by your own code, and a stream that
+  `start(true)` resumes on a `CallerRunsPolicy` executor runs on a thread of its own. Compiles unchanged.
 - [A held event is withdrawn instead of delivered without the lease](#a-held-event-is-withdrawn-instead-of-delivered-without-the-lease).
   A competing consumer over a MongoDB subscription model makes the action throw `AttemptNotMade` for an event that
   waits for the lease, where 0.34.0 ran it without the lease. A subscription model, a wrapper or a
@@ -933,6 +937,77 @@ event or a position the model wrote after that event. A read that throws is logg
 Nothing, unless an error handler of the wrapped model counts on seeing that checked exception. `DurableSubscriptionModel`
 logs it instead, at `WARN` with the message "Failed to save the quiet position of subscription". There is no
 OpenRewrite recipe for this.
+
+## `start(true)`, `stop()` and `shutdown()` of a blocking MongoDB model no longer call your overrides
+
+### Who is affected
+
+An application with a subclass of `NativeMongoSubscriptionModel` or `SpringMongoSubscriptionModel` that overrides
+`resumeSubscription(String)`, `pauseSubscription(String)` or `cancelSubscription(String)` and counts on the model calling
+that override from `start(true)`, `stop()` or `shutdown()`. An application whose executor runs a task on the thread that
+hands it over, such as a `ThreadPoolExecutor` with `CallerRunsPolicy` or a Spring `SyncTaskExecutor`, and whose action
+reads thread-bound context such as the MDC or a `ThreadLocal`, is affected too. Compiles unchanged.
+
+### What changes
+
+In 0.34.0 `start(true)` resumed each paused subscription through `resumeSubscription(String)`, `stop()` paused each
+running one through `pauseSubscription(String)`, and `shutdown()` cancelled each one through
+`cancelSubscription(String)`, all while the model held its monitor. An override that was slow, or that waited for
+something, kept `pauseSubscription`, `cancelSubscription` and `subscriptionIds()` of every other subscription waiting
+too. The same monitor was held while `subscribe` applied the filter, called `asString()` on a custom checkpoint and
+handed the subscription to the executor, so a slow filter stage, a slow `asString()` or an executor with
+`CallerRunsPolicy` had the same effect.
+
+From 0.35.0 the model resumes, pauses and cancels these subscriptions itself, so your override is called only when your
+own code calls it. `subscribe`, `resumeSubscription(..)` and `start(true)` hand the subscription to the executor after
+the model releases its monitor, and `subscribe` applies the filter and checks the start position before it takes the
+monitor. `resumeSubscription(String)` and `resumeSubscription(String, StartAt)` are no longer `synchronized`, and take
+the monitor themselves while they resume. `start(true)` hands each resumed subscription to the executor from a thread of
+its own, so with `CallerRunsPolicy` or a `SyncTaskExecutor` that change stream runs on that thread instead of on the
+thread that called `start(true)`, and an MDC or a `ThreadLocal` set on the caller isn't seen by its action.
+
+`ReactorMongoSubscriptionModel` already resumed, paused and cancelled through its own methods. From 0.35.0 it also
+applies the filter and checks the start position of `subscribe` before it takes its monitor.
+
+### What to do
+
+Nothing, unless a subclass of yours overrides one of these methods to do something on every resume, pause or cancel.
+Move that work into an override of `start`, `stop` or `shutdown` that calls `super`. To see each resume of a
+`start(true)`, start the model without resuming and resume each paused subscription yourself:
+
+```java
+public class AuditedSubscriptionModel extends NativeMongoSubscriptionModel {
+
+    // constructors omitted
+
+    @Override
+    public void start(boolean resumeSubscriptionsAutomatically) {
+        super.start(false);
+        if (resumeSubscriptionsAutomatically) {
+            subscriptionIds().stream()
+                    .filter(this::isPaused)
+                    .map(this::resumeSubscription)
+                    .forEach(Subscription::waitUntilStarted);
+        }
+    }
+
+    @Override
+    public Subscription resumeSubscription(String subscriptionId) {
+        audit("resume", subscriptionId);
+        return super.resumeSubscription(subscriptionId);
+    }
+}
+```
+
+`stop()` and `shutdown()` work the same way. Do the work for each id in `subscriptionIds()` and then call `super.stop()`
+or `super.shutdown()`.
+
+It's important to keep in mind that an override that is `synchronized` and calls `super.resumeSubscription(..)` holds
+the model's monitor while the subscription is handed to the executor, as in 0.34.0. Drop `synchronized` from the
+override, or synchronize on an object of your own, to keep other subscriptions from waiting for it.
+
+If the action of a subscription that `start(true)` resumes reads an MDC or a `ThreadLocal`, set it inside the action, or
+use an executor that runs its tasks on its own threads. There is no OpenRewrite recipe for this.
 
 ## A capability that acts on a subscription is not found past a wrapper
 
