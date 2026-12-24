@@ -53,6 +53,7 @@ import org.occurrent.subscription.api.blocking.ReplayAwareSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.api.blocking.SubscriptionModel;
 import org.occurrent.subscription.api.blocking.SubscriptionModelCapability;
+import org.occurrent.subscription.api.blocking.internal.DrainingSubscriptions;
 import org.occurrent.subscription.api.blocking.internal.RetryExhaustingSubscriptions;
 import org.occurrent.subscription.blocking.durable.catchup.CheckpointStorageConfig.PersistCheckpointDuringCatchupPhase;
 import org.occurrent.subscription.blocking.durable.catchup.CheckpointStorageConfig.UseCheckpointInStorage;
@@ -106,7 +107,7 @@ import static org.occurrent.time.internal.RFC3339.RFC_3339_DATE_TIME_FORMATTER;
  * stream module both modes build against.
  */
 @NullMarked
-abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, SubscriptionModelWrapper, ReplayAwareSubscriptions, RepositionableSubscriptions, StartRefusalReportingSubscriptions, RedeliveringSubscriptions {
+abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, SubscriptionModelWrapper, ReplayAwareSubscriptions, RepositionableSubscriptions, StartRefusalReportingSubscriptions, RedeliveringSubscriptions, DrainingSubscriptions {
 
     private static final Logger log = LoggerFactory.getLogger(AbstractCatchupSubscriptionModel.class);
 
@@ -1213,11 +1214,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * <p>
      * The subscriptions the live delegate holds paused are those
      * {@link org.occurrent.subscription.api.blocking.IntrospectableSubscriptions#findIn} lists for it, looking through
-     * the models it wraps, or, when that finds nothing, those made through this model. A subscription registered
-     * directly on such a delegate, and paused there, stays paused after this {@code start(true)}. To run it, implement
-     * {@code IntrospectableSubscriptions} on the delegate or a model it wraps, or call
-     * {@code resumeSubscription(..)} on the delegate after the start for each such subscription that
-     * {@code isPaused(..)} still reports paused.
+     * each {@code SubscriptionModelWrapper} to the model it wraps, or, when that finds nothing, those made through this
+     * model. A subscription registered directly on such a delegate, and paused there, stays paused after this
+     * {@code start(true)}. To run it, call {@code resumeSubscription(..)} on the delegate after the start for each such
+     * subscription that {@code isPaused(..)} still reports paused, or implement {@code IntrospectableSubscriptions} on
+     * the delegate itself.
      * The start resumes each paused subscription and each subscription whose cancel is in progress when it lists them.
      * A parked replay runs again from the position it already holds, so preparing its resume needs no checkpoint read.
      * If a replay parks while the start waits for a checkpoint outside the model lock, the start stops waiting for
@@ -2368,6 +2369,25 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     public boolean isPaused(String subscriptionId) {
         return !isRepositioning(subscriptionId) && (pauseRequestedDuringCatchup.containsKey(subscriptionId) || parkedReplays.containsKey(subscriptionId)
                 || (!isReplayingToResume(subscriptionId) && getWrappedSubscriptionModel().isPaused(subscriptionId)));
+    }
+
+    // Answers for the live delegate while it alone delivers for the subscription. Empty while a replay, a handover to
+    // the live delegate or a resume at a given position runs for it, or a pause holds a replay, since this model can't
+    // tell yet when a replayed action and the save after it are done. Asked again after the live delegate answered, so
+    // a replay that began meanwhile makes it empty too
+    @Override
+    public Optional<CompletableFuture<Void>> drained(String subscriptionId) {
+        if (!(getWrappedSubscriptionModel() instanceof DrainingSubscriptions live) || replaysOrHandsOver(subscriptionId)) {
+            return Optional.empty();
+        }
+        Optional<CompletableFuture<Void>> drained = live.drained(subscriptionId);
+        return replaysOrHandsOver(subscriptionId) ? Optional.empty() : drained;
+    }
+
+    private boolean replaysOrHandsOver(String subscriptionId) {
+        return runningCatchupSubscriptions.containsKey(subscriptionId) || isReplayingToResume(subscriptionId)
+                || isRepositioning(subscriptionId) || parkedReplays.containsKey(subscriptionId) || subscribingLive.containsKey(subscriptionId)
+                || pauseRequestedDuringCatchup.containsKey(subscriptionId);
     }
 
     // Whether a resume at a given position runs for subscriptionId, on this model or another child of the same dispatcher
