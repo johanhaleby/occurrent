@@ -1242,7 +1242,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * own, as soon as its own read answers. If a pause, a successful cancel, a stop or a shutdown takes off a queued
      * resume, the start can return while that checkpoint read is still blocked. A {@link #resumeSubscription(String)}
      * of one it is still to resume throws,
-     * as that method describes. The live delegate's own
+     * as that method describes. A subscription made directly on the live delegate and cancelled and subscribed again
+     * there after the turn stays as that subscribe left it only when the live delegate is a
+     * {@link PreparedResumeSubscriptions}, such as a {@code DurableSubscriptionModel}. With any other live delegate that is
+     * best effort, and with every live delegate a pause made directly on it after the turn can still be resumed by this
+     * start. The live delegate's own
      * {@code start(..)} runs under the lock with whatever it reads. A start made on a thread that already holds the
      * lock, from code another start runs such as a {@code StartAt.dynamic} function or the live delegate's
      * {@code start(..)}, starts each checkpoint read on a separate thread. A subscription whose read has returned can
@@ -1421,14 +1425,21 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     static final class OwedResume {
         private final String subscriptionId;
         private final @Nullable Subscribed made;
+        // For a subscription made directly on the live delegate, that delegate as a PreparedResumeSubscriptions and its
+        // registration of the id at the turn, so a cancel and a new subscribe of the id made there since end the resume.
+        // Null for any other live delegate, where that is best effort, see start(boolean)
+        private final @Nullable PreparedResumeSubscriptions liveDelegate;
+        private final PreparedResumeSubscriptions.@Nullable Registration liveRegistration;
         // Per model, its stops and stopReplay() calls and the relaunchParkedReplays() calls begun, at the end of the turn
         private final IdentityHashMap<AbstractCatchupSubscriptionModel, long[]> atTheTurn = new IdentityHashMap<>();
         // Read and written under the owedResumes lock.
         private CompletableFuture<@Nullable AbstractCatchupSubscriptionModel> checkpointChanged = new CompletableFuture<>();
 
-        private OwedResume(String subscriptionId, @Nullable Subscribed made) {
+        private OwedResume(String subscriptionId, @Nullable Subscribed made, SubscriptionModel liveDelegate) {
             this.subscriptionId = subscriptionId;
             this.made = made;
+            this.liveDelegate = made == null ? PreparedResumeSubscriptions.findIn(liveDelegate).orElse(null) : null;
+            this.liveRegistration = this.liveDelegate == null ? null : this.liveDelegate.registrationOf(subscriptionId);
         }
 
         // Whether the resume still belongs to the start that left it, read through any of the models
@@ -1440,7 +1451,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
 
         boolean recordKept(AbstractCatchupSubscriptionModel model) {
             Subscribed now = model.subscribed.get(subscriptionId);
-            return made == null ? now == null : now != null && now.isFromTheSameSubscribeAs(made);
+            if (made != null) {
+                return now != null && now.isFromTheSameSubscribeAs(made);
+            }
+            return now == null && (liveDelegate == null || liveDelegate.registrationOf(subscriptionId) == liveRegistration);
         }
 
         private void end() {
@@ -1629,7 +1643,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         }
 
         private void defer(String subscriptionId, @Nullable Subscribed registration, @Nullable AbstractCatchupSubscriptionModel parkedOn) {
-            OwedResume reserve = new OwedResume(subscriptionId, registration);
+            // The turn for a subscription made directly on the live delegate, since a call made there takes none of this
+            // model's locks
+            OwedResume reserve = new OwedResume(subscriptionId, registration, getWrappedSubscriptionModel());
             CompletableFuture<@Nullable ResumeRead> nestedRead = readsBegan == null && parkedOn == null ? new CompletableFuture<>() : null;
             boolean checkLiveRegistration;
             synchronized (owedResumes) {
