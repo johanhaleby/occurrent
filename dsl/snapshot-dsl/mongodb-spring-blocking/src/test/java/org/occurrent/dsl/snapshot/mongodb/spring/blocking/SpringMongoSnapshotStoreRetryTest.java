@@ -28,6 +28,7 @@ import com.mongodb.event.CommandFailedEvent;
 import com.mongodb.event.CommandListener;
 import com.mongodb.event.CommandStartedEvent;
 import com.mongodb.event.CommandSucceededEvent;
+import org.bson.Document;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayNameGeneration;
@@ -92,7 +93,7 @@ class SpringMongoSnapshotStoreRetryTest {
                 .addCommandListener(new CommandListener() {
                     @Override
                     public void commandStarted(CommandStartedEvent event) {
-                        if (COLLECTION.equals(event.getCommand().get(event.getCommandName()) instanceof org.bson.BsonString name ? name.getValue() : null)) {
+                        if (isOnTheSnapshotCollection(event)) {
                             commandsStarted.computeIfAbsent(event.getCommandName(), command -> new AtomicInteger()).incrementAndGet();
                         }
                     }
@@ -299,17 +300,41 @@ class SpringMongoSnapshotStoreRetryTest {
     @Test
     void the_store_made_without_a_strategy_throws_an_operation_timeout_after_one_attempt() {
         // The fail point holds only the first find, so an attempt after the timeout would find the snapshot, and the call failing shows there was none
+        AtomicInteger findsStarted = new AtomicInteger();
         try (MongoClient timingOutClient = MongoClients.create(MongoClientSettings.builder().applyConnectionString(connectionString)
-                .retryReads(false).retryWrites(false).timeout(300, TimeUnit.MILLISECONDS).build())) {
+                .retryReads(false).retryWrites(false).timeout(300, TimeUnit.MILLISECONDS)
+                .addCommandListener(new CommandListener() {
+                    @Override
+                    public void commandStarted(CommandStartedEvent event) {
+                        if ("find".equals(event.getCommandName()) && isOnTheSnapshotCollection(event)) {
+                            findsStarted.incrementAndGet();
+                        }
+                    }
+                }).build())) {
             SpringMongoSnapshotStore<String> store = new SpringMongoSnapshotStore<>(new MongoTemplate(timingOutClient, requireNonNull(connectionString.getDatabase())), String.class, COLLECTION);
             // Saved without the 300 ms timeout, which a slow runner can exceed
             storeWith(RetryStrategy.none()).save(KEY, SNAPSHOT);
+            // Opens a pooled connection under a long timeout, so connection setup does not use up the 300 ms of the find
+            timingOutClient.getDatabase("admin").withTimeout(30, TimeUnit.SECONDS).runCommand(new Document("ping", 1));
+            long timesEnteredBefore = turnOffFailPointAndCountTimesEntered();
             FailPoint.blocking(client, "find", FailPoint.times(1), 3_000);
 
             assertThatThrownBy(() -> store.findLatest(KEY))
                     .isInstanceOf(UncategorizedMongoDbException.class)
                     .hasCauseInstanceOf(MongoOperationTimeoutException.class);
+            assertThat(findsStarted).hasValue(1);
+            assertThat(turnOffFailPointAndCountTimesEntered() - timesEnteredBefore).as("finds held by the fail point").isEqualTo(1);
         }
+    }
+
+    // The count MongoDB answers with covers the whole life of the server, so only a difference between two counts says something about one test
+    private long turnOffFailPointAndCountTimesEntered() {
+        Document answer = client.getDatabase("admin").runCommand(new Document("configureFailPoint", "failCommand").append("mode", "off"));
+        return ((Number) requireNonNull(answer.get("count"))).longValue();
+    }
+
+    private static boolean isOnTheSnapshotCollection(CommandStartedEvent event) {
+        return event.getCommand().get(event.getCommandName()) instanceof org.bson.BsonString name && COLLECTION.equals(name.getValue());
     }
 
     private SpringMongoSnapshotStore<String> storeWith(RetryStrategy retryStrategy) {
