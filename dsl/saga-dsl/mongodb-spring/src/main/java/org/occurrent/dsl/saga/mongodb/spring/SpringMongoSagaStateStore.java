@@ -805,17 +805,54 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
                 // A Mongo limit of 0 means no limit
                 throw new IllegalArgumentException("limit must be positive, was " + limit);
             }
-            Query query = Query.query(where(SKIPPED_SAGA_ID).is(Objects.requireNonNull(sagaId, "sagaId cannot be null"))
-                            .and(SKIPPED_QUARANTINE_ID).is(Objects.requireNonNull(quarantineId, "quarantineId cannot be null")))
-                    .with(Sort.by(Sort.Direction.ASC, SKIPPED_SEQ, SKIPPED_KEY))
-                    .limit(limit);
+            Query query = recordsQuery(sagaId, quarantineId).limit(limit);
             Supplier<List<Document>> read = () -> mongoOperations.find(majorityRead(query), Document.class, skippedInputsCollectionName);
             CodecRegistry codecs = skippedInputCodecs();
-            ChunkReader chunks = (keyFilter, count) -> retried(() -> mongoOperations.find(majorityRead(Query.query(where(SKIPPED_SAGA_ID).is(keyFilter.get(SKIPPED_SAGA_ID))
-                            .and(SKIPPED_QUARANTINE_ID).is(keyFilter.get(SKIPPED_QUARANTINE_ID)).and(SKIPPED_KEY).is(keyFilter.get(SKIPPED_KEY)).and(CHUNK_INDEX).lt(count))
-                    .with(Sort.by(Sort.Direction.ASC, CHUNK_INDEX))), Document.class, skippedInputChunksCollectionName));
-            return retried(read).stream().map(record -> toSkippedInput(whole(record, chunks, codecs))).toList();
+            return retried(read).stream().map(record -> toSkippedInput(whole(record, chunkReader(), codecs))).toList();
         });
+    }
+
+    // Only the seq and key of each record are read, so a record whose chunks are missing or whose event doesn't decode
+    // is listed as well
+    @Override
+    public List<StoredSagaWithFirstSkippedInputKey.RecordKey> findSkippedInputKeys(String sagaId, String quarantineId, int limit) {
+        return joiningCallersTransaction(() -> {
+            if (limit < 1) {
+                // A Mongo limit of 0 means no limit
+                throw new IllegalArgumentException("limit must be positive, was " + limit);
+            }
+            Query query = recordsQuery(sagaId, quarantineId).limit(limit);
+            query.fields().include(SKIPPED_SEQ, SKIPPED_KEY);
+            Supplier<List<Document>> read = () -> mongoOperations.find(majorityRead(query), Document.class, skippedInputsCollectionName);
+            return retried(read).stream()
+                    .map(record -> new StoredSagaWithFirstSkippedInputKey.RecordKey(((Number) record.get(SKIPPED_SEQ)).longValue(), record.getString(SKIPPED_KEY)))
+                    .toList();
+        });
+    }
+
+    @Override
+    public Optional<SkippedInput> findSkippedInput(String sagaId, String quarantineId, String key) {
+        return joiningCallersTransaction(() -> {
+            Query query = Query.query(where(SKIPPED_SAGA_ID).is(Objects.requireNonNull(sagaId, "sagaId cannot be null"))
+                    .and(SKIPPED_QUARANTINE_ID).is(Objects.requireNonNull(quarantineId, "quarantineId cannot be null"))
+                    .and(SKIPPED_KEY).is(Objects.requireNonNull(key, "key cannot be null"))).limit(1);
+            Supplier<List<Document>> read = () -> mongoOperations.find(majorityRead(query), Document.class, skippedInputsCollectionName);
+            CodecRegistry codecs = skippedInputCodecs();
+            return retried(read).stream().findFirst().map(record -> toSkippedInput(whole(record, chunkReader(), codecs)));
+        });
+    }
+
+    // The records of sagaId under quarantineId, in SkippedInput.ORDER
+    private static Query recordsQuery(String sagaId, String quarantineId) {
+        return Query.query(where(SKIPPED_SAGA_ID).is(Objects.requireNonNull(sagaId, "sagaId cannot be null"))
+                        .and(SKIPPED_QUARANTINE_ID).is(Objects.requireNonNull(quarantineId, "quarantineId cannot be null")))
+                .with(Sort.by(Sort.Direction.ASC, SKIPPED_SEQ, SKIPPED_KEY));
+    }
+
+    private ChunkReader chunkReader() {
+        return (keyFilter, count) -> retried(() -> mongoOperations.find(majorityRead(Query.query(where(SKIPPED_SAGA_ID).is(keyFilter.get(SKIPPED_SAGA_ID))
+                        .and(SKIPPED_QUARANTINE_ID).is(keyFilter.get(SKIPPED_QUARANTINE_ID)).and(SKIPPED_KEY).is(keyFilter.get(SKIPPED_KEY)).and(CHUNK_INDEX).lt(count))
+                .with(Sort.by(Sort.Direction.ASC, CHUNK_INDEX))), Document.class, skippedInputChunksCollectionName));
     }
 
     // Reads the chunks under keyFilter whose index is below count, in the order of their index
@@ -1848,6 +1885,11 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
      * when it has the same stored creation time.
      * If the read finds no instance, the store still sends a majority write that matches nothing.
      * <p>
+     * On a replica set the store deletes every instance in a transaction with its records under
+     * {@link SagaStateStoreSkippedInputs#HOLD_ID}, whether it has started or not, so an election that rolls back a fold
+     * of those records cannot bring them back for an instance that is gone. On a standalone server, which writes no
+     * record under {@code HOLD_ID}, an instance without a quarantine id goes in a write of its own.
+     * <p>
      * For an instance with a quarantine id, the store logs a warning that names the instance, the quarantine id and the
      * number of records it deletes with it. Inside a MongoDB transaction of the caller's, it logs it before the caller
      * commits, so a rollback can leave a warning for a delete that was never kept. Outside such a transaction, it logs
@@ -1863,14 +1905,27 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
             Bson selectedInstance = selected == null
                     ? Filters.and(byId, Filters.exists(ID, false))
                     : Filters.and(byId, instanceOf(selected));
-            // An instance without a quarantine id has no skipped inputs, so it goes in a write of its own, which needs no
-            // replica set. A retry after a timed out attempt that deleted the document on the primary deletes nothing, and
-            // MongoDB still waits for a majority to have everything the primary has before it returns, that deletion included
-            Bson withoutQuarantineId = Filters.and(selectedInstance, Filters.eq(FAILURE_QUARANTINE_ID, null));
-            if (retried(() -> writeDurably(collectionName, collection -> collection.deleteOne(withoutQuarantineId)).getDeletedCount()) > 0) {
-                return null;
+            // On a replica set every instance goes in the transaction below, with its records under HOLD_ID, started or
+            // not. A started instance can still hold records when the fold of its held events had not committed. A check
+            // that it holds none can read a fold that committed on the primary alone, and an election can then roll that
+            // fold back and bring its records back for an instance that is gone. A transaction that commits at majority
+            // has every earlier write of its primary at majority too, so the fold it read can no longer be rolled back.
+            // One that runs on a new primary after such a rollback reads the records the rollback restored and deletes
+            // them with the instance. A standalone server
+            // writes no record under HOLD_ID, since that takes a transaction, so there an instance without a quarantine
+            // id goes in a write of its own. So does a delete whose read found no instance. A retry after a timed out
+            // attempt that deleted the document on the primary deletes nothing, and MongoDB still waits for a majority
+            // to have everything the primary has before it returns, that deletion included
+            if (deployment == MongoDeployment.OTHER || selected == null) {
+                Bson withoutQuarantineId = Filters.and(selectedInstance, Filters.eq(FAILURE_QUARANTINE_ID, null));
+                if (retried(() -> writeDurably(collectionName, collection -> collection.deleteOne(withoutQuarantineId)).getDeletedCount()) > 0) {
+                    return null;
+                }
             }
-            if (selected == null || findOnPrimary(selectedInstance) == null) {
+            // On a replica set a second read that finds the instance gone could read another delete that only the
+            // primary has, and return before a majority has it. The transaction's commit waits for a majority to have
+            // what its snapshot read, so it runs even when the instance is gone by then
+            if (selected == null || (deployment == MongoDeployment.OTHER && findOnPrimary(selectedInstance) == null)) {
                 return null;
             }
             FindOneAndDeleteOptions quarantineIdOnly = new FindOneAndDeleteOptions().projection(Projections.include(FAILURE_QUARANTINE_ID));
@@ -1882,6 +1937,10 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
                 String quarantineId = removed == null ? null : removed.getString(FAILURE_QUARANTINE_ID);
                 deletedQuarantineId.set(quarantineId);
                 deletedRecords.set(quarantineId == null ? 0 : deleteRecords(database, quarantineFilter(sagaId, quarantineId)));
+                // Only when the instance went, so a delete that lost to a newer incarnation leaves its held records alone
+                if (removed != null) {
+                    deleteRecords(database, quarantineFilter(sagaId, HOLD_ID));
+                }
                 return true;
             });
             // Inside a transaction of the caller's this logs a delete the caller may still roll back, so the message

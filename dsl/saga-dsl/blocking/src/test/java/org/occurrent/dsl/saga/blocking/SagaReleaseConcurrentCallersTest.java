@@ -217,14 +217,17 @@ class SagaReleaseConcurrentCallersTest {
     }
 
     @Test
-    void a_release_call_reading_the_instance_before_the_start_event_is_replayed_does_not_discard_the_input_recorded_after_it() throws Exception {
+    void a_release_call_reading_the_instance_before_the_start_event_is_replayed_does_not_discard_the_input_held_after_it() throws Exception {
         PollerRacingStore store = new PollerRacingStore();
         SagaExecution<OrderEvent, Order, Object> execution = execution(store);
         placedFails = true;
         quarantineOn(execution, append(new OrderPlaced(nextEventId(), ORDER)));
         String quarantineId = instance().quarantineId();
         execution.onCloudEvent(append(new ItemAdded(nextEventId(), ORDER, "r1")));
-        assertThat(inMemory.findSkippedInputs(ORDER, quarantineId, Integer.MAX_VALUE)).as("the input it was quarantined on and r1").hasSize(2);
+        assertAll(
+                () -> assertThat(inMemory.findSkippedInputs(ORDER, quarantineId, Integer.MAX_VALUE)).as("the input it was quarantined on").hasSize(1),
+                () -> assertThat(inMemory.findSkippedInputs(ORDER, SagaStateStoreSkippedInputs.HOLD_ID, Integer.MAX_VALUE)).as("r1, held until the instance starts").hasSize(1)
+        );
         placedFails = false;
 
         CompletableFuture<ReleaseResult> r = CompletableFuture.supplyAsync(() -> {
@@ -236,17 +239,21 @@ class SagaReleaseConcurrentCallersTest {
             store.p = Thread.currentThread();
             return execution.release(ORDER);
         });
-        ReleaseResult rResult = r.get(10, TimeUnit.SECONDS);
         ReleaseResult pResult = p.get(10, TimeUnit.SECONDS);
+        store.pFinished.countDown();
+        ReleaseResult rResult = r.get(10, TimeUnit.SECONDS);
 
         SagaEnvelope<Order> after = instance();
         String evidence = "R returned " + rResult + ", P returned " + pResult + ", status " + after.status() + ", started " + after.started()
-                          + ", items " + after.state().items() + ", dispatched " + dispatched + ", records left: " + recordsLeft(quarantineId);
+                          + ", items " + after.state().items() + ", dispatched " + dispatched + ", records left: " + recordsLeft(quarantineId)
+                          + ", held records left: " + recordsLeft(SagaStateStoreSkippedInputs.HOLD_ID);
         assertAll(
                 () -> assertThat(rResult).as("R. " + evidence).isEqualTo(ReleaseResult.RELEASED),
                 () -> assertThat(pResult).as("P. " + evidence).isEqualTo(ReleaseResult.RELEASED),
-                () -> assertThat(after.state().items()).as("the input recorded after the start event is applied once. " + evidence).containsExactly("r1"),
-                () -> assertThat(dispatched).as("its command is dispatched at least once and only its command. " + evidence).isNotEmpty().containsOnly(new Pack(ORDER, "r1"))
+                () -> assertThat(after.state().items()).as("the input held after the start event is applied once. " + evidence).containsExactly("r1"),
+                () -> assertThat(dispatched).as("its command is dispatched once and only its command. " + evidence).containsExactly(new Pack(ORDER, "r1")),
+                () -> assertThat(inMemory.findSkippedInputs(ORDER, quarantineId, Integer.MAX_VALUE)).as("no record is left. " + evidence).isEmpty(),
+                () -> assertThat(inMemory.findSkippedInputs(ORDER, SagaStateStoreSkippedInputs.HOLD_ID, Integer.MAX_VALUE)).as("no held record is left. " + evidence).isEmpty()
         );
     }
 
@@ -576,17 +583,16 @@ class SagaReleaseConcurrentCallersTest {
     }
 
     // Call order: R starts the release and waits, P reads the releasing instance with its start record and waits before it
-    // uses it, R replays the start event, deletes its record and reads the record after it and waits, P replays the start
-    // record it read, loses, reads again, replays the record after it, deletes it, and the two finish
+    // uses it, R replays the start event, deletes its record and waits, P replays the start record it read, loses, reads
+    // again, folds the held input, ends the quarantine and returns, and R finishes
     private final class PollerRacingStore extends DelegatingStore {
         volatile @Nullable Thread r;
         volatile @Nullable Thread p;
         final CountDownLatch rHasStartedTheRelease = new CountDownLatch(1);
         final CountDownLatch pHasReadTheInstance = new CountDownLatch(1);
         final CountDownLatch rDeletedTheStartRecord = new CountDownLatch(1);
-        final CountDownLatch pDeletedItsRecord = new CountDownLatch(1);
+        final CountDownLatch pFinished = new CountDownLatch(1);
         private final AtomicInteger rWrites = new AtomicInteger();
-        private final AtomicBoolean rPaused = new AtomicBoolean();
         private final AtomicInteger pReads = new AtomicInteger();
 
         private boolean isR() {
@@ -615,11 +621,6 @@ class SagaReleaseConcurrentCallersTest {
                 pHasReadTheInstance.countDown();
                 await(rDeletedTheStartRecord);
             }
-            // R waits once, on its first read that finds a record after the start record, and keeps what it read
-            if (isR() && !rPaused.get() && found.map(StoredSagaWithFirstSkippedInput::firstSkippedInput).filter(first -> first.seq() > 0).isPresent()
-                && rPaused.compareAndSet(false, true)) {
-                await(pDeletedItsRecord);
-            }
             return found;
         }
 
@@ -628,9 +629,7 @@ class SagaReleaseConcurrentCallersTest {
             boolean saved = super.compareAndSaveReplayed(saga, expectedVersion, quarantineId, replayed);
             if (isR() && replayed.seq() == 0) {
                 rDeletedTheStartRecord.countDown();
-            }
-            if (isP() && replayed.seq() > 0) {
-                pDeletedItsRecord.countDown();
+                await(pFinished);
             }
             return saved;
         }

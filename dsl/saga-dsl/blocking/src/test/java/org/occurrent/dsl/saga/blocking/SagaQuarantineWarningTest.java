@@ -145,23 +145,25 @@ class SagaQuarantineWarningTest {
         assertAll(
                 () -> assertThat(thrown).isInstanceOf(IllegalStateException.class),
                 () -> assertThat(thrown).hasMessageContaining("SagaStateStoreSkippedInputs"),
-                () -> assertThat(thrown).hasMessageContaining("SagaRunnerConfig.disableQuarantine()"),
+                () -> assertThat(thrown).hasMessageContaining("hold an event that arrives before its start event"),
+                () -> assertThat(thrown).hasMessageContaining("record the inputs it skips while quarantined"),
                 () -> assertThat(model.subscribed).isZero()
         );
     }
 
     @Test
-    void starts_with_a_store_that_cannot_record_skipped_inputs_when_quarantine_is_switched_off() {
+    void refuses_to_start_when_quarantine_is_switched_off_and_the_store_cannot_record_skipped_inputs() {
         RecordingModel model = new RecordingModel();
 
-        SagaRunner.<OrderEvent, ShipOrder>agnostic(model, converter)
+        Throwable thrown = catchThrowable(() -> SagaRunner.<OrderEvent, ShipOrder>agnostic(model, converter)
                 .run("orders", saga(), new StoreWithoutSkippedInputs<>(), c -> {
-                }, null, SagaRunnerConfig.defaults().disableQuarantine())
-                .close();
+                }, null, SagaRunnerConfig.defaults().disableQuarantine()));
 
         assertAll(
-                () -> assertThat(model.subscribed).isEqualTo(1),
-                () -> assertThat(warnings()).isEmpty()
+                () -> assertThat(thrown).isInstanceOf(IllegalStateException.class),
+                () -> assertThat(thrown).hasMessageContaining("SagaStateStoreSkippedInputs"),
+                () -> assertThat(thrown).hasMessageContaining("hold an event that arrives before its start event"),
+                () -> assertThat(model.subscribed).isZero()
         );
     }
 
