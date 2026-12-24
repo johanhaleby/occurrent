@@ -459,7 +459,10 @@ final class NamedCatchupSupport {
     // and by the wrapped model once it has paused the subscription a takeover was registered for. Runs nothing when
     // the replay was cancelled or launched already. A start(true) unparks and launches every parked replay in
     // catchingUp, which holds no replay of a subscribe that own(..) has not accepted, so a stop() and a start(true)
-    // between the put and this run the first launch themselves.
+    // between the put and this run the first launch themselves. The calling thread subscribes the replay, so a reader
+    // and action that complete synchronously run on it. That is the subscriber's thread for a subscribe, the thread
+    // that committed or resumed for a decision made there, and a boundedElastic thread of its own for a decision made
+    // after a start(true), see decideAfterStart, so a start never runs a takeover replay's reader.
     private void launchIfPending(CatchupState state) {
         Object launched;
         synchronized (state) {
@@ -1396,11 +1399,11 @@ final class NamedCatchupSupport {
     // Once the last start(true) under way returned, decides the proposal of every id, and still decides the other ids
     // when the decision of one throws. The exception the wrapped start threw stays the one the start throws, with each
     // distinct failure of a decision suppressed on it, and one exception thrown for several ids is attached once, since
-    // an exception cannot suppress itself. Adds the replays the decisions launch to launches, which the start runs once
-    // it released the pauses it held, and answers the failure as decideAfterStart does, or null when a start is still
-    // under way.
-    private @Nullable Throwable startEnded(@Nullable Throwable startFailure, List<Runnable> launches) {
-        return startEnds() ? decideAfterStart(startFailure, launches) : null;
+    // an exception cannot suppress itself. Adds the replays the decisions launch to takeOvers, which the start hands off
+    // its thread once it released the pauses it held, and answers the failure as decideAfterStart does, or null when a
+    // start is still under way.
+    private @Nullable Throwable startEnded(@Nullable Throwable startFailure, List<Runnable> takeOvers) {
+        return startEnds() ? decideAfterStart(startFailure, takeOvers::add) : null;
     }
 
     // A start of a model that runs several routes over one wrapped model, each with a support of its own. Every route's
@@ -1449,16 +1452,16 @@ final class NamedCatchupSupport {
         }
     }
 
-    // Decides the proposal of every id, and still decides the other ids when the decision of one throws. Adds the
-    // replays the decisions launch to launches instead of launching them, since a replay can run its reader on this
-    // thread and block it, and every route decides before launchAll runs the first. Answers failure, the first failure
-    // of a decision when failure is null, with each other distinct failure of a decision suppressed on it.
-    @Nullable Throwable decideAfterStart(@Nullable Throwable failure, List<Runnable> launches) {
+    // Decides the proposal of every id, and still decides the other ids when the decision of one throws. Gives the launch
+    // of each replay a decision launches to launchTakeOver as soon as that decision returns, never running it here, since
+    // a replay can run its reader on this thread and block it. Answers failure, the first failure of a decision or of
+    // launchTakeOver when failure is null, with each other distinct one suppressed on it.
+    @Nullable Throwable decideAfterStart(@Nullable Throwable failure, Consumer<Runnable> launchTakeOver) {
         for (String subscriptionId : owned.keySet()) {
             try {
                 CatchupState launched = decideAfterReopensWithoutLaunch(subscriptionId, null);
                 if (launched != null) {
-                    launches.add(() -> launchIfPending(launched));
+                    launchTakeOver.accept(() -> launchIfPending(launched));
                 }
             } catch (RuntimeException | Error e) {
                 failure = withFailure(failure, e);
@@ -1477,6 +1480,26 @@ final class NamedCatchupSupport {
             }
         }
         return failure;
+    }
+
+    // Hands every launch off this thread, and still hands off the others when one is refused. Answers failure as
+    // decideAfterStart does.
+    static @Nullable Throwable launchAllOffThisThread(List<Runnable> launches, @Nullable Throwable failure) {
+        for (Runnable launch : launches) {
+            try {
+                launchOffThisThread(launch);
+            } catch (RuntimeException | Error e) {
+                failure = withFailure(failure, e);
+            }
+        }
+        return failure;
+    }
+
+    // On boundedElastic, where this module already runs a handover a start woke, so a reader that blocks holds only
+    // its own thread. What the launch throws there goes to Reactor's error handling of that thread, not to the start.
+    // Throws when boundedElastic refuses the task.
+    static void launchOffThisThread(Runnable launch) {
+        Schedulers.boundedElastic().schedule(launch);
     }
 
     static Throwable withFailure(@Nullable Throwable failure, Throwable e) {
@@ -1685,8 +1708,8 @@ final class NamedCatchupSupport {
         }
     }
 
-    // A start of one route of a model that runs several routes over one wrapped model. Adds the replays this start
-    // launches to launches instead of running them, so the model runs them once every route has started, since a replay
+    // A start of one route of a model that runs several routes over one wrapped model. Adds the parked replays this start
+    // unparks to launches instead of running them, so the model runs them once every route has started, since a replay
     // can run its reader or action on this thread and block it before a later route clears its stopped flag and claims
     // its parked replays.
     void startDeferringLaunches(boolean resumeSubscriptionsAutomatically, List<Runnable> launches) {
@@ -1705,8 +1728,9 @@ final class NamedCatchupSupport {
         Set<CatchupState> unpaused = Collections.newSetFromMap(new IdentityHashMap<>());
         // The handovers to wake once no start holds their pause
         List<Sinks.Empty<Void>> woken = new ArrayList<>();
-        // The takeover replays the decisions after this start launch, then the parked replays this start unparks, run once
-        // this start released every pause it held
+        // The takeover replays the decisions after this start launch, handed off this thread, then the parked replays
+        // this start unparks, run on it, both once this start released every pause it held
+        List<Runnable> takeOvers = new ArrayList<>();
         List<Runnable> launches = new ArrayList<>();
         Throwable startFailure = null;
         Throwable decisionFailure = null;
@@ -1739,7 +1763,7 @@ final class NamedCatchupSupport {
                     throw e;
                 } finally {
                     if (resumeSubscriptionsAutomatically) {
-                        decisionFailure = startEnded(null, launches);
+                        decisionFailure = startEnded(null, takeOvers);
                     }
                 }
             } finally {
@@ -1759,14 +1783,16 @@ final class NamedCatchupSupport {
             }
         } finally {
             // Once every pause and proposal is decided and every launch claimed. A woken handover goes on on
-            // boundedElastic, so it doesn't wait for a replay launched below, and no launch waits for it. The launches
-            // run on this thread, one after the other, as in 0.34.0, so a replay whose reader or action blocks this
-            // thread holds the launch of the next one. Deferred, the model of several routes runs them the same way once
-            // every route has started.
+            // boundedElastic, so it doesn't wait for a replay launched below, and no launch waits for it. Each takeover
+            // goes to a thread of its own first, so a replay that blocks holds up neither this start nor a takeover. The
+            // parked replays then run on this thread, one after the other, as in 0.34.0, so a replay whose reader or
+            // action blocks this thread holds the launch of the next one. Deferred, the model of several routes runs
+            // them the same way once every route has started.
             woken.forEach(Sinks.Empty::tryEmitEmpty);
             // The wrapped start's own exception stays the one this start throws, with the others suppressed on it
             Throwable failure = startFailure == null || decisionFailure == null ? startFailure : withFailure(startFailure, decisionFailure);
             failure = failure == null ? decisionFailure : failure;
+            failure = launchAllOffThisThread(takeOvers, failure);
             if (deferred == null) {
                 failure = launchAll(launches, failure);
             } else {

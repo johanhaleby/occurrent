@@ -53,6 +53,7 @@ import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -72,9 +73,9 @@ import static org.junit.jupiter.api.Assertions.assertAll;
  * A start(true) holds the pause of a replay that finishes inside the wrapped start, so that replay waits to hand over.
  * The start, or a pause of that held pause, wakes it, and it hands over on boundedElastic, so the call that woke it
  * neither runs nor waits for its live subscribe or its action. Another subscription's takeover, committed while the
- * start was under way, is decided and launched once the wrapped start returned, and the takeover's replay runs on the
- * thread of the start. Neither of them holds up the other, and a woken handover that runs only after shutdown() hands
- * over nothing.
+ * start was under way, is decided once the wrapped start returned and launched on boundedElastic once the start let
+ * go of the pauses it held, so the takeover's replay runs off the thread of the start. Neither of them holds up the
+ * other, and a woken handover that runs only after shutdown() hands over nothing.
  */
 @DisplayName("ReactorCatchupHandOverWokenByAStart")
 @DisplayNameGeneration(ReplaceUnderscores.class)
@@ -129,7 +130,7 @@ class ReactorCatchupHandOverWokenByAStartTest {
     }
 
     @Test
-    void a_handover_a_start_woke_attaches_to_live_delivery_while_a_takeover_the_start_launched_blocks_the_thread_of_the_start_in_its_reader() throws InterruptedException {
+    void a_handover_a_start_woke_attaches_to_live_delivery_while_a_takeover_the_start_launched_blocks_in_its_reader_off_the_thread_of_the_start() throws InterruptedException {
         // Given a subscription whose live start a run that is still open reports lost, and whose takeover replay blocks
         // in its read, and a paused replay of another subscription that gets a live event as its handover subscribes
         BlockingAction heldAction = new BlockingAction(cloudEvent -> false);
@@ -150,9 +151,9 @@ class ReactorCatchupHandOverWokenByAStartTest {
             start.start();
             awaitLatch(takeoverReadBlocked, "the takeover of " + LOSING + " never read");
 
-            // Then the handover the start woke gets the live event while that read still blocks the thread of the start
+            // Then the handover the start woke gets the live event while that read still blocks, off the thread of the start
             assertAll(
-                    () -> assertThat(takeoverReadThread.get()).as("the thread the takeover of " + LOSING + " reads on").isSameAs(start),
+                    () -> assertThat(takeoverReadThread.get()).as("the thread the takeover of " + LOSING + " reads on").isNotNull().isNotSameAs(start),
                     () -> await().atMost(DEADLINE).untilAsserted(() -> assertThat(heldAction.received)
                             .as("events the action of " + HELD + " got while the takeover of " + LOSING + " blocks in its read").contains(LIVE_EVENT))
             );
@@ -169,7 +170,7 @@ class ReactorCatchupHandOverWokenByAStartTest {
     }
 
     @Test
-    void a_start_that_threw_lets_go_of_the_pause_it_held_while_a_takeover_it_launched_blocks_the_thread_of_the_start_in_its_reader() throws InterruptedException {
+    void a_start_that_threw_lets_go_of_the_pause_it_held_while_a_takeover_it_launched_blocks_in_its_reader() throws InterruptedException {
         // Given a subscription whose live start a run that is still open reports lost, and whose takeover replay blocks
         // in its read, and a paused replay of another subscription that finishes while the start holds its pause
         TwoSubscriptions given = new TwoSubscriptions(cloudEvent -> Mono.empty(), new BlockingAction(cloudEvent -> false));
@@ -191,7 +192,7 @@ class ReactorCatchupHandOverWokenByAStartTest {
             start.start();
             awaitLatch(takeoverReadBlocked, "the takeover of " + LOSING + " never read");
 
-            // Then the pause the start held is let go while that read still blocks the thread of the start
+            // Then the pause the start held is let go while that read still blocks
             assertAll(
                     () -> assertThat(pausedWhileTheStartHeldIt.get()).as("isPaused(" + HELD + ") while the start held the pause").isFalse(),
                     () -> await().atMost(DEADLINE).untilAsserted(() -> assertThat(given.catchup.isPaused(HELD))
@@ -707,6 +708,40 @@ class ReactorCatchupHandOverWokenByAStartTest {
         }
     }
 
+    @Test
+    void a_takeover_replay_that_blocks_in_its_read_holds_up_neither_the_other_takeover_replay_of_the_start_nor_the_start() throws InterruptedException {
+        // Given two subscriptions whose takeovers commit during one wrapped start, and a read that blocks the thread of
+        // the first takeover replay to read
+        TwoTakeOvers given = new TwoTakeOvers();
+        CountDownLatch readBlocked = new CountDownLatch(1);
+        CountDownLatch releaseRead = new CountDownLatch(1);
+        given.gatedReader.beforeTheNextRead = () -> {
+            readBlocked.countDown();
+            awaitInside(releaseRead, "the read of the takeover was never released");
+        };
+
+        Thread start = new Thread(() -> run(() -> given.catchup.start(true), given.startFailure), "start");
+        try {
+            // When the model is started, resuming every subscription, and a takeover replay blocks in its read
+            start.start();
+            awaitLatch(readBlocked, "no takeover replay of the start read");
+            start.join(DEADLINE.toMillis());
+            boolean startReturnedWhileTheReadBlocks = !start.isAlive();
+
+            // Then the other takeover replay reads the history, and the start returns, while that read still blocks
+            assertAll(
+                    () -> await().atMost(DEADLINE).untilAsserted(() -> assertThat(given.historiesRead)
+                            .as("subscriptions whose takeover replay read the history while the other takeover replay blocks in its read").hasSize(1)),
+                    () -> assertThat(startReturnedWhileTheReadBlocks).as("whether the start returned while a takeover replay blocks in its read").isTrue()
+            );
+        } finally {
+            releaseRead.countDown();
+            start.join(BLOCKED_DEADLINE.toMillis());
+            given.catchup.shutdown();
+        }
+        assertThat(given.startFailure.get()).as("failure of the start").isNull();
+    }
+
     // Whether a handover waits for the monitor of pendingPause, which the calling thread holds
     private static boolean isHandingOverBlockedOn(Object pendingPause) {
         for (ThreadInfo thread : ManagementFactory.getThreadMXBean().dumpAllThreads(false, false)) {
@@ -868,7 +903,48 @@ class ReactorCatchupHandOverWokenByAStartTest {
         }
     }
 
-    // Runs beforeTheNextRead once, on the thread that subscribes to the next read
+    // FIRST and SECOND handed over, and a run that is still open reports the live start of each lost. The next wrapped
+    // start pauses each reporting run and runs what it answered after the pause, so both takeovers commit during that
+    // start and are decided once it returned.
+    private static final class TwoTakeOvers {
+        final ScriptedReader reader = new ScriptedReader();
+        final GatedReader gatedReader = new GatedReader(reader);
+        final RunReportingModel wrapped = new RunReportingModel();
+        final ReactorStreamCatchupSubscriptionModel catchup = new ReactorStreamCatchupSubscriptionModel(wrapped, gatedReader);
+        // The subscriptions whose replay read its history once the losses were reported
+        final Set<String> historiesRead = ConcurrentHashMap.newKeySet();
+        final AtomicReference<@Nullable Throwable> startFailure = new AtomicReference<>();
+
+        TwoTakeOvers() {
+            for (String subscriptionId : List.of(FIRST, SECOND)) {
+                catchup.subscribe(subscriptionId, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), cloudEvent -> Mono.empty())
+                        .waitUntilStarted().block(DEADLINE);
+            }
+            await().atMost(DEADLINE).until(() -> !catchup.isCatchingUp(FIRST) && !catchup.isCatchingUp(SECOND));
+            HistoryLossHandling.TakeOver first = report(wrapped, FIRST, wrapped.positionOf(FIRST), new Run());
+            HistoryLossHandling.TakeOver second = report(wrapped, SECOND, wrapped.positionOf(SECOND), new Run());
+            for (String subscriptionId : List.of(FIRST, SECOND)) {
+                catchup.listenForCatchup(subscriptionId, new CatchupListener() {
+                    @Override
+                    public void catchupStarted(Object episode) {
+                    }
+
+                    @Override
+                    public void historyRead(Object episode) {
+                        historiesRead.add(subscriptionId);
+                    }
+                });
+            }
+            wrapped.beforeTheNextStart = () -> {
+                wrapped.pauseSubscription(FIRST);
+                first.afterPause().run();
+                wrapped.pauseSubscription(SECOND);
+                second.afterPause().run();
+            };
+        }
+    }
+
+    // Runs beforeTheNextRead once, on the thread that subscribes to the next read, also when reads subscribe at once
     private static final class GatedReader implements UnscopedPositionOrderedReader {
         private final ScriptedReader reader;
         volatile Runnable beforeTheNextRead = () -> {
@@ -883,9 +959,12 @@ class ReactorCatchupHandOverWokenByAStartTest {
         @Override
         public Flux<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
             return Flux.defer(() -> {
-                Runnable before = beforeTheNextRead;
-                beforeTheNextRead = () -> {
-                };
+                Runnable before;
+                synchronized (this) {
+                    before = beforeTheNextRead;
+                    beforeTheNextRead = () -> {
+                    };
+                }
                 before.run();
                 Flux<CloudEvent> events = reader.readInPositionOrder(filter, range);
                 return yieldsNothing ? events.filter(event -> false) : events;
