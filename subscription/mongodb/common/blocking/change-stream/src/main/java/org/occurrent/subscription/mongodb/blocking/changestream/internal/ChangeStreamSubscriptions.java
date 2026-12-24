@@ -112,7 +112,8 @@ import static org.occurrent.retry.internal.RetryExecution.executeWithRetry;
  * they hold it. Nothing waits for an action to return, or for the executor to shut down, while it holds the monitor
  * or a lock of this class, since a virtual thread that waits in a monitor keeps its carrier thread on JDK 21 to 23. So
  * a pause returns the wait for the running action to the model, which runs it once it has let go of its monitor. A
- * pause, a cancel and a shutdown still close the cursor with the monitor held.
+ * pause and a cancel return the close of the cursor to the model the same way, since a close waits for the server,
+ * and a stop, a shutdown and a run that pauses itself close their cursors once they have let go of the monitor.
  */
 @NullMarked
 public final class ChangeStreamSubscriptions {
@@ -180,6 +181,14 @@ public final class ChangeStreamSubscriptions {
     private final @Nullable Duration maxAwaitTime;
 
     private volatile boolean shutdown = false;
+    // Released once the first shutdown has closed its cursors and shut the executor down, also when that throws. A later
+    // shutdown waits for it without the monitor, so it returns only then, as when the first one closed with the monitor
+    // held
+    private final CountDownLatch firstShutdownDone = new CountDownLatch(1);
+    // The cursor closes a cancel, a pause or a stop runs once it has let go of the monitor. Each is added under the
+    // monitor where its run is marked closed, so a shutdown that takes the monitor afterwards waits for it before it
+    // returns
+    private final Set<PendingClose> pendingCloses = ConcurrentHashMap.newKeySet();
     // Whether the model reaches MongoDB through a mongos, unknown until a run first opens at a position of the past
     private volatile @Nullable Boolean throughAMongos;
     private volatile boolean running;
@@ -280,7 +289,7 @@ public final class ChangeStreamSubscriptions {
         if (cancelledWhileChecked) {
             // Never registered and never handed to the executor, so the caller gets the handle of a subscription that
             // was cancelled, as it would after a cancel that came right after the subscribe returned
-            internalSubscription.cancel(subscriptionId);
+            internalSubscription.cancel(subscriptionId).run();
         } else if (heldPaused) {
             askForThePresentOnce(subscriptionId, internalSubscription);
         } else {
@@ -334,12 +343,15 @@ public final class ChangeStreamSubscriptions {
             present.askedOnce(() -> pinThePresentUnlessStopped(internalSubscription.currentStartAt, present, present::isCancelled),
                     e -> log.warn("Asking MongoDB where the present is for subscription {} failed with {}: {}. It isn't asked again, and its start is refused if its dynamic position resolves to the present.", subscriptionId, e.getClass().getName(), e.getMessage(), e));
         } catch (RuntimeException | Error e) {
+            Runnable close = () -> {
+            };
             synchronized (monitor) {
                 Held current = held.get(subscriptionId);
                 if (current != null && current.run().presentAtSubscribe == present) {
-                    cancelSubscription(subscriptionId);
+                    close = cancelSubscription(subscriptionId);
                 }
             }
+            close.run();
             throw e;
         }
     }
@@ -1052,8 +1064,8 @@ public final class ChangeStreamSubscriptions {
     }
 
     // Under the model's monitor, which every pause, resume and cancel holds. Only while it is still on this run, as for
-    // refuseStart(..). Changes it to paused before it closes the cursor, as a pause does, and waits for no action while
-    // the monitor is held
+    // refuseStart(..). Changes it to paused before it closes the cursor, as a pause does, waits for no action while the
+    // monitor is held, and closes the cursor once it has let go of it
     private boolean pausedOnThisRun(String subscriptionId, InternalSubscription internalSubscription) {
         return pausedOnThisRun(subscriptionId, internalSubscription, () -> {
         });
@@ -1061,6 +1073,7 @@ public final class ChangeStreamSubscriptions {
 
     // beforeItLeaves runs only when the run is paused, while it is still in the map
     private boolean pausedOnThisRun(String subscriptionId, InternalSubscription internalSubscription, Runnable beforeItLeaves) {
+        Runnable close;
         synchronized (monitor) {
             if (shutdown || runningRun(subscriptionId) != internalSubscription) {
                 return false;
@@ -1068,9 +1081,11 @@ public final class ChangeStreamSubscriptions {
             beforeItLeaves.run();
             // The executor thread only removes a running run, so under the monitor this is still the run's entry
             pauseRunning(subscriptionId, internalSubscription);
-            internalSubscription.close();
-            return true;
+            internalSubscription.markClosed();
+            close = pendingClose(internalSubscription::closeCursors);
         }
+        close.run();
+        return true;
     }
 
     // Decides where the subscription restarts and logs one warning that says so. The listeners are told the present
@@ -1286,11 +1301,16 @@ public final class ChangeStreamSubscriptions {
         return false;
     }
 
-    // The cancel is marked on the question for the present in the same map update that removes the registration, so a
-    // run that finds the mark and gives up on the present finds no run to refuse once refuseStart(..) gets the update
-    // for the id. A subscribe whose attempt tests the mark asks MongoDB nothing. The cursor closes after the update
-    public void cancelSubscription(String subscriptionId) {
+    /**
+     * Cancels a subscription, and returns the close of its cursors. The model runs the close once it has let go of its
+     * monitor, so a close that waits for the server doesn't keep a call for another subscription waiting.
+     */
+    public Runnable cancelSubscription(String subscriptionId) {
         claimed.remove(subscriptionId);
+        // The cancel is marked on the question for the present in the same map update that removes the registration, so
+        // a run that finds the mark and gives up on the present finds no run to refuse once refuseStart(..) gets the
+        // update for the id. A subscribe whose attempt tests the mark asks MongoDB nothing. The cursor closes after the
+        // update
         AtomicReference<@Nullable Held> removed = new AtomicReference<>();
         held.computeIfPresent(subscriptionId, (__, current) -> {
             current.run().presentAtSubscribe.cancelStarted();
@@ -1298,19 +1318,33 @@ public final class ChangeStreamSubscriptions {
             return null;
         });
         Held cancelled = removed.get();
-        if (cancelled != null) {
-            cancelled.run().cancel(subscriptionId);
+        if (cancelled == null) {
+            return () -> {
+            };
         }
+        return pendingClose(cancelled.run().cancel(subscriptionId));
     }
 
     /**
-     * Takes the model's monitor itself while it cancels every subscription, and shuts the executor down without it.
+     * Takes the model's monitor itself while it cancels every subscription, and closes their cursors and shuts the
+     * executor down without it.
      * A cancel that throws doesn't stop the others or the executor's shutdown, and the first failure is thrown once
      * they are all done, with the rest added as suppressed.
+     * A shutdown that starts while an earlier one still closes cursors or shuts the executor down returns only once
+     * that one has, and throws only its own failures, not the earlier one's.
+     * Before the executor shuts down it waits, without the monitor, for each cursor close that a cancel, a pause or a
+     * stop started earlier and still runs, so no such close is still running once it returns. The failures of those
+     * closes are thrown to the calls that started them.
+     * <p>
+     * A shutdown called from inside such a close can't wait for that close. If another shutdown has already begun, it
+     * returns at once, and the first one closes the remaining cursors and shuts the executor down.
      */
     public void shutdown() {
         List<RuntimeException> failures = new ArrayList<>();
+        List<Runnable> closes = new ArrayList<>();
+        boolean first;
         synchronized (monitor) {
+            first = !shutdown;
             running = false;
             // Every waiter is released before the first close, since a close waits for the server, and one that stalls
             // or throws would keep the waiters of the subscriptions after it. Before the flag too, since a Spring
@@ -1330,18 +1364,130 @@ public final class ChangeStreamSubscriptions {
             // nothing left to cancel
             for (String subscriptionId : List.copyOf(held.keySet())) {
                 try {
-                    cancelSubscription(subscriptionId);
+                    closes.add(cancelSubscription(subscriptionId));
                 } catch (RuntimeException e) {
                     failures.add(e);
                 }
             }
         }
+        if (!first) {
+            // Inside a cursor close, don't wait at all. The first shutdown may be waiting for this close, and two
+            // closes that both call shutdown() would wait for each other
+            if (isRunningAPendingClose()) {
+                return;
+            }
+            awaitTheFirstShutdown();
+        }
         try {
-            model.shutdownExecutor();
-        } catch (RuntimeException e) {
-            failures.add(e);
+            // Before the executor shuts down, so a run reading from a cursor ends rather than holding its thread
+            for (Runnable close : closes) {
+                try {
+                    close.run();
+                } catch (RuntimeException e) {
+                    failures.add(e);
+                }
+            }
+            awaitPendingCloses();
+            try {
+                model.shutdownExecutor();
+            } catch (RuntimeException e) {
+                failures.add(e);
+            }
+        } finally {
+            if (first) {
+                firstShutdownDone.countDown();
+            }
         }
         throwTheFirstOf(failures);
+    }
+
+    // An interrupt doesn't end the wait, as it didn't end the wait for the monitor the first shutdown held while it
+    // closed, and is set again on the thread afterwards
+    private void awaitTheFirstShutdown() {
+        awaitUninterruptibly(firstShutdownDone);
+    }
+
+    private static void awaitUninterruptibly(CountDownLatch latch) {
+        boolean interrupted = false;
+        while (true) {
+            try {
+                latch.await();
+                break;
+            } catch (InterruptedException e) {
+                interrupted = true;
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    // Registers a cursor close to run after the caller lets go of the monitor. The caller holds the monitor in the
+    // section that marks the run closed, so a shutdown that takes it later finds the close
+    private Runnable pendingClose(Runnable close) {
+        PendingClose pending = new PendingClose(close);
+        pendingCloses.add(pending);
+        return pending;
+    }
+
+    // Runs each close still registered, or waits for the thread already running it, until only closes this thread is
+    // itself running are left. Those can't finish before this returns. An interrupt doesn't end the wait, as it didn't
+    // end the wait for the monitor a cancel held while it closed. A failure belongs to the caller that registered the
+    // close, so it isn't thrown here
+    private void awaitPendingCloses() {
+        List<PendingClose> others;
+        while (!(others = pendingCloses.stream().filter(pending -> !pending.isRunningOnThisThread()).toList()).isEmpty()) {
+            others.forEach(PendingClose::closeOrAwait);
+        }
+    }
+
+    // True inside a cursor close, for example in a MongoDB command listener
+    private boolean isRunningAPendingClose() {
+        return pendingCloses.stream().anyMatch(PendingClose::isRunningOnThisThread);
+    }
+
+    // Runs once, on whichever thread claims it first. The caller it was returned to waits for it either way and throws
+    // what the close threw
+    private final class PendingClose implements Runnable {
+        private final Runnable close;
+        private final AtomicBoolean claimed = new AtomicBoolean();
+        private final CountDownLatch done = new CountDownLatch(1);
+        private volatile @Nullable RuntimeException failure;
+        private volatile @Nullable Thread runningThread;
+
+        private PendingClose(Runnable close) {
+            this.close = close;
+        }
+
+        @Override
+        public void run() {
+            closeOrAwait();
+            RuntimeException thrown = failure;
+            if (thrown != null) {
+                throw thrown;
+            }
+        }
+
+        private void closeOrAwait() {
+            if (!claimed.compareAndSet(false, true)) {
+                awaitUninterruptibly(done);
+                return;
+            }
+            try {
+                runningThread = Thread.currentThread();
+                close.run();
+            } catch (RuntimeException e) {
+                failure = e;
+            } finally {
+                runningThread = null;
+                pendingCloses.remove(this);
+                done.countDown();
+            }
+        }
+
+        private boolean isRunningOnThisThread() {
+            return runningThread == Thread.currentThread();
+        }
     }
 
     private static void throwTheFirstOf(List<RuntimeException> failures) {
@@ -1360,6 +1506,7 @@ public final class ChangeStreamSubscriptions {
     public void stop() {
         List<RuntimeException> failures = new ArrayList<>();
         Map<String, InternalSubscription> paused = new LinkedHashMap<>();
+        List<Runnable> closes = new ArrayList<>();
         synchronized (monitor) {
             if (shutdown) {
                 return;
@@ -1376,12 +1523,14 @@ public final class ChangeStreamSubscriptions {
                     InternalSubscription pausedRun = pauseIfRunning(subscriptionId);
                     if (pausedRun != null) {
                         paused.put(subscriptionId, pausedRun);
+                        closes.add(pendingClose(pausedRun::closeCursors));
                     }
                 } catch (RuntimeException e) {
                     failures.add(e);
                 }
             }
         }
+        closes.forEach(Runnable::run);
         // One second for all of them together rather than one each
         long waitsUntil = System.nanoTime() + WAIT_FOR_A_RUNNING_ACTION.toNanos();
         paused.forEach((subscriptionId, internalSubscription) -> waitForTheActionOf(subscriptionId, internalSubscription, waitsUntil));
@@ -1743,10 +1892,11 @@ public final class ChangeStreamSubscriptions {
     }
 
     /**
-     * Pauses a subscription, and returns the wait for its action when that is running. The model runs the wait once it
-     * has let go of its monitor, so a call for another subscription doesn't wait for the paused one's action. The wait
-     * returns once the action has, or after a second, and at once when called from inside the action. A resume waits
-     * for the action with no deadline, on the resumed run's own thread, before that run delivers anything.
+     * Pauses a subscription, and returns the close of its cursor followed by the wait for its action when that is
+     * running. The model runs them once it has let go of its monitor, so a call for another subscription waits neither
+     * for a close that waits for the server nor for the paused one's action. The wait returns once the action has, or
+     * after a second, and at once when called from inside the action. A resume waits for the action with no deadline,
+     * on the resumed run's own thread, before that run delivers anything.
      */
     public Runnable pauseSubscription(String subscriptionId) {
         if (shutdown) {
@@ -1764,12 +1914,16 @@ public final class ChangeStreamSubscriptions {
             return () -> {
             };
         }
-        return () -> waitForTheActionOf(subscriptionId, internalSubscription, System.nanoTime() + WAIT_FOR_A_RUNNING_ACTION.toNanos());
+        Runnable close = pendingClose(internalSubscription::closeCursors);
+        return () -> {
+            close.run();
+            waitForTheActionOf(subscriptionId, internalSubscription, System.nanoTime() + WAIT_FOR_A_RUNNING_ACTION.toNanos());
+        };
     }
 
-    // Called with the monitor held. Changed to paused in one write before the cursor closes, so the subscription is
-    // running or paused at every moment, whatever closing it ends in. Returns the run it paused, or null when the
-    // subscription is paused or gone
+    // Called with the monitor held. Changed to paused in one write before the run is marked closed, so the subscription
+    // is running or paused at every moment. Returns the run it paused, whose cursors the caller closes once it has let
+    // go of the monitor, or null when the subscription is paused or gone
     private @Nullable InternalSubscription pauseIfRunning(String subscriptionId) {
         AtomicReference<@Nullable InternalSubscription> toClose = new AtomicReference<>();
         held.computeIfPresent(subscriptionId, (__, current) -> {
@@ -1781,7 +1935,7 @@ public final class ChangeStreamSubscriptions {
         });
         InternalSubscription internalSubscription = toClose.get();
         if (internalSubscription != null) {
-            internalSubscription.close();
+            internalSubscription.markClosed();
         }
         return internalSubscription;
     }
@@ -1895,16 +2049,27 @@ public final class ChangeStreamSubscriptions {
         }
 
         // Without an interrupt, since the question runs on an executor thread that a later task reuses, and some
-        // executors don't clear the interrupt between tasks
-        void cancel() {
+        // executors don't clear the interrupt between tasks. A read still open is closed by closeCursor(), since closing
+        // it waits for the server
+        void markCancelled() {
             cancelStarted();
             asking.cancel(false);
-            readOfThePresent.close();
+            readOfThePresent.markClosed();
+        }
+
+        void closeCursor() {
+            readOfThePresent.closeCursor();
+        }
+
+        // For a caller that doesn't hold the model's monitor
+        void cancel() {
+            markCancelled();
+            closeCursor();
         }
 
         // Set as a cancel or a shutdown starts, inside the map update for the id and before any cursor closes, so an
         // attempt that tests it from then on asks MongoDB nothing and refuseStart(..) refuses no run for the give-up it
-        // causes. The question itself is cancelled by cancel()
+        // causes. The question itself is cancelled by markCancelled()
         void cancelStarted() {
             cancelled = true;
         }
@@ -2004,8 +2169,8 @@ public final class ChangeStreamSubscriptions {
     private enum Waited {RETURNED, STILL_DELIVERING, CLOSED}
 
     // The cursor of a read of the present while it is open, so a pause, a cancel or a shutdown that closes the owner of
-    // the read closes the cursor too. A read that opens after the close is refused. One read at a time per owner, since
-    // a run reads on its own thread and the question at the subscribe asks once at a time
+    // the read closes the cursor too. A read that opens once the owner is marked closed is refused. One read at a time
+    // per owner, since a run reads on its own thread and the question at the subscribe asks once at a time
     private static final class ReadOfThePresent {
         private final Logger log;
         private @Nullable MongoChangeStreamCursor<ChangeStreamDocument<Document>> open;
@@ -2029,11 +2194,15 @@ public final class ChangeStreamSubscriptions {
             }
         }
 
+        // Refuses every read that opens from here on, and waits for nothing
+        synchronized void markClosed() {
+            closed = true;
+        }
+
         // Closes the cursor outside the lock, since closing it waits for the server
-        void close() {
+        void closeCursor() {
             MongoChangeStreamCursor<ChangeStreamDocument<Document>> cursor;
             synchronized (this) {
-                closed = true;
                 cursor = open;
                 open = null;
             }
@@ -2465,7 +2634,7 @@ public final class ChangeStreamSubscriptions {
             }
         }
 
-        // The waiter's flag is read under this run's lock, and close() of the waiter signals under it after setting
+        // The waiter's flag is read under this run's lock, and markClosed() of the waiter signals under it after setting
         // the flag, so the waiter either sees the flag or is already waiting when the signal comes
         private Waited awaitNotDeliveringUnlessClosed(InternalSubscription waiter, Duration atMost) throws InterruptedException {
             lock.lock();
@@ -2524,7 +2693,7 @@ public final class ChangeStreamSubscriptions {
         }
 
         // False when this run was closed, and what the read returned is then left to a resume. Under the same lock as
-        // close(), so a pause that saw nothing being delivered is never followed by a delivery on this run.
+        // markClosed(), so a pause that saw nothing being delivered is never followed by a delivery on this run.
         boolean startDelivering() {
             lock.lock();
             try {
@@ -2600,7 +2769,7 @@ public final class ChangeStreamSubscriptions {
             }
         }
 
-        // Under the lock close() takes, so a run is either closed before it counts as started or counts as started
+        // Under the lock markClosed() takes, so a run is either closed before it counts as started or counts as started
         // before it is closed. A closed run doesn't count, since a pause, a resume or a cancel decides what follows. So
         // only the run a subscribe or the last resume made clears a hold, since a resume replaces a closed run only. It
         // also answers the handles a resume returned for the runs before it that were closed before they started
@@ -2703,14 +2872,21 @@ public final class ChangeStreamSubscriptions {
         // Unlike a pause, a cancel or a shutdown also stops an outstanding question for the present, since nothing
         // opens after it
         // The waiters are released before any cursor is closed, since a close waits for the server and the waiters must
-        // not
-        void cancel(String subscriptionId) {
+        // not. Returns the close of the cursors, which a caller holding the model's monitor runs once it has let go of it
+        Runnable cancel(String subscriptionId) {
             publishCancel(subscriptionId);
             try {
-                close();
+                markClosed();
             } finally {
-                presentAtSubscribe.cancel();
+                presentAtSubscribe.markCancelled();
             }
+            return () -> {
+                try {
+                    closeCursors();
+                } finally {
+                    presentAtSubscribe.closeCursor();
+                }
+            };
         }
 
         // Marks the run closed under the lock started() shares, then releases the waiters no run answered. It never
@@ -2730,13 +2906,13 @@ public final class ChangeStreamSubscriptions {
         }
 
         // Marked before closing so the change-stream error this deliberately triggers is recognized as benign
-        // (pause/cancel/shutdown) rather than an unexpected failure that should restart the subscription.
-        void close() {
-            MongoChangeStreamCursor<ChangeStreamDocument<Document>> openCursor;
+        // (pause/cancel/shutdown) rather than an unexpected failure that should restart the subscription. Waits for
+        // nothing, so it runs under the model's monitor, and closeCursors() runs once the monitor is let go of. From
+        // here on the run delivers nothing and opens no cursor
+        void markClosed() {
             lock.lock();
             try {
                 intentionallyClosed = true;
-                openCursor = cursor;
             } finally {
                 lock.unlock();
             }
@@ -2744,7 +2920,20 @@ public final class ChangeStreamSubscriptions {
             for (InternalSubscription run = previous; run != null; run = run.previous) {
                 run.wakeWaiters();
             }
-            readOfThePresent.close();
+            readOfThePresent.markClosed();
+        }
+
+        // Without the model's monitor, since closing a cursor waits for the server. A cursor the run's own thread has
+        // already let go of is closed by that thread
+        void closeCursors() {
+            MongoChangeStreamCursor<ChangeStreamDocument<Document>> openCursor;
+            lock.lock();
+            try {
+                openCursor = cursor;
+            } finally {
+                lock.unlock();
+            }
+            readOfThePresent.closeCursor();
             if (openCursor == null) {
                 return;
             }
