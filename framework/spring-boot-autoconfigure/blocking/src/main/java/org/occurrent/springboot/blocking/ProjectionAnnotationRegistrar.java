@@ -465,7 +465,7 @@ class ProjectionAnnotationRegistrar {
 
     // registration is the entry registeredForCatchUp queued, taken out once this start's own entry is queued.
     private boolean startDomainFeedCatchUp(DomainEventFeed<?> feed, String id, boolean waitUntilStarted, Runnable catchUp, BackgroundCatchUp registration) {
-        Runnable backgroundReplay = recordingProgress(id, retryingAfterInterruptedFailure(id, feed, catchUp));
+        Runnable backgroundReplay = recordingProgress(id, feed, retryingAfterInterruptedFailure(id, feed, catchUp));
         // Tracked from the moment the start is queued, not when it runs. A start requested from inside another
         // handler waits for that handler to return, which can be after close(), and a delivery waiting on this feed
         // is released only by the stop close() sends. See https://github.com/johanhaleby/occurrent/issues/1685.
@@ -529,7 +529,7 @@ class ProjectionAnnotationRegistrar {
         // finds something to stop. The replacements refuse on closing and stop the feed themselves.
         handoffTestHook.accept(Handoff.START_BEFORE_REPLACEMENT);
         if (waitUntilStarted && BackgroundStartup.waitsForCatchUp("@Projection", id, feed.isLiveFeedReady())) {
-            return runTrackedOnThisThread(recordingProgress(id, catchUp), feed::stopCatchUp, null, queued);
+            return runTrackedOnThisThread(recordingProgress(id, feed, catchUp), feed::stopCatchUp, null, queued);
         }
         return runInBackground("occurrent-domain-feed-catchup", id, backgroundReplay, feed::stopCatchUp, true, queued);
     }
@@ -719,12 +719,21 @@ class ProjectionAnnotationRegistrar {
 
     // Wrap a domain-feed replay so an application can see where it is. A DomainEventFeed is not a subscription model,
     // so unlike the push-model path there is nothing to ask afterwards and the state has to be recorded as it happens.
+    // A stopped replay returns normally without going live, so only the feed can say which of the two to record. The
+    // NotStarted record keeps asking the feed, since a later catchUpAll() by the application does not pass through here.
     // A replay that throws records neither, leaving runInBackground to record the failure instead.
-    private Runnable recordingProgress(String id, Runnable replay) {
+    private Runnable recordingProgress(String id, DomainEventFeed<?> feed, Runnable replay) {
         return () -> {
             withPushCatchupStatus(status -> status.recordCatchingUp(id));
             replay.run();
-            withPushCatchupStatus(status -> status.recordLive(id));
+            boolean live = feed.isReadyForLiveDelivery();
+            withPushCatchupStatus(status -> {
+                if (live) {
+                    status.recordLive(id);
+                } else {
+                    status.recordNotStarted(id, feed::isReadyForLiveDelivery);
+                }
+            });
         };
     }
 

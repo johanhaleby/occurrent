@@ -70,7 +70,8 @@ public interface PushCatchupStatus {
     /**
      * The projection or saga is registered but its subscription has not been started, so it is neither replaying nor
      * taking live events. That is what {@code occurrent.subscription.mode = manual} leaves it as until the application
-     * starts it, and what a stopped subscription model leaves it as until something starts it again.
+     * starts it, and what a stopped subscription model leaves it as until something starts it again. It is also
+     * recorded for a domain feed whose catch-up returned without the feed going live, as after {@code stopCatchUp()}.
      * <p>
      * Distinct from {@link Unknown}, which is an id nothing here registered at all, and from {@link CatchingUp}, which
      * is working through history on its own and will reach {@link Live} without anyone intervening. This one will not.
