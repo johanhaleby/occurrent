@@ -86,6 +86,9 @@ class ReactorCatchupHandOverWokenByAStartTest {
     private static final String HELD = "held";
     private static final String LOSING = "losing";
     private static final String PARKED = "parked";
+    // A ConcurrentHashMap of these ids iterates LOSING before QUEUED, so a start that replays LOSING on its own thread
+    // launches QUEUED only once that replay returns
+    private static final String QUEUED = "queued-2";
     private static final String UNRELATED = "unrelated";
     // A start decides the proposals in the order of a map of ids, which holds these two in this order
     private static final String FIRST = "a";
@@ -799,6 +802,96 @@ class ReactorCatchupHandOverWokenByAStartTest {
         }
     }
 
+    @Test
+    void a_takeover_whose_launch_bounded_elastic_refused_is_launched_off_the_thread_of_the_next_start_which_launches_a_parked_replay_while_that_takeover_blocks() throws InterruptedException {
+        // Given a takeover whose launch boundedElastic refused, and a replay of QUEUED that a stop() parked while its
+        // reads wait
+        RefusedTakeOverLaunch given = new RefusedTakeOverLaunch();
+        Thread start = null;
+        BlockingAction queuedAction = new BlockingAction(cloudEvent -> false);
+        AtomicReference<@Nullable Throwable> startFailure = new AtomicReference<>();
+        try {
+            given.startsAndIsRefusedTheLaunchOfTheTakeOver();
+            Sinks.Empty<Void> reads = given.reader.blockReads();
+            given.catchup.subscribe(QUEUED, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), queuedAction);
+            given.catchup.stop();
+            reads.tryEmitEmpty();
+
+            // And an action of LOSING that blocks the thread of the first event the takeover replays
+            given.action.armed = true;
+            start = new Thread(() -> run(() -> given.catchup.start(true), startFailure), "start");
+
+            // When the model is started again, and the takeover replay blocks
+            start.start();
+            awaitLatch(given.action.blocked, "the takeover replay never called its action");
+            start.join(DEADLINE.toMillis());
+            boolean startReturnedWhileTheTakeOverBlocks = !start.isAlive();
+            Thread startThread = start;
+
+            // Then the start returned and the replay of QUEUED delivers while the takeover still blocks, on another thread
+            assertAll(
+                    () -> assertThat(startReturnedWhileTheTakeOverBlocks).as("whether the start returned while the takeover replay blocks in its action").isTrue(),
+                    () -> await().atMost(DEADLINE).untilAsserted(() -> assertThat(queuedAction.received)
+                            .as("events the action of " + QUEUED + " got while the takeover replay blocks").containsExactly("e1", "e2", "e3", "e4")),
+                    () -> assertThat(given.action.thread.get()).as("thread the takeover replay ran on").isNotSameAs(startThread)
+            );
+
+            // And the takeover replays the history once and the subscription goes live
+            given.action.release.countDown();
+            await().atMost(DEADLINE).untilAsserted(() -> assertThat(given.received)
+                    .as("events received, the history once by the subscribe and once by the takeover, with the event written in the gap")
+                    .containsExactly("e1", "e2", "e3", "e1", "e2", "e3", "e4"));
+            await().atMost(DEADLINE).until(() -> !given.catchup.isCatchingUp(LOSING));
+            given.wrapped.deliver(liveEvent(given.reader));
+            assertAll(
+                    () -> assertThat(given.received).as("events received once the takeover went live")
+                            .containsExactly("e1", "e2", "e3", "e1", "e2", "e3", "e4", LIVE_EVENT),
+                    () -> assertThat(given.catchup.isRunning(LOSING)).as("running").isTrue()
+            );
+        } finally {
+            given.action.release.countDown();
+            if (start != null) {
+                start.join(BLOCKED_DEADLINE.toMillis());
+            }
+            given.catchup.shutdown();
+        }
+        assertThat(startFailure.get()).as("failure of the start").isNull();
+    }
+
+    @Test
+    void a_takeover_whose_launch_bounded_elastic_refused_again_as_the_next_start_relaunched_it_stays_paused_until_a_third_start_launches_it_once() {
+        // Given a takeover whose launch boundedElastic refused
+        RefusedTakeOverLaunch given = new RefusedTakeOverLaunch();
+        try {
+            given.startsAndIsRefusedTheLaunchOfTheTakeOver();
+
+            // When the model is started again and boundedElastic refuses the relaunch, and then started a third time
+            RefusedTakeOverLaunch.RefusedStart second = given.startsRefusingTheFirstLaunchOffThisThread();
+            boolean pausedOnceRefusedAgain = given.catchup.isPaused(LOSING);
+            List<String> receivedOnceRefusedAgain = List.copyOf(given.received);
+            Throwable thrownByTheThirdStart = catchThrowable(() -> given.catchup.start(true));
+
+            // Then the second start left the takeover paused, and the third one replays the history once
+            assertAll(
+                    () -> assertThat(second.launchesRefused()).as("launches boundedElastic refused in the second start").isEqualTo(1),
+                    () -> assertThat(second.thrown()).as("thrown by the second start").isInstanceOf(RejectedExecutionException.class),
+                    () -> assertThat(pausedOnceRefusedAgain).as("paused once the launch was refused again").isTrue(),
+                    () -> assertThat(receivedOnceRefusedAgain).as("events received once the launch was refused again").containsExactly("e1", "e2", "e3"),
+                    () -> assertThat(thrownByTheThirdStart).as("thrown by the third start").isNull(),
+                    () -> await().atMost(RETRY_DEADLINE).untilAsserted(() -> assertThat(given.received)
+                            .as("events received, the history once by the subscribe and once by the takeover, with the event written in the gap")
+                            .containsExactly("e1", "e2", "e3", "e1", "e2", "e3", "e4")),
+                    () -> assertThat(given.catchup.isRunning(LOSING)).as("running").isTrue()
+            );
+            await().atMost(DEADLINE).until(() -> !given.catchup.isCatchingUp(LOSING));
+            given.wrapped.deliver(liveEvent(given.reader));
+            assertThat(given.received).as("events received once the takeover went live")
+                    .containsExactly("e1", "e2", "e3", "e1", "e2", "e3", "e4", LIVE_EVENT);
+        } finally {
+            given.catchup.shutdown();
+        }
+    }
+
     // Whether a handover waits for the monitor of pendingPause, which the calling thread holds
     private static boolean isHandingOverBlockedOn(Object pendingPause) {
         for (ThreadInfo thread : ManagementFactory.getThreadMXBean().dumpAllThreads(false, false)) {
@@ -966,11 +1059,13 @@ class ReactorCatchupHandOverWokenByAStartTest {
         final ScriptedReader reader = new ScriptedReader();
         final RunReportingModel wrapped = new RunReportingModel();
         final ReactorStreamCatchupSubscriptionModel catchup = new ReactorStreamCatchupSubscriptionModel(wrapped, reader);
-        final List<String> received = new CopyOnWriteArrayList<>();
+        // Records every event, and blocks once armed
+        final BlockingAction action = new BlockingAction(cloudEvent -> true);
+        final List<String> received = action.received;
 
         RefusedTakeOverLaunch() {
-            catchup.subscribe(LOSING, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)),
-                    cloudEvent -> Mono.fromRunnable(() -> received.add(cloudEvent.getId()))).waitUntilStarted().block(DEADLINE);
+            catchup.subscribe(LOSING, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)), action)
+                    .waitUntilStarted().block(DEADLINE);
             await().atMost(DEADLINE).until(() -> !catchup.isCatchingUp(LOSING));
             HistoryLossHandling.TakeOver takeOver = report(wrapped, LOSING, wrapped.positionOf(LOSING), new Run());
             reader.head = 4;
@@ -980,9 +1075,19 @@ class ReactorCatchupHandOverWokenByAStartTest {
             };
         }
 
+        record RefusedStart(int launchesRefused, @Nullable Throwable thrown) {
+        }
+
         // Refuses the first task this thread hands to boundedElastic from NamedCatchupSupport.launchOffThisThread,
-        // which is the launch of the takeover, the only replay the start launches
+        // which is the launch of the takeover, the only replay a start launches off its thread here
         void startsAndIsRefusedTheLaunchOfTheTakeOver() {
+            RefusedStart start = startsRefusingTheFirstLaunchOffThisThread();
+            assertThat(start.launchesRefused()).as("launches boundedElastic refused").isEqualTo(1);
+            assertThat(start.thrown()).as("thrown by the start whose launch was refused").isInstanceOf(RejectedExecutionException.class);
+            assertThat(received).as("events received before the retry").containsExactly("e1", "e2", "e3");
+        }
+
+        RefusedStart startsRefusingTheFirstLaunchOffThisThread() {
             Thread caller = Thread.currentThread();
             AtomicInteger refused = new AtomicInteger();
             Throwable thrownByTheStart;
@@ -997,9 +1102,7 @@ class ReactorCatchupHandOverWokenByAStartTest {
             } finally {
                 Schedulers.resetOnScheduleHook(HOOK);
             }
-            assertThat(refused).as("launches boundedElastic refused").hasValue(1);
-            assertThat(thrownByTheStart).as("thrown by the start whose launch was refused").isInstanceOf(RejectedExecutionException.class);
-            assertThat(received).as("events received before the retry").containsExactly("e1", "e2", "e3");
+            return new RefusedStart(refused.get(), thrownByTheStart);
         }
 
         private static boolean isLaunchOffThisThread() {

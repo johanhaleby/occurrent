@@ -513,6 +513,7 @@ final class NamedCatchupSupport {
     // rather than when it runs, so a launch that a stop parked never counts as current again after a start unparks it.
     private static Object nextLaunch(CatchupState state) {
         state.launchPending = false;
+        state.refusedTakeOver = false;
         Object launched = new Object();
         state.episode.set(launched);
         return launched;
@@ -1490,7 +1491,8 @@ final class NamedCatchupSupport {
     }
 
     // Parks a takeover whose launch launchTakeOver refused, unless a launch claimed it meanwhile, so the next start(true)
-    // or a resume launches it. The monitor is taken only before the first launch, as pauseTakeOver takes it.
+    // or a resume launches it. The monitor is taken only before the first launch, as pauseTakeOver takes it. Also hands
+    // off such a takeover when a start(true) launches it, see claimLaunchesAfterStart, and parks it again when refused.
     private void handOffTakeOver(CatchupState taking, Consumer<Runnable> launchTakeOver) {
         try {
             launchTakeOver.accept(() -> launchIfPending(taking));
@@ -1499,6 +1501,7 @@ final class NamedCatchupSupport {
                 synchronized (taking) {
                     if (taking.launchPending) {
                         taking.parked.set(true);
+                        taking.refusedTakeOver = true;
                     }
                 }
             }
@@ -1809,8 +1812,9 @@ final class NamedCatchupSupport {
             // boundedElastic, so it doesn't wait for a replay launched below, and no launch waits for it. Each takeover
             // goes to a thread of its own first, so a replay that blocks holds up neither this start nor a takeover. The
             // parked replays then run on this thread, one after the other, as in 0.34.0, so a replay whose reader or
-            // action blocks this thread holds the launch of the next one. Deferred, the model of several routes runs
-            // them the same way once every route has started.
+            // action blocks this thread holds the launch of the next one. A takeover parked since boundedElastic
+            // refused its launch goes off this thread again, see claimLaunchesAfterStart. Deferred, the model of
+            // several routes runs them the same way once every route has started.
             woken.forEach(Sinks.Empty::tryEmitEmpty);
             // The wrapped start's own exception stays the one this start throws, with the others suppressed on it
             Throwable failure = startFailure == null || decisionFailure == null ? startFailure : withFailure(startFailure, decisionFailure);
@@ -1827,7 +1831,8 @@ final class NamedCatchupSupport {
     }
 
     // Adds to launches each parked replay whose pause isn't set, and each takeover in unpaused that waits for its first
-    // launch
+    // launch. A takeover whose launch boundedElastic refused is unparked to wait for its first launch again, and the
+    // launch added hands it off the thread that runs launches, as a start hands off its own takeovers.
     private void claimLaunchesAfterStart(Set<CatchupState> unpaused, List<Runnable> launches) {
         catchingUp.values().forEach(state -> {
             if (!state.parked.get() && !(state.launchPending && unpaused.contains(state))) {
@@ -1837,13 +1842,24 @@ final class NamedCatchupSupport {
                 return;
             }
             Object launched;
+            boolean refusedTakeOver;
             synchronized (state) {
-                Object unparked = launch(state, true);
-                // A takeover a pause held before its first launch, which the wrapped model then never launches since
-                // that pause reached it first, launches here as a resume would launch it
-                launched = unparked == null && unpaused.contains(state) ? launch(state, false) : unparked;
+                refusedTakeOver = state.refusedTakeOver;
+                if (refusedTakeOver) {
+                    // Stays parked while this model is stopped, as launch(..) keeps it, and false once another start
+                    // unparked it
+                    refusedTakeOver = !stopped && state.parked.getAndSet(false);
+                    launched = null;
+                } else {
+                    Object unparked = launch(state, true);
+                    // A takeover a pause held before its first launch, which the wrapped model then never launches
+                    // since that pause reached it first, launches here as a resume would launch it
+                    launched = unparked == null && unpaused.contains(state) ? launch(state, false) : unparked;
+                }
             }
-            if (launched != null) {
+            if (refusedTakeOver) {
+                launches.add(() -> handOffTakeOver(state, NamedCatchupSupport::launchOffThisThread));
+            } else if (launched != null) {
                 launches.add(() -> state.launcher.accept(launched));
             }
         });
@@ -2670,6 +2686,9 @@ final class NamedCatchupSupport {
         // reads it without the monitor to pick the states it claims before its wakes, and pauseTakeOver to tell whether
         // it needs the monitor.
         volatile boolean launchPending = true;
+        // Read and written under the state monitor. Set while a takeover whose launch boundedElastic refused waits
+        // parked for its first launch, see handOffTakeOver, and cleared once nextLaunch names that launch
+        boolean refusedTakeOver;
 
         CatchupState(@Nullable HandedOver takesOver) {
             this.takesOver = takesOver;

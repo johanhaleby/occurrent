@@ -415,7 +415,8 @@ public class ReactorCatchupSubscriptionModel implements CheckpointAwareSubscript
         } finally {
             // Every count is lowered before any route decides. Every route's start released the pauses it held, so each
             // takeover a decision launches goes off this thread as its decision returns and waits for no later route's
-            // decision. The parked replays the routes unparked then run on this thread, in route order.
+            // decision. The parked replays the routes unparked then run on this thread, in route order, except a
+            // takeover whose launch boundedElastic refused, which goes off this thread again.
             List<NamedCatchupSupport> ended = new ArrayList<>();
             for (NamedCatchupSupport support : supports) {
                 if (support.startEnds()) {
