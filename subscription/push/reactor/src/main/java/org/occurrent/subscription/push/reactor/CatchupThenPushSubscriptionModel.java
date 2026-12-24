@@ -1149,11 +1149,20 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
 
     // Run only as a queued marker operation. Stores nothing once a later attempt wrote its own marker or a delete
     // succeeded. Stores it after a delete that failed, so a restart after that delete replays the whole history.
+    // Stores nothing when the stored marker is not the one this attempt confirmed, such as a later head another
+    // instance confirmed for the same id. Another instance can still write between this read and the save.
     private Mono<Void> reopenMarker(String subscriptionId, long attempt, long head) {
         CheckpointStorage marker = catchupMarker;
         return marker == null ? Mono.empty() : Mono.defer(() -> {
             Long newestWriter = newestMarkerWriteAttempts.get(subscriptionId);
-            return newestWriter == null || newestWriter != attempt ? Mono.<Void>empty() : marker.save(subscriptionId, CatchupMarkers.unconfirmed(head)).then();
+            if (newestWriter == null || newestWriter != attempt) {
+                return Mono.<Void>empty();
+            }
+            String confirmed = GlobalCheckpoint.of(head).asString();
+            return marker.read(subscriptionId)
+                    .filter(stored -> confirmed.equals(stored.asString()))
+                    .flatMap(stored -> marker.save(subscriptionId, CatchupMarkers.unconfirmed(head)))
+                    .then();
         });
     }
 
