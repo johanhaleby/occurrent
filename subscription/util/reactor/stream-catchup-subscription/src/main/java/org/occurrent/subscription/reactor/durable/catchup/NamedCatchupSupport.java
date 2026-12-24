@@ -1402,8 +1402,8 @@ final class NamedCatchupSupport {
     // an exception cannot suppress itself. Adds the replays the decisions launch to takeOvers, which the start hands off
     // its thread once it released the pauses it held, and answers the failure as decideAfterStart does, or null when a
     // start is still under way.
-    private @Nullable Throwable startEnded(@Nullable Throwable startFailure, List<Runnable> takeOvers) {
-        return startEnds() ? decideAfterStart(startFailure, takeOvers::add) : null;
+    private @Nullable Throwable startEnded(@Nullable Throwable startFailure, List<CatchupState> takeOvers) {
+        return startEnds() ? decideTakeOversAfterStart(startFailure, takeOvers::add) : null;
     }
 
     // A start of a model that runs several routes over one wrapped model, each with a support of its own. Every route's
@@ -1455,13 +1455,19 @@ final class NamedCatchupSupport {
     // Decides the proposal of every id, and still decides the other ids when the decision of one throws. Gives the launch
     // of each replay a decision launches to launchTakeOver as soon as that decision returns, never running it here, since
     // a replay can run its reader on this thread and block it. Answers failure, the first failure of a decision or of
-    // launchTakeOver when failure is null, with each other distinct one suppressed on it.
+    // launchTakeOver when failure is null, with each other distinct one suppressed on it. A takeover whose launch
+    // launchTakeOver refused is parked, see handOffTakeOver.
     @Nullable Throwable decideAfterStart(@Nullable Throwable failure, Consumer<Runnable> launchTakeOver) {
+        return decideTakeOversAfterStart(failure, taking -> handOffTakeOver(taking, launchTakeOver));
+    }
+
+    // Decides as decideAfterStart does, and gives each takeover a decision launches to takeOver
+    private @Nullable Throwable decideTakeOversAfterStart(@Nullable Throwable failure, Consumer<CatchupState> takeOver) {
         for (String subscriptionId : owned.keySet()) {
             try {
                 CatchupState launched = decideAfterReopensWithoutLaunch(subscriptionId, null);
                 if (launched != null) {
-                    launchTakeOver.accept(() -> launchIfPending(launched));
+                    takeOver.accept(launched);
                 }
             } catch (RuntimeException | Error e) {
                 failure = withFailure(failure, e);
@@ -1470,11 +1476,12 @@ final class NamedCatchupSupport {
         return failure;
     }
 
-    // Runs every launch, and still runs the others when one throws. Answers failure as decideAfterStart does.
-    static @Nullable Throwable launchAll(List<Runnable> launches, @Nullable Throwable failure) {
-        for (Runnable launch : launches) {
+    // Hands every takeover off this thread, and still hands off the others when one is refused. Answers failure as
+    // decideAfterStart does.
+    private @Nullable Throwable handOffTakeOvers(List<CatchupState> takeOvers, @Nullable Throwable failure) {
+        for (CatchupState taking : takeOvers) {
             try {
-                launch.run();
+                handOffTakeOver(taking, NamedCatchupSupport::launchOffThisThread);
             } catch (RuntimeException | Error e) {
                 failure = withFailure(failure, e);
             }
@@ -1482,12 +1489,28 @@ final class NamedCatchupSupport {
         return failure;
     }
 
-    // Hands every launch off this thread, and still hands off the others when one is refused. Answers failure as
-    // decideAfterStart does.
-    static @Nullable Throwable launchAllOffThisThread(List<Runnable> launches, @Nullable Throwable failure) {
+    // Parks a takeover whose launch launchTakeOver refused, unless a launch claimed it meanwhile, so the next start(true)
+    // or a resume launches it. The monitor is taken only before the first launch, as pauseTakeOver takes it.
+    private void handOffTakeOver(CatchupState taking, Consumer<Runnable> launchTakeOver) {
+        try {
+            launchTakeOver.accept(() -> launchIfPending(taking));
+        } catch (RuntimeException | Error e) {
+            if (taking.launchPending) {
+                synchronized (taking) {
+                    if (taking.launchPending) {
+                        taking.parked.set(true);
+                    }
+                }
+            }
+            throw e;
+        }
+    }
+
+    // Runs every launch, and still runs the others when one throws. Answers failure as decideAfterStart does.
+    static @Nullable Throwable launchAll(List<Runnable> launches, @Nullable Throwable failure) {
         for (Runnable launch : launches) {
             try {
-                launchOffThisThread(launch);
+                launch.run();
             } catch (RuntimeException | Error e) {
                 failure = withFailure(failure, e);
             }
@@ -1730,7 +1753,7 @@ final class NamedCatchupSupport {
         List<Sinks.Empty<Void>> woken = new ArrayList<>();
         // The takeover replays the decisions after this start launch, handed off this thread, then the parked replays
         // this start unparks, run on it, both once this start released every pause it held
-        List<Runnable> takeOvers = new ArrayList<>();
+        List<CatchupState> takeOvers = new ArrayList<>();
         List<Runnable> launches = new ArrayList<>();
         Throwable startFailure = null;
         Throwable decisionFailure = null;
@@ -1792,7 +1815,7 @@ final class NamedCatchupSupport {
             // The wrapped start's own exception stays the one this start throws, with the others suppressed on it
             Throwable failure = startFailure == null || decisionFailure == null ? startFailure : withFailure(startFailure, decisionFailure);
             failure = failure == null ? decisionFailure : failure;
-            failure = launchAllOffThisThread(takeOvers, failure);
+            failure = handOffTakeOvers(takeOvers, failure);
             if (deferred == null) {
                 failure = launchAll(launches, failure);
             } else {

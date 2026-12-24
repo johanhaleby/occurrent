@@ -57,8 +57,10 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -66,6 +68,7 @@ import java.util.function.Predicate;
 
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertAll;
 
@@ -91,6 +94,8 @@ class ReactorCatchupHandOverWokenByAStartTest {
     private static final String START_FAILED = "the wrapped model failed to start";
     private static final String HOOK = ReactorCatchupHandOverWokenByAStartTest.class.getName();
     private static final Duration DEADLINE = Duration.ofSeconds(10);
+    // Shorter than DEADLINE, since a retried launch runs on the thread that retries it
+    private static final Duration RETRY_DEADLINE = Duration.ofSeconds(3);
     // Longer than DEADLINE, so a callback that blocks still blocks when an assertion that waited for DEADLINE fails
     private static final Duration BLOCKED_DEADLINE = DEADLINE.multipliedBy(3);
 
@@ -742,6 +747,58 @@ class ReactorCatchupHandOverWokenByAStartTest {
         assertThat(given.startFailure.get()).as("failure of the start").isNull();
     }
 
+    @Test
+    void a_takeover_whose_launch_bounded_elastic_refused_as_a_start_returned_is_launched_once_by_the_next_start() {
+        // Given a subscription whose takeover commits during a start, and a boundedElastic that refuses its launch
+        RefusedTakeOverLaunch given = new RefusedTakeOverLaunch();
+        try {
+            given.startsAndIsRefusedTheLaunchOfTheTakeOver();
+
+            // When the model is started again
+            Throwable thrownByTheNextStart = catchThrowable(() -> given.catchup.start(true));
+
+            // Then the takeover replays the history once and the subscription goes live
+            assertAll(
+                    () -> assertThat(thrownByTheNextStart).as("thrown by the next start").isNull(),
+                    () -> await().atMost(RETRY_DEADLINE).untilAsserted(() -> assertThat(given.received)
+                            .as("events received, the history once by the subscribe and once by the takeover, with the event written in the gap")
+                            .containsExactly("e1", "e2", "e3", "e1", "e2", "e3", "e4")),
+                    () -> assertThat(given.catchup.isRunning(LOSING)).as("running").isTrue()
+            );
+            given.wrapped.deliver(liveEvent(given.reader));
+            assertThat(given.received).as("the subscription delivers what is written after the takeover").endsWith("e4", LIVE_EVENT);
+        } finally {
+            given.catchup.shutdown();
+        }
+    }
+
+    @Test
+    void a_takeover_whose_launch_bounded_elastic_refused_as_a_start_returned_is_paused_and_launched_once_by_a_resume() {
+        // Given a subscription whose takeover commits during a start, and a boundedElastic that refuses its launch
+        RefusedTakeOverLaunch given = new RefusedTakeOverLaunch();
+        try {
+            given.startsAndIsRefusedTheLaunchOfTheTakeOver();
+            boolean pausedOnceRefused = given.catchup.isPaused(LOSING);
+
+            // When the subscription is resumed
+            Throwable thrownByTheResume = catchThrowable(() -> given.catchup.resumeSubscription(LOSING));
+
+            // Then the takeover replays the history once and the subscription goes live
+            assertAll(
+                    () -> assertThat(pausedOnceRefused).as("paused once the launch was refused").isTrue(),
+                    () -> assertThat(thrownByTheResume).as("thrown by the resume").isNull(),
+                    () -> await().atMost(RETRY_DEADLINE).untilAsserted(() -> assertThat(given.received)
+                            .as("events received, the history once by the subscribe and once by the takeover, with the event written in the gap")
+                            .containsExactly("e1", "e2", "e3", "e1", "e2", "e3", "e4")),
+                    () -> assertThat(given.catchup.isRunning(LOSING)).as("running").isTrue()
+            );
+            given.wrapped.deliver(liveEvent(given.reader));
+            assertThat(given.received).as("the subscription delivers what is written after the takeover").endsWith("e4", LIVE_EVENT);
+        } finally {
+            given.catchup.shutdown();
+        }
+    }
+
     // Whether a handover waits for the monitor of pendingPause, which the calling thread holds
     private static boolean isHandingOverBlockedOn(Object pendingPause) {
         for (ThreadInfo thread : ManagementFactory.getThreadMXBean().dumpAllThreads(false, false)) {
@@ -900,6 +957,54 @@ class ReactorCatchupHandOverWokenByAStartTest {
                 reads.tryEmitEmpty();
                 then.run();
             };
+        }
+    }
+
+    // LOSING handed over, then reported lost by a run that is still open, with an event written after its live start.
+    // The takeover commits during the next wrapped start.
+    private static final class RefusedTakeOverLaunch {
+        final ScriptedReader reader = new ScriptedReader();
+        final RunReportingModel wrapped = new RunReportingModel();
+        final ReactorStreamCatchupSubscriptionModel catchup = new ReactorStreamCatchupSubscriptionModel(wrapped, reader);
+        final List<String> received = new CopyOnWriteArrayList<>();
+
+        RefusedTakeOverLaunch() {
+            catchup.subscribe(LOSING, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)),
+                    cloudEvent -> Mono.fromRunnable(() -> received.add(cloudEvent.getId()))).waitUntilStarted().block(DEADLINE);
+            await().atMost(DEADLINE).until(() -> !catchup.isCatchingUp(LOSING));
+            HistoryLossHandling.TakeOver takeOver = report(wrapped, LOSING, wrapped.positionOf(LOSING), new Run());
+            reader.head = 4;
+            wrapped.beforeTheNextStart = () -> {
+                wrapped.pauseSubscription(LOSING);
+                takeOver.afterPause().run();
+            };
+        }
+
+        // Refuses the first task this thread hands to boundedElastic from NamedCatchupSupport.launchOffThisThread,
+        // which is the launch of the takeover, the only replay the start launches
+        void startsAndIsRefusedTheLaunchOfTheTakeOver() {
+            Thread caller = Thread.currentThread();
+            AtomicInteger refused = new AtomicInteger();
+            Throwable thrownByTheStart;
+            Schedulers.onScheduleHook(HOOK, task -> {
+                if (Thread.currentThread() == caller && isLaunchOffThisThread() && refused.compareAndSet(0, 1)) {
+                    throw new RejectedExecutionException("boundedElastic refuses the launch");
+                }
+                return task;
+            });
+            try {
+                thrownByTheStart = catchThrowable(() -> catchup.start(true));
+            } finally {
+                Schedulers.resetOnScheduleHook(HOOK);
+            }
+            assertThat(refused).as("launches boundedElastic refused").hasValue(1);
+            assertThat(thrownByTheStart).as("thrown by the start whose launch was refused").isInstanceOf(RejectedExecutionException.class);
+            assertThat(received).as("events received before the retry").containsExactly("e1", "e2", "e3");
+        }
+
+        private static boolean isLaunchOffThisThread() {
+            return StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE).walk(frames -> frames
+                    .anyMatch(frame -> frame.getDeclaringClass() == NamedCatchupSupport.class && frame.getMethodName().equals("launchOffThisThread")));
         }
     }
 

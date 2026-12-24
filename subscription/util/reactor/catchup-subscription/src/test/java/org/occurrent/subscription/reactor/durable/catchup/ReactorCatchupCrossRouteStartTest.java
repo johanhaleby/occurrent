@@ -54,6 +54,7 @@ import org.occurrent.subscription.api.reactor.internal.RunBoundHistoryLossListen
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
+import reactor.core.scheduler.Schedulers;
 import reactor.test.StepVerifier;
 
 import java.lang.management.ManagementFactory;
@@ -68,6 +69,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -1254,6 +1256,61 @@ class ReactorCatchupCrossRouteStartTest {
             Thread.sleep(5);
         }
         return false;
+    }
+
+    @Test
+    void a_takeover_whose_launch_bounded_elastic_refused_as_a_start_returned_is_launched_once_by_the_next_start() {
+        // Given a handed over subscription whose takeover commits during the last wrapped start, and a boundedElastic that
+        // refuses the launch of the takeover
+        subscribeHandedOver(AGNOSTIC, AgnosticSubscriptionFilter.filter(Filter.all()));
+        wrapped.beforeTheNextStart = () -> wrapped.afterTheNextStart = () -> {
+            HistoryLossHandling.TakeOver takeOver = report(AGNOSTIC, new Run());
+            wrapped.pauseSubscription(AGNOSTIC);
+            takeOver.afterPause().run();
+        };
+        startAndRefuseTheLaunchOfTheTakeOver();
+
+        // When the model is started again
+        Throwable thrownByTheNextStart = catchThrowable(() -> catchup.start(true));
+
+        // Then the takeover replays the history once and the subscription goes live
+        assertAll(
+                () -> assertThat(thrownByTheNextStart).as("thrown by the next start").isNull(),
+                () -> await().atMost(Duration.ofSeconds(3)).untilAsserted(() -> assertThat(received)
+                        .as("events received, the history once by the subscribe and once by the takeover")
+                        .containsExactly(AGNOSTIC + ":e1", AGNOSTIC + ":e1")),
+                () -> assertThat(catchup.isRunning(AGNOSTIC)).as("running").isTrue()
+        );
+        wrapped.emitLive(AGNOSTIC, liveEvent("live"));
+        assertThat(received).as("the subscription delivers what is written after the takeover").endsWith(AGNOSTIC + ":e1", AGNOSTIC + ":live");
+    }
+
+    // Refuses the first task this thread hands to boundedElastic from NamedCatchupSupport.launchOffThisThread, which is
+    // the launch of the takeover, the only replay the start launches
+    private void startAndRefuseTheLaunchOfTheTakeOver() {
+        String hook = ReactorCatchupCrossRouteStartTest.class.getName();
+        Thread caller = Thread.currentThread();
+        AtomicInteger refused = new AtomicInteger();
+        Throwable thrownByTheStart;
+        Schedulers.onScheduleHook(hook, task -> {
+            if (Thread.currentThread() == caller && isLaunchOffThisThread() && refused.compareAndSet(0, 1)) {
+                throw new RejectedExecutionException("boundedElastic refuses the launch");
+            }
+            return task;
+        });
+        try {
+            thrownByTheStart = catchThrowable(() -> catchup.start(true));
+        } finally {
+            Schedulers.resetOnScheduleHook(hook);
+        }
+        assertThat(refused).as("launches boundedElastic refused").hasValue(1);
+        assertThat(thrownByTheStart).as("thrown by the start whose launch was refused").isInstanceOf(RejectedExecutionException.class);
+        assertThat(received).as("events received before the retry").containsExactly(AGNOSTIC + ":e1");
+    }
+
+    private static boolean isLaunchOffThisThread() {
+        return StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE).walk(frames -> frames
+                .anyMatch(frame -> frame.getDeclaringClass() == NamedCatchupSupport.class && frame.getMethodName().equals("launchOffThisThread")));
     }
 
     // At a position after the one event the reader answers, which the live action takes as live
