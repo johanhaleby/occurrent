@@ -1244,6 +1244,11 @@ was still running. [#1513](https://github.com/johanhaleby/occurrent/issues/1513)
   and the MongoDB lease strategies go on renewing the leases while it waits. A subscription still delivering after that keeps its lease, which is
   no longer renewed and expires after the lease time, so the subscription starts on another node only then. Giving up
   the other leases takes at most 5 seconds more.
+* A `shutdown()` called from an action doesn't wait for the delivery that runs that action, since that delivery ends
+  only once `shutdown()` has returned. The node gives up that lease once the action has returned and the checkpoint is
+  stored, if that happens within the same 5 seconds. The MongoDB lease strategies stop renewing that lease before
+  `shutdown()` returns, so when the action runs longer than the lease time after that, another node can take the
+  subscription over while the action still runs.
 * A pause after the lease was lost, and a cancel, give the lease up at once as before.
 * Over a blocking catch-up model the lease is also kept while the catch-up replays, hands over to the live model,
   repositions or holds a parked replay for the subscription, until each replayed event the catch-up let through is

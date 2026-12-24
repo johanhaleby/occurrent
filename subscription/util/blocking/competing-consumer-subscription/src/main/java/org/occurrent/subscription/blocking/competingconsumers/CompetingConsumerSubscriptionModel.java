@@ -742,6 +742,9 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
     private final ThreadLocal<@Nullable SubscriptionIdAndSubscriberId> triedOnThisThread = new ThreadLocal<>();
     // True on a thread this model started, see interruptAgainIfInterrupted
     private final ThreadLocal<Boolean> onAThreadOfItsOwn = ThreadLocal.withInitial(() -> false);
+    // The consumers whose action runs on this thread, also one an action delivers to on it, so a shutdown() from such
+    // an action doesn't wait on the drain of its own delivery, see shutDownOnce
+    private final ThreadLocal<Set<SubscriptionIdAndSubscriberId>> deliveringOnThisThread = ThreadLocal.withInitial(HashSet::new);
     // Counts every start(..) and stop(), read and written under the monitor only
     private long lifecycleCalls;
     // Numbers each pause, resume or cancel that waits for the lock of its subscription, in the order they began, read
@@ -3240,11 +3243,16 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
     private Consumer<CloudEvent> deliveredUnderTheLease(SubscriptionIdAndSubscriberId key, Delivery delivery, Consumer<CloudEvent> action) {
         return event -> {
             boolean interruptedWhileWaiting = awaitTheLease(key, delivery);
+            Set<SubscriptionIdAndSubscriberId> delivering = deliveringOnThisThread.get();
+            boolean outermostForTheKey = delivering.add(key);
             try {
                 // With no stage on the thread, so an event the action delivers to another subscription on this thread
                 // doesn't read the one the wrapped model set for this event
                 UnwantedDelivery.without(() -> action.accept(event));
             } finally {
+                if (outermostForTheKey) {
+                    delivering.remove(key);
+                }
                 if (interruptedWhileWaiting) {
                     Thread.currentThread().interrupt();
                 }
@@ -4582,6 +4590,12 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
      * node holds until those deliveries have ended or the 5 seconds are over, and is shut down then. The lease of a
      * subscription still delivering after that is not given up, so it expires after the lease time and no other node
      * delivers the same event until then. Giving up the other leases then takes at most 5 seconds more.
+     * <p>
+     * Called from an action, it doesn't wait for the delivery that runs that action, nor for one that delivers to the
+     * action on the same thread, since those end only once this returns. Their leases are given up on a thread of its
+     * own once those deliveries have ended, their checkpoint saves included, within the same 5 seconds. A lease
+     * strategy that can stop acquiring is shut down without waiting for them, so their leases are not refreshed after
+     * this returns, and one still delivering after the lease time can be taken over by another node.
      *
      * @see SubscriptionModelLifeCycle#shutdown()
      */
@@ -4659,6 +4673,15 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
         // Asked while each event still waits for the lease, and before the wrapped model is shut down, which forgets
         // what it runs. The wait for them counts from here, so the wrapped model's own wait for its executor counts too
         Map<SubscriptionIdAndSubscriberId, CompletableFuture<Void>> drains = drainsOf(leased);
+        // The drain of a delivery that runs the action calling this ends only once this returns, so it is waited for on
+        // a thread of its own below
+        Map<SubscriptionIdAndSubscriberId, CompletableFuture<Void>> drainsOfThisThread = new HashMap<>();
+        for (SubscriptionIdAndSubscriberId key : deliveringOnThisThread.get()) {
+            @Nullable CompletableFuture<Void> drain = drains.remove(key);
+            if (drain != null) {
+                drainsOfThisThread.put(key, drain);
+            }
+        }
         long drainedBy = System.nanoTime() + LEASE_RELEASE_TIMEOUT_ON_SHUTDOWN.toNanos();
         @Nullable RenewalDeadline renewalDeadline = renewsWhileDraining == null ? null : new RenewalDeadline(drainedBy);
         nonCompetingConsumersSubscriptions.clear();
@@ -4699,6 +4722,8 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
                 }
             }
             leased.removeAll(stillDelivering);
+            leased.removeAll(drainsOfThisThread.keySet());
+            giveUpOnceTheDeliveriesOfThisThreadHaveEnded(drainedBy, drainsOfThisThread);
             giveUpEveryLeaseOnce(leased);
         } catch (Throwable e) {
             addOnce(failures, e);
@@ -4835,6 +4860,19 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
             Thread.currentThread().interrupt();
         }
         return stillDelivering;
+    }
+
+    // For a shutdown() called from an action, whose own deliveries end only once it returns. Each lease is given up on a
+    // thread of its own once its deliveries have ended by the deadline, and expires after the lease time otherwise.
+    private void giveUpOnceTheDeliveriesOfThisThreadHaveEnded(long deadline, Map<SubscriptionIdAndSubscriberId, CompletableFuture<Void>> drains) {
+        if (drains.isEmpty()) {
+            return;
+        }
+        startAThreadOfItsOwn("occurrent-lease-release-after-the-action-calling-shutdown", () -> {
+            Set<SubscriptionIdAndSubscriberId> drained = new HashSet<>(drains.keySet());
+            drained.removeAll(stillDeliveringAt(deadline, drains));
+            giveUpEveryLeaseOnce(drained);
+        });
     }
 
     // One attempt per lease, each on a thread of its own, since one hanging or throwing must not keep the rest. A lease

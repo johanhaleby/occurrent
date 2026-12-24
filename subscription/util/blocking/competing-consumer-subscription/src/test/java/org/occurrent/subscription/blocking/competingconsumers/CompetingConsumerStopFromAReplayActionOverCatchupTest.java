@@ -348,6 +348,128 @@ class CompetingConsumerStopFromAReplayActionOverCatchupTest {
         return String.format("%.1f", (nanos - begin) / 1_000_000.0);
     }
 
+    @Test
+    @Timeout(60)
+    void a_shutdown_from_the_action_of_a_replay_returns_at_once_and_hands_the_lease_on_only_once_the_action_has_returned_and_its_position_is_stored() throws InterruptedException {
+        // Given two nodes that share one lease and one checkpoint storage, the second of which waits for the lease
+        SharedLease lease = new SharedLease();
+        InMemoryCheckpointStorage storage = new InMemoryCheckpointStorage();
+        ActionThatShutsDown action = new ActionThatShutsDown();
+        CatchupSubscriptionModelConfig whosePositionSaveIsHeldOpen = new CatchupSubscriptionModelConfig(100, CheckpointStorageConfig.useCheckpointStorage(storage)
+                .andPersistCheckpointDuringCatchupPhaseWhen(event -> {
+                    action.holdThePositionSave();
+                    return true;
+                }));
+        CatchupSubscriptionModelConfig whosePositionIsSavedAtOnce = new CatchupSubscriptionModelConfig(100, CheckpointStorageConfig.useCheckpointStorage(storage)
+                .andPersistCheckpointDuringCatchupPhaseWhen(event -> true));
+        Node first = new Node("node-1", lease, 1, DrainingLiveModel::new, whosePositionSaveIsHeldOpen);
+        Node second = new Node("node-2", lease, 1, DrainingLiveModel::new, whosePositionIsSavedAtOnce);
+        nodes.add(first);
+        nodes.add(second);
+
+        // When the first node's replay action shuts the first node down
+        first.competing.subscribe(first.name, ID, null, StartAtTime.beginningOfTime(), event -> action.handle(first, event));
+        second.competing.subscribe(second.name, ID, null, StartAtTime.beginningOfTime(), action.recordingDeliveriesOf(second));
+
+        // Then
+        action.assertThatTheLeaseIsHandedOnOnlyOnceTheDeliveryHasEnded(lease, storage, first, second);
+    }
+
+    @Test
+    @Timeout(60)
+    void a_shutdown_from_the_action_of_a_live_delivery_returns_at_once_and_hands_the_lease_on_only_once_the_action_has_returned_and_its_position_is_stored() throws InterruptedException {
+        // Given two nodes without history that share one lease and one checkpoint storage, over live models that count a delivery as under way until its position is stored
+        SharedLease lease = new SharedLease();
+        InMemoryCheckpointStorage storage = new InMemoryCheckpointStorage();
+        ActionThatShutsDown action = new ActionThatShutsDown();
+        Node first = new Node("node-1", lease, 0, inMemory -> new TrackingDrainingLiveModel(inMemory, () -> {
+            action.holdThePositionSave();
+            storage.save(ID, new StringBasedCheckpoint("after the live event"));
+        }), new CatchupSubscriptionModelConfig(100));
+        Node second = new Node("node-2", lease, 0, inMemory -> new TrackingDrainingLiveModel(inMemory, () -> {
+        }), new CatchupSubscriptionModelConfig(100));
+        nodes.add(first);
+        nodes.add(second);
+        Subscription subscription = first.competing.subscribe(first.name, ID, null, StartAtTime.beginningOfTime(), event -> action.handle(first, event));
+        second.competing.subscribe(second.name, ID, null, StartAtTime.beginningOfTime(), action.recordingDeliveriesOf(second));
+        assertThat(subscription.waitUntilStarted(EVENTUALLY)).as("whether the first node's subscription went live").isTrue();
+
+        // When the first node's action shuts the first node down on a live event
+        first.inMemory.accept(List.of(CloudEventBuilder.v1().withId("live").withSource(URI.create("urn:test")).withType("test.event").build()));
+
+        // Then
+        action.assertThatTheLeaseIsHandedOnOnlyOnceTheDeliveryHasEnded(lease, storage, first, second);
+    }
+
+    // An action that shuts down its own node and is then held open, followed by the save of its position, which is held open too
+    private static final class ActionThatShutsDown {
+        private static final Duration AT_ONCE = Duration.ofSeconds(2);
+        // Both together stay well within the 5 seconds a shutdown allows its deliveries to end in
+        private static final Duration HELD_OPEN = Duration.ofSeconds(1);
+
+        private final CountDownLatch shutdownReturned = new CountDownLatch(1);
+        private final CountDownLatch letTheActionReturn = new CountDownLatch(1);
+        private final CountDownLatch actionReturned = new CountDownLatch(1);
+        private final CountDownLatch letThePositionBeSaved = new CountDownLatch(1);
+        private final AtomicReference<Duration> shutdownTook = new AtomicReference<>();
+        private final AtomicReference<@Nullable Throwable> shutdownThrew = new AtomicReference<>();
+        private final List<Delivery> deliveries = new CopyOnWriteArrayList<>();
+
+        private void handle(Node node, CloudEvent event) {
+            long started = System.nanoTime();
+            try {
+                node.competing.shutdown();
+            } catch (Throwable e) {
+                shutdownThrew.set(e);
+            }
+            shutdownTook.set(Duration.ofNanos(System.nanoTime() - started));
+            shutdownReturned.countDown();
+            awaitUninterruptedly(letTheActionReturn);
+            deliveries.add(new Delivery(node.name, event.getId(), started, System.nanoTime()));
+            actionReturned.countDown();
+        }
+
+        private void holdThePositionSave() {
+            awaitUninterruptedly(letThePositionBeSaved);
+        }
+
+        private Consumer<CloudEvent> recordingDeliveriesOf(Node node) {
+            return event -> deliveries.add(new Delivery(node.name, event.getId(), System.nanoTime(), System.nanoTime()));
+        }
+
+        private static void awaitUninterruptedly(CountDownLatch latch) {
+            try {
+                latch.await(20, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        private void assertThatTheLeaseIsHandedOnOnlyOnceTheDeliveryHasEnded(SharedLease lease, InMemoryCheckpointStorage storage, Node first, Node second) throws InterruptedException {
+            AtomicReference<String> storedWhenGivenUp = new AtomicReference<>();
+            lease.whenGivenUp = () -> storedWhenGivenUp.compareAndSet(null, String.valueOf(storage.read(ID)));
+            BooleanSupplier takenOver = () -> lease.hasLock(ID, second.name) || deliveredBy(second, deliveries);
+
+            assertThat(shutdownReturned.await(20, TimeUnit.SECONDS)).as("whether shutdown() returned to the action that called it").isTrue();
+            boolean takenOverWhileTheActionRan = waitUpTo(HELD_OPEN, takenOver);
+            letTheActionReturn.countDown();
+            boolean actionHasReturned = actionReturned.await(10, TimeUnit.SECONDS);
+            boolean takenOverWhileThePositionWasSaved = waitUpTo(HELD_OPEN, takenOver);
+            letThePositionBeSaved.countDown();
+            boolean handedOn = waitUpTo(AT_ONCE, () -> lease.hasLock(ID, second.name));
+
+            assertAll(
+                    () -> assertThat(shutdownThrew.get()).as("what shutdown() threw when called from the action").isNull(),
+                    () -> assertThat(shutdownTook.get()).as("how long shutdown() took to return to the action").isLessThan(AT_ONCE),
+                    () -> assertThat(actionHasReturned).as("whether the action returned").isTrue(),
+                    () -> assertThat(takenOverWhileTheActionRan).as("whether the second node got the lease or delivered while the action still ran").isFalse(),
+                    () -> assertThat(takenOverWhileThePositionWasSaved).as("whether the second node got the lease or delivered before the position was stored").isFalse(),
+                    () -> assertThat(handedOn).as("whether the second node got the lease soon after the delivery ended").isTrue(),
+                    () -> assertThat(storedWhenGivenUp.get()).as("the position stored when the first node gave up the lease").isNotNull().isNotEqualTo("null")
+            );
+        }
+    }
+
     private static boolean waitUpTo(Duration timeout, BooleanSupplier condition) {
         try {
             await().atMost(timeout).pollInterval(5, TimeUnit.MILLISECONDS).until(condition::getAsBoolean);
@@ -394,8 +516,15 @@ class CompetingConsumerStopFromAReplayActionOverCatchupTest {
         private final Map<String, String> holders = new HashMap<>();
         private final Map<String, Deque<String>> waiting = new HashMap<>();
         private final List<CompetingConsumerListener> listeners = new CopyOnWriteArrayList<>();
-        private final ExecutorService notifier = Executors.newSingleThreadExecutor();
+        // Daemon threads, since a node that shuts down leaves the lease of the other nodes working
+        private final ExecutorService notifier = Executors.newSingleThreadExecutor(task -> {
+            Thread thread = new Thread(task, "shared-lease-notifier");
+            thread.setDaemon(true);
+            return thread;
+        });
         private final List<Release> releases = new CopyOnWriteArrayList<>();
+        private volatile Runnable whenGivenUp = () -> {
+        };
 
         @Override
         public synchronized boolean registerCompetingConsumer(String subscriptionId, String subscriberId) {
@@ -438,7 +567,6 @@ class CompetingConsumerStopFromAReplayActionOverCatchupTest {
 
         @Override
         public void shutdown() {
-            notifier.shutdownNow();
         }
 
         private void giveUp(String subscriptionId, String subscriberId) {
@@ -446,6 +574,7 @@ class CompetingConsumerStopFromAReplayActionOverCatchupTest {
                 return;
             }
             releases.add(new Release(subscriberId, System.nanoTime(), Thread.currentThread().getName()));
+            whenGivenUp.run();
             String next = waiting.getOrDefault(subscriptionId, new ArrayDeque<>()).poll();
             if (next != null) {
                 holders.put(subscriptionId, next);
@@ -562,6 +691,36 @@ class CompetingConsumerStopFromAReplayActionOverCatchupTest {
         @Override
         public Optional<CompletableFuture<Void>> drained(String subscriptionId) {
             return Optional.empty();
+        }
+    }
+
+    // A live model that counts a delivery as under way until its action has returned and its position is stored
+    private static final class TrackingDrainingLiveModel extends LiveModel implements DrainingSubscriptions {
+        private final Map<String, CompletableFuture<Void>> underWay = new ConcurrentHashMap<>();
+        private final Runnable storePosition;
+
+        private TrackingDrainingLiveModel(InMemorySubscriptionModel delegate, Runnable storePosition) {
+            super(delegate);
+            this.storePosition = storePosition;
+        }
+
+        @Override
+        public Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
+            return super.subscribe(subscriptionId, filter, startAt, event -> {
+                CompletableFuture<Void> delivery = new CompletableFuture<>();
+                underWay.put(subscriptionId, delivery);
+                try {
+                    action.accept(event);
+                    storePosition.run();
+                } finally {
+                    delivery.complete(null);
+                }
+            });
+        }
+
+        @Override
+        public Optional<CompletableFuture<Void>> drained(String subscriptionId) {
+            return Optional.of(underWay.getOrDefault(subscriptionId, CompletableFuture.completedFuture(null)));
         }
     }
 
