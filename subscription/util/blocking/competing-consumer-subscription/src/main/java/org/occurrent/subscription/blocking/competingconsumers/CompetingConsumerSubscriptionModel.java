@@ -388,7 +388,9 @@ import static java.util.Objects.requireNonNull;
  * isn't given up expires after the lease time, and another node can take the subscription over then. A MongoDB lease
  * strategy is only stopped from taking new leases at first, and is shut down once the wrapped model's
  * {@code shutdown()} has returned and the wait for its deliveries described at {@link #shutdown()} is over, just before
- * the leases are given up. Until then it goes on refreshing the leases this node holds.
+ * the leases are given up. Until then it goes on refreshing the leases this node holds. When the wrapped model's
+ * {@code shutdown()} is still blocked as that five-second wait ends, the strategy is shut down then, on a thread of its
+ * own, and no lease is given up, so each expires after the lease time.
  * <br>
  * <br>
  * When the wrapped model throws from its own {@code shutdown()}, that model may still deliver, so {@code shutdown()}
@@ -4619,9 +4621,10 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
         // Each instance is kept once, since a Throwable can't suppress itself
         List<Throwable> failures = new ArrayList<>();
         // Without the subscription locks, which a call waiting for the lease strategy through an outage can hold. A
-        // strategy that can stop acquiring is shut down only once the wait for the deliveries below is over, so it goes
-        // on refreshing the leases this node holds while an action or a checkpoint save still runs. Any other strategy
-        // is shut down first, since its hasLock or register may wait for that.
+        // strategy that can stop acquiring is shut down once the wait for the deliveries below is over, or at that wait's
+        // deadline when the wrapped model's shutdown is still blocked then, so it goes on refreshing the leases this node
+        // holds while an action or a checkpoint save still runs, but never past the deadline. Any other strategy is shut
+        // down first, since its hasLock or register may wait for that.
         @Nullable StoppableLeaseAcquisition renewsWhileDraining = competingConsumerStrategy instanceof StoppableLeaseAcquisition stoppable ? stoppable : null;
         if (renewsWhileDraining == null) {
             shutDownTheLeaseStrategy(failures);
@@ -4656,6 +4659,7 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
         // what it runs. The wait for them counts from here, so the wrapped model's own wait for its executor counts too
         Map<SubscriptionIdAndSubscriberId, CompletableFuture<Void>> drains = drainsOf(leased);
         long drainedBy = System.nanoTime() + LEASE_RELEASE_TIMEOUT_ON_SHUTDOWN.toNanos();
+        @Nullable RenewalDeadline renewalDeadline = renewsWhileDraining == null ? null : new RenewalDeadline(drainedBy);
         nonCompetingConsumersSubscriptions.clear();
         everyEventGoes = true;
         // Set before the call begins, so a held event is withdrawn without waiting for the call to return, which lasts
@@ -4670,12 +4674,20 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
             // given up while an action may still be running. The leases are kept for a later shutdown() to give up.
             everyEventGoes = false;
             wrappedModelShutDownBegun = false;
-            if (renewsWhileDraining != null) {
+            if (renewalDeadline != null && renewalDeadline.notReached(failures)) {
                 shutDownTheLeaseStrategy(failures);
             }
             // First, since it is the one that says the wrapped model may still deliver
             failures.removeIf(failure -> failure == e);
             failures.addFirst(e);
+            return firstOf(failures);
+        }
+        if (renewalDeadline != null && !renewalDeadline.notReached(failures)) {
+            // What is still delivering is unknown at the deadline, so a lease given up then could be taken over while
+            // an action still runs here
+            log.warn("The wrapped subscription model took longer than {} to shut down, so no lease is given up and each expires after the lease time", LEASE_RELEASE_TIMEOUT_ON_SHUTDOWN);
+            competingConsumers.clear();
+            registrations.clear();
             return firstOf(failures);
         }
         try {
@@ -4705,6 +4717,43 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
             competingConsumerStrategy.shutdown();
         } catch (Throwable e) {
             addOnce(failures, e);
+        }
+    }
+
+    // Shuts down a strategy that can stop acquiring at the deadline of the wait for the deliveries, unless the wrapped
+    // model's shutdown has returned or thrown by then, since a shutdown that blocks, such as a change stream cursor whose
+    // close waits for the server, would otherwise keep every lease of this node refreshed for as long as it blocks
+    private final class RenewalDeadline {
+        private final AtomicBoolean decided = new AtomicBoolean();
+        private final CompletableFuture<Void> notReachedInTime = new CompletableFuture<>();
+        private final CompletableFuture<List<Throwable>> shutDownAtTheDeadline = new CompletableFuture<>();
+
+        private RenewalDeadline(long drainedBy) {
+            startAThreadOfItsOwn("occurrent-lease-renewal-deadline-on-shutdown", () -> {
+                try {
+                    notReachedInTime.get(Math.max(0, drainedBy - System.nanoTime()), TimeUnit.NANOSECONDS);
+                    return;
+                } catch (TimeoutException | InterruptedException | ExecutionException e) {
+                    // The deadline is reached, since this model never interrupts its own threads nor fails the future
+                }
+                if (decided.compareAndSet(false, true)) {
+                    List<Throwable> failures = new ArrayList<>();
+                    shutDownTheLeaseStrategy(failures);
+                    shutDownAtTheDeadline.complete(failures);
+                }
+            });
+        }
+
+        // Called once the wrapped model's shutdown has returned or thrown. True when the deadline was not reached, so the
+        // caller shuts the strategy down itself. Otherwise waits for the shutdown begun at the deadline, so each of its
+        // failures reaches what shutdown() throws.
+        private boolean notReached(List<Throwable> failures) {
+            if (decided.compareAndSet(false, true)) {
+                notReachedInTime.complete(null);
+                return true;
+            }
+            shutDownAtTheDeadline.join().forEach(failure -> addOnce(failures, failure));
+            return false;
         }
     }
 
