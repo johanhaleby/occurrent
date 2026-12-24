@@ -302,7 +302,8 @@ class SpringMongoSnapshotStoreRetryTest {
         try (MongoClient timingOutClient = MongoClients.create(MongoClientSettings.builder().applyConnectionString(connectionString)
                 .retryReads(false).retryWrites(false).timeout(300, TimeUnit.MILLISECONDS).build())) {
             SpringMongoSnapshotStore<String> store = new SpringMongoSnapshotStore<>(new MongoTemplate(timingOutClient, requireNonNull(connectionString.getDatabase())), String.class, COLLECTION);
-            store.save(KEY, SNAPSHOT);
+            // Saved without the 300 ms timeout, which a slow runner can exceed
+            storeWith(RetryStrategy.none()).save(KEY, SNAPSHOT);
             FailPoint.blocking(client, "find", FailPoint.times(1), 3_000);
 
             assertThatThrownBy(() -> store.findLatest(KEY))
