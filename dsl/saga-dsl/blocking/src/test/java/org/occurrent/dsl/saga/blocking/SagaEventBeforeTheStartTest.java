@@ -95,6 +95,8 @@ class SagaEventBeforeTheStartTest {
     private boolean itemFails = false;
     // The held record with this key is still listed by key but its payload no longer decodes
     private @Nullable String unreadableHeldKey;
+    // The same for a record of an input that reached the quarantined instance
+    private @Nullable String unreadableRecordedKey;
     private boolean crashOnNextHeldFold = false;
     private boolean crashOnNextHeldRead = false;
     private boolean stopBeforeTheNextFold = false;
@@ -709,6 +711,41 @@ class SagaEventBeforeTheStartTest {
                 () -> assertThat(instance().isQuarantined()).isFalse());
     }
 
+    @Test
+    void a_release_whose_first_quarantine_record_cannot_be_read_applies_the_held_event_and_charges_the_read_failure_to_that_record() {
+        SagaExecution<OrderEvent, Order, Object> execution = execution(new FaultyStore());
+        CloudEvent placed = append(ORDER, placed());
+        CloudEvent item = append(ORDER, added("a"));
+        CloudEvent later = append(ORDER, added("b"));
+        execution.onCloudEvent(item);
+        itemFails = true;
+        catchThrowable(() -> execution.onCloudEvent(placed));
+        now.set(now.get().plus(BUDGET.multipliedBy(2)));
+        execution.onCloudEvent(placed);
+        execution.onCloudEvent(later);
+        // The recorded event stops reading only after the first release, which fails on the held event and leaves the instance releasing
+        ReleaseResult beforeTheRecordStoppedReading = execution.release(ORDER);
+        String chargedBefore = instance().failure().input();
+        unreadableRecordedKey = keyOf(later);
+        itemFails = false;
+
+        ReleaseResult whileUnreadable = execution.release(ORDER);
+        SagaEnvelope<Order> after = instance();
+        List<String> recordedKeys = inMemory.findSkippedInputs(ORDER, after.quarantineId(), Integer.MAX_VALUE).stream()
+                .map(SkippedInput::key)
+                .toList();
+
+        assertAll(
+                () -> assertThat(beforeTheRecordStoppedReading).isEqualTo(ReleaseResult.STILL_RELEASING),
+                () -> assertThat(chargedBefore).isEqualTo(keyOf(item)),
+                () -> assertThat(whileUnreadable).isEqualTo(ReleaseResult.STILL_RELEASING),
+                () -> assertThat(after.state().items()).as("the held event applied").containsExactly("a"),
+                () -> assertThat(dispatched).containsExactly(open(), pack("a")),
+                () -> assertThat(heldKeys()).isEmpty(),
+                () -> assertThat(after.failure().input()).as("the read failure is charged to the recorded event").isEqualTo(keyOf(later)),
+                () -> assertThat(recordedKeys).containsExactly(keyOf(later)));
+    }
+
     // The in-memory store with the faults a test switches on
     private class FaultyStore implements SagaStateStore<Order>, SagaStateStoreSkippedInputs {
         @Override
@@ -814,12 +851,19 @@ class SagaEventBeforeTheStartTest {
             if (SagaStateStoreSkippedInputs.HOLD_ID.equals(quarantineId)) {
                 found.forEach(input -> requireReadable(input.key()));
             }
+            found.forEach(input -> requireReadableRecord(input.key()));
             return found;
         }
 
         private void requireReadable(String key) {
             if (key.equals(unreadableHeldKey)) {
                 throw new IllegalStateException("cannot decode the held event " + key);
+            }
+        }
+
+        private void requireReadableRecord(String key) {
+            if (key.equals(unreadableRecordedKey)) {
+                throw new IllegalStateException("cannot decode the recorded event " + key);
             }
         }
 
@@ -842,12 +886,15 @@ class SagaEventBeforeTheStartTest {
             if (SagaStateStoreSkippedInputs.HOLD_ID.equals(quarantineId)) {
                 requireReadable(key);
             }
+            requireReadableRecord(key);
             return inMemory.findSkippedInput(sagaId, quarantineId, key);
         }
 
         @Override
         public Optional<StoredSagaWithFirstSkippedInput> findWithFirstSkippedInput(String sagaId) {
-            return inMemory.findWithFirstSkippedInput(sagaId);
+            Optional<StoredSagaWithFirstSkippedInput> found = inMemory.findWithFirstSkippedInput(sagaId);
+            found.map(StoredSagaWithFirstSkippedInput::firstSkippedInput).ifPresent(input -> requireReadableRecord(input.key()));
+            return found;
         }
 
         @Override
