@@ -5695,8 +5695,12 @@ To roll back to 0.34.0:
    process that sent it has exited. If you can't establish this, don't continue with these steps. Rebuild under new
    subscription ids instead, as described after the list of stores below.
 3. Delete each marker whose value starts with `unconfirmed:`.
-4. Right before you start the first 0.34.0 node, look for `unconfirmed:` values again. Delete any you find.
-5. Start the 0.34.0 nodes. A catch-up whose marker you deleted replays the whole history, and the handler applies those
+4. Confirm that those deletes survive a failover of your checkpoint store, as described for your store below. A failover
+   that loses a delete brings the marker back, and a 0.34.0 node then skips that replay. If you can't confirm it, don't
+   continue with these steps. Rebuild under new subscription ids instead, as described after the list of stores.
+5. Right before you start the first 0.34.0 node, look for `unconfirmed:` values again. Delete any you find, confirm
+   those deletes the same way, and look once more.
+6. Start the 0.34.0 nodes. A catch-up whose marker you deleted replays the whole history, and the handler applies those
    events again.
 
 Where to find the markers depends on your `CheckpointStorage`:
@@ -5717,22 +5721,43 @@ Where to find the markers depends on your `CheckpointStorage`:
 
   ```javascript
   db.getCollection("COLLECTION").find({ checkpoint: /^unconfirmed:/ })
-  db.getCollection("COLLECTION").deleteMany({ checkpoint: /^unconfirmed:/ })
+  db.getCollection("COLLECTION").deleteMany(
+    { checkpoint: /^unconfirmed:/ },
+    { writeConcern: { w: "majority", j: true } }
+  )
   ```
+
+  With this write concern, a majority of the replica set has the delete in its on-disk journal before the command
+  returns. If the command fails, treat the delete as unconfirmed.
+
+  The in-memory storage engine has no journal, and a replica set with a voting member on it has to set
+  `writeConcernMajorityJournalDefault` to `false`. A majority delete can still roll back on such a replica set, so you
+  can't confirm it there.
 
 - `SpringRedisCheckpointStorage` keeps the value under a key named after the subscription id. Call
   `read(subscriptionId)` for each of your ids, and `delete(subscriptionId)` for one whose value starts with
   `unconfirmed:`.
+
+  To confirm the deletes, connect `redis-cli` to the primary after them, set a new key that nothing else uses, and then
+  run `WAIT <replicas> <milliseconds>` on that same connection. `WAIT` covers the writes of its own connection, and a
+  replica that has the new key also has the deletes that the primary made before it. `WAIT` returns the number of
+  replicas that acknowledged, which has to be all of the primary's replicas. In Redis Cluster, do this on each primary
+  that held a deleted marker, with a key that the primary stores, and check that `SET` returns `OK`.
+
+  `WAIT` doesn't make Redis strongly consistent. The [Redis documentation](https://redis.io/docs/latest/commands/wait/)
+  says that a failover can still lose a write that several replicas have acknowledged. When you need a guarantee, rebuild
+  under new subscription ids.
 - `InMemoryCheckpointStorage` keeps the markers in the memory of one process, so there's nothing to delete.
 - With a `CheckpointStorage` of your own, do what you do for Redis, and check `asString()` of what `read` returns.
+  Confirm the deletes in the way your store supports. If it has none, treat them as unconfirmed.
 
-When you can't establish that every write has been applied or dropped, rebuild each of these read models on 0.34.0 under
-a new subscription id, as in
+When you can't establish that every write has been applied or dropped, or can't confirm that the deletes survive a
+failover, rebuild each of these read models on 0.34.0 under a new subscription id, as in
 [Fresh state under a new subscription id](../runbooks/mongodb-subscription-refused-rewind.md#fresh-state-under-a-new-subscription-id).
-Register only the new ids on the 0.34.0 nodes. A marker written late under an old id then isn't read, so you don't have
-to wait for the old markers where the runbook's first step asks you to verify that checkpoint writes have finished. The
-runbook covers read models. For a `@Saga`, or another subscription that doesn't build a read model, don't roll back
-until you can establish that the writes are done.
+Register only the new ids on the 0.34.0 nodes. A marker under an old id then isn't read, whether it was written late or a
+failover brought it back. So you don't have to wait for the old markers where the runbook's first step asks you to verify
+that checkpoint writes have finished. The runbook covers read models. For a `@Saga`, or another subscription that doesn't
+build a read model, don't roll back until you can establish that the writes are done and confirm the deletes.
 
 ## A blocking catch-up holds live events until it has delivered what it held
 
