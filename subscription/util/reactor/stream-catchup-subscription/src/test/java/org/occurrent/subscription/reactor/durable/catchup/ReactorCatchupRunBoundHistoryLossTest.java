@@ -29,11 +29,13 @@ import org.occurrent.filter.Filter;
 import org.occurrent.subscription.CatchupCannotResumeException;
 import org.occurrent.subscription.CatchupListener;
 import org.occurrent.subscription.Checkpoint;
+import org.occurrent.subscription.DuplicateSubscriptionIdException;
 import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.HistoryLossHandling;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StreamSubscriptionFilter;
 import org.occurrent.subscription.SubscriptionAlreadyRunningException;
+import org.occurrent.subscription.UnknownSubscriptionException;
 import org.occurrent.subscription.api.reactor.Subscription;
 import org.occurrent.subscription.api.reactor.internal.NativeRun;
 import org.occurrent.subscription.api.reactor.internal.NativeRuns;
@@ -809,7 +811,7 @@ class ReactorCatchupRunBoundHistoryLossTest {
     }
 
     @Test
-    void a_report_whose_run_a_start_replaced_takes_nothing_over_when_a_resume_of_the_cancelled_registration_returns_during_that_start() {
+    void a_subscribe_of_the_id_is_refused_while_a_resume_of_its_cancelled_registration_is_inside_the_wrapped_model_and_succeeds_once_it_returned() {
         // Given a resume of the paused subscription that stalls inside the wrapped model on another thread
         catchup.pauseSubscription(ID);
         CompletableFuture<Void> resumeEntered = new CompletableFuture<>();
@@ -822,42 +824,22 @@ class ReactorCatchupRunBoundHistoryLossTest {
         CompletableFuture<Void> staleResumeReturned = CompletableFuture.runAsync(() -> staleResume.set(catchThrowable(() -> catchup.resumeSubscription(ID))));
         resumeEntered.orTimeout(5, TimeUnit.SECONDS).join();
 
-        // And the subscription cancelled and subscribed again meanwhile
+        // And the subscription cancelled meanwhile
         catchup.cancelSubscription(ID).block(Duration.ofSeconds(5));
-        subscribeAndAwaitTheHandover();
 
-        // And a wrapped model that, as it starts, takes a report of the new registration's open run, lets the stalled
-        // resume return, then pauses and closes the reporting run, runs what it answered after the pause, and reopens the
-        // subscription in a run that replaces it
-        Run run = new Run();
-        wrapped.startResumesPausedSubscriptions = true;
-        wrapped.beforeTheNextStart = () -> {
-            HistoryLossHandling.TakeOver takeOver = report(run);
-            resumeReleased.complete(null);
-            staleResumeReturned.orTimeout(5, TimeUnit.SECONDS).join();
-            wrapped.pauseSubscription(ID);
-            run.open = false;
-            takeOver.afterPause().run();
-        };
-        Sinks.Empty<Void> reads = reader.blockReads();
-        int catchupsBeforeTheStart = catchupsStarted.size();
+        // When the id is subscribed while the resume is inside the wrapped model, and again once the resume returned
+        Throwable subscribeDuringTheResume = catchThrowable(this::subscribeAndAwaitTheHandover);
+        resumeReleased.complete(null);
+        staleResumeReturned.orTimeout(5, TimeUnit.SECONDS).join();
+        Throwable subscribeAfterTheResume = catchThrowable(this::subscribeAndAwaitTheHandover);
 
-        // When the model is started, resuming every subscription
-        catchup.start(true);
-
-        // Then the stalled resume reopened nothing, no replay takes the loss over, and the run that replaced the
-        // reporting one reads on uninterrupted
-        try {
-            assertAll(
-                    () -> assertThat(staleResume.get()).as("what the stalled resume throws").isInstanceOf(SubscriptionAlreadyRunningException.class),
-                    () -> assertThat(catchupsStarted).as("the replays started since the start").hasSize(catchupsBeforeTheStart),
-                    () -> assertThat(catchup.isCatchingUp(ID)).as("whether a replay of the id is in flight").isFalse(),
-                    () -> assertThat(wrapped.isRunning(ID)).as("whether the wrapped model runs the subscription").isTrue(),
-                    () -> assertThat(wrapped.resumedAt).as("where a takeover replay handed over").isEmpty()
-            );
-        } finally {
-            reads.tryEmitEmpty();
-        }
+        // Then only the second subscribe goes through
+        assertAll(
+                () -> assertThat(subscribeDuringTheResume).as("what a subscribe during the resume throws").isInstanceOf(DuplicateSubscriptionIdException.class),
+                () -> assertThat(staleResume.get()).as("what the stalled resume throws").isInstanceOf(UnknownSubscriptionException.class),
+                () -> assertThat(subscribeAfterTheResume).as("what a subscribe after the resume returned throws").isNull(),
+                () -> assertThat(wrapped.isRunning(ID)).as("whether the wrapped model runs the subscription").isTrue()
+        );
     }
 
     @Test
