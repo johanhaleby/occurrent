@@ -236,8 +236,8 @@ class SpringMongoSagaStateStoreTransitionTest {
             SpringMongoSagaStateStore<Payment> store = store(RetryStrategy.none());
             aQuarantinedInstanceWithTheRecordOfA(store, "order-5");
 
-            // The first delete command is the instance delete that needs no transaction and matches nothing, the second removes the records
-            leavesTheInstanceAndItsRecordsAsTheyWere("order-5", store, FailPoint.failingAfter(client, "delete", 1, UNKNOWN_ERROR), () -> {
+            // The instance goes in a findAndModify, so the first delete command is the one that removes the records
+            leavesTheInstanceAndItsRecordsAsTheyWere("order-5", store, FailPoint.failing(client, "delete", 1, UNKNOWN_ERROR), () -> {
                 store.delete("order-5");
                 return true;
             });

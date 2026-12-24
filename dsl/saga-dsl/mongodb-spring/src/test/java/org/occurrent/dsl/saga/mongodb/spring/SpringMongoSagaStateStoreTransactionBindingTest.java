@@ -223,7 +223,8 @@ class SpringMongoSagaStateStoreTransactionBindingTest {
         void delete_of_a_quarantined_instance_that_fails_on_its_second_write_leaves_nothing_of_the_delete_and_the_commit_throws() {
             aQuarantinedInstanceWithTheRecordOfA("order-5");
 
-            rollsTheCallersTransactionBackWithTheTransition("order-5", FailPoint.failingAfter(client, "delete", 1, UNKNOWN_ERROR), () -> {
+            // The instance goes in a findAndModify, the first write, so the first delete command is the second write
+            rollsTheCallersTransactionBackWithTheTransition("order-5", FailPoint.failing(client, "delete", 1, UNKNOWN_ERROR), () -> {
                 store.delete("order-5");
                 return null;
             });
