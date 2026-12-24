@@ -965,6 +965,15 @@ class ReactorCatchupHandOverWokenByAStartTest {
         }
 
         @Override
+        public boolean pauseRun(String subscriptionId, NativeRun run) {
+            if (latestRuns.get(subscriptionId) != run || !run.isOpen() || !isRunning(subscriptionId)) {
+                return false;
+            }
+            pauseSubscription(subscriptionId);
+            return true;
+        }
+
+        @Override
         public void addHistoryLossListener(HistoryLossListener listener) {
             super.addHistoryLossListener(listener);
             if (listener instanceof RunBoundHistoryLossListener runBoundListener) {
