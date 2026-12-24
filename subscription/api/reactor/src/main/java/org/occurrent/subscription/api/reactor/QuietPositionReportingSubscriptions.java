@@ -84,7 +84,9 @@ public interface QuietPositionReportingSubscriptions extends SubscriptionModelCa
          * An error from either {@code Mono} is handled like an error reading the subscription's events. The model
          * reads again from the subscription's position after its backoff, and keeps doing so while the error comes
          * back, as it keeps calling an action that fails. A
-         * {@link org.occurrent.subscription.CheckpointWriteConditionNotFulfilledException} is handled the same way.
+         * {@link org.occurrent.subscription.CheckpointWriteConditionNotFulfilledException} is handled the same way. The
+         * one exception is a durable subscription model's own checkpoint save refused by a newer stored checkpoint,
+         * which ends the subscription instead, since no later attempt of that save can succeed.
          *
          * @param subscriptionId The subscription about to be read.
          * @return A {@code Mono} with a function for the quiet position, or an empty {@code Mono} when the listener

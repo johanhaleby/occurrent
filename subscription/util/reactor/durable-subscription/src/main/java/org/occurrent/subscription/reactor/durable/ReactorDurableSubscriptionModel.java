@@ -38,6 +38,7 @@ import org.occurrent.subscription.api.reactor.internal.NativeRuns;
 import org.occurrent.subscription.api.reactor.internal.ReadGates;
 import org.occurrent.subscription.internal.CheckpointCandidate;
 import org.occurrent.subscription.internal.GoverningCheckpoint;
+import org.occurrent.subscription.internal.NewerCheckpointRefusal;
 import org.occurrent.subscription.internal.SharedStorageMessages;
 import org.occurrent.subscription.util.predicate.EveryN;
 import org.slf4j.Logger;
@@ -97,7 +98,11 @@ import static org.occurrent.subscription.CheckpointAwareCloudEvent.getCheckpoint
  * {@link SubscriptionModel}, this model hands the subscription to it and adds only the durable position handling,
  * exactly as the blocking {@code DurableSubscriptionModel} does. Everything the wrapped model already does for a named
  * subscription therefore still applies, so the wrapped model refuses an unsupported {@link SubscriptionFilter} and
- * retries a failing action rather than ending the subscription. Its life cycle is the wrapped model's life cycle, so pausing, resuming, cancelling, stopping and
+ * retries a failing action rather than ending the subscription. A checkpoint save of this model that storage refuses
+ * because another node stored a newer checkpoint for the id is not retried, since no later attempt can succeed. This
+ * can happen after a subscribe took over the checkpoint delete of a cancel of the id. The subscription then stops
+ * running, the wrapped model logs the refusal at ERROR with the id, the write condition and the stored version, and the
+ * id can be subscribed to again. Its life cycle is the wrapped model's life cycle, so pausing, resuming, cancelling, stopping and
  * starting are all forwarded, and so is {@link #shutdown()}. Give each durable model its own wrapped model on this
  * path: two durable models sharing one would stop and shut down each other's subscriptions.
  * <p>
@@ -1822,10 +1827,15 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
     }
 
     // On the condition that the takeover of a delete of the id set for the generation, see takeOverPositionDelete, and
-    // as with no delete running otherwise
+    // as with no delete running otherwise. A refusal by a newer stored version is raised as NewerCheckpointRefusal, so the
+    // wrapped model ends the run instead of retrying a save no attempt can make, and retires the writer first, see
+    // retireRefused
     private Mono<Checkpoint> savePosition(String subscriptionId, PositionWriter writer, Checkpoint checkpoint) {
         @Nullable CheckpointWriteCondition condition = writer.takeOver.writeCondition;
-        return condition == null ? storage.save(subscriptionId, checkpoint) : storage.save(subscriptionId, checkpoint, condition);
+        return condition == null ? storage.save(subscriptionId, checkpoint)
+                : storage.save(subscriptionId, checkpoint, condition)
+                .onErrorMap(e -> NewerCheckpointRefusal.refuses(e, subscriptionId, condition), NewerCheckpointRefusal::of)
+                .doOnError(NewerCheckpointRefusal.class, __ -> retireRefused(subscriptionId, writer));
     }
 
     // The reactor counterpart of the blocking DurableSubscriptionModel#generateStartAtPositionFrom, for the
@@ -2642,6 +2652,18 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
         synchronized (positionLock) {
             generation.writer.retired = true;
             positionWriters.remove(subscriptionId, generation.writer);
+        }
+    }
+
+    // A save of the writer was refused by a newer stored checkpoint. Retires that writer and no other, before the wrapped
+    // model ends the run, so its generation saves nothing more and a subscribe of the id that reacts to the failure is
+    // not refused as a duplicate.
+    private void retireRefused(String subscriptionId, PositionWriter writer) {
+        synchronized (positionLock) {
+            writer.retired = true;
+            if (positionWriters.remove(subscriptionId, writer)) {
+                delegatedSubscriptionIds.remove(subscriptionId);
+            }
         }
     }
 
