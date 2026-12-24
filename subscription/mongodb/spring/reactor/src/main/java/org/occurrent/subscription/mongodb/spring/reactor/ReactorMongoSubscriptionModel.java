@@ -52,6 +52,7 @@ import org.occurrent.subscription.internal.AcknowledgedEvidence;
 import org.occurrent.subscription.internal.AcknowledgingSubscriptions;
 import org.occurrent.subscription.internal.CheckpointCandidate;
 import org.occurrent.subscription.internal.GoverningCheckpoint;
+import org.occurrent.subscription.internal.NewerCheckpointRefusal;
 import org.occurrent.subscription.internal.SharedStorageMessages;
 import org.occurrent.subscription.mongodb.MongoOperationTimeCheckpoint;
 import org.occurrent.subscription.mongodb.MongoResumeTokenCheckpoint;
@@ -579,14 +580,16 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         // The run's, shared by its retries, so the retry below tells what its change stream's own cursor raised
         Opening opening = new Opening();
         return Flux.defer(() -> readsQuietPositions.get() ? readsWithQuietPositions(internalSubscription, run, opening) : readsAhead(internalSubscription, run, opening))
-                // A run a listener took over is closed by then, so the retry the filter asks for never reads again
-                .retryWhen(unboundedBackoff().filter(throwable -> takenOverAfterHistoryLoss(internalSubscription, run, throwable, opening) || shouldRestart(internalSubscription.subscriptionId, throwable, () -> {
+                // A run a listener took over is closed by then, so the retry the filter asks for never reads again. A
+                // NewerCheckpointRefusal ends the run before a listener or shouldRestart is asked, since reading again
+                // would only make the refused save again
+                .retryWhen(unboundedBackoff().filter(throwable -> !NewerCheckpointRefusal.isIn(throwable) && (takenOverAfterHistoryLoss(internalSubscription, run, throwable, opening) || shouldRestart(internalSubscription.subscriptionId, throwable, () -> {
                     // Set before currentStartAt, so an opening that reads StartAt.now() also reads this moment
                     internalSubscription.presentAt.set(presentNow());
                     run.move(currentStartAt, StartAt.now());
                     // The present is past every event acknowledged at the position left behind
                     internalSubscription.acknowledged.set(null);
-                }, opening))).onErrorMap(StartPositionRefused.class, refused -> refused.refusal);
+                }, opening)))).onErrorMap(StartPositionRefused.class, refused -> refused.refusal);
     }
 
     // How subscriptions with an id read before the model read the driver's cursor
@@ -738,11 +741,13 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         // call the action again the way the blocking RetryStrategy calls the handler again: subscribing again to whatever
         // Mono the first call returned would replay that attempt's failure forever. A pause cancels a pending retry. The
         // run goes with the call, so a catch-up that holds the call back once the run closed runs no action for it, see
-        // NativeRun.
+        // NativeRun. A NewerCheckpointRefusal is not retried, since no attempt can make the refused save, and it ends the
+        // run through the read retry instead.
         return Mono.defer(() -> internalSubscription.action.apply(cloudEvent)
                         .contextWrite(context -> candidate == null ? context.put(NativeRun.CONTEXT_KEY, run)
                                 : context.put(NativeRun.CONTEXT_KEY, run).put(CheckpointCandidate.CONTEXT_KEY, candidate)))
                 .retryWhen(unboundedBackoff()
+                        .filter(error -> !NewerCheckpointRefusal.isIn(error))
                         .doBeforeRetry(retrySignal -> log.warn("Action for subscription {} failed, will retry (attempt {})", subscriptionId, retrySignal.totalRetries() + 1, retrySignal.failure())))
                 .then(Mono.fromRunnable(() -> run.move(internalSubscription.currentStartAt, afterEvent)));
     }

@@ -38,6 +38,7 @@ import org.occurrent.subscription.api.reactor.internal.NativeRuns;
 import org.occurrent.subscription.api.reactor.internal.ReadGates;
 import org.occurrent.subscription.internal.CheckpointCandidate;
 import org.occurrent.subscription.internal.GoverningCheckpoint;
+import org.occurrent.subscription.internal.NewerCheckpointRefusal;
 import org.occurrent.subscription.internal.SharedStorageMessages;
 import org.occurrent.subscription.util.predicate.EveryN;
 import org.slf4j.Logger;
@@ -97,7 +98,12 @@ import static org.occurrent.subscription.CheckpointAwareCloudEvent.getCheckpoint
  * {@link SubscriptionModel}, this model hands the subscription to it and adds only the durable position handling,
  * exactly as the blocking {@code DurableSubscriptionModel} does. Everything the wrapped model already does for a named
  * subscription therefore still applies, so the wrapped model refuses an unsupported {@link SubscriptionFilter} and
- * retries a failing action rather than ending the subscription. Its life cycle is the wrapped model's life cycle, so pausing, resuming, cancelling, stopping and
+ * retries a failing action rather than ending the subscription. A checkpoint save of this model that storage refuses
+ * because another node stored a newer checkpoint for the id is not retried, since no later attempt can succeed. This
+ * can happen after a subscribe took over the checkpoint delete of a cancel of the id. The subscription then stops
+ * running, the wrapped model logs the refusal at ERROR with the id, the write condition and the stored version, and the
+ * id can be subscribed to again. This model also cancels the subscription in the wrapped model, so one paused when the
+ * refusal comes in cannot be resumed. Its life cycle is the wrapped model's life cycle, so pausing, resuming, cancelling, stopping and
  * starting are all forwarded, and so is {@link #shutdown()}. Give each durable model its own wrapped model on this
  * path: two durable models sharing one would stop and shut down each other's subscriptions.
  * <p>
@@ -1822,10 +1828,15 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
     }
 
     // On the condition that the takeover of a delete of the id set for the generation, see takeOverPositionDelete, and
-    // as with no delete running otherwise
+    // as with no delete running otherwise. A refusal by a newer stored version is raised as NewerCheckpointRefusal, so the
+    // wrapped model ends the run instead of retrying a save no attempt can make, and retires the writer first, see
+    // retireRefused
     private Mono<Checkpoint> savePosition(String subscriptionId, PositionWriter writer, Checkpoint checkpoint) {
         @Nullable CheckpointWriteCondition condition = writer.takeOver.writeCondition;
-        return condition == null ? storage.save(subscriptionId, checkpoint) : storage.save(subscriptionId, checkpoint, condition);
+        return condition == null ? storage.save(subscriptionId, checkpoint)
+                : storage.save(subscriptionId, checkpoint, condition)
+                .onErrorMap(e -> NewerCheckpointRefusal.refuses(e, subscriptionId, condition), NewerCheckpointRefusal::of)
+                .doOnError(NewerCheckpointRefusal.class, refusal -> retireRefused(subscriptionId, writer, refusal));
     }
 
     // The reactor counterpart of the blocking DurableSubscriptionModel#generateStartAtPositionFrom, for the
@@ -2642,6 +2653,34 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
         synchronized (positionLock) {
             generation.writer.retired = true;
             positionWriters.remove(subscriptionId, generation.writer);
+        }
+    }
+
+    // A save of the writer was refused by a newer stored checkpoint. Retires that writer and no other, before the wrapped
+    // model ends the run, so its generation saves nothing more and a subscribe of the id that reacts to the failure is
+    // not refused as a duplicate. Cancels its subscription in the wrapped model too, since a pause can have cancelled
+    // the delivery the refusal fails, and the wrapped model would then keep the paused subscription and resume it with
+    // an action that skips every event. A subscription of the id with another writer is left alone, see
+    // cancelUnlessHandedOverAgain. Unless a hand-over of the id is under way, the cancel ends before the failure goes
+    // on, so a subscribe that reacts to the failure is not refused while the cancel is in flight.
+    //
+    // Logs the refusal before the cancel, since the cancel can detach the wrapped model from the run before the failure
+    // reaches it, and that model then logs nothing. When the cancel comes later, that model can also log the end of its
+    // run.
+    private void retireRefused(String subscriptionId, PositionWriter writer, NewerCheckpointRefusal refusal) {
+        boolean removed;
+        synchronized (positionLock) {
+            writer.retired = true;
+            removed = positionWriters.remove(subscriptionId, writer);
+            if (removed) {
+                delegatedSubscriptionIds.remove(subscriptionId);
+            }
+        }
+        if (removed) {
+            log.error("Delivery of subscription {} ends, since its checkpoint save was refused", subscriptionId, refusal);
+            if (delegate != null) {
+                cancelUnlessHandedOverAgain(delegate, subscriptionId, writer);
+            }
         }
     }
 
