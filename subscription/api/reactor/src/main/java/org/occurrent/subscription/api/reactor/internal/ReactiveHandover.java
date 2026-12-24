@@ -267,7 +267,8 @@ public final class ReactiveHandover<T, K> {
         /**
          * Delete what {@link #markCaughtUp()} stored, so a later catch-up that finds no marker replays from the
          * beginning. Called when this handover starts failing, on the source whose catch-up delivers live and
-         * on the source whose catch-up failed, see {@link ReactiveHandover#acceptReportingDelivery(Object)}, and on a
+         * on the source whose catch-up failed after its last {@link #isAlreadyCaughtUp()} succeeded, see
+         * {@link ReactiveHandover#acceptReportingDelivery(Object)}, and on a
          * source that wrote its marker while this handover started failing. A payload whose caller was told it was
          * taken in can have failed, and a replay from the beginning is the only thing left that can deliver it again
          * when it sits at or below the stored marker. Awaited before this handover refuses anything for
@@ -1437,16 +1438,16 @@ public final class ReactiveHandover<T, K> {
         // with nothing read. Set once this catch-up is let through, so code this handover runs that asks for it before
         // then isn't held up by the wait
         AtomicBoolean liveFeedAwaited = new AtomicBoolean(source.passLiveFeedNow());
-        // Set once the marker read starts, so a failure before it, the wait for the live feed included, forgets nothing.
-        // Before that read a source can't tell whether what is stored under its id is its own marker. A read that
-        // starts and fails still forgets, as before the wait was added
-        AtomicBoolean markerReadStarted = new AtomicBoolean();
+        // Set once the last marker read succeeded, so a failure before that, the wait for the live feed and a read that
+        // failed or never ended included, forgets nothing. Until a read succeeds a source can't tell whether what is
+        // stored under its id is its own marker, and it can be a durable subscription's resume position
+        AtomicBoolean markerReadSucceeded = new AtomicBoolean();
         Mono<Boolean> alreadyDone = (liveFeedAwaited.get()
-                ? source.isAlreadyCaughtUp().doOnSubscribe(ignored -> markerReadStarted.set(true))
+                ? readMarker(source.isAlreadyCaughtUp(), markerReadSucceeded)
                 : Mono.defer(source::awaitLiveFeed)
                 .doOnNext(liveFeedAwaited::set)
                 .flatMap(ready -> ready
-                        ? source.isAlreadyCaughtUp().doOnSubscribe(ignored -> markerReadStarted.set(true))
+                        ? readMarker(source.isAlreadyCaughtUp(), markerReadSucceeded)
                         : Mono.<Boolean>error(CatchupStopped.INSTANCE)))
                 .cache();
         // Tracks whether replayStarted() ran and replayCompleted() has not yet closed it out, so the error handler
@@ -1532,7 +1533,7 @@ public final class ReactiveHandover<T, K> {
                     // A catch-up went live after this one read the marker, so the stored marker can be newer than
                     // the one read. Read again, so this replay starts from what is stored now. Only the position the
                     // read stores in the source matters here, not its answer.
-                    return source.isAlreadyCaughtUp().then(Mono.defer(() -> pauseLiveDelivery(pause)));
+                    return readMarker(source.isAlreadyCaughtUp(), markerReadSucceeded).then(Mono.defer(() -> pauseLiveDelivery(pause)));
                 }
                 refusedForAnotherFailure.set(true);
                 return Mono.<Void>error(refusal(failed));
@@ -1738,7 +1739,7 @@ public final class ReactiveHandover<T, K> {
                     }
                     try {
                         failed(error, source, catchupDone, replayOpen, pause, myDrain, holdsReplayTurn, deliversLive,
-                                refusedForAnotherFailure, markerReadStarted, markerMayBeWritten);
+                                refusedForAnotherFailure, markerReadSucceeded, markerMayBeWritten);
                     } finally {
                         // After failed(..) has marked this handover failing, so a stop that finds no catch-up running
                         // lets that failure answer the payloads.
@@ -2373,7 +2374,7 @@ public final class ReactiveHandover<T, K> {
     // payload its own code was told was queued still gets its delivery. A later one only tells its own caller.
     private void failed(Throwable error, Source<T> source, Sinks.One<Boolean> catchupDone, AtomicBoolean replayOpen,
                         Sinks.Empty<Void> pause, AtomicReference<Drain<T>> myDrain, AtomicBoolean holdsReplayTurn,
-                        AtomicBoolean deliversLive, AtomicBoolean refusedForAnotherFailure, AtomicBoolean markerReadStarted,
+                        AtomicBoolean deliversLive, AtomicBoolean refusedForAnotherFailure, AtomicBoolean markerReadSucceeded,
                         AtomicBoolean markerMayBeWritten) {
         abandonReplayWithoutMasking(source, replayOpen);
         // This catch-up's own drain goes with its failure, so a payload left in the live sink cannot count it down
@@ -2436,12 +2437,12 @@ public final class ReactiveHandover<T, K> {
                     + "\"Cancel\" section of ADR 179. " + SharedStorageMessages.MARKER_WHEN_SEVERAL_INSTANCES_RUN_IT + " "
                     + SharedStorageMessages.NEW_ID_WHEN_SEVERAL_INSTANCES_RUN_IT, noun, noun, error);
         }
-        // A catch-up that failed before its marker read started, in the wait for the live feed, can't know that what is
-        // stored under its id is its own marker, so it forgets nothing of its own. The live source read its marker
-        // before it went live.
+        // A catch-up that failed before its last marker read succeeded, in the wait for the live feed or in a read that
+        // failed or never ended, can't know that what is stored under its id is its own marker, so it forgets nothing
+        // of its own. The live source read its marker before it went live.
         Source<T> live = liveSource.get();
         List<Source<T>> sources = new ArrayList<>(2);
-        if (markerReadStarted.get()) {
+        if (markerReadSucceeded.get()) {
             sources.add(source);
         }
         if (live != null && live != source) {
@@ -2550,6 +2551,11 @@ public final class ReactiveHandover<T, K> {
             }
         });
         failedForGood.tryEmitError(FailedForGood.INSTANCE);
+    }
+
+    // Cleared when a read starts and set once it succeeds, so a read again on a catch-up's turn that fails counts too
+    private static Mono<Boolean> readMarker(Mono<Boolean> read, AtomicBoolean succeeded) {
+        return read.doOnSubscribe(ignored -> succeeded.set(false)).doOnSuccess(ignored -> succeeded.set(true));
     }
 
     // Retried, since a catch-up that reads a marker left in place resumes after it, so a failed payload at or below

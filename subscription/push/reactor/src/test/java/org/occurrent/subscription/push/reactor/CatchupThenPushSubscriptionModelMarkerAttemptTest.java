@@ -72,6 +72,39 @@ class CatchupThenPushSubscriptionModelMarkerAttemptTest {
     private final PushSubscriptionModel feed = ReadyFeeds.pushModel();
     private final CatchupSignals signals = new CatchupSignals();
 
+    // The stored checkpoint is a durable subscription's resume position under the same id. The marker read fails before
+    // it returns anything, so the catch-up cannot know the checkpoint is not its own marker and must leave it. The
+    // catch-up's error arrives only after the handover's forget has ended.
+    @Test
+    void a_failed_marker_read_leaves_the_checkpoint_of_a_durable_subscription_in_place() {
+        store.append(List.of(event("1"), event("2")));
+        FirstReadFailsStorage storage = new FirstReadFailsStorage();
+        storage.save("X", new StringBasedCheckpoint("resume-token-xyz")).block(TIMEOUT);
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, storage);
+
+        Throwable failure = catchThrowable(() -> model.subscribe("X", null, StartAt.subscriptionModelDefault(), e -> Mono.empty()).waitUntilStarted().block(TIMEOUT));
+
+        assertThat(failure).as("the catch-up whose marker read failed").hasStackTraceContaining("The marker store could not be read");
+        assertThat(storage.read("X").map(Checkpoint::asString).block(TIMEOUT)).as("checkpoint stored before the failed catch-up").isEqualTo("resume-token-xyz");
+        assertThat(storage.deletes).as("deletes that reached the store").hasValue(0);
+    }
+
+    // The marker write is stored and then reports a failure, so what is stored may be this attempt's own marker and the
+    // failed catch-up has to delete it
+    @Test
+    void a_marker_whose_write_fails_after_storing_it_is_deleted_when_the_catch_up_fails() {
+        store.append(List.of(event("1"), event("2")));
+        HoldingStorage storage = new HoldingStorage();
+        storage.releaseFirstRead.complete(null);
+        storage.saveFailsAfterStoring.set(true);
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, storage);
+
+        Throwable failure = catchThrowable(() -> model.subscribe("X", null, StartAt.subscriptionModelDefault(), e -> Mono.empty()).waitUntilStarted().block(TIMEOUT));
+
+        assertThat(failure).as("the catch-up whose marker write failed after it stored the head").hasStackTraceContaining("The marker store accepted the head and then failed");
+        assertThat(storage.read("X").hasElement().block(TIMEOUT)).as("marker stored after the failed catch-up").isFalse();
+    }
+
     // The refusal an earlier attempt saw is not this attempt's. Attempt 1 reads a checkpoint another component stored
     // and is still waiting for the answer when the id is cancelled. The cancel's delete fails once, so the next
     // subscribe deletes again and replays from the beginning. Attempt 2's marker write is stored and then reports a
@@ -496,6 +529,26 @@ class CatchupThenPushSubscriptionModelMarkerAttemptTest {
         public Mono<Void> delete(String subscriptionId) {
             return Mono.defer(() -> deleteFailsOnce.compareAndSet(true, false)
                     ? Mono.<Void>error(new RuntimeException("The marker store is unavailable")) : super.delete(subscriptionId));
+        }
+    }
+
+    // Fails the first read before it returns anything, and counts the deletes, which all reach the real store
+    private static final class FirstReadFailsStorage extends InMemoryCheckpointStorage {
+        final AtomicInteger deletes = new AtomicInteger();
+        private final AtomicBoolean firstRead = new AtomicBoolean(true);
+
+        @Override
+        public Mono<Checkpoint> read(String subscriptionId) {
+            return Mono.defer(() -> firstRead.compareAndSet(true, false)
+                    ? Mono.<Checkpoint>error(new RuntimeException("The marker store could not be read")) : super.read(subscriptionId));
+        }
+
+        @Override
+        public Mono<Void> delete(String subscriptionId) {
+            return Mono.defer(() -> {
+                deletes.incrementAndGet();
+                return super.delete(subscriptionId);
+            });
         }
     }
 
