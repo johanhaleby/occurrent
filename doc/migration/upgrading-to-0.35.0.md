@@ -5000,6 +5000,9 @@ call has returned the catch-up model itself resumes each subscription the wrappe
   for example from a listener or a `StartAt.dynamic(..)` function that the start calls.
 * A wrapped subscription model of your own whose `start(true)` does more than resume the subscriptions it holds
   paused.
+* Code that registers a subscription directly on a wrapped model where `IntrospectableSubscriptions.findIn(..)` finds
+  nothing, and relies on the catch-up model's `start(true)` to resume it after a `pauseSubscription(id)` or a `stop()`
+  paused it there.
 
 ### What changes
 
@@ -5019,17 +5022,25 @@ call has returned the catch-up model itself resumes each subscription the wrappe
   For a wrapped model of your own that doesn't wrap one of the MongoDB models, the wait for those handles ends after
   10 seconds in all. `start(true)` then logs a `WARN` for each subscription that still hasn't opened and returns, and
   that subscription keeps running.
-* The subscriptions the catch-up model resumes are those the wrapped model lists through `IntrospectableSubscriptions`,
-  or, for a wrapped model without it, those made through the catch-up model. A wrapped model of your own without
-  `IntrospectableSubscriptions` resumes a subscription registered directly on it itself. In 0.34.0 its own
-  `start(true)` resumed such a subscription, except when a subscription of the catch-up model was to replay on its
-  resume, was being taken over or was being cancelled, since the catch-up model then resumed only its own.
+* The subscriptions the catch-up model resumes are those `IntrospectableSubscriptions.findIn(..)` lists for the wrapped
+  model. `findIn(..)` looks through each `SubscriptionModelWrapper` to the model it wraps. When it finds nothing, the
+  catch-up model resumes the subscriptions made through itself. A subscription registered directly on such a wrapped
+  model, and paused there, now stays paused after `start(true)`. In 0.34.0 the wrapped model's own `start(true)`
+  resumed it, except when a subscription of the catch-up model was to replay on its resume, was being taken over or was
+  being cancelled, since the catch-up model then resumed only its own. To run it, call `resumeSubscription(id)` on the
+  wrapped model after the start, or implement `IntrospectableSubscriptions` on the wrapped model itself.
 
 ### What to do
 
-Nothing, unless you wrote the wrapped subscription model yourself and its `start(true)` does work beyond resuming its
-paused subscriptions. Move that work into `start(false)`, or into `resumeSubscription(id)` when it belongs to one
-subscription.
+Nothing, unless you wrote the wrapped subscription model yourself, or register subscriptions directly on a wrapped
+model where `IntrospectableSubscriptions.findIn(..)` finds nothing. If the wrapped model's `start(true)` does work
+beyond resuming its paused subscriptions, move that work into `start(false)`, or into `resumeSubscription(id)` when it
+belongs to one subscription. If you register subscriptions directly on such a wrapped model, whether you wrote it or
+another library did, then once the catch-up model's `start(true)` has returned, call `resumeSubscription(id)` on the
+wrapped model for each of those subscriptions that `isPaused(id)` still reports paused. That holds after a `stop()`
+too, since it pauses them. If the wrapped model is your own class, you can instead implement
+`IntrospectableSubscriptions` on it, and the catch-up model's `start(true)` then resumes the paused subscriptions it
+lists.
 
 ## A blocking catch-up's start, stop and resume from inside an action take effect once the action has returned
 
