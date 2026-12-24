@@ -3,16 +3,19 @@ package org.occurrent.subscription.push.reactor;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
 import org.junit.jupiter.api.Test;
+import org.occurrent.cloudevents.OccurrentCloudEventExtension;
 import org.occurrent.eventstore.api.PositionRange;
 import org.occurrent.eventstore.api.reactor.PositionOrderedReader;
 import org.occurrent.filter.Filter;
 import org.occurrent.subscription.CatchupThenLiveOptions;
 import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.CheckpointWriteCondition;
+import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.api.reactor.CheckpointStorage;
 import org.occurrent.subscription.api.reactor.Subscription;
 import org.occurrent.subscription.inmemory.reactor.InMemoryCheckpointStorage;
+import org.occurrent.subscription.internal.CatchupMarkers;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
@@ -317,6 +320,119 @@ class CatchupThenPushSubscriptionModelMarkerDeleteFailureTest {
 
         // Then
         assertThat(delivered).as("events delivered to the subscription made after a restart following a failed delivery of X whose marker delete failed").contains("X");
+    }
+
+    @Test
+    void an_event_the_replay_did_not_read_is_delivered_after_a_restart_when_it_arrived_live_after_the_marker_was_confirmed_and_its_handler_failed_and_the_marker_delete_failed() {
+        // Given
+        MarkerWhoseDeleteFails marker = new MarkerWhoseDeleteFails(Integer.MAX_VALUE);
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
+        InMemoryReactivePositionOrderedReader store = historyOf("1", "X");
+        AtomicBoolean firstReplay = new AtomicBoolean(true);
+        // The head already covers X while the first replay does not read it, as if X committed after the head was read.
+        PositionOrderedReader lateCommit = new PositionOrderedReader() {
+            @Override
+            public Flux<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
+                Flux<CloudEvent> read = store.readInPositionOrder(filter, range);
+                return firstReplay.compareAndSet(true, false) ? read.filter(e -> !e.getId().equals("X")) : read;
+            }
+
+            @Override
+            public Mono<Long> currentPosition() {
+                return store.currentPosition();
+            }
+
+            @Override
+            public boolean writesPosition() {
+                return true;
+            }
+        };
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(lateCommit, feed, marker);
+        Function<CloudEvent, Mono<Void>> failingOnX = e -> e.getId().equals("X")
+                ? Mono.error(new RuntimeException("The handler could not handle X"))
+                : Mono.empty();
+        model.subscribe("sub", null, StartAt.subscriptionModelDefault(), failingOnX).waitUntilStarted().block(Duration.ofSeconds(5));
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(marker.read("sub").block())
+                .as("confirmed catch-up marker")
+                .isInstanceOf(GlobalCheckpoint.class)
+                .matches(stored -> !CatchupMarkers.isUnconfirmed(stored), "is confirmed"));
+
+        // When X arrives live after the marker was confirmed, its delivery fails, and the cancel after it fails to delete the marker
+        Throwable answerToTheCaller = catchThrowable(() -> feed.accept(event("X")).block(Duration.ofSeconds(5)));
+        assertThat(answerToTheCaller).as("answer to the caller that offered X").hasMessageContaining("The handler could not handle X");
+        model.cancelSubscription("sub");
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(marker.deleteAttempts.get()).as("attempts to delete the marker by the cancel").isGreaterThanOrEqualTo(1));
+        // A restart is a fresh model over the same marker storage, which has no memory of the failed delete
+        CatchupThenPushSubscriptionModel restarted = new CatchupThenPushSubscriptionModel(lateCommit, ReadyFeeds.pushModel(), marker);
+        List<String> delivered = subscribe(restarted);
+
+        // Then
+        assertThat(delivered).as("events delivered to the subscription made after a restart following a failed live delivery of X, after the marker was confirmed, whose marker delete failed").contains("X");
+    }
+
+    @Test
+    void a_failed_live_event_at_or_below_the_head_a_model_confirmed_leaves_the_later_head_another_model_confirmed_in_the_shared_marker() {
+        // Given
+        MarkerWhoseDeleteFails marker = new MarkerWhoseDeleteFails(Integer.MAX_VALUE);
+        InMemoryReactivePositionOrderedReader store = historyOf("1");
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, marker);
+        Function<CloudEvent, Mono<Void>> failingOnX = e -> e.getId().equals("X")
+                ? Mono.error(new RuntimeException("The handler could not handle X"))
+                : Mono.empty();
+        long head = store.currentPosition().block();
+        model.subscribe("sub", null, StartAt.subscriptionModelDefault(), failingOnX).waitUntilStarted().block(Duration.ofSeconds(5));
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(marker.read("sub").block().asString())
+                .as("catch-up marker confirmed by the first model")
+                .isEqualTo(GlobalCheckpoint.of(head).asString()));
+        // Another instance catches the same subscription up over more history and confirms a later head
+        store.append(List.of(event("2"), event("3")));
+        long laterHead = store.currentPosition().block();
+        subscribe(new CatchupThenPushSubscriptionModel(store, ReadyFeeds.pushModel(), marker));
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(marker.read("sub").block().asString())
+                .as("catch-up marker confirmed by the second model")
+                .isEqualTo(GlobalCheckpoint.of(laterHead).asString()));
+
+        // When an event at the first model's head arrives live at that model and its delivery fails
+        Throwable answerToTheCaller = catchThrowable(() -> feed.accept(OccurrentCloudEventExtension.withPosition(event("X"), head)).block(Duration.ofSeconds(5)));
+        assertThat(answerToTheCaller).as("answer to the caller that offered X").hasMessageContaining("The handler could not handle X");
+        // Marker operations run in the order they were queued, so the delete by the cancel starts after the reopen is done
+        model.cancelSubscription("sub");
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(marker.deleteAttempts.get()).as("attempts to delete the marker by the cancel").isGreaterThanOrEqualTo(1));
+
+        // Then
+        assertThat(marker.read("sub").block().asString())
+                .as("shared catch-up marker after a failed live delivery in the first model")
+                .isEqualTo(GlobalCheckpoint.of(laterHead).asString());
+    }
+
+    @Test
+    void the_marker_stays_confirmed_when_the_delivery_of_a_live_event_above_the_confirmed_head_fails() {
+        // Given
+        MarkerWhoseDeleteFails marker = new MarkerWhoseDeleteFails(0);
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
+        InMemoryReactivePositionOrderedReader store = historyOf("1");
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, marker);
+        Function<CloudEvent, Mono<Void>> failingOnX = e -> e.getId().equals("X")
+                ? Mono.error(new RuntimeException("The handler could not handle X"))
+                : Mono.empty();
+        model.subscribe("sub", null, StartAt.subscriptionModelDefault(), failingOnX).waitUntilStarted().block(Duration.ofSeconds(5));
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(marker.read("sub").block())
+                .as("confirmed catch-up marker")
+                .isInstanceOf(GlobalCheckpoint.class)
+                .matches(stored -> !CatchupMarkers.isUnconfirmed(stored), "is confirmed"));
+        CloudEvent aboveTheHead = OccurrentCloudEventExtension.withPosition(event("X"), store.currentPosition().block() + 1);
+
+        // When
+        Throwable answerToTheCaller = catchThrowable(() -> feed.accept(aboveTheHead).block(Duration.ofSeconds(5)));
+
+        // Then
+        assertThat(answerToTheCaller).as("answer to the caller that offered X").hasMessageContaining("The handler could not handle X");
+        // The marker is watched for a while, in case it is reopened after the caller got its answer
+        await().during(Duration.ofMillis(500)).atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(marker.read("sub").block())
+                .as("catch-up marker after the failed delivery of an event above the head")
+                .isInstanceOf(GlobalCheckpoint.class)
+                .matches(stored -> !CatchupMarkers.isUnconfirmed(stored), "is confirmed"));
     }
 
     private static void caughtUp(CatchupThenPushSubscriptionModel model, MarkerWhoseDeleteFails marker) {
