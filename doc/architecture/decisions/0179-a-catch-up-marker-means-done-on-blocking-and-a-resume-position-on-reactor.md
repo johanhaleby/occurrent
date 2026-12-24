@@ -93,9 +93,10 @@ start does this:
 4. Save `unconfirmed:position:H` before the live drain, at the point where 0.34.0 writes the marker, as ADR 110 orders
    it.
 5. Save `position:H` after the drain, only when every event the catch-up held was delivered and the handover has not
-   started failing. A delete or a later marker write asked for since step 4 also skips
-   this save. After a skipped save the unconfirmed value stays stored, unless something deletes or overwrites it. An error from this save is
-   logged and doesn't fail the catch-up.
+   started failing. A delete or a later marker write made through the same model or feed instance since step 4 also
+   skips this save. The instance tracks these in memory and the save has no storage condition, so it can overwrite a
+   delete or a write that another instance made to the same marker. After a skipped save the unconfirmed value stays
+   stored, unless something deletes or overwrites it. An error from this save is logged and doesn't fail the catch-up.
 
 Four cases change what a start replays:
 
@@ -115,7 +116,8 @@ Four cases change what a start replays:
 * A start that reads a stored position at or above the position of an event that was never applied skips that event,
   unless something delivers it again. A `position:H` that a catch-up stores while an event that other code fed back
   waits undelivered is such a position. Other code can be another replica, or another subscription in the same process.
-  So is a `position:H` save the store applies after a delete. "Fed-back events on the reactor stack" lists which
+  So is a `position:H` save the store applies after a delete, including one made after another instance's delete, as
+  step 5 describes. "Fed-back events on the reactor stack" lists which
   failures leave such an event.
 
 A catch-up that one of these sources asks for from its own code, such as a view calling `catchUp()` from the code
@@ -159,9 +161,10 @@ The reactor failure delete is what makes a done flag lose events there. Under a 
 or a marker write it applies after that delete, means a marker is stored, and a start that reads it skips its replay and
 does not deliver again the event whose delivery failed. That is #1150. Under a resume position a late save stores an H
 that its own catch-up read before its replay. The `position:H` that a later start resumes after is saved only once the
-drain has delivered every event the catch-up held, and until then the stored `unconfirmed:position:H` makes a start
-replay from the beginning. A start that reads `position:H` skips no event at or below H that the broker delivers again,
-and the next section shows why. "What a reactor catch-up start replays" says which other events it can skip.
+drain has delivered every event the catch-up held, and until then a start that reads the stored
+`unconfirmed:position:H` replays from the beginning. A start that reads `position:H` skips no event at or below H that
+the broker delivers again, and the next section shows why. "What a reactor catch-up start replays" says which other
+events it can skip.
 
 The blocking stack has no failure delete, so a done flag loses nothing there that the broker does not deliver again,
 apart from an event a handler fed back with no durable path of its own, which "Fed-back events on the reactor stack"
@@ -191,10 +194,11 @@ Both need a broker that keeps the backlog of a consumer that is offline, which t
 states for a restart. Reading H after the live registration is part of this decision, so a push model that read H
 earlier would break it.
 
-When a start stores a marker it stores H, not the head read at mark time, because H is the head the replay read up
-to. After a crash before the second save, `unconfirmed:position:H` is still stored, unless the first save was lost, so
-the next start replays the whole history. Once `position:H` is stored, a later start replays the events above H. With the head
-at mark time stored, it would resume past some of them, and only the broker would deliver those again.
+When a start stores a marker it stores H, not the head read at mark time, because H is the head the replay read up to.
+After a crash before the second save, `unconfirmed:position:H` is still stored, unless the first save was lost or
+something deleted or overwrote it, so the next start replays the whole history. Once `position:H` is stored, a later
+start replays the events above H. With the head at mark time stored, it would resume past some of them, and only the
+broker would deliver those again.
 
 Every value a reactor start saves holds the head its own replay read up to. So after a lost second save the unconfirmed
 value stays stored, and an old `position:H` that reaches the store after a newer one stores an older position. An old
@@ -237,10 +241,11 @@ Storing the marker during the replay would shorten the replay after such a resta
 `cancelSubscription(id)` keeps deleting the marker on both push models, the same clean-up a cancel does for a durable
 subscription's checkpoint, so that the next subscribe of the id can replay from the beginning. It no longer promises
 that. A delete the store loses, or a marker write the store applies after the delete, means a marker is stored. On the
+reactor stack, a confirming save that another instance makes after the delete means a marker is stored too. On the
 blocking stack a subscribe that finds a `position:<n>` marker skips its replay, and on the reactor stack a subscribe
-that reads a position resumes after it. A delete that throws on the reactor push model works as in 0.34.0, and "What a reactor catch-up start
-replays" says what a subscribe of the id in the same process then replays. The blocking push model still deletes
-first and cancels nothing when the delete throws.
+that reads a position resumes after it. A delete that throws on the reactor push model works as in 0.34.0, and "What a
+reactor catch-up start replays" says what a subscribe of the id in the same process then replays. The blocking push
+model still deletes first and cancels nothing when the delete throws.
 
 An application that needs a guaranteed rebuild, or that changes the filter or the projection, subscribes under a new
 subscription id. The marker is keyed by the id alone, so a subscribe that reuses an id with another filter or another
@@ -301,14 +306,15 @@ B's handover's first failure `failingFrom(..)` makes it start failing and ask th
 handover that started failing this way also refuses every later catch-up, after it failed for good too, so neither
 `catchUp()` nor `goLive()` on the same feed folds the rest of the history again into a view that lacks X.
 
-Each row of the table says whether a later start can skip X, and when. A start skips X when it reads a stored
-position at or above X's position. H is one, also when the store applies A's write of it after a delete. So is a
-later head that a catch-up of the id on any replica stores after that delete. On the push model a start in B's process
-also needs the id out of B's `markersNotYetDeleted` to skip X, since while the id is there that start deletes the marker
-again and replays from the beginning, whether or not that delete succeeds. The id is there from the start of a delete
-until a delete or a marker write of B succeeds. A cancel on the push model deletes the marker through the same
-`deleteMarker(..)` in one attempt, with no retry, so the last row applies to a cancel's delete with one attempt in place
-of four. The table says nothing about whether a start that replays X applies it, since X's delivery can fail again.
+Each row of the table says whether a later start can skip X, and when. A start skips X when it reads a stored position
+at or above X's position. H is one, also when the store applies A's write of it after a delete, or when A makes its
+confirming save after B's delete, since A doesn't see B's delete. So is a later head that a catch-up of the id on any
+replica stores after that delete. On the push model a start in B's process also needs the id out of B's
+`markersNotYetDeleted` to skip X, since while the id is there that start deletes the marker again and replays from the
+beginning, whether or not that delete succeeds. The id is there from the start of a delete until a delete or a marker
+write of B succeeds. A cancel on the push model deletes the marker through the same `deleteMarker(..)` in one attempt,
+with no retry, so the last row applies to a cancel's delete with one attempt in place of four. The table says nothing
+about whether a start that replays X applies it, since X's delivery can fail again.
 
 | B's handling of X | `CatchupThenPushSubscriptionModel` | `CatchupProjectionFeed`, `DomainEventFeed` |
 |---|---|---|
