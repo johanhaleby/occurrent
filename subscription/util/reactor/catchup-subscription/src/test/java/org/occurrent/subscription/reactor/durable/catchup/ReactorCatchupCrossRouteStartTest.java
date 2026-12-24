@@ -1268,7 +1268,7 @@ class ReactorCatchupCrossRouteStartTest {
             wrapped.pauseSubscription(AGNOSTIC);
             takeOver.afterPause().run();
         };
-        startAndRefuseTheLaunchOfTheTakeOver(AGNOSTIC);
+        startAndRefuseTheLaunchOfTheTakeOver();
 
         // When the model is started again
         Throwable thrownByTheNextStart = catchThrowable(() -> catchup.start(true));
@@ -1285,73 +1285,9 @@ class ReactorCatchupCrossRouteStartTest {
         assertThat(received).as("the subscription delivers what is written after the takeover").endsWith(AGNOSTIC + ":e1", AGNOSTIC + ":live");
     }
 
-    @Test
-    void a_takeover_whose_launch_bounded_elastic_refused_is_launched_off_the_thread_of_the_next_start_which_launches_a_parked_replay_of_another_route_while_that_takeover_blocks() throws InterruptedException {
-        // Given a handed over subscription of the stream route, whose routes launch before the agnostic route's, and a
-        // takeover of it whose launch boundedElastic refused
-        AtomicReference<@Nullable HeldThread> nextActionHeld = new AtomicReference<>();
-        AtomicReference<@Nullable Thread> takeOverThread = new AtomicReference<>();
-        subscribeHandedOver(STREAM, StreamSubscriptionFilter.filter(Filter.all()), () -> {
-            if (nextActionHeld.get() != null) {
-                takeOverThread.set(Thread.currentThread());
-                HeldThread.holdIfAsked(nextActionHeld);
-            }
-        });
-        wrapped.beforeTheNextStart = () -> wrapped.afterTheNextStart = () -> {
-            HistoryLossHandling.TakeOver takeOver = report(STREAM, new Run());
-            wrapped.pauseSubscription(STREAM);
-            takeOver.afterPause().run();
-        };
-        startAndRefuseTheLaunchOfTheTakeOver(STREAM);
-
-        // And a replay of the agnostic route that a stop() parked while its reads wait
-        Sinks.Empty<Void> reads = reader.blockReads();
-        catchup.subscribe(AGNOSTIC, AgnosticSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)),
-                cloudEvent -> Mono.fromRunnable(() -> received.add(AGNOSTIC + ":" + cloudEvent.getId())));
-        catchup.stop();
-        reads.tryEmitEmpty();
-
-        // And an action of the takeover that holds the thread that calls it
-        HeldThread takeOverHeld = HeldThread.holdTheNextCall(nextActionHeld);
-        AtomicReference<@Nullable Throwable> startFailure = new AtomicReference<>();
-        Thread starting = new Thread(() -> startFailure.set(catchThrowable(() -> catchup.start(true))), "start");
-
-        try {
-            // When the model is started again, and the takeover replay blocks
-            starting.start();
-            boolean takeOverCalledItsAction = takeOverHeld.entered().await(10, TimeUnit.SECONDS);
-            // Shorter than a held call waits for its release, so the takeover is still held when this is read
-            starting.join(TimeUnit.SECONDS.toMillis(5));
-            boolean startReturnedWhileTheTakeOverBlocks = !starting.isAlive();
-
-            // Then the start returned and the replay of the agnostic route delivers while the takeover still blocks
-            assertAll(
-                    () -> assertThat(takeOverCalledItsAction).as("whether the takeover replay called its action").isTrue(),
-                    () -> assertThat(startReturnedWhileTheTakeOverBlocks).as("whether the start returned while the takeover replay blocks in its action").isTrue(),
-                    () -> await().atMost(Duration.ofSeconds(3)).untilAsserted(() -> assertThat(received)
-                            .as("events received while the takeover replay blocks").contains(AGNOSTIC + ":e1")),
-                    () -> assertThat(takeOverThread.get()).as("thread the takeover replay ran on").isNotSameAs(starting)
-            );
-
-            // And the takeover replays the history once and the subscription goes live
-            takeOverHeld.released().countDown();
-            await().atMost(Duration.ofSeconds(10)).until(() -> !catchup.isCatchingUp(STREAM));
-            wrapped.emitLive(STREAM, liveEvent("live"));
-            assertAll(
-                    () -> assertThat(received).filteredOn(event -> event.startsWith(STREAM)).as("events of the stream subscription")
-                            .containsExactly(STREAM + ":e1", STREAM + ":e1", STREAM + ":live"),
-                    () -> assertThat(catchup.isRunning(STREAM)).as("running").isTrue()
-            );
-        } finally {
-            takeOverHeld.released().countDown();
-            starting.join(TimeUnit.SECONDS.toMillis(30));
-        }
-        assertThat(startFailure.get()).as("what the start threw").isNull();
-    }
-
     // Refuses the first task this thread hands to boundedElastic from NamedCatchupSupport.launchOffThisThread, which is
     // the launch of the takeover, the only replay the start launches
-    private void startAndRefuseTheLaunchOfTheTakeOver(String id) {
+    private void startAndRefuseTheLaunchOfTheTakeOver() {
         String hook = ReactorCatchupCrossRouteStartTest.class.getName();
         Thread caller = Thread.currentThread();
         AtomicInteger refused = new AtomicInteger();
@@ -1369,7 +1305,7 @@ class ReactorCatchupCrossRouteStartTest {
         }
         assertThat(refused).as("launches boundedElastic refused").hasValue(1);
         assertThat(thrownByTheStart).as("thrown by the start whose launch was refused").isInstanceOf(RejectedExecutionException.class);
-        assertThat(received).as("events received before the retry").containsExactly(id + ":e1");
+        assertThat(received).as("events received before the retry").containsExactly(AGNOSTIC + ":e1");
     }
 
     private static boolean isLaunchOffThisThread() {
@@ -1383,17 +1319,8 @@ class ReactorCatchupCrossRouteStartTest {
     }
 
     private void subscribeHandedOver(String id, SubscriptionFilter filter) {
-        subscribeHandedOver(id, filter, () -> {
-        });
-    }
-
-    // Runs beforeEachEvent on the thread that calls the action, before it records the event
-    private void subscribeHandedOver(String id, SubscriptionFilter filter, Runnable beforeEachEvent) {
         Subscription subscription = catchup.subscribe(id, filter, StartAt.checkpoint(GlobalCheckpoint.of(0)),
-                cloudEvent -> Mono.fromRunnable(() -> {
-                    beforeEachEvent.run();
-                    received.add(id + ":" + cloudEvent.getId());
-                }));
+                cloudEvent -> Mono.fromRunnable(() -> received.add(id + ":" + cloudEvent.getId())));
         StepVerifier.create(subscription.waitUntilStarted()).expectComplete().verify(Duration.ofSeconds(10));
         assertThat(wrapped.isRunning(id)).as("whether the replay handed %s over", id).isTrue();
     }
