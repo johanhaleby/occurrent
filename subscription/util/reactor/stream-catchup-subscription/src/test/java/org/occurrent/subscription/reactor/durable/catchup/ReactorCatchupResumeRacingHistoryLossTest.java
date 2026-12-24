@@ -30,10 +30,12 @@ import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StreamSubscriptionFilter;
 import org.occurrent.subscription.StringBasedCheckpoint;
+import org.occurrent.subscription.UnknownSubscriptionException;
 import org.occurrent.subscription.reactor.durable.catchup.ReactorStreamCatchupSubscriptionModelHistoryLossTest.LosingLiveStartModel;
 import org.occurrent.subscription.reactor.durable.catchup.ReactorStreamCatchupSubscriptionModelHistoryLossTest.ScriptedReader;
 import reactor.core.publisher.Mono;
 
+import java.io.IOException;
 import java.net.URI;
 import java.time.Duration;
 import java.util.List;
@@ -137,6 +139,86 @@ class ReactorCatchupResumeRacingHistoryLossTest {
         } finally {
             catchup.shutdown();
         }
+    }
+
+    @Test
+    void a_subscribe_of_the_id_is_refused_until_a_resume_inside_the_wrapped_model_has_returned_so_the_resume_never_reaches_a_paused_replacement() {
+        LosingLiveStartModel wrapped = new LosingLiveStartModel(true);
+        ReactorStreamCatchupSubscriptionModel catchup = new ReactorStreamCatchupSubscriptionModel(wrapped, reader);
+        List<String> receivedByTheReplacement = new CopyOnWriteArrayList<>();
+        Runnable subscribeTheReplacement = () -> catchup.subscribe(ID, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)),
+                cloudEvent -> Mono.fromRunnable(() -> receivedByTheReplacement.add(cloudEvent.getId()))).waitUntilStarted().block(WAIT);
+        AtomicBoolean cancelled = new AtomicBoolean();
+        AtomicReference<Throwable> thrownBySubscribe = new AtomicReference<>();
+        try {
+            // Given a subscription handed over to the wrapped model and then paused
+            catchup.subscribe(ID, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)),
+                    cloudEvent -> Mono.fromRunnable(() -> received.add(cloudEvent.getId()))).waitUntilStarted().block(WAIT);
+            catchup.pauseSubscription(ID);
+            // And a wrapped model that, once asked to resume and before it does, has the id cancelled, subscribed again and paused
+            wrapped.beforeTheNextResume = () -> {
+                catchup.cancelSubscription(ID).block(WAIT);
+                cancelled.set(true);
+                thrownBySubscribe.set(catchThrowable(subscribeTheReplacement::run));
+                if (thrownBySubscribe.get() == null) {
+                    catchup.pauseSubscription(ID);
+                }
+            };
+
+            // When the subscription is resumed, and the id is subscribed and paused once the resume returned if it was refused before
+            Throwable thrown = catchThrowable(() -> catchup.resumeSubscription(ID));
+            if (thrownBySubscribe.get() != null) {
+                subscribeTheReplacement.run();
+                catchup.pauseSubscription(ID);
+            }
+            wrapped.deliver(liveEvent("e4", 4));
+
+            // Then the replacement stays paused and gets nothing written after its pause
+            assertAll(
+                    () -> assertThat(cancelled).as("cancelled before the resume ran").isTrue(),
+                    () -> assertThat(receivedByTheReplacement).as("events the replacement got").containsExactly("e1", "e2", "e3"),
+                    () -> assertThat(wrapped.isPaused(ID)).as("replacement paused on the wrapped model").isTrue(),
+                    () -> assertThat(thrownBySubscribe.get()).as("what a subscribe before the resume returned throws")
+                            .isInstanceOf(DuplicateSubscriptionIdException.class),
+                    () -> assertThat(thrown).as("what the resume throws").isInstanceOf(UnknownSubscriptionException.class)
+            );
+        } finally {
+            catchup.shutdown();
+        }
+    }
+
+    @Test
+    void a_resume_that_the_wrapped_model_fails_with_an_undeclared_checked_exception_leaves_the_id_free_to_subscribe_after_a_cancel() {
+        LosingLiveStartModel wrapped = new LosingLiveStartModel(true);
+        ReactorStreamCatchupSubscriptionModel catchup = new ReactorStreamCatchupSubscriptionModel(wrapped, reader);
+        Runnable subscribe = () -> catchup.subscribe(ID, StreamSubscriptionFilter.filter(Filter.all()), StartAt.checkpoint(GlobalCheckpoint.of(0)),
+                cloudEvent -> Mono.fromRunnable(() -> received.add(cloudEvent.getId()))).waitUntilStarted().block(WAIT);
+        try {
+            // Given a subscription handed over to the wrapped model and then paused
+            subscribe.run();
+            catchup.pauseSubscription(ID);
+            // And a wrapped model whose next resume throws a checked exception it does not declare
+            IOException failure = new IOException("resume failed");
+            wrapped.beforeTheNextResume = () -> throwSneakily(failure);
+
+            // When the subscription is resumed, then cancelled and subscribed again
+            Throwable thrown = catchThrowable(() -> catchup.resumeSubscription(ID));
+            catchup.cancelSubscription(ID).block(WAIT);
+            Throwable thrownBySubscribe = catchThrowable(subscribe::run);
+
+            // Then no resume is left counted against the id
+            assertAll(
+                    () -> assertThat(thrown).as("what the resume throws").isSameAs(failure),
+                    () -> assertThat(thrownBySubscribe).as("what the subscribe after the cancel throws").isNull()
+            );
+        } finally {
+            catchup.shutdown();
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T extends Throwable> void throwSneakily(Throwable failure) throws T {
+        throw (T) failure;
     }
 
     private static CloudEvent liveEvent(String id, long position) {
