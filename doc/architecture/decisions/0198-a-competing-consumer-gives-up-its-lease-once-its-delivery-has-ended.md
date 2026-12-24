@@ -60,7 +60,11 @@ node holds while an action or a checkpoint save still runs. Any other strategy i
 document, which is no longer renewed and expires after the lease time, and its checkpoint is left as it is. Its late writes are refused by the fence of ADR 139 once another node has written.
 
 A system pause after the strategy prohibited the consumer still releases at once. The strategy prohibits once the lease
-is lost or may have expired, so another node can already hold it and keeping it would protect nothing. A cancel also
+is lost or may have expired, so another node can already hold it and keeping it would protect nothing. For the same
+reason a prohibition ends a pending give-up and unregisters the consumer, also when it comes during the pause that
+records the give-up and when the strategy has acquired the lease again before the try runs, so a paused consumer doesn't
+take a lost lease back and renew it while its action is blocked.
+A consumer paused while it holds no lease is unregistered at once. A cancel also
 gives the lease up at once, since it removes the subscription.
 
 ## Consequences
