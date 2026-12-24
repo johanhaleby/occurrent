@@ -640,8 +640,8 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
                 || (presentCatchupModels().noneMatch(model -> model.isReplayingToResume(subscriptionId)) && getWrappedSubscriptionModel().isPaused(subscriptionId)));
     }
 
-    // Every child wraps the same live delegate and answers for it, and empty while it replays or hands over for the
-    // subscription, so this is empty when any child is
+    // Every child wraps the same live delegate and shares the record of replayed events under way, so each answers for
+    // all of them, and empty when any child is
     @Override
     public Optional<CompletableFuture<Void>> drained(String subscriptionId) {
         Optional<CompletableFuture<Void>> drained = Optional.empty();

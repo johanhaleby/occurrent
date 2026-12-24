@@ -209,6 +209,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // the replay, so a cancel, pause or stop finds it also while the replay is in none of the maps. A set is changed
     // and removed only in compute or computeIfPresent of its id
     private final ConcurrentMap<String, Set<AdmittedCall>> callsUnderWay = new ConcurrentHashMap<>();
+    // Shared with every child of a dispatcher, see SharedCatchupState.replayDeliveriesUnderWay. A set is changed and
+    // removed only in compute or computeIfPresent of its id
+    private final ConcurrentMap<String, Set<CompletableFuture<Void>>> replayDeliveriesUnderWay;
     // Identifies which attempt currently owns a subscriptionId, kept separately from runningCatchupSubscriptions
     // (which stays a plain presence marker, its shipped shape) so a cancelled attempt's replay thread, resuming
     // after a later attempt has taken the id over, can tell it is no longer current instead of clobbering the
@@ -437,6 +440,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         this.droppedReplaysReturned = sharedState.droppedReplaysReturned;
         this.cancelsStarted = sharedState.cancelsStarted;
         this.handedOver = sharedState.handedOver;
+        this.replayDeliveriesUnderWay = sharedState.replayDeliveriesUnderWay;
         this.savesAtShutdown = sharedState.savesAtShutdown;
         this.askedFirst = sharedState.askedFirst;
         this.modelLock = sharedState.modelLock;
@@ -479,6 +483,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         private final ConcurrentMap<String, CompletableFuture<Void>> droppedReplaysReturned = new ConcurrentHashMap<>();
         private final AtomicLong cancelsStarted = new AtomicLong();
         private final ConcurrentMap<String, HandedOver> handedOver = new ConcurrentHashMap<>();
+        // Per id, a future for each replayed event a child let through to the action, completed once the action and the
+        // checkpoint decision after it have ended, so drained of any child covers the replays of all of them
+        private final ConcurrentMap<String, Set<CompletableFuture<Void>>> replayDeliveriesUnderWay = new ConcurrentHashMap<>();
         private final ConcurrentMap<String, ShutdownSave> savesAtShutdown = new ConcurrentHashMap<>();
         private final Set<AskedFirst> askedFirst = ConcurrentHashMap.newKeySet();
         // Taken by start(..), stop() and shutdown(), so one of them runs at a time across every child
@@ -2367,23 +2374,17 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 || (!isReplayingToResume(subscriptionId) && getWrappedSubscriptionModel().isPaused(subscriptionId)));
     }
 
-    // Answers for the live delegate while it alone delivers for the subscription. Empty while a replay, a handover to
-    // the live delegate or a resume at a given position runs for it, or a pause holds a replay, since this model can't
-    // tell yet when a replayed action and the save after it are done. Asked again after the live delegate answered, so
-    // a replay that began meanwhile makes it empty too
+    // Completes once the live delegate's deliveries and every replayed event let through to the action before the call
+    // have ended, of any attempt and any child of a dispatcher, so a parked replay and one another attempt took the id
+    // over from count too. A replayed event ends once its action and the checkpoint decision after it have ended, see
+    // deliverIfStillWanted. Empty when the live delegate can't tell
     @Override
     public Optional<CompletableFuture<Void>> drained(String subscriptionId) {
-        if (!(getWrappedSubscriptionModel() instanceof DrainingSubscriptions live) || replaysOrHandsOver(subscriptionId)) {
+        if (!(getWrappedSubscriptionModel() instanceof DrainingSubscriptions live)) {
             return Optional.empty();
         }
-        Optional<CompletableFuture<Void>> drained = live.drained(subscriptionId);
-        return replaysOrHandsOver(subscriptionId) ? Optional.empty() : drained;
-    }
-
-    private boolean replaysOrHandsOver(String subscriptionId) {
-        return runningCatchupSubscriptions.containsKey(subscriptionId) || isReplayingToResume(subscriptionId)
-                || isRepositioning(subscriptionId) || parkedReplays.containsKey(subscriptionId) || subscribingLive.containsKey(subscriptionId)
-                || pauseRequestedDuringCatchup.containsKey(subscriptionId);
+        CompletableFuture<?>[] replayed = replayDeliveriesUnderWay.getOrDefault(subscriptionId, Set.of()).toArray(CompletableFuture[]::new);
+        return live.drained(subscriptionId).map(liveDrained -> replayed.length == 0 ? liveDrained : CompletableFuture.allOf(CompletableFuture.allOf(replayed), liveDrained));
     }
 
     // Whether a resume at a given position runs for subscriptionId, on this model or another child of the same dispatcher
@@ -5038,12 +5039,16 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * {@link UnwantedDelivery}, so an action that waits on it can withdraw the event and return. The stage names the
      * live delegate, so a competing consumer model reads it only when the live delegate is among the models it wraps,
      * as it is when the competing consumer model wraps this model. A shutdown completes the stage too, and doesn't
-     * wait for the action. Only meaningful on the virtual thread {@link #startCatchupAsync} started for this attempt.
+     * wait for the action. Once the action has returned, {@code checkpointDecision} runs, and not when the action threw.
+     * The event counts in {@link #drained} from the step under the lock until the action and {@code checkpointDecision}
+     * have ended, whether they returned or threw. Only meaningful on the virtual thread {@link #startCatchupAsync}
+     * started for this attempt.
      */
-    private boolean deliverIfStillWanted(String subscriptionId, Runnable delivery) {
+    private boolean deliverIfStillWanted(String subscriptionId, Runnable delivery, Runnable checkpointDecision) {
         CatchupAttempt attempt = CURRENT_ATTEMPT.get();
         CompletableFuture<Void> actionReturned = new CompletableFuture<>();
         CompletableFuture<Void> actionUnwanted = new CompletableFuture<>();
+        CompletableFuture<Void> deliveryEnded = new CompletableFuture<>();
         AdmittedCall admittedCall = new AdmittedCall(attempt, actionReturned, actionUnwanted);
         try (HandoverLock ignored = lockHandover(subscriptionId)) {
             if (!shouldKeepReplaying(subscriptionId)) {
@@ -5055,21 +5060,35 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 withThisCall.add(admittedCall);
                 return withThisCall;
             });
-        }
-        // markShuttingDown takes no handover lock. It writes shuttingDown before it reads the stage, and this writes the
-        // stage before it reads shuttingDown, so a shutdown racing the lines above is seen by one of the two.
-        if (shuttingDown) {
-            actionUnwanted.complete(null);
+            replayDeliveriesUnderWay.compute(attempt.subscriptionId, (id, deliveries) -> {
+                Set<CompletableFuture<Void>> withThisDelivery = deliveries == null ? ConcurrentHashMap.newKeySet() : deliveries;
+                withThisDelivery.add(deliveryEnded);
+                return withThisDelivery;
+            });
         }
         try {
-            betweenHandoverLockAndAction.run();
-            UnwantedDelivery.run(subscriptionId, getWrappedSubscriptionModel(), actionUnwanted, delivery);
+            // markShuttingDown takes no handover lock. It writes shuttingDown before it reads the stage, and this writes the
+            // stage before it reads shuttingDown, so a shutdown racing the lines above is seen by one of the two.
+            if (shuttingDown) {
+                actionUnwanted.complete(null);
+            }
+            try {
+                betweenHandoverLockAndAction.run();
+                UnwantedDelivery.run(subscriptionId, getWrappedSubscriptionModel(), actionUnwanted, delivery);
+            } finally {
+                callsUnderWay.computeIfPresent(attempt.subscriptionId, (id, calls) -> {
+                    calls.remove(admittedCall);
+                    return calls.isEmpty() ? null : calls;
+                });
+                actionReturned.complete(null);
+            }
+            checkpointDecision.run();
         } finally {
-            callsUnderWay.computeIfPresent(attempt.subscriptionId, (id, calls) -> {
-                calls.remove(admittedCall);
-                return calls.isEmpty() ? null : calls;
+            replayDeliveriesUnderWay.computeIfPresent(attempt.subscriptionId, (id, deliveries) -> {
+                deliveries.remove(deliveryEnded);
+                return deliveries.isEmpty() ? null : deliveries;
             });
-            actionReturned.complete(null);
+            deliveryEnded.complete(null);
         }
         return true;
     }
@@ -5139,21 +5158,20 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                     continue;
                 }
                 Checkpoint checkpoint = checkpointAfter.apply(event);
+                // The save isn't behind shouldKeepReplaying, since the action has returned, and a stop or a shutdown
+                // that took effect meanwhile doesn't keep its position from being stored. A stop the action asked for
+                // takes effect once the action has returned, and the replay owes the park from the moment the action
+                // asked, so it parks at the next check, see CatchupAttempt.parkAskedInItsAction. A replay that runs again
+                // after a stop starts from the stored position.
                 boolean delivered = deliverIfStillWanted(subscriptionId, () -> {
                     if (key != null) {
                         cache.add(key);
                     }
                     acceptInAnAction(subscriptionId, action, new CheckpointAwareCloudEvent(event, checkpoint));
-                });
+                }, () -> saveIfStillSafe(subscriptionId, () -> persistDuringCatchup.test(event), checkpoint));
                 if (!delivered) {
                     return;
                 }
-                // Not shouldKeepReplaying, since the action has returned, and a stop or a shutdown that took effect
-                // meanwhile doesn't keep its position from being stored. A stop the action asked for takes effect once
-                // the action has returned, and the replay owes the park from the moment the action asked, so it parks
-                // at the next check, see CatchupAttempt.parkAskedInItsAction. A replay that runs again after a stop
-                // starts from the stored position.
-                saveIfStillSafe(subscriptionId, () -> persistDuringCatchup.test(event), checkpoint);
             }
         }
     }

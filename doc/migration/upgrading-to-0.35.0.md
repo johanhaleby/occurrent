@@ -1245,10 +1245,12 @@ was still running. [#1513](https://github.com/johanhaleby/occurrent/issues/1513)
   no longer renewed and expires after the lease time, so the subscription starts on another node only then. Giving up
   the other leases takes at most 5 seconds more.
 * A pause after the lease was lost, and a cancel, give the lease up at once as before.
-* Over a wrapped model of your own, and while a catch-up model replays, hands over to the live model, repositions or
-  holds a parked replay for the subscription, a pause or stop gives the lease up once the pause or stop of the wrapped
-  model has returned, and `shutdown()` once the wrapped model's `shutdown()` has returned, as in 0.34.0. A slow action
-  there can still run on two nodes at once.
+* Over a blocking catch-up model the lease is also kept while the catch-up replays, hands over to the live model,
+  repositions or holds a parked replay for the subscription, until each replayed event the catch-up let through is
+  handled and its position stored, when the catch-up stores one.
+* Over a wrapped model of your own, a pause or stop gives the lease up once the pause or stop of the wrapped model has
+  returned, and `shutdown()` once the wrapped model's `shutdown()` has returned, as in 0.34.0. A slow action there can
+  still run on two nodes at once.
 
 ### What to do
 
