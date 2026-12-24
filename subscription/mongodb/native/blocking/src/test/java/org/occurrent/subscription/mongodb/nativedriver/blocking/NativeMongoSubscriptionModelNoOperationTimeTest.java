@@ -82,6 +82,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.mongodb.MongoDBContainer;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.net.URI;
 import java.time.Duration;
 import java.time.LocalDateTime;
@@ -1845,6 +1846,54 @@ class NativeMongoSubscriptionModelNoOperationTimeTest {
         presentRead.set(null);
         assertThat(subscriptionModel.subscribe(subscriptionId, filter(), StartAt.now(), cloudEvent -> {
         }).waitUntilStarted(Duration.ofSeconds(10))).as("the id is free to subscribe with again").isTrue();
+    }
+
+    @Test
+    void a_cancel_after_a_held_resume_handle_threw_the_hold_and_before_its_run_is_answered_makes_the_handle_answer_started() throws Exception {
+        // Given: a subscription that started and is paused
+        subscriptionModel = modelOver(databaseThatSendsNoOperationTime(), collectionThatAnswersThePresentRead(), RetryStrategy.fixed(100));
+        String subscriptionId = UUID.randomUUID().toString();
+        Subscription subscribed = subscriptionModel.subscribe(subscriptionId, filter(), StartAt.now(), cloudEvent -> {
+        });
+        subscribed.waitUntilStarted(Duration.ofSeconds(10));
+        subscriptionModel.pauseSubscription(subscriptionId);
+        Object firstStart = firstStartOf(subscriptionId);
+
+        // When: the resume is held and cancelled before its reader records the failed run
+        FutureTask<Subscription> resumeHeldAndCancel = new FutureTask<>(() -> {
+            synchronized (firstStart) {
+                presentRead.set(() -> cursorReading(null, null));
+                Subscription resumed = subscriptionModel.resumeSubscription(subscriptionId, StartAt.now());
+                assertThat(catchThrowable(() -> resumed.waitUntilStarted(Duration.ofSeconds(10)))).as("thrown by the held resume handle").isExactlyInstanceOf(UnsupportedStartAtException.class);
+                subscriptionModel.cancelSubscription(subscriptionId);
+                return resumed;
+            }
+        });
+        new Thread(resumeHeldAndCancel, "resume-held-and-cancel").start();
+        Subscription held = resumeHeldAndCancel.get(10, TimeUnit.SECONDS);
+
+        // Then
+        assertThat(answerOf(held)).as("answer of the handle the held resume returned").isEqualTo(true);
+        assertThat(answerOf(subscribed)).as("answer of the handle subscribe returned").isEqualTo(true);
+        assertThat(subscriptionModel.subscriptionIds()).as("known subscriptions").doesNotContain(subscriptionId);
+        presentRead.set(null);
+        assertThat(subscriptionModel.subscribe(subscriptionId, filter(), StartAt.now(), cloudEvent -> {
+        }).waitUntilStarted(Duration.ofSeconds(10))).as("the id is free to subscribe with again").isTrue();
+    }
+
+    // Holding this monitor keeps the resumed run's reader between the started latch release and FirstStart.failed
+    private Object firstStartOf(String subscriptionId) throws ReflectiveOperationException {
+        Object subscriptions = readField(subscriptionModel, "subscriptions");
+        Object held = ((Map<?, ?>) readField(subscriptions, "held")).get(subscriptionId);
+        Method runAccessor = held.getClass().getDeclaredMethod("run");
+        runAccessor.setAccessible(true);
+        return readField(runAccessor.invoke(held), "firstStart");
+    }
+
+    private static Object readField(Object owner, String name) throws ReflectiveOperationException {
+        Field field = owner.getClass().getDeclaredField(name);
+        field.setAccessible(true);
+        return field.get(owner);
     }
 
     private record HeldBeforeItStarted(Subscription subscribed, Subscription resumed) {

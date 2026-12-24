@@ -2380,15 +2380,17 @@ public final class ChangeStreamSubscriptions {
         }
 
         // Nothing can start the subscription once it is cancelled, so every waiter that no run answered is released,
-        // and told it was cancelled rather than started. A waiter of a run that started keeps its answer
+        // and told it was cancelled rather than started. A waiter of a run that started keeps its answer, and so does a
+        // waiter of the held run or one before it, since its handle can throw the hold before failed(..) answers the run
         private void recordCancel(String subscriptionId) {
             if (cancelledFromRun == null) {
                 // The id first, since a timed wait can read the run before the latch is released
                 cancelledSubscriptionId = subscriptionId;
                 if (!started) {
                     cancelledFromRun = 0;
-                } else if (!runsNotYetAnswered.isEmpty()) {
-                    cancelledFromRun = runsNotYetAnswered.firstKey();
+                } else {
+                    Hold heldFor = hold;
+                    cancelledFromRun = runsNotYetAnswered.higherKey(heldFor == null ? Integer.MIN_VALUE : heldFor.run);
                 }
             }
             if (cancelledFromRun != null) {
