@@ -32,6 +32,7 @@ import org.occurrent.eventstore.api.reactor.internal.CatchupReads;
 import org.occurrent.filter.Filter;
 import org.occurrent.subscription.AgnosticSubscriptionFilter;
 import org.occurrent.subscription.CatchupCannotResumeException;
+import org.occurrent.subscription.CatchupListener;
 import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.HistoryLossHandling;
@@ -53,6 +54,7 @@ import org.occurrent.subscription.api.reactor.internal.RunBoundHistoryLossListen
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
+import reactor.core.scheduler.Schedulers;
 import reactor.test.StepVerifier;
 
 import java.lang.management.ManagementFactory;
@@ -67,6 +69,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -90,6 +93,8 @@ class ReactorCatchupCrossRouteStartTest {
     private final OneEventReader reader = new OneEventReader();
     // Each event the action of a subscription subscribeHandedOver made received, as id:event
     private final List<String> received = new CopyOnWriteArrayList<>();
+    // Each id whose replay read its history since recordTheHistoryReadsOf(id)
+    private final Set<String> historiesRead = ConcurrentHashMap.newKeySet();
     private final ReactorCatchupSubscriptionModel catchup = new ReactorCatchupSubscriptionModel(wrapped, reader, Filter.all());
 
     @Test
@@ -187,10 +192,11 @@ class ReactorCatchupCrossRouteStartTest {
     }
 
     @Test
-    void an_agnostic_takeover_committed_after_every_wrapped_start_returned_applies_at_once_while_the_stream_routes_takeover_launch_holds_the_start() throws InterruptedException {
+    void an_agnostic_takeover_committed_after_every_wrapped_start_returned_applies_at_once_while_the_stream_routes_takeover_replay_is_held_in_its_read() throws InterruptedException {
         // Given
         subscribeHandedOver(STREAM, StreamSubscriptionFilter.filter(Filter.all()));
         subscribeHandedOver(AGNOSTIC, AgnosticSubscriptionFilter.filter(Filter.all()));
+        recordTheHistoryReadsOf(AGNOSTIC);
         Sinks.Empty<Void> reads = reader.blockReads();
         HeldThread launch = reader.blockTheNextCallingThread();
         wrapped.beforeTheNextStart = () -> wrapped.afterTheNextStart = () -> report(STREAM, new Run()).afterPause().run();
@@ -203,7 +209,7 @@ class ReactorCatchupCrossRouteStartTest {
             }
         });
         starting.start();
-        boolean startHeldInTheStreamLaunch = launch.entered().await(10, TimeUnit.SECONDS);
+        boolean streamReadHeld = launch.entered().await(10, TimeUnit.SECONDS);
         boolean streamCatchingUp = catchup.isCatchingUp(STREAM);
 
         // When
@@ -213,21 +219,24 @@ class ReactorCatchupCrossRouteStartTest {
         launch.released().countDown();
         starting.join(TimeUnit.SECONDS.toMillis(10));
         reads.tryEmitEmpty();
+        boolean agnosticHistoryRead = awaitTheHistoryReadOf(AGNOSTIC);
 
         // Then
         assertAll(
-                () -> assertThat(startHeldInTheStreamLaunch).as("whether a read held the start").isTrue(),
-                () -> assertThat(streamCatchingUp).as("whether the stream takeover replay is in flight while the start is held").isTrue(),
-                () -> assertThat(agnosticCatchingUp).as("whether the agnostic takeover replay is in flight while the start is held").isTrue(),
+                () -> assertThat(streamReadHeld).as("whether the read of the stream takeover replay was held").isTrue(),
+                () -> assertThat(streamCatchingUp).as("whether the stream takeover replay is in flight while its read is held").isTrue(),
+                () -> assertThat(agnosticCatchingUp).as("whether the agnostic takeover replay is in flight while the read of the stream takeover replay is held").isTrue(),
+                () -> assertThat(agnosticHistoryRead).as("whether the agnostic takeover replay read the history").isTrue(),
                 () -> assertThat(starting.isAlive()).as("whether the start is still running once released").isFalse(),
                 () -> assertThat(startFailure.get()).as("what the start threw").isNull());
     }
 
     @Test
-    void an_agnostic_takeover_reported_and_committed_during_the_last_wrapped_start_applies_while_the_stream_routes_takeover_launch_holds_the_start() throws InterruptedException {
+    void an_agnostic_takeover_reported_and_committed_during_the_last_wrapped_start_applies_while_a_takeover_replay_of_that_start_is_held_in_its_read() throws InterruptedException {
         // Given
         subscribeHandedOver(STREAM, StreamSubscriptionFilter.filter(Filter.all()));
         subscribeHandedOver(AGNOSTIC, AgnosticSubscriptionFilter.filter(Filter.all()));
+        recordTheHistoryReadsOf(AGNOSTIC);
         Sinks.Empty<Void> reads = reader.blockReads();
         HeldThread launch = reader.blockTheNextCallingThread();
         wrapped.beforeTheNextStart = () -> wrapped.afterTheNextStart = () -> {
@@ -242,33 +251,36 @@ class ReactorCatchupCrossRouteStartTest {
                 startFailure.set(e);
             }
         });
-        boolean startHeldInALaunch;
+        boolean aReadHeld;
         boolean agnosticCatchingUp;
 
         // When
         try {
             starting.start();
-            startHeldInALaunch = launch.entered().await(10, TimeUnit.SECONDS);
+            aReadHeld = launch.entered().await(10, TimeUnit.SECONDS);
             agnosticCatchingUp = catchup.isCatchingUp(AGNOSTIC);
         } finally {
             launch.released().countDown();
             starting.join(TimeUnit.SECONDS.toMillis(10));
             reads.tryEmitEmpty();
         }
+        boolean agnosticHistoryRead = awaitTheHistoryReadOf(AGNOSTIC);
 
         // Then
         assertAll(
-                () -> assertThat(startHeldInALaunch).as("whether a read held the start").isTrue(),
-                () -> assertThat(agnosticCatchingUp).as("whether the agnostic takeover replay is in flight while the start is held").isTrue(),
+                () -> assertThat(aReadHeld).as("whether the read of a takeover replay was held").isTrue(),
+                () -> assertThat(agnosticCatchingUp).as("whether the agnostic takeover replay is in flight while the read of a takeover replay is held").isTrue(),
+                () -> assertThat(agnosticHistoryRead).as("whether the agnostic takeover replay read the history").isTrue(),
                 () -> assertThat(starting.isAlive()).as("whether the start is still running once released").isFalse(),
                 () -> assertThat(startFailure.get()).as("what the start threw").isNull());
     }
 
     @Test
-    void an_agnostic_takeover_reported_during_the_last_wrapped_start_and_committed_while_the_stream_routes_takeover_launch_holds_the_start_applies_at_once() throws InterruptedException {
+    void an_agnostic_takeover_reported_during_the_last_wrapped_start_and_committed_while_the_stream_routes_takeover_replay_is_held_in_its_read_applies_at_once() throws InterruptedException {
         // Given
         subscribeHandedOver(STREAM, StreamSubscriptionFilter.filter(Filter.all()));
         subscribeHandedOver(AGNOSTIC, AgnosticSubscriptionFilter.filter(Filter.all()));
+        recordTheHistoryReadsOf(AGNOSTIC);
         Sinks.Empty<Void> reads = reader.blockReads();
         HeldThread launch = reader.blockTheNextCallingThread();
         AtomicReference<HistoryLossHandling.@Nullable TakeOver> agnosticTakeOver = new AtomicReference<>();
@@ -284,14 +296,14 @@ class ReactorCatchupCrossRouteStartTest {
                 startFailure.set(e);
             }
         });
-        boolean startHeldInTheStreamLaunch;
+        boolean streamReadHeld;
         boolean agnosticReportedDuringTheStart;
         boolean agnosticCatchingUp;
 
         // When
         try {
             starting.start();
-            startHeldInTheStreamLaunch = launch.entered().await(10, TimeUnit.SECONDS);
+            streamReadHeld = launch.entered().await(10, TimeUnit.SECONDS);
             HistoryLossHandling.@Nullable TakeOver takeOver = agnosticTakeOver.get();
             agnosticReportedDuringTheStart = takeOver != null;
             if (takeOver != null) {
@@ -303,12 +315,57 @@ class ReactorCatchupCrossRouteStartTest {
             starting.join(TimeUnit.SECONDS.toMillis(10));
             reads.tryEmitEmpty();
         }
+        boolean agnosticHistoryRead = awaitTheHistoryReadOf(AGNOSTIC);
 
         // Then
         assertAll(
-                () -> assertThat(startHeldInTheStreamLaunch).as("whether a read held the start").isTrue(),
+                () -> assertThat(streamReadHeld).as("whether the read of the stream takeover replay was held").isTrue(),
                 () -> assertThat(agnosticReportedDuringTheStart).as("whether the agnostic loss was reported during the start").isTrue(),
-                () -> assertThat(agnosticCatchingUp).as("whether the agnostic takeover replay is in flight while the start is held").isTrue(),
+                () -> assertThat(agnosticCatchingUp).as("whether the agnostic takeover replay is in flight while the read of the stream takeover replay is held").isTrue(),
+                () -> assertThat(agnosticHistoryRead).as("whether the agnostic takeover replay read the history").isTrue(),
+                () -> assertThat(starting.isAlive()).as("whether the start is still running once released").isFalse(),
+                () -> assertThat(startFailure.get()).as("what the start threw").isNull());
+    }
+
+    @Test
+    void a_stream_takeover_committed_during_the_last_wrapped_start_reads_while_the_agnostic_routes_decision_after_that_start_waits_for_the_latest_run() throws InterruptedException {
+        // Given
+        subscribeHandedOver(STREAM, StreamSubscriptionFilter.filter(Filter.all()));
+        subscribeHandedOver(AGNOSTIC, AgnosticSubscriptionFilter.filter(Filter.all()));
+        Sinks.Empty<Void> reads = reader.blockReads();
+        HeldThread agnosticLookup = HeldThread.notEntered();
+        wrapped.beforeTheNextStart = () -> wrapped.afterTheNextStart = () -> {
+            report(STREAM, new Run()).afterPause().run();
+            report(AGNOSTIC, new Run());
+            wrapped.holdTheNextLatestRunOf(AGNOSTIC, agnosticLookup);
+        };
+        int readsBeforeTheStart = reader.reads.get();
+        AtomicReference<@Nullable Throwable> startFailure = new AtomicReference<>();
+        Thread starting = new Thread(() -> {
+            try {
+                catchup.start(true);
+            } catch (Throwable e) {
+                startFailure.set(e);
+            }
+        });
+        boolean agnosticLookupHeld;
+        boolean streamReadWhileTheAgnosticLookupIsHeld;
+
+        // When
+        try {
+            starting.start();
+            agnosticLookupHeld = agnosticLookup.entered().await(10, TimeUnit.SECONDS);
+            streamReadWhileTheAgnosticLookupIsHeld = awaitAReadAfter(readsBeforeTheStart);
+        } finally {
+            agnosticLookup.released().countDown();
+            starting.join(TimeUnit.SECONDS.toMillis(10));
+            reads.tryEmitEmpty();
+        }
+
+        // Then
+        assertAll(
+                () -> assertThat(agnosticLookupHeld).as("whether the agnostic route's decision was held as it asked for the latest run").isTrue(),
+                () -> assertThat(streamReadWhileTheAgnosticLookupIsHeld).as("whether the stream takeover replay read while the agnostic route's decision waits for the latest run").isTrue(),
                 () -> assertThat(starting.isAlive()).as("whether the start is still running once released").isFalse(),
                 () -> assertThat(startFailure.get()).as("what the start threw").isNull());
     }
@@ -1201,6 +1258,61 @@ class ReactorCatchupCrossRouteStartTest {
         return false;
     }
 
+    @Test
+    void a_takeover_whose_launch_bounded_elastic_refused_as_a_start_returned_is_launched_once_by_the_next_start() {
+        // Given a handed over subscription whose takeover commits during the last wrapped start, and a boundedElastic that
+        // refuses the launch of the takeover
+        subscribeHandedOver(AGNOSTIC, AgnosticSubscriptionFilter.filter(Filter.all()));
+        wrapped.beforeTheNextStart = () -> wrapped.afterTheNextStart = () -> {
+            HistoryLossHandling.TakeOver takeOver = report(AGNOSTIC, new Run());
+            wrapped.pauseSubscription(AGNOSTIC);
+            takeOver.afterPause().run();
+        };
+        startAndRefuseTheLaunchOfTheTakeOver();
+
+        // When the model is started again
+        Throwable thrownByTheNextStart = catchThrowable(() -> catchup.start(true));
+
+        // Then the takeover replays the history once and the subscription goes live
+        assertAll(
+                () -> assertThat(thrownByTheNextStart).as("thrown by the next start").isNull(),
+                () -> await().atMost(Duration.ofSeconds(3)).untilAsserted(() -> assertThat(received)
+                        .as("events received, the history once by the subscribe and once by the takeover")
+                        .containsExactly(AGNOSTIC + ":e1", AGNOSTIC + ":e1")),
+                () -> assertThat(catchup.isRunning(AGNOSTIC)).as("running").isTrue()
+        );
+        wrapped.emitLive(AGNOSTIC, liveEvent("live"));
+        assertThat(received).as("the subscription delivers what is written after the takeover").endsWith(AGNOSTIC + ":e1", AGNOSTIC + ":live");
+    }
+
+    // Refuses the first task this thread hands to boundedElastic from NamedCatchupSupport.launchOffThisThread, which is
+    // the launch of the takeover, the only replay the start launches
+    private void startAndRefuseTheLaunchOfTheTakeOver() {
+        String hook = ReactorCatchupCrossRouteStartTest.class.getName();
+        Thread caller = Thread.currentThread();
+        AtomicInteger refused = new AtomicInteger();
+        Throwable thrownByTheStart;
+        Schedulers.onScheduleHook(hook, task -> {
+            if (Thread.currentThread() == caller && isLaunchOffThisThread() && refused.compareAndSet(0, 1)) {
+                throw new RejectedExecutionException("boundedElastic refuses the launch");
+            }
+            return task;
+        });
+        try {
+            thrownByTheStart = catchThrowable(() -> catchup.start(true));
+        } finally {
+            Schedulers.resetOnScheduleHook(hook);
+        }
+        assertThat(refused).as("launches boundedElastic refused").hasValue(1);
+        assertThat(thrownByTheStart).as("thrown by the start whose launch was refused").isInstanceOf(RejectedExecutionException.class);
+        assertThat(received).as("events received before the retry").containsExactly(AGNOSTIC + ":e1");
+    }
+
+    private static boolean isLaunchOffThisThread() {
+        return StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE).walk(frames -> frames
+                .anyMatch(frame -> frame.getDeclaringClass() == NamedCatchupSupport.class && frame.getMethodName().equals("launchOffThisThread")));
+    }
+
     // At a position after the one event the reader answers, which the live action takes as live
     private static CloudEvent liveEvent(String id) {
         return CloudEventBuilder.v1().withId(id).withSource(URI.create("urn:test")).withType("type").withExtension(OccurrentCloudEventExtension.POSITION, 2L).build();
@@ -1211,6 +1323,38 @@ class ReactorCatchupCrossRouteStartTest {
                 cloudEvent -> Mono.fromRunnable(() -> received.add(id + ":" + cloudEvent.getId())));
         StepVerifier.create(subscription.waitUntilStarted()).expectComplete().verify(Duration.ofSeconds(10));
         assertThat(wrapped.isRunning(id)).as("whether the replay handed %s over", id).isTrue();
+    }
+
+    private void recordTheHistoryReadsOf(String id) {
+        catchup.listenForCatchup(id, new CatchupListener() {
+            @Override
+            public void catchupStarted(Object episode) {
+            }
+
+            @Override
+            public void historyRead(Object episode) {
+                historiesRead.add(id);
+            }
+        });
+    }
+
+    private boolean awaitTheHistoryReadOf(String id) {
+        try {
+            await().atMost(Duration.ofSeconds(10)).until(() -> historiesRead.contains(id));
+            return true;
+        } catch (ConditionTimeoutException e) {
+            return false;
+        }
+    }
+
+    // Within less than a held call waits for its release, so the holder is still held when this answers false
+    private boolean awaitAReadAfter(int readsBefore) {
+        try {
+            await().atMost(Duration.ofSeconds(5)).until(() -> reader.reads.get() > readsBefore);
+            return true;
+        } catch (ConditionTimeoutException e) {
+            return false;
+        }
     }
 
     private HistoryLossHandling.TakeOver report(String id, Run run) {
@@ -1318,6 +1462,8 @@ class ReactorCatchupCrossRouteStartTest {
         private final AtomicReference<@Nullable HeldThread> nextResumeHeld = new AtomicReference<>();
         private final AtomicReference<@Nullable HeldThread> nextPauseHeld = new AtomicReference<>();
         private final AtomicReference<@Nullable HeldThread> nextIsPausedHeld = new AtomicReference<>();
+        private final AtomicReference<@Nullable HeldThread> nextLatestRunHeld = new AtomicReference<>();
+        private volatile @Nullable String latestRunHeldFor;
 
         // Holds the next resumeSubscription(id) before it reads anything
         HeldThread holdTheNextResume() {
@@ -1330,6 +1476,12 @@ class ReactorCatchupCrossRouteStartTest {
 
         HeldThread holdTheNextIsPaused() {
             return HeldThread.holdTheNextCall(nextIsPausedHeld);
+        }
+
+        // Holds the next latestRun(id) of the id in held before it answers
+        void holdTheNextLatestRunOf(String id, HeldThread held) {
+            latestRunHeldFor = id;
+            nextLatestRunHeld.set(held);
         }
 
         // Hands a live event to the action of id, as a wrapped model does only for a subscription it runs
@@ -1350,6 +1502,9 @@ class ReactorCatchupCrossRouteStartTest {
 
         @Override
         public @Nullable NativeRun latestRun(String subscriptionId) {
+            if (subscriptionId.equals(latestRunHeldFor)) {
+                HeldThread.holdIfAsked(nextLatestRunHeld);
+            }
             return latestRuns.get(subscriptionId);
         }
 
