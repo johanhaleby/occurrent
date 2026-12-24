@@ -5575,6 +5575,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             // The record stays in the map while the replay launches, see ParkedReplays
             parkedReplays.replace(subscriptionId, parked);
             parkedReplays.hide(subscriptionId);
+            boolean started = false;
             try {
                 if (resuming) {
                     pauseRequestedDuringCatchup.remove(subscriptionId);
@@ -5582,18 +5583,25 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                     forgetThePause(subscriptionId);
                 }
                 CatchupAttempt attempt = registerOrPark(subscriptionId, parked.replay(), parked.earlierAttemptsDone(), false, owed, since);
+                // Made before the thread starts, so an exhausted heap after the start can't undo the launch
+                RunAgain runAgain = new RunAgain(parked.replay(), attempt != null);
                 if (attempt != null) {
                     // A launch that fails from here parks the replay behind everything the attempt waits for
                     parkedReplays.replace(subscriptionId, new ParkedReplay(attempt.replay, attempt.earlierAttemptsDone));
                     runOnItsOwnThread(subscriptionId, attempt);
+                    // The started thread owns the attempt from here, and nothing that throws undoes the launch
+                    started = true;
                     parkedReplays.remove(subscriptionId);
                 } else if (parked.replay().result.isDone()) {
                     // Cancelled or shut down, so nothing is to run it again. Only this replay's record, since a listener
                     // that cancelled may have subscribed the id anew
                     parkedReplays.remove(subscriptionId, parked);
                 }
-                return new RunAgain(parked.replay(), attempt != null);
+                return runAgain;
             } catch (RuntimeException | Error e) {
+                if (started) {
+                    throw e;
+                }
                 unstarted = deregisterUnstarted(subscriptionId, parked.replay());
                 // A shutdown() that began meanwhile may have cleared the parked replays before the new record went in
                 if (shuttingDown) {
@@ -8965,6 +8973,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             result.whenComplete((subscription, failure) -> resumeReplays.remove(replay));
         }
         CatchupAttempt unstarted = null;
+        boolean started = false;
         try {
             // Locked so this registration cannot land inside a still-finishing earlier attempt's own lockHandover span
             // for the same id. Unlocked, this attempt could start, and its replay could reach a checkpoint save, before
@@ -8975,6 +8984,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                     CatchupAttempt attempt = registerOrPark(subscriptionId, replay, earlierAttemptsDone, holdPaused, owed, since);
                     if (attempt != null) {
                         runOnItsOwnThread(subscriptionId, attempt);
+                        // The started thread owns the attempt and the handle from here, so a lock release that throws
+                        // undoes nothing
+                        started = true;
                     }
                 } catch (RuntimeException | Error e) {
                     unstarted = deregisterUnstarted(subscriptionId, replay);
@@ -8982,6 +8994,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 }
             }
         } catch (RuntimeException | Error e) {
+            if (started) {
+                throw e;
+            }
             giveUpUnstarted(subscriptionId, replay, unstarted, e);
             throw e;
         }
