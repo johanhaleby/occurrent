@@ -60,7 +60,8 @@ import static org.mockito.ArgumentMatchers.anyString;
  * A {@code startupMode = BACKGROUND} catch-up that is interrupted while it waits for
  * {@code DomainEventFeed.liveFeedReady()} throws, so the registrar retries it and, once the feed is ready, the
  * projection folds its history and is recorded live. Before, the interrupted catch-up returned normally, was recorded
- * live with nothing replayed, and was never retried.
+ * live with nothing replayed, and was never retried. A catch-up stopped at the same wait returns normally without
+ * going live, and is recorded not started.
  * <p>
  * The background thread waits before any store read, and nothing a test can supply runs on it ahead of the wait. The
  * test reaches it through the one call the registrar makes on that thread first, {@code recordCatchingUp(id)} on the
@@ -113,6 +114,40 @@ class DomainEventFeedBackgroundCatchupLiveFeedReadyInterruptTest {
                     ViewStateRepository<Integer, String> views = context.getBean(ViewStateRepository.class);
                     assertThat(views.findById("k")).as("events the projection folded").contains(2);
                     assertThat(status.isCaughtUp(ID)).isTrue();
+                });
+    }
+
+    @Test
+    void a_first_catch_up_stopped_before_live_feed_ready_is_reported_not_started() {
+        AtomicReference<Thread> catchUpThread = new AtomicReference<>();
+        PushCatchupStatusImpl status = Mockito.spy(new PushCatchupStatusImpl());
+        Mockito.doAnswer(invocation -> {
+            catchUpThread.set(Thread.currentThread());
+            return invocation.callRealMethod();
+        }).when(status).recordCatchingUp(anyString());
+
+        new ApplicationContextRunner()
+                .withBean(OccurrentBlockingAnnotationBeanPostProcessor.class, OccurrentBlockingAnnotationBeanPostProcessor::new)
+                .withBean(PushCatchupStatusImpl.class, () -> status)
+                .withUserConfiguration(WaitingDomainFeedConfiguration.class)
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    DomainEventFeed<?> feed = context.getBean(DomainEventFeed.class);
+                    ReadCountingReader reader = context.getBean(ReadCountingReader.class);
+
+                    polling("the background catch-up thread to start").until(() -> catchUpThread.get() != null);
+                    Thread thread = catchUpThread.get();
+                    polling("the catch-up to wait for liveFeedReady()").until(() -> isIn(thread, "awaitPass"));
+
+                    // When
+                    feed.stopCatchUp();
+                    // The status is recorded before the thread ends
+                    polling("the stopped catch-up thread to end").until(() -> !thread.isAlive());
+
+                    // Then
+                    assertThat(status.of(ID)).as("status after the catch-up was stopped").isInstanceOf(PushCatchupStatus.NotStarted.class);
+                    assertThat(feed.isReadyForLiveDelivery()).as("feed ready for live delivery").isFalse();
+                    assertThat(reader.reads.get()).as("reads of the event store").isZero();
                 });
     }
 
