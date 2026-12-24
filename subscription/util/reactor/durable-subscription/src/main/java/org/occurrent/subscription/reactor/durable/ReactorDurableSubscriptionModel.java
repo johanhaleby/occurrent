@@ -38,6 +38,7 @@ import org.occurrent.subscription.api.reactor.internal.NativeRuns;
 import org.occurrent.subscription.api.reactor.internal.ReadGates;
 import org.occurrent.subscription.internal.CheckpointCandidate;
 import org.occurrent.subscription.internal.GoverningCheckpoint;
+import org.occurrent.subscription.api.reactor.internal.CheckpointGeneration;
 import org.occurrent.subscription.internal.NewerCheckpointRefusal;
 import org.occurrent.subscription.internal.SharedStorageMessages;
 import org.occurrent.subscription.util.predicate.EveryN;
@@ -711,8 +712,10 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
             positionNow = null;
         } else if (running) {
             takenOverAtTheCall = takeOverPositionDelete(subscriptionId);
-            Mono<Checkpoint> read = readStoredPosition(subscriptionId, takenOverAtTheCall).cache();
-            storedAtTheCall = new StoredAtTheCall(read, takenOverAtTheCall);
+            // Read before the writer of the start exists, so the generation is recorded here and handed to it
+            CheckpointGeneration generationAtTheCall = new CheckpointGeneration();
+            Mono<Checkpoint> read = readStoredPosition(subscriptionId, takenOverAtTheCall).contextWrite(generationAtTheCall::putIn).cache();
+            storedAtTheCall = new StoredAtTheCall(read, takenOverAtTheCall, generationAtTheCall);
             positionNow = capturePositionUnlessStored(subscriptionId, read, readsAbandoned);
         } else {
             positionNow = capturePositionNow(subscriptionId, readsAbandoned, asOfNow(subscriptionId));
@@ -1830,13 +1833,14 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
     // On the condition that the takeover of a delete of the id set for the generation, see takeOverPositionDelete, and
     // as with no delete running otherwise. A refusal by a newer stored version is raised as NewerCheckpointRefusal, so the
     // wrapped model ends the run instead of retrying a save no attempt can make, and retires the writer first, see
-    // retireRefused
+    // retireRefused. A storage that keeps a checkpoint generation refuses the save with NewerCheckpointRefusal too once
+    // another node moved the checkpoint earlier after the writer began, see writePosition and CheckpointGeneration
     private Mono<Checkpoint> savePosition(String subscriptionId, PositionWriter writer, Checkpoint checkpoint) {
         @Nullable CheckpointWriteCondition condition = writer.takeOver.writeCondition;
-        return condition == null ? storage.save(subscriptionId, checkpoint)
+        Mono<Checkpoint> save = condition == null ? storage.save(subscriptionId, checkpoint)
                 : storage.save(subscriptionId, checkpoint, condition)
-                .onErrorMap(e -> NewerCheckpointRefusal.refuses(e, subscriptionId, condition), NewerCheckpointRefusal::of)
-                .doOnError(NewerCheckpointRefusal.class, refusal -> retireRefused(subscriptionId, writer, refusal));
+                .onErrorMap(e -> NewerCheckpointRefusal.refuses(e, subscriptionId, condition), NewerCheckpointRefusal::of);
+        return save.doOnError(NewerCheckpointRefusal.class, refusal -> retireRefused(subscriptionId, writer, refusal));
     }
 
     // The reactor counterpart of the blocking DurableSubscriptionModel#generateStartAtPositionFrom, for the
@@ -1852,6 +1856,7 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
     private Mono<StartAt> readStartPosition(String subscriptionId, StartAt startAt, PositionWriter writer, Mono<Checkpoint> present) {
         Mono<StartAt> ended = shutDown.asMono().then(Mono.error(SubscriptionModelShutdownException::new));
         Mono<StartAt> resolved = startAtTheCall(subscriptionId, startAt, writer, positionOfTheWrappedModel(subscriptionId, present))
+                .contextWrite(writer.checkpointGeneration::putIn)
                 // A checkpoint here is the one storage held or the one recorded for the subscription, and the model
                 // default is what startWhenNoStartPositionCanBeRecorded starts from with nothing recorded
                 .doOnNext(resolvedStartAt -> writer.startsFromAStoredPosition = !resolvedStartAt.isDefault());
@@ -1910,6 +1915,9 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
                         writer.retired = true;
                     }
                 })
+                // Subscribed apart from what readStartPosition returns, so the cached storage read records its
+                // generation whichever of the two subscribes to it first
+                .contextWrite(writer.checkpointGeneration::putIn)
                 .cache();
         // Marked as read from storage, so the wrapped model may suppress a live copy of an event the checkpoint
         // acknowledges, see ADR 192
@@ -2274,7 +2282,8 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
         @Nullable Mono<Checkpoint> positionNow = internalSubscription.positionNow == null ? null
                 : warnWhileUnanswered(subscriptionId, internalSubscription.positionNow);
         Mono<StartAt> resolvedStartAt = resolveStartAt(subscriptionId, startAt, positionNow,
-                internalSubscription.positionAtRegistration, present, writer, storedAtTheCall);
+                internalSubscription.positionAtRegistration, present, writer, storedAtTheCall)
+                .contextWrite(writer.checkpointGeneration::putIn);
         if (present != null) {
             // A dynamic start position that answered anything but StartAt.now() did not read where the feed was, see
             // Moment.unread. One that answers StartAt.now() at a later start still reads it.
@@ -2483,7 +2492,9 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
             // checkpoint written back, before the subscription starts, and before resolveFirstCheckpointRace for a
             // registration with positionAtRegistration.
             TakeOver readAfter = storedAtTheCall != null ? storedAtTheCall.takeOver() : writer.takeOver;
-            Mono<Checkpoint> stored = storedAtTheCall != null ? storedAtTheCall.read() : readStoredPosition(subscriptionId, readAfter);
+            Mono<Checkpoint> stored = storedAtTheCall != null
+                    ? storedAtTheCall.read().doOnNext(__ -> writer.checkpointGeneration.observedAs(storedAtTheCall.generation()))
+                    : readStoredPosition(subscriptionId, readAfter);
             Mono<Checkpoint> held = readAfter.writtenBack == null ? stored
                     : stored.flatMap(checkpoint -> holdStartPosition(subscriptionId, checkpoint, readAfter, writer));
             final Mono<Checkpoint> startsFrom;
@@ -2752,6 +2763,9 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
                         .put(writeEnded, new WriteInFlight(emptyMayHaveWritten ? Optional.of(writing) : Optional.empty(), writer));
             }
             Mono<T> started = Mono.defer(write)
+                    // Made under the generation the writer began from, and records the one the write answered with,
+                    // since the subscribe below gives the write none of its caller's context, see CheckpointGeneration
+                    .contextWrite(writer.checkpointGeneration::putIn)
                     // Before the write counts as ended, so whoever waits for that end reads it
                     .doOnSuccess(answer -> {
                         if (answer != null || emptyMayHaveWritten) {
@@ -4401,6 +4415,10 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
         // Its takeover of the deletes of the id that a cancel started, see takeOverPositionDelete. Set before the
         // generation reads or writes anything.
         private volatile TakeOver takeOver = TakeOver.NONE;
+        // The checkpoint generation the storage answered the start position of this generation with, and its saves are
+        // made under, see CheckpointGeneration. Recorded by the storage reads of resolveStartAt and startAtTheCall, and by
+        // every write of writePosition.
+        private final CheckpointGeneration checkpointGeneration = new CheckpointGeneration();
         // Where the feed was at the call, for a subscribe handed to the wrapped model, and null otherwise. Logged at
         // WARN once the writer no longer starts when globalCheckpointAsOfNow() threw and nothing read it, see
         // positionWriterNoLongerStarting.
@@ -4578,7 +4596,7 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
 
     // What storage held when a subscribe asked it before reading where the feed is, and the takeover that read came
     // after
-    private record StoredAtTheCall(Mono<Checkpoint> read, TakeOver takeOver) {
+    private record StoredAtTheCall(Mono<Checkpoint> read, TakeOver takeOver, CheckpointGeneration generation) {
     }
 
     // A delete of a stored position that cancelSubscription started. The fields that are not final are read and

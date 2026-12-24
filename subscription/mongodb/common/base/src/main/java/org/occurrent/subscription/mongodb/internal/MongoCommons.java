@@ -38,6 +38,7 @@ import org.occurrent.subscription.mongodb.MongoResumeTokenCheckpoint;
 
 import java.nio.ByteBuffer;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HexFormat;
@@ -113,6 +114,14 @@ public class MongoCommons {
      * written over nothing stored without an origin given for it, or written over a checkpoint stored without one.
      */
     public static final String LINEAGE_ORIGIN = "lineageOrigin";
+    /**
+     * How many times a first-position race resolution moved the stored checkpoint earlier, written only by the
+     * reactor storage. A resolution that writes its candidate over a stored checkpoint raises it by one, and every
+     * other write the reactor storage makes keeps it. A save the reactor durable model made under a lower generation
+     * than the one stored is refused. A document without it is at generation 0, as is one an older Occurrent version
+     * or a blocking storage wrote. See #1598.
+     */
+    public static final String GENERATION = "generation";
 
     public static Document generateResumeTokenStreamPositionDocument(String subscriptionId, BsonValue resumeToken) {
         Map<String, Object> data = new HashMap<>();
@@ -487,24 +496,32 @@ public class MongoCommons {
      * @return The {@code $replaceWith} pipeline stage to run through {@code findOneAndUpdate}
      */
     public static Document buildConditionalCheckpointWrite(Document newCheckpointDocument, CheckpointWriteCondition condition) {
-        return buildConditionalCheckpointWrite(newCheckpointDocument, condition, null, true);
+        return conditionalCheckpointWrite(newCheckpointDocument, condition, null, true, false, null);
     }
 
     /**
      * As {@link #buildConditionalCheckpointWrite(Document, CheckpointWriteCondition)}, except that a write over nothing
      * stored takes {@code lineageOriginOverNothingStored} as its {@link #LINEAGE_ORIGIN} when it isn't {@code null}.
      * A write over a stored checkpoint keeps the stored origin either way. When {@code keepsPositionMovedEarlierMark} is
-     * {@code false}, a stored {@link #POSITION_MOVED_EARLIER} refuses no write. {@code ReactorCheckpointStorage} passes
-     * {@code false}.
+     * {@code false}, a stored {@link #POSITION_MOVED_EARLIER} refuses no write. Every write keeps the stored
+     * {@link #GENERATION}, and an {@code any()} or {@code notOlderThan} write with a {@code generation} is also refused
+     * while a later generation is stored. {@code ReactorCheckpointStorage} passes {@code false} and the generation the
+     * durable model's start began from, if any.
      *
      * @param newCheckpointDocument          The document {@link #generateCheckpointDocument(String, Checkpoint)} built for the checkpoint being written
      * @param condition                      The condition the write is subject to
      * @param lineageOriginOverNothingStored The origin read with that checkpoint, or {@code null} to take it from the operation time written
      * @param keepsPositionMovedEarlierMark  Whether a stored {@link #POSITION_MOVED_EARLIER} refuses a {@code notOlderThan} write of a change stream position
+     * @param generation                     The generation the write is made under, or {@code null} to refuse it for no stored generation
      * @return The {@code $replaceWith} pipeline stage to run through {@code findOneAndUpdate}
      */
     public static Document buildConditionalCheckpointWrite(Document newCheckpointDocument, CheckpointWriteCondition condition, @Nullable BsonTimestamp lineageOriginOverNothingStored,
-                                                           boolean keepsPositionMovedEarlierMark) {
+                                                           boolean keepsPositionMovedEarlierMark, @Nullable Long generation) {
+        return conditionalCheckpointWrite(newCheckpointDocument, condition, lineageOriginOverNothingStored, keepsPositionMovedEarlierMark, true, generation);
+    }
+
+    private static Document conditionalCheckpointWrite(Document newCheckpointDocument, CheckpointWriteCondition condition, @Nullable BsonTimestamp lineageOriginOverNothingStored,
+                                                       boolean keepsPositionMovedEarlierMark, boolean keepsGeneration, @Nullable Long generation) {
         WriteDecision decision = switch (condition) {
             // Always allowed, the stored version (if any) carries forward untouched.
             case CheckpointWriteCondition.Any any -> new WriteDecision(Boolean.TRUE, versionCarriedForwardExpr());
@@ -514,16 +531,22 @@ public class MongoCommons {
             case CheckpointWriteCondition.IfAbsent ifAbsent -> new WriteDecision(ifAbsentIsAllowedExpr(), versionCarriedForwardExpr());
         };
 
-        Document newDocumentWithVersion = new Document("$mergeObjects", asList(
+        List<Object> merged = new ArrayList<>(asList(
                 new Document("$literal", newCheckpointDocument),
                 new Document(WRITE_VERSION, decision.versionToWrite()),
                 new Document(LINEAGE_ORIGIN, new Document("$cond", asList(ifAbsentIsAllowedExpr(),
                         lineageOriginOverNothingStored != null ? lineageOriginOverNothingStored : originOfALineageStartingAt(newCheckpointDocument),
                         lineageOriginCarriedForwardExpr())))));
+        if (keepsGeneration) {
+            merged.add(new Document(GENERATION, generationCarriedForwardExpr()));
+        }
+        // An ifAbsent() write goes only over nothing stored, which no resolution can have moved earlier
+        Object allow = generation == null || condition instanceof CheckpointWriteCondition.IfAbsent ? decision.allow()
+                : new Document("$and", asList(decision.allow(), new Document("$lte", asList(storedGenerationExpr(), generation))));
 
         Document cond = new Document("$cond", new Document(Map.of(
-                "if", decision.allow(),
-                "then", newDocumentWithVersion,
+                "if", allow,
+                "then", new Document("$mergeObjects", merged),
                 "else", "$$ROOT")));
 
         return new Document("$replaceWith", cond);
@@ -539,6 +562,16 @@ public class MongoCommons {
     // Present stays present and missing stays missing, as for the version
     private static Document lineageOriginCarriedForwardExpr() {
         return new Document("$ifNull", asList("$" + LINEAGE_ORIGIN, "$$REMOVE"));
+    }
+
+    // Present stays present and missing stays missing, as for the version
+    private static Document generationCarriedForwardExpr() {
+        return new Document("$ifNull", asList("$" + GENERATION, "$$REMOVE"));
+    }
+
+    // A document without a generation is at generation 0
+    private static Document storedGenerationExpr() {
+        return new Document("$ifNull", asList("$" + GENERATION, 0L));
     }
 
     // True when the stored checkpoint's line of delivery began after the candidate's operation time. A stored
@@ -619,13 +652,14 @@ public class MongoCommons {
      * @return The {@code $replaceWith} pipeline stage to run through {@code findOneAndUpdate}
      */
     public static Document buildFirstCheckpointRaceResolution(Document candidateDocument) {
-        return buildFirstCheckpointRaceResolution(candidateDocument, true);
+        return firstCheckpointRaceResolution(candidateDocument, true, false);
     }
 
     /**
      * As {@link #buildFirstCheckpointRaceResolution(Document)}, except that a write over a stored checkpoint stores
-     * {@link #POSITION_MOVED_EARLIER} only when {@code keepsPositionMovedEarlierMark} is {@code true}.
-     * {@code ReactorCheckpointStorage} passes {@code false}.
+     * {@link #POSITION_MOVED_EARLIER} only when {@code keepsPositionMovedEarlierMark} is {@code true}, and raises the
+     * stored {@link #GENERATION} by one. A write over nothing stored keeps the generation, and so does keeping the
+     * stored checkpoint. {@code ReactorCheckpointStorage} passes {@code false}.
      *
      * @param candidateDocument             The document {@link #generateCheckpointDocument(String, Checkpoint)} built for
      *                                      the candidate position, which must contain {@link #OPERATION_TIME}
@@ -633,6 +667,10 @@ public class MongoCommons {
      * @return The {@code $replaceWith} pipeline stage to run through {@code findOneAndUpdate}
      */
     public static Document buildFirstCheckpointRaceResolution(Document candidateDocument, boolean keepsPositionMovedEarlierMark) {
+        return firstCheckpointRaceResolution(candidateDocument, keepsPositionMovedEarlierMark, true);
+    }
+
+    private static Document firstCheckpointRaceResolution(Document candidateDocument, boolean keepsPositionMovedEarlierMark, boolean keepsGeneration) {
         Object candidateOperationTime = candidateDocument.get(OPERATION_TIME);
         Document allow = new Document("$or", asList(
                 ifAbsentIsAllowedExpr(),
@@ -640,17 +678,23 @@ public class MongoCommons {
 
         // A write over nothing stored marks nothing. A write over a stored checkpoint marks it when the storage keeps the
         // mark, whatever kind of checkpoint it is, since the node that stored it may deliver from it
-        Document newDocumentWithVersion = new Document("$mergeObjects", asList(
+        List<Object> merged = new ArrayList<>(asList(
                 new Document("$literal", candidateDocument),
                 new Document(WRITE_VERSION, versionCarriedForwardExpr()),
                 new Document(LINEAGE_ORIGIN, candidateOperationTime),
                 new Document(POSITION_MOVED_EARLIER, keepsPositionMovedEarlierMark
                         ? new Document("$cond", asList(ifAbsentIsAllowedExpr(), "$$REMOVE", true))
                         : "$$REMOVE")));
+        // A write over a stored checkpoint moves it earlier, so whoever started from it no longer saves
+        if (keepsGeneration) {
+            merged.add(new Document(GENERATION, new Document("$cond", asList(ifAbsentIsAllowedExpr(),
+                    generationCarriedForwardExpr(),
+                    new Document("$add", asList(storedGenerationExpr(), 1L))))));
+        }
 
         Document cond = new Document("$cond", new Document(Map.of(
                 "if", allow,
-                "then", newDocumentWithVersion,
+                "then", new Document("$mergeObjects", merged),
                 "else", "$$ROOT")));
 
         return new Document("$replaceWith", cond);
@@ -860,6 +904,13 @@ public class MongoCommons {
             return OptionalLong.empty();
         }
         return OptionalLong.of(version.longValue());
+    }
+
+    /**
+     * Reads the {@link #GENERATION} stored with a checkpoint, 0 for a document without one.
+     */
+    public static long extractGeneration(Document document) {
+        return document.get(GENERATION) instanceof Number generation ? generation.longValue() : 0;
     }
 
     /**
