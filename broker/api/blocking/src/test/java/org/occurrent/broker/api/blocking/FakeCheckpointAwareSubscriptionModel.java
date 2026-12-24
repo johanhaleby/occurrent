@@ -72,6 +72,16 @@ class FakeCheckpointAwareSubscriptionModel implements CheckpointAwareSubscriptio
         requireNonNull(action, "Nothing has subscribed yet").accept(cloudEvent);
     }
 
+    /**
+     * Like {@link #publish(CloudEvent)}, but does nothing when nothing has subscribed, as an event store does for a
+     * node that never opened a subscription.
+     */
+    void publishIfSubscribed(CloudEvent cloudEvent) {
+        if (action != null) {
+            action.accept(cloudEvent);
+        }
+    }
+
     @Nullable
     String lastSubscriptionId() {
         return subscriptionId;
