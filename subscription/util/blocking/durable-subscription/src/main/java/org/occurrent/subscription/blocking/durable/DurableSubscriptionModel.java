@@ -337,6 +337,9 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
     // is kept for an id that is gone
     private final AtomicLong storageWrites = new AtomicLong();
     private final ConcurrentMap<String, Long> lastStorageWriteOf = new ConcurrentHashMap<>();
+    // A new registration for every subscribe of an id that returned, checkpointed or not, removed by its cancel. Put and
+    // removed only under the lock for the id, see registrationOf
+    private final ConcurrentMap<String, PreparedResumeSubscriptions.Registration> subscribedAs = new ConcurrentHashMap<>();
     // Whether this model answers PreparedResumeSubscriptions, see capability
     private final boolean splitsItsResume = splitsItsResume(getClass());
 
@@ -761,6 +764,7 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
                     Subscription optedOut = holdPaused
                             ? getWrappedSubscriptionModel().subscribePaused(subscriptionId, filter, startAt, action)
                             : getWrappedSubscriptionModel().subscribe(subscriptionId, filter, startAt, action);
+                    subscribedAgain(subscriptionId);
                     checkpointedSubscriptions.remove(subscriptionId);
                     // Stops writing for the same reason as a registration track replaces
                     CheckpointRegistration previous = registrations.remove(subscriptionId);
@@ -827,6 +831,8 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
                 }
                 throw wrappedFailure;
             }
+            // Before anything that can cancel it again, which removes the registration once the cancel returned
+            subscribedAgain(subscriptionId);
             if (firstPosition != null) {
                 try {
                     recordOrCancel(subscriptionId, firstPosition, registration);
@@ -852,6 +858,15 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
             }
             return subscription;
         }));
+    }
+
+    // Runs under the lock for the id once the wrapped model accepted a subscribe of it, so registrationOf never answers
+    // what an earlier subscribe of the id had
+    private void subscribedAgain(String subscriptionId) {
+        subscribedAs.put(subscriptionId, new SubscribeOfId());
+    }
+
+    private static final class SubscribeOfId implements PreparedResumeSubscriptions.Registration {
     }
 
     // By identity, since a later subscribe of the id can have put its own registration once the lock was let go
@@ -965,6 +980,7 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
     private void cancelAfterFailedSubscribe(String subscriptionId, CheckpointRegistration registration, Throwable failure) {
         try {
             subscriptionModel.cancelSubscription(subscriptionId);
+            subscribedAs.remove(subscriptionId);
             // The wrapped model doesn't wait for an action that is running
             keepUntracked(subscriptionId, registration);
         } catch (Throwable cancelFailure) {
@@ -1570,12 +1586,13 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
             CheckpointRegistration registration = registrations.get(subscriptionId);
             boolean notCheckpointed = notCheckpointedSubscriptions.contains(subscriptionId);
             List<CheckpointRegistration> writing = registrationsWritingFor(subscriptionId);
+            PreparedResumeSubscriptions.Registration subscribed = subscribedAs.get(subscriptionId);
             if (getWrappedSubscriptionModel().isRunning(subscriptionId)) {
                 // Nothing read or stored, as resumeSubscription reads and stores nothing for a running subscription
-                return new DurablePreparedResume(this, subscriptionId, lastWrite, registration, writing, notCheckpointed, true, null);
+                return new DurablePreparedResume(this, subscriptionId, lastWrite, registration, writing, notCheckpointed, true, null, subscribed);
             }
             if (notCheckpointed || RepositionableSubscriptions.findIn(getWrappedSubscriptionModel()).isEmpty()) {
-                return new DurablePreparedResume(this, subscriptionId, lastWrite, registration, writing, notCheckpointed, false, null);
+                return new DurablePreparedResume(this, subscriptionId, lastWrite, registration, writing, notCheckpointed, false, null, subscribed);
             }
             // Asked before anything is read, as resumeFromStoredCheckpoint asks it
             StoredBefore before = registration == null ? null : registration.storedBeforeOwnStartUnlessItStoredOne();
@@ -1587,7 +1604,7 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
             Numbered stamp = read.stamp();
             boolean stale = stamp != null && !Objects.equals(stamp.followed(), lastWrite);
             Long preparedAfter = stamp == null ? lastWrite : Long.valueOf(stamp.number());
-            return new DurablePreparedResume(this, subscriptionId, preparedAfter, registration, writing, notCheckpointed, stale, read.checkpoint());
+            return new DurablePreparedResume(this, subscriptionId, preparedAfter, registration, writing, notCheckpointed, stale, read.checkpoint(), subscribed);
         });
     }
 
@@ -1599,7 +1616,8 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
      * once it returns, and quiet saves are decided from that checkpoint, as {@link #resumeSubscription(String)} describes.
      * <p>
      * Empty when a write or delete of the id's checkpoint by this model, other than the version the preparation stored,
-     * has returned since the read began, when the id was subscribed or cancelled since, when the subscription was running
+     * has returned since the read began, when the id was subscribed or cancelled since, checkpointed or not, when the
+     * subscription was running
      * at the preparation, or when another call holds this model's lock for the id. Empty too when it would resume at the
      * stored checkpoint while a delivery of the id starts or ends, or a save of the id is under way. When it goes on from
      * the wrapped model's own position, a write still under way for an event delivered before the pause isn't seen, as
@@ -1652,17 +1670,28 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
         }
     }
 
+    /**
+     * A new registration once the wrapped model accepted a subscribe of the id, whether this model stores checkpoints
+     * for it or not, kept until a cancel of the id returned from the wrapped model. A subscribe that throws before the
+     * wrapped model accepted it keeps the registration of the subscription the id already had. Takes no lock and reads no storage.
+     */
+    @Override
+    public PreparedResumeSubscriptions.@Nullable Registration registrationOf(String subscriptionId) {
+        return subscribedAs.get(subscriptionId);
+    }
+
     // Callers hold the id lock
     private boolean movedSincePrepared(String subscriptionId, DurablePreparedResume read) {
         return !Objects.equals(lastStorageWriteOf.get(subscriptionId), read.lastWrite) || registrations.get(subscriptionId) != read.registration
-               || !registrationsWritingFor(subscriptionId).equals(read.writing) || notCheckpointedSubscriptions.contains(subscriptionId) != read.notCheckpointed;
+               || !registrationsWritingFor(subscriptionId).equals(read.writing) || notCheckpointedSubscriptions.contains(subscriptionId) != read.notCheckpointed
+               || subscribedAs.get(subscriptionId) != read.subscribedAs;
     }
 
     // Stale when the subscription was running at the preparation, or a write of the id was numbered between the read of
     // lastWrite and the version the preparation stored
     private record DurablePreparedResume(DurableSubscriptionModel model, String subscriptionId, @Nullable Long lastWrite, @Nullable CheckpointRegistration registration,
                                          List<CheckpointRegistration> writing, boolean notCheckpointed, boolean stale,
-                                         @Nullable Checkpoint resumeAt) implements PreparedResume {
+                                         @Nullable Checkpoint resumeAt, PreparedResumeSubscriptions.@Nullable Registration subscribedAs) implements PreparedResume {
     }
 
     // Callers hold the id lock
@@ -2088,6 +2117,8 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
             Thread current = Thread.currentThread();
             List<Asked> pending = asking.stream().filter(asked -> asked.subscriptionId.equals(subscriptionId) && asked.asker != current).toList();
             subscriptionModel.cancelSubscription(subscriptionId);
+            // Once the wrapped cancel returned, so a storage delete that throws below still counts as a cancel
+            subscribedAs.remove(subscriptionId);
             // The wrapped model doesn't wait for an action that is running, so its checkpoint is written before the
             // registrations are cancelled below or not at all. The untracked ones stop before anything is deleted
             stopUntrackedRegistrations(subscriptionId);
