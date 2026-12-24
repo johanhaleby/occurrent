@@ -222,11 +222,12 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
             }));
             eventStore.write("stream-e2", Flux.just(event("e2"))).block(TIMEOUT);
             await().atMost(TIMEOUT).until(() -> called.getCount() == 0);
+            int refusedByTheTakeover = holdingStorage.refusedSaves();
             storeANewerVersionThanTheSubscribeWrote();
 
             // When
             released.tryEmitEmpty();
-            await().atMost(TIMEOUT).until(() -> holdingStorage.refusedSaves() > 0);
+            await().atMost(TIMEOUT).until(() -> holdingStorage.refusedSaves() > refusedByTheTakeover);
             await().pollDelay(MANY_BACKOFFS).atMost(MANY_BACKOFFS.plusSeconds(1)).until(() -> true);
 
             // Then
@@ -303,16 +304,19 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
             List<CloudEvent> delivered = new CopyOnWriteArrayList<>();
             ReactorDurableSubscriptionModel model = node = quietPositionSavingNode();
             takeOverADeleteOfTheId(model, MATCHING_ONLY, recording(delivered));
+            int refusedByTheTakeover = holdingStorage.refusedSaves();
             storeANewerVersionThanTheSubscribeWrote();
 
             // When
             eventStore.write("stream-other", Flux.just(eventOfType("other", "Other"))).block(TIMEOUT);
-            await().atMost(QUIET_POSITION_IS_REPORTED_WITHIN).until(() -> holdingStorage.refusedSaves() > 0);
+            await().atMost(QUIET_POSITION_IS_REPORTED_WITHIN).until(() -> holdingStorage.refusedSaves() > refusedByTheTakeover);
 
             // Then
             await().atMost(TIMEOUT).untilAsserted(() -> assertThat(model.isRunning(SUBSCRIPTION_ID)).as("whether the subscription whose quiet position save was refused runs").isFalse());
+            await().pollDelay(MANY_BACKOFFS).atMost(MANY_BACKOFFS.plusSeconds(1)).until(() -> true);
             assertAll(
-                    () -> assertThat(holdingStorage.refusedSaves()).as("refused saves of the subscription").isEqualTo(1),
+                    () -> assertThat(holdingStorage.refusedSaves() - refusedByTheTakeover).as("refused saves of the subscription").isEqualTo(1),
+                    () -> assertThat(holdingStorage.savesSinceTheLastRefusal()).as("saves made after the refusal").isZero(),
                     () -> assertThat(delivered).as("events delivered to the action").isEmpty());
         }
 
@@ -343,13 +347,14 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
             List<CloudEvent> delivered = new CopyOnWriteArrayList<>();
             ReactorDurableSubscriptionModel model = node = eventSavingNode();
             takeOverADeleteOfTheId(model, null, recording(delivered));
+            int refusedByTheTakeover = holdingStorage.refusedSaves();
             holdingStorage.holdTheNextConditionalSave();
             eventStore.write("stream-e2", Flux.just(event("e2"))).block(TIMEOUT);
             await().atMost(TIMEOUT).until(() -> holdingStorage.conditionalSaveHeld());
             storeANewerVersionThanTheSubscribeWrote();
             model.pauseSubscription(SUBSCRIPTION_ID);
             holdingStorage.releaseTheHeldSave();
-            await().atMost(TIMEOUT).until(() -> holdingStorage.refusedSaves() > 0);
+            await().atMost(TIMEOUT).until(() -> holdingStorage.refusedSaves() > refusedByTheTakeover);
             await().pollDelay(MANY_BACKOFFS).atMost(MANY_BACKOFFS.plusSeconds(1)).until(() -> true);
 
             // When
@@ -395,7 +400,8 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
         }
 
         // Cancels a subscription of the id with its delete held once it applied, then subscribes the id again with the
-        // action, which takes the delete over, and waits for what that subscribe writes
+        // action, which takes the delete over, and waits for what that subscribe writes. That includes the delete's write back,
+        // which the storage may have refused, so refusedSaves() can be above zero once this returns
         private void takeOverADeleteOfTheId(ReactorDurableSubscriptionModel model, @Nullable SubscriptionFilter filter, Function<CloudEvent, Mono<Void>> action) {
             model.subscribe(SUBSCRIPTION_ID, filter, StartAt.subscriptionModelDefault(), recording(new CopyOnWriteArrayList<>())).waitUntilStarted().block(TIMEOUT);
             await().atMost(TIMEOUT).until(() -> findStoredDocument() != null);
@@ -727,6 +733,7 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
         private final CountDownLatch saveHeld = new CountDownLatch(1);
         private final Sinks.Empty<Void> heldSaveReleased = Sinks.empty();
         private final AtomicInteger refusedSaves = new AtomicInteger();
+        private final AtomicInteger savesSinceTheLastRefusal = new AtomicInteger();
         private final AtomicInteger savesRefusedForTheirGeneration = new AtomicInteger();
         private final AtomicInteger savesInFlight = new AtomicInteger();
         private final AtomicReference<CheckpointWriteCondition> lastNotOlderThan = new AtomicReference<>(CheckpointWriteCondition.notOlderThan(0));
@@ -794,6 +801,10 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
             return refusedSaves.get();
         }
 
+        private int savesSinceTheLastRefusal() {
+            return savesSinceTheLastRefusal.get();
+        }
+
         private int savesRefusedForTheirGeneration() {
             return savesRefusedForTheirGeneration.get();
         }
@@ -808,6 +819,7 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
 
         @Override
         public Mono<Checkpoint> save(String subscriptionId, Checkpoint checkpoint, CheckpointWriteCondition condition) {
+            savesSinceTheLastRefusal.incrementAndGet();
             if (condition instanceof CheckpointWriteCondition.NotOlderThan) {
                 lastNotOlderThan.set(condition);
             }
@@ -820,7 +832,10 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
                         .doOnSubscribe(__ -> saveHeld.countDown());
             }
             return save.doOnSubscribe(__ -> savesInFlight.incrementAndGet())
-                    .doOnError(CheckpointWriteConditionNotFulfilledException.class, __ -> refusedSaves.incrementAndGet())
+                    .doOnError(CheckpointWriteConditionNotFulfilledException.class, __ -> {
+                        refusedSaves.incrementAndGet();
+                        savesSinceTheLastRefusal.set(0);
+                    })
                     .doOnError(NewerCheckpointRefusal.class, __ -> savesRefusedForTheirGeneration.incrementAndGet())
                     .doFinally(__ -> savesInFlight.decrementAndGet());
         }
