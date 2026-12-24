@@ -24,11 +24,14 @@ import org.junit.jupiter.api.Timeout;
 import org.occurrent.retry.RetryStrategy;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.api.blocking.CompetingConsumerStrategy;
+import org.occurrent.subscription.api.blocking.internal.DrainingSubscriptions;
 import org.occurrent.subscription.api.blocking.internal.StoppableLeaseAcquisition;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -47,7 +50,8 @@ import static org.awaitility.Awaitility.await;
 /**
  * A wrapped model whose own {@code shutdown()} blocks, under a lease strategy that goes on renewing its leases after it
  * has stopped acquiring new ones. {@code shutdown()} shuts that strategy down at its deadline, so the leases are not
- * renewed for as long as the wrapped model blocks, and gives none of them up, so each expires after the lease time.
+ * renewed after that, and gives none of them up while the wrapped model blocks. Once the wrapped model returns, it gives
+ * up the lease of each consumer whose deliveries have ended, and the rest expire after the lease time.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 @Timeout(30)
@@ -102,20 +106,62 @@ class CompetingConsumerShutdownOverABlockedWrappedShutdownTest {
         releaseWrappedShutdown.countDown();
         shutdown.get(EVENTUALLY.toSeconds(), SECONDS);
 
-        assertThat(strategy.givenUp).as("[leases given up once shutdown() has returned]").isEmpty();
+        assertThat(strategy.givenUp).as("[leases given up once shutdown() has returned]").containsExactly("s1/node");
         assertThat(strategy.renewals).as("[renewals once shutdown() has returned]").hasValue(renewalsOnceShutDown);
         assertThat(strategy.shutdowns).as("[times the lease strategy was shut down]").hasValue(1);
     }
 
+    @Test
+    void shutdown_gives_up_the_lease_of_a_drained_consumer_and_not_of_a_delivering_one_when_the_wrapped_shutdown_returns_after_the_deadline() throws Exception {
+        CompletableFuture<Void> deliveryOfDrained = wrapped.delivering("drained");
+        wrapped.delivering("delivering");
+        model.subscribe("node", "drained", null, StartAt.subscriptionModelDefault(), e -> {
+        }).waitUntilStarted();
+        model.subscribe("node", "delivering", null, StartAt.subscriptionModelDefault(), e -> {
+        }).waitUntilStarted();
+
+        CompletableFuture<Void> shutdown = new CompletableFuture<>();
+        Thread.ofPlatform().start(() -> {
+            try {
+                model.shutdown();
+                shutdown.complete(null);
+            } catch (Throwable e) {
+                shutdown.completeExceptionally(e);
+            }
+        });
+        assertThat(inWrappedShutdown.await(EVENTUALLY.toSeconds(), SECONDS)).as("the wrapped model is being shut down").isTrue();
+        deliveryOfDrained.complete(null);
+        assertThat(strategy.shutDown.await(LEASE_RELEASE_TIMEOUT_ON_SHUTDOWN.plus(SLACK).toNanos(), NANOSECONDS)).as("the lease strategy is shut down by the deadline").isTrue();
+        assertThat(shutdown).as("shutdown() while the wrapped model blocks").isNotDone();
+        assertThat(strategy.givenUp).as("[leases given up while the wrapped model blocks]").isEmpty();
+
+        releaseWrappedShutdown.countDown();
+        shutdown.get(EVENTUALLY.toSeconds(), SECONDS);
+
+        assertThat(strategy.givenUp).as("[leases given up once shutdown() has returned]").containsExactly("drained/node");
+        assertThat(strategy.shutdowns).as("[times the lease strategy was shut down]").hasValue(1);
+    }
+
     // Blocks in its own shutdown() until released, as a change stream cursor whose close waits for the server does
-    private static final class BlocksInShutdown extends InMemorySubscriptionModel {
+    private static final class BlocksInShutdown extends InMemorySubscriptionModel implements DrainingSubscriptions {
         private final CountDownLatch inShutdown;
         private final CountDownLatch release;
+        private final Map<String, CompletableFuture<Void>> deliveries = new ConcurrentHashMap<>();
 
         private BlocksInShutdown(CountDownLatch inShutdown, CountDownLatch release) {
             super(RetryStrategy.none());
             this.inShutdown = inShutdown;
             this.release = release;
+        }
+
+        // A delivery under way for the subscription, which has ended once the returned future completes
+        private CompletableFuture<Void> delivering(String subscriptionId) {
+            return deliveries.computeIfAbsent(subscriptionId, id -> new CompletableFuture<>());
+        }
+
+        @Override
+        public Optional<CompletableFuture<Void>> drained(String subscriptionId) {
+            return Optional.ofNullable(deliveries.get(subscriptionId));
         }
 
         @Override

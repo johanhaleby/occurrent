@@ -390,7 +390,8 @@ import static java.util.Objects.requireNonNull;
  * {@code shutdown()} has returned and the wait for its deliveries described at {@link #shutdown()} is over, just before
  * the leases are given up. Until then it goes on refreshing the leases this node holds. When the wrapped model's
  * {@code shutdown()} is still blocked as that five-second wait ends, the strategy is shut down then, on a thread of its
- * own, and no lease is given up, so each expires after the lease time.
+ * own, and no lease is given up while that {@code shutdown()} blocks. Once it returns, the leases of the subscriptions
+ * whose deliveries have ended are given up, and the others expire after the lease time.
  * <br>
  * <br>
  * When the wrapped model throws from its own {@code shutdown()}, that model may still deliver, so {@code shutdown()}
@@ -4682,20 +4683,18 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
             failures.addFirst(e);
             return firstOf(failures);
         }
-        if (renewalDeadline != null && !renewalDeadline.notReached(failures)) {
-            // What is still delivering is unknown at the deadline, so a lease given up then could be taken over while
-            // an action still runs here
-            log.warn("The wrapped subscription model took longer than {} to shut down, so no lease is given up and each expires after the lease time", LEASE_RELEASE_TIMEOUT_ON_SHUTDOWN);
-            competingConsumers.clear();
-            registrations.clear();
-            return firstOf(failures);
+        boolean shutDownAtTheDeadline = renewalDeadline != null && !renewalDeadline.notReached(failures);
+        if (shutDownAtTheDeadline) {
+            // The leases were not renewed after the deadline, and the wrapped model has returned, so the lease of each
+            // consumer whose deliveries have ended is given up below as before, and the rest expire after the lease time
+            log.warn("The wrapped subscription model took longer than {} to shut down, so the leases were not renewed after that", LEASE_RELEASE_TIMEOUT_ON_SHUTDOWN);
         }
         try {
             Set<SubscriptionIdAndSubscriberId> stillDelivering;
             try {
                 stillDelivering = stillDeliveringAt(drainedBy, drains);
             } finally {
-                if (renewsWhileDraining != null) {
+                if (renewsWhileDraining != null && !shutDownAtTheDeadline) {
                     shutDownTheLeaseStrategy(failures);
                 }
             }
