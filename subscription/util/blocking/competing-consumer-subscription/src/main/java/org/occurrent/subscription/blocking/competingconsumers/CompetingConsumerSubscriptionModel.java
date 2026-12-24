@@ -22,6 +22,7 @@ import org.occurrent.subscription.api.blocking.StartRefusalReportingSubscription
 import org.occurrent.subscription.blocking.competingconsumers.CompetingConsumerSubscription.StartRefusal;
 import org.occurrent.subscription.api.blocking.CompetingConsumerStrategy.CompetingConsumerListener;
 import org.occurrent.subscription.api.blocking.internal.DrainingSubscriptions;
+import org.occurrent.subscription.api.blocking.internal.StoppableLeaseAcquisition;
 import org.occurrent.subscription.internal.HistoryLossMessages;
 import org.occurrent.subscription.internal.SharedStorageMessages;
 import org.occurrent.subscription.internal.LostStartHold;
@@ -183,15 +184,17 @@ import static java.util.Objects.requireNonNull;
  * <br>
  * <br>
  * {@link #pauseSubscription(String)} and {@link #stop()} give up the lease of a subscription only once the wrapped model
- * has finished delivering the events it was delivering for it, the checkpoint save of a durable model included, so no
- * other node delivers the same event at the same time. Both return without waiting for that, and the lease is given up
- * on a thread of its own once the delivery has ended. A resume before then keeps the lease. An action that never
- * returns keeps the lease, and a {@code WARN} is logged every 10 seconds while it runs. {@link #shutdown()} waits at
- * most 5 seconds for those deliveries, and the lease of a subscription still delivering after that is not given up, so
- * it expires after the lease time. This needs a wrapped model that can tell when its deliveries have ended. The MongoDB
- * subscription models can, also wrapped in a durable model or in a catch-up model that has handed over to them. With
- * any other wrapped model, and while a catch-up model replays, the lease is given up once the pause or stop of the
- * wrapped model has returned.
+ * has finished delivering the events it was delivering for it, the checkpoint save of a durable model included, so
+ * while the lease strategy keeps refreshing the lease no other node delivers the same event at the same time. Both
+ * return without waiting for that, and the lease is given up on a thread of its own once the delivery has ended. A
+ * resume before then keeps the lease. An action that never returns keeps the lease, and a {@code WARN} is logged every
+ * 10 seconds while it runs. {@link #shutdown()} waits at most 5 seconds for those deliveries, with a MongoDB lease
+ * strategy still refreshing the leases, and the lease of a subscription still delivering after that is not given up, so it expires after the lease
+ * time. This needs a wrapped model that can tell when its deliveries have ended. The MongoDB subscription models can,
+ * also wrapped in a durable model or in a catch-up model that has handed over to them. With any other wrapped model, and
+ * while a catch-up model replays, hands over, repositions or holds a parked replay for the subscription, a pause or stop
+ * gives the lease up once the pause or stop of the wrapped model has returned, and a {@code shutdown()} once the
+ * wrapped model's {@code shutdown()} has returned, as before, so a slow action there can still run on two nodes at once.
  * <br>
  * <br>
  * While this model is started, a competing subscription that is neither cancelled nor paused by the user is registered
@@ -382,7 +385,10 @@ import static java.util.Objects.requireNonNull;
  * lease, all at once, and waits at most five seconds for them. It does not wait for a registration with the lease
  * strategy under way, and one that returns once {@code shutdown()} has begun makes one attempt to give up the lease it
  * took. The MongoDB lease strategies stop refreshing their leases once they are shut down, so a lease they hold that
- * isn't given up expires after the lease time, and another node can take the subscription over then.
+ * isn't given up expires after the lease time, and another node can take the subscription over then. A MongoDB lease
+ * strategy is only stopped from taking new leases at first, and is shut down once the wrapped model's
+ * {@code shutdown()} has returned and the wait for its deliveries described at {@link #shutdown()} is over, just before
+ * the leases are given up. Until then it goes on refreshing the leases this node holds.
  * <br>
  * <br>
  * When the wrapped model throws from its own {@code shutdown()}, that model may still deliver, so {@code shutdown()}
@@ -3308,8 +3314,8 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
      * waiting.</li>
      * <li>{@code shutdown()} while it waits for the calls let into the wrapped model before it began, from the start of
      * that wait until it gets past it. A {@code shutdown()} that finds another one under way makes no such wait and lets
-     * nothing through. {@code shutdown()} also lets the event through from when it has shut the lease strategy down and
-     * goes on to shut the wrapped model down. When the wrapped model throws from its own {@code shutdown()}, the event
+     * nothing through. {@code shutdown()} also lets the event through from when it has shut the lease strategy down, or
+     * stopped a MongoDB lease strategy from taking new leases, and goes on to shut the wrapped model down. When the wrapped model throws from its own {@code shutdown()}, the event
      * waits for the lease again.</li>
      * </ul>
      * Nothing else ends the wait, so an event a wrapped model delivers while this model is stopped waits for the lease
@@ -4569,9 +4575,10 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
      * needs the outcome calls {@code shutdown()} again once the one under way has returned.
      * <p>
      * The events the wrapped model is still delivering get at most 5 seconds from when this begins shutting the wrapped
-     * model down, its own wait for its threads included. The lease of a subscription still delivering after that is not
-     * given up, so it expires after the lease time and no other node delivers the same event meanwhile. Giving up the
-     * other leases then takes at most 5 seconds more.
+     * model down, its own wait for its threads included. A MongoDB lease strategy goes on refreshing every lease this
+     * node holds until those deliveries have ended or the 5 seconds are over, and is shut down then. The lease of a
+     * subscription still delivering after that is not given up, so it expires after the lease time and no other node
+     * delivers the same event until then. Giving up the other leases then takes at most 5 seconds more.
      *
      * @see SubscriptionModelLifeCycle#shutdown()
      */
@@ -4611,13 +4618,19 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
         everyEventGoes = false;
         // Each instance is kept once, since a Throwable can't suppress itself
         List<Throwable> failures = new ArrayList<>();
-        // Without the subscription locks, which a call waiting for the lease strategy through an outage can hold.
-        // Shutting the strategy down first ends a register waiting between two attempts and a hasLock waiting for the
-        // shutdown, makes each later unregister a single attempt, and stops the refresh of each lease not given up.
-        try {
-            competingConsumerStrategy.shutdown();
-        } catch (Throwable e) {
-            addOnce(failures, e);
+        // Without the subscription locks, which a call waiting for the lease strategy through an outage can hold. A
+        // strategy that can stop acquiring is shut down only once the wait for the deliveries below is over, so it goes
+        // on refreshing the leases this node holds while an action or a checkpoint save still runs. Any other strategy
+        // is shut down first, since its hasLock or register may wait for that.
+        @Nullable StoppableLeaseAcquisition renewsWhileDraining = competingConsumerStrategy instanceof StoppableLeaseAcquisition stoppable ? stoppable : null;
+        if (renewsWhileDraining == null) {
+            shutDownTheLeaseStrategy(failures);
+        } else {
+            try {
+                renewsWhileDraining.stopAcquiringLeases();
+            } catch (Throwable e) {
+                addOnce(failures, e);
+            }
         }
         try {
             competingConsumerStrategy.removeListener(this);
@@ -4657,13 +4670,24 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
             // given up while an action may still be running. The leases are kept for a later shutdown() to give up.
             everyEventGoes = false;
             wrappedModelShutDownBegun = false;
+            if (renewsWhileDraining != null) {
+                shutDownTheLeaseStrategy(failures);
+            }
             // First, since it is the one that says the wrapped model may still deliver
             failures.removeIf(failure -> failure == e);
             failures.addFirst(e);
             return firstOf(failures);
         }
         try {
-            leased.removeAll(stillDeliveringAt(drainedBy, drains));
+            Set<SubscriptionIdAndSubscriberId> stillDelivering;
+            try {
+                stillDelivering = stillDeliveringAt(drainedBy, drains);
+            } finally {
+                if (renewsWhileDraining != null) {
+                    shutDownTheLeaseStrategy(failures);
+                }
+            }
+            leased.removeAll(stillDelivering);
             giveUpEveryLeaseOnce(leased);
         } catch (Throwable e) {
             addOnce(failures, e);
@@ -4672,6 +4696,16 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
             registrations.clear();
         }
         return firstOf(failures);
+    }
+
+    // Ends a register waiting between two attempts, makes each later unregister a single attempt, and stops the refresh
+    // of each lease not given up, which then expires after the lease time
+    private void shutDownTheLeaseStrategy(List<Throwable> failures) {
+        try {
+            competingConsumerStrategy.shutdown();
+        } catch (Throwable e) {
+            addOnce(failures, e);
+        }
     }
 
     private static @Nullable Throwable firstOf(List<Throwable> failures) {

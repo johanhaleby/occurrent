@@ -36,8 +36,8 @@ completes once no delivery of that subscription admitted before the call is stil
 delivery is the action, its retries, the checkpoint save of a wrapping `DurableSubscriptionModel` and the quiet position
 write, which all run on the delivering thread. Empty means the model can't tell. The call never blocks, and on the
 delivering thread the future completes once that delivery has ended. `DurableSubscriptionModel` and the blocking
-catch-up models answer for the model they wrap, and a catch-up answers empty while it replays or hands over, since its
-replay saves the checkpoint after the action returned. The competing consumer only asks the model it wraps directly,
+catch-up models answer for the model they wrap, and a catch-up answers empty while it replays, hands over, repositions
+or holds a parked replay, since its replay saves the checkpoint after the action returned. The competing consumer only asks the model it wraps directly,
 so every wrapper keeps its own bookkeeping.
 
 After a user pause, a stop, or a try that gives up the lease of a consumer that no longer competes, the competing
@@ -53,8 +53,11 @@ being renewed. A resume ends the warnings. Giving it up at a limit would let ano
 node's slow action is still running, which is the defect this fixes.
 
 `shutdown()` asks for the drains before it shuts the wrapped model down and waits for them at most 5 seconds from there.
-A subscription still delivering after that keeps its lease document, which expires after the lease time, and its
-checkpoint is left as it is. Its late writes are refused by the fence of ADR 139 once another node has written.
+A lease strategy that implements the internal `StoppableLeaseAcquisition`, as the MongoDB lease strategies do, is only
+stopped from taking new leases at first and shut down once that wait is over, so it goes on renewing the leases this
+node holds while an action or a checkpoint save still runs. Any other strategy is shut down before the wait, as in
+0.34.0, since its `hasLock` or register may wait for that. A subscription still delivering after that keeps its lease
+document, which is no longer renewed and expires after the lease time, and its checkpoint is left as it is. Its late writes are refused by the fence of ADR 139 once another node has written.
 
 A system pause after the strategy prohibited the consumer still releases at once. The strategy prohibits once the lease
 is lost or may have expired, so another node can already hold it and keeping it would protect nothing. A cancel also
@@ -67,5 +70,6 @@ ended. An action that never returns keeps its lease for as long as the node runs
 
 A node only gives up its lease this way once it runs 0.35.0, since it is the node giving the lease up that waits.
 
-While a catch-up replays, and over a wrapped model that doesn't implement `DrainingSubscriptions`, the lease is given up
-as in 0.34.0. Waiting for the replay's actions and the checkpoint save after them is left to a later change.
+While a catch-up replays, hands over, repositions or holds a parked replay, and over a wrapped model that doesn't
+implement `DrainingSubscriptions`, a pause, a stop or a shutdown gives the lease up once the wrapped model's pause,
+stop or shutdown has returned, as in 0.34.0, so a slow action there can still run on two nodes at once. Waiting for the replay's actions and the checkpoint save after them is left to a later change.

@@ -66,6 +66,7 @@ import java.time.LocalDateTime;
 import java.util.List;
 import java.util.OptionalLong;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -116,6 +117,8 @@ class CheckpointFenceLeaseTransferTest {
     // Short, so the waiting node's scheduled refresh takes a lease over within the test once it is given up
     private static final Duration HANDOVER_LEASE_TIME = Duration.ofSeconds(2);
     private static final Duration GATE_TIMEOUT = Duration.ofSeconds(30);
+    // Past the point where an unrefreshed HANDOVER_LEASE_TIME lease has been taken over, inside the shutdown wait
+    private static final Duration KEPT_LEASE_WINDOW = Duration.ofMillis(3500);
 
     private final CountDownLatch gate = new CountDownLatch(1);
 
@@ -369,6 +372,48 @@ class CheckpointFenceLeaseTransferTest {
                 () -> assertThat(leaseHolder(subscriptionId)).as("the lease is not given up while the action runs").isEqualTo("node-a"),
                 () -> assertThat(storedPosition(storage, subscriptionId)).as("the stored position").isEqualTo(positionBeforeTheStuckEvent)
         );
+    }
+
+    @Test
+    void shutdown_keeps_refreshing_the_lease_while_an_action_still_runs() throws Exception {
+        // Given
+        List<CloudEvent> eventsA = new CopyOnWriteArrayList<>();
+        List<CloudEvent> eventsB = new CopyOnWriteArrayList<>();
+        String subscriptionId = UUID.randomUUID().toString();
+        NameWasChanged slow = nameWasChanged("slow", 1);
+        NameWasChanged next = nameWasChanged("next", 2);
+        SpringMongoCheckpointStorage storage = new SpringMongoCheckpointStorage(mongoTemplate, checkpointCollection);
+        createNodes(Driver.NATIVE, storage, storage, HANDOVER_LEASE_TIME);
+        startNodeA(subscriptionId, storage, event -> {
+            eventsA.add(event);
+            awaitIgnoringInterrupts(gate);
+        });
+        startNodeB(subscriptionId, eventsB::add);
+        eventStore.write(streamId, serialize(slow));
+        await("node A is handling the event").atMost(5, SECONDS)
+                .untilAsserted(() -> assertThat(eventsA).extracting(CloudEvent::getId).containsExactly(slow.eventId()));
+
+        // When
+        long shutdownBegan = System.nanoTime();
+        CompletableFuture<Void> shutdownOfNodeA = CompletableFuture.runAsync(nodeA::shutdown);
+
+        // Then
+        // With a 2 s lease and no more refreshes, the lease expires at most 2 s into the shutdown and node B, which
+        // tries every 1 s, has it at most 3 s in. Checking for 3.5 s leaves 0.5 s on that side. It also leaves 1.5 s
+        // of the 5 s that shutdown waits for the action, which is let go only after the last check.
+        // A plain loop rather than Awaitility, so the first broken check fails with its own message
+        while (System.nanoTime() - shutdownBegan < KEPT_LEASE_WINDOW.toNanos()) {
+            assertThat(eventsB).extracting(CloudEvent::getId).as("events node B delivers while node A's action still runs").isEmpty();
+            assertThat(leaseHolder(subscriptionId)).as("lease holder while node A's action still runs").isEqualTo("node-a");
+            Thread.sleep(50);
+        }
+        assertThat(shutdownOfNodeA).as("shutdown is still waiting for the action, so the checks above ran inside that wait").isNotDone();
+
+        gate.countDown();
+        shutdownOfNodeA.get(10, SECONDS);
+        eventStore.write(streamId, serialize(next));
+        await("node B takes over once node A's action has ended").atMost(10, SECONDS)
+                .untilAsserted(() -> assertThat(eventsB).extracting(CloudEvent::getId).contains(next.eventId()));
     }
 
     @Test

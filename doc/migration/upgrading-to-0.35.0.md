@@ -1158,17 +1158,20 @@ was still running. [#1513](https://github.com/johanhaleby/occurrent/issues/1513)
 
 * `pauseSubscription(..)` and `stop()` return as fast as before. The node keeps the lease until the delivery the wrapped
   model was running has ended, which covers the action, its retries and the checkpoint save, and gives it up then. Until
-  then no other node gets the subscription.
+  then the node goes on renewing the lease, and no other node gets the subscription while the renewals reach MongoDB.
 * A pause called from inside the action keeps the lease until that action has returned and the checkpoint is stored.
 * A `resumeSubscription(..)` before the delivery has ended keeps the lease, so the node goes on consuming.
 * The lease is kept for as long as the delivery runs. A WARN that says the competing consumer still holds its lease
   after it was paused or stopped is logged every 10 seconds until then.
-* `shutdown()` waits at most 5 seconds for the deliveries, counted from when it begins shutting the wrapped model down.
-  A subscription still delivering after that keeps its lease, which expires after the lease time, so the subscription
-  starts on another node only then. Giving up the other leases takes at most 5 seconds more.
+* `shutdown()` waits at most 5 seconds for the deliveries, counted from when it begins shutting the wrapped model down,
+  and the MongoDB lease strategies go on renewing the leases while it waits. A subscription still delivering after that keeps its lease, which is
+  no longer renewed and expires after the lease time, so the subscription starts on another node only then. Giving up
+  the other leases takes at most 5 seconds more.
 * A pause after the lease was lost, and a cancel, give the lease up at once as before.
-* Over a wrapped model of your own, and while a catch-up model is still replaying, the lease is given up once the pause
-  or stop of the wrapped model has returned, as in 0.34.0.
+* Over a wrapped model of your own, and while a catch-up model replays, hands over to the live model, repositions or
+  holds a parked replay for the subscription, a pause or stop gives the lease up once the pause or stop of the wrapped
+  model has returned, and `shutdown()` once the wrapped model's `shutdown()` has returned, as in 0.34.0. A slow action
+  there can still run on two nodes at once.
 
 ### What to do
 
