@@ -88,13 +88,15 @@ class StreamCatchupShutdownBehindANestedStartWaitingForAStorageTest {
     @Test
     @Timeout(60)
     void a_shutdown_completes_while_a_start_nested_in_the_live_delegate_has_a_blocked_checkpoint_read() throws Exception {
-        // Given two paused subscriptions in a stopped model, and a live delegate whose start starts the model
+        // Given two paused subscriptions in a stopped model, and a live delegate whose start starts the model and waits for its blocked read
         givenTwoPausedSubscriptionsInAStoppedModel(() -> {
         });
         wrapped.beforeStart = () -> {
             if (acted.compareAndSet(false, true)) {
                 storage.doesNotAnswerForTheSecondSubscription();
                 model.start(true);
+                // The nested start reads on a thread of its own, and an outer start that resumes the second subscription first leaves it nothing to read
+                storage.awaitTheBlockedRead();
             }
         };
         assertShutdownCompletesWhileCheckpointIsBlocked();
@@ -146,6 +148,15 @@ class StreamCatchupShutdownBehindANestedStartWaitingForAStorageTest {
 
         void answer() {
             answers.countDown();
+        }
+
+        // Bounded below @Timeout, so a read that never comes fails on the assertion instead
+        void awaitTheBlockedRead() {
+            try {
+                readEntered.await(30, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
         }
 
         @Override
