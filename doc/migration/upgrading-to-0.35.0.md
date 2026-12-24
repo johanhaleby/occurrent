@@ -4967,6 +4967,9 @@ call has returned the catch-up model itself resumes each subscription the wrappe
 * The catch-up model then waits for the handle each of those resumes returned, as the MongoDB models' own
   `start(true)` does, so `start(true)` still returns once each change stream has opened or its subscription no longer
   runs, and still throws a refusal to open. A `start(true)` handed over from an action doesn't wait.
+  For a wrapped model of your own that doesn't wrap one of the MongoDB models, the wait for those handles ends after
+  10 seconds in all. `start(true)` then logs a `WARN` for each subscription that still hasn't opened and returns, and
+  that subscription keeps running.
 * The subscriptions the catch-up model resumes are those the wrapped model lists through `IntrospectableSubscriptions`,
   or, for a wrapped model without it, those made through the catch-up model. A wrapped model of your own without
   `IntrospectableSubscriptions` resumes a subscription registered directly on it itself. In 0.34.0 its own

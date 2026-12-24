@@ -1242,13 +1242,20 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * own, as soon as its own read answers. If a pause, a successful cancel, a stop or a shutdown takes off a queued
      * resume, the start can return while that checkpoint read is still blocked. A {@link #resumeSubscription(String)}
      * of one it is still to resume throws,
-     * as that method describes. The live delegate's own
+     * as that method describes. A subscription made directly on the live delegate and cancelled and subscribed again
+     * there after the turn stays as that subscribe left it only when the live delegate is a
+     * {@link PreparedResumeSubscriptions}, such as a {@code DurableSubscriptionModel}. With any other live delegate that is
+     * best effort, and with every live delegate a pause made directly on it after the turn can still be resumed by this
+     * start. The live delegate's own
      * {@code start(..)} runs under the lock with whatever it reads. A start made on a thread that already holds the
      * lock, from code another start runs such as a {@code StartAt.dynamic} function or the live delegate's
      * {@code start(..)}, starts each checkpoint read on a separate thread. A subscription whose read has returned can
      * resume while other reads are still blocked. A resume with a pending read or a busy claim continues once the
      * outer call releases the lock. A synchronous outer {@code start(true)} waits for these resumes before returning. If another
-     * call ends a pending resume, the outer start can return while its checkpoint read is still blocked.
+     * call ends a pending resume, the outer start can return while its checkpoint read is still blocked. With a wrapped
+     * model that neither is nor wraps one of the MongoDB models, {@code start(true)} waits at most 10 seconds in all for
+     * the resumed subscriptions to open. It then logs a {@code WARN} for each one that hasn't opened and returns, and
+     * that subscription keeps running.
      * <p>
      * It runs alone, as {@link #runInTurn} describes, and waits with no deadline for a {@link #stop()},
      * {@code shutdown()} or {@link #resumeSubscription(String)} under way, unless code a caller supplied holds it up as
@@ -1421,14 +1428,21 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     static final class OwedResume {
         private final String subscriptionId;
         private final @Nullable Subscribed made;
+        // For a subscription made directly on the live delegate, that delegate as a PreparedResumeSubscriptions and its
+        // registration of the id at the turn, so a cancel and a new subscribe of the id made there since end the resume.
+        // Null for any other live delegate, where that is best effort, see start(boolean)
+        private final @Nullable PreparedResumeSubscriptions liveDelegate;
+        private final PreparedResumeSubscriptions.@Nullable Registration liveRegistration;
         // Per model, its stops and stopReplay() calls and the relaunchParkedReplays() calls begun, at the end of the turn
         private final IdentityHashMap<AbstractCatchupSubscriptionModel, long[]> atTheTurn = new IdentityHashMap<>();
         // Read and written under the owedResumes lock.
         private CompletableFuture<@Nullable AbstractCatchupSubscriptionModel> checkpointChanged = new CompletableFuture<>();
 
-        private OwedResume(String subscriptionId, @Nullable Subscribed made) {
+        private OwedResume(String subscriptionId, @Nullable Subscribed made, SubscriptionModel liveDelegate) {
             this.subscriptionId = subscriptionId;
             this.made = made;
+            this.liveDelegate = made == null ? PreparedResumeSubscriptions.findIn(liveDelegate).orElse(null) : null;
+            this.liveRegistration = this.liveDelegate == null ? null : this.liveDelegate.registrationOf(subscriptionId);
         }
 
         // Whether the resume still belongs to the start that left it, read through any of the models
@@ -1440,7 +1454,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
 
         boolean recordKept(AbstractCatchupSubscriptionModel model) {
             Subscribed now = model.subscribed.get(subscriptionId);
-            return made == null ? now == null : now != null && now.isFromTheSameSubscribeAs(made);
+            if (made != null) {
+                return now != null && now.isFromTheSameSubscribeAs(made);
+            }
+            return now == null && (liveDelegate == null || liveDelegate.registrationOf(subscriptionId) == liveRegistration);
         }
 
         private void end() {
@@ -1629,7 +1646,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         }
 
         private void defer(String subscriptionId, @Nullable Subscribed registration, @Nullable AbstractCatchupSubscriptionModel parkedOn) {
-            OwedResume reserve = new OwedResume(subscriptionId, registration);
+            // The turn for a subscription made directly on the live delegate, since a call made there takes none of this
+            // model's locks
+            OwedResume reserve = new OwedResume(subscriptionId, registration, getWrappedSubscriptionModel());
             CompletableFuture<@Nullable ResumeRead> nestedRead = readsBegan == null && parkedOn == null ? new CompletableFuture<>() : null;
             boolean checkLiveRegistration;
             synchronized (owedResumes) {
@@ -1885,8 +1904,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         }
 
         // As the live delegate's own start(true) waits for what it resumes, so this start returns once each change stream
-        // has opened or no longer runs, and throws the first refusal with the others added as suppressed
+        // has opened or no longer runs, and throws the first refusal with the others added as suppressed. A live delegate
+        // that can't say whether a run stopped opening is waited for at most LIFECYCLE_WAIT in all
         private void waitForTheLiveResumes() {
+            long openDeadline = System.nanoTime() + LIFECYCLE_WAIT.toNanos();
             Map<String, LiveResume> resumed;
             synchronized (resumedLive) {
                 resumed = new LinkedHashMap<>(resumedLive);
@@ -1895,7 +1916,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             List<RuntimeException> failures = new ArrayList<>();
             resumed.forEach((subscriptionId, liveResume) -> {
                 try {
-                    waitUntilStartedOrNoLongerRunning(liveDelegate, subscriptionId, liveResume);
+                    waitUntilStartedOrNoLongerRunning(liveDelegate, subscriptionId, liveResume, openDeadline);
                 } catch (RuntimeException e) {
                     failures.add(e);
                 }
@@ -1915,16 +1936,25 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         // too, as it does for a MongoDB delegate's own start(true). That delegate is asked about the run it returned this
         // handle for, since a pause and a resume of the id on another thread replace that run, and the wait then ends
         // as the delegate's own does rather than lasting until the new run opens or gives up. Asked once more then,
-        // since a refused handle throws its refusal by the time the live delegate no longer runs it
-        private void waitUntilStartedOrNoLongerRunning(SubscriptionModel liveDelegate, String subscriptionId, LiveResume liveResume) {
+        // since a refused handle throws its refusal by the time the live delegate no longer runs it. A delegate that can't
+        // be asked about the run also gets that last ask once openDeadline has passed
+        private void waitUntilStartedOrNoLongerRunning(SubscriptionModel liveDelegate, String subscriptionId, LiveResume liveResume, long openDeadline) {
             Subscription resumed = liveResume.subscription();
             @Nullable HandedOver atTheResume = liveResume.handedOverAtTheResume();
             @Nullable RetryExhaustingSubscriptions runs = RetryExhaustingSubscriptions.findIn(liveDelegate).orElse(null);
-            while (!resumed.waitUntilStarted(Duration.ofMillis(100))) {
+            long pollNanos = Duration.ofMillis(100).toNanos();
+            while (!resumed.waitUntilStarted(Duration.ofNanos(runs != null ? pollNanos : Math.clamp(openDeadline - System.nanoTime(), 0L, pollNanos)))) {
                 if (shutDownSince(model, shutdownsBegunBefore) || !liveDelegate.isRunning(subscriptionId) || handedOver.get(subscriptionId) != atTheResume
                         || runs != null && runs.hasStoppedOpening(subscriptionId, resumed)
                         || atTheResume != null && (atTheResume.takeOverAsked().get() || atTheResume.takingOver().get())) {
                     resumed.waitUntilStarted(Duration.ZERO);
+                    return;
+                }
+                if (runs == null && System.nanoTime() - openDeadline >= 0) {
+                    if (!resumed.waitUntilStarted(Duration.ZERO)) {
+                        log.warn("start(true) stopped waiting for subscription {} to open, since it waits at most {} ms in all and the wrapped model {} can't say whether it still opens it. The subscription keeps running in that model.",
+                                subscriptionId, LIFECYCLE_WAIT.toMillis(), liveDelegate.getClass().getName());
+                    }
                     return;
                 }
             }

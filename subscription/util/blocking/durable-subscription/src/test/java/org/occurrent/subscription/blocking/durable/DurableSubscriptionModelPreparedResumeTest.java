@@ -63,6 +63,8 @@ class DurableSubscriptionModelPreparedResumeTest {
 
     private static final String ID = "subscription";
     private static final Checkpoint STORED = new StringBasedCheckpoint("stored-checkpoint");
+    // A start position this model leaves to the wrapped model, so it doesn't checkpoint the subscription
+    private static final StartAt OPTED_OUT = StartAt.dynamic(context -> context.hasSubscriptionModelType(DurableSubscriptionModel.class) ? null : StartAt.subscriptionModelDefault());
 
     private final CountingStorage storage = new CountingStorage();
     private final RepositionableDelegate delegate = new RepositionableDelegate();
@@ -147,6 +149,45 @@ class DurableSubscriptionModelPreparedResumeTest {
             release.countDown();
         }
         assertThat(other).as("the resume that was held inside the storage read").succeedsWithin(Duration.ofSeconds(10));
+    }
+
+    @Test
+    void a_prepared_resume_of_a_subscription_it_doesnt_checkpoint_resumes_nothing_once_it_was_cancelled_and_subscribed_again() {
+        // Given a paused subscription this model doesn't checkpoint, with nothing written to storage, and a resume prepared for it
+        model.subscribe(ID, null, OPTED_OUT, event -> {
+        });
+        model.pauseSubscription(ID);
+        PreparedResume prepared = model.prepareResume(ID);
+
+        // When it is cancelled and subscribed again, paused, before the resume is made as prepared
+        model.cancelSubscription(ID);
+        model.subscribe(ID, null, OPTED_OUT, event -> {
+        });
+        model.pauseSubscription(ID);
+        Object resumed = resumedAsPrepared(prepared);
+
+        // Then the new subscription isn't resumed by a preparation made for the one that was cancelled
+        assertThat(resumed).as("the answer of the resume as prepared made after a cancel and a new subscribe").isEqualTo(Optional.empty());
+        assertThat(delegate.resumes()).as("the resumes the delegate got").isZero();
+    }
+
+    @Test
+    void the_registration_of_a_subscription_it_doesnt_checkpoint_is_gone_after_a_cancel_and_a_new_one_after_it_was_subscribed_again() {
+        // Given a subscription this model doesn't checkpoint
+        model.subscribe(ID, null, OPTED_OUT, event -> {
+        });
+        PreparedResumeSubscriptions.Registration first = model.registrationOf(ID);
+
+        // When it is cancelled, and then subscribed again
+        model.cancelSubscription(ID);
+        PreparedResumeSubscriptions.Registration afterTheCancel = model.registrationOf(ID);
+        model.subscribe(ID, null, OPTED_OUT, event -> {
+        });
+
+        // Then the cancel removed its registration, and the new subscribe has one of its own
+        assertThat(first).as("the registration of the first subscribe").isNotNull();
+        assertThat(afterTheCancel).as("the registration after the cancel").isNull();
+        assertThat(model.registrationOf(ID)).as("the registration of the new subscribe").isNotNull().isNotSameAs(first);
     }
 
     @Test
