@@ -5738,18 +5738,14 @@ Where to find the markers depends on your `CheckpointStorage`:
   `read(subscriptionId)` for each of your ids, and `delete(subscriptionId)` for one whose value starts with
   `unconfirmed:`.
 
-  To confirm the deletes, connect `redis-cli` to the primary after them, set a new key that nothing else uses, and then
-  run `WAIT <replicas> <milliseconds>` on that same connection. `WAIT` covers the writes of its own connection, and a
-  replica that has the new key also has the deletes that the primary made before it. `WAIT` returns the number of
-  replicas that acknowledged, which has to be all of the primary's replicas. In Redis Cluster, do this on each primary
-  that held a deleted marker, with a key that the primary stores, and check that `SET` returns `OK`.
-
-  `WAIT` doesn't make Redis strongly consistent. The [Redis documentation](https://redis.io/docs/latest/commands/wait/)
-  says that a failover can still lose a write that several replicas have acknowledged. When you need a guarantee, rebuild
-  under new subscription ids.
+  `WAIT` can't confirm these deletes for step 4. The [Redis documentation](https://redis.io/docs/latest/commands/wait/)
+  says that a failover can still lose a write that several replicas have acknowledged. Unless you can establish by other
+  means that a delete survives a failover in your deployment, rebuild your read models under new subscription ids, as
+  described after the list of stores. Until you can, don't roll back sagas and other subscriptions that don't build a
+  read model.
 - `InMemoryCheckpointStorage` keeps the markers in the memory of one process, so there's nothing to delete.
-- With a `CheckpointStorage` of your own, do what you do for Redis, and check `asString()` of what `read` returns.
-  Confirm the deletes in the way your store supports. If it has none, treat them as unconfirmed.
+- With a `CheckpointStorage` of your own, find and delete the markers as for Redis, and check `asString()` of what
+  `read` returns. Confirm the deletes in the way your store supports. If it has none, treat them as unconfirmed.
 
 When you can't establish that every write has been applied or dropped, or can't confirm that the deletes survive a
 failover, rebuild each of these read models on 0.34.0 under a new subscription id, as in
