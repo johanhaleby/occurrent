@@ -268,6 +268,69 @@ class MongoLeaseTimingTest {
                 .isFalse();
     }
 
+    @Test
+    void goes_on_being_renewed_for_a_holder_that_stopped_acquiring_it() {
+        Consumer holder = new Consumer("the-holder");
+        holder.register();
+        holder.stopAcquiring();
+
+        for (int round = 0; round < 2; round++) {
+            seedExpiresAt(Instant.now().plus(MARGIN));
+            holder.refresh();
+
+            assertThat(readExpiresAt())
+                    .as("stopping to acquire leaves a held lease alone, so round %s still has to extend it", round)
+                    .isAfter(Instant.now().plus(LEASE.dividedBy(2)));
+            assertThat(holder.hasLock()).isTrue();
+        }
+        assertThat(holder.changes).containsExactly("granted");
+    }
+
+    @Test
+    void is_not_taken_back_by_a_consumer_that_stopped_acquiring_it() {
+        Consumer holder = new Consumer("the-holder");
+        holder.register();
+        holder.stopAcquiring();
+        loseToARivalThatThenReleasesIt();
+
+        // The first round finds the lease gone, and the second is the first that could take it again
+        holder.refresh();
+        holder.refresh();
+
+        assertThat(holder.hasLock())
+                .as("the lease is free, but this consumer stopped acquiring it")
+                .isFalse();
+        assertThat(holder.changes).containsExactly("granted", "prohibited");
+        assertThat(new Consumer("another-subscriber").register())
+                .as("the lease is left for another subscriber to take")
+                .isTrue();
+    }
+
+    @Test
+    void is_taken_again_by_the_next_round_once_the_consumer_resumes_acquiring_it() {
+        Consumer holder = new Consumer("the-holder");
+        holder.register();
+        holder.stopAcquiring();
+        loseToARivalThatThenReleasesIt();
+        holder.refresh();
+        holder.refresh();
+
+        holder.resumeAcquiring();
+        holder.refresh();
+
+        assertThat(holder.hasLock())
+                .as("the lease is free and the consumer is a candidate again")
+                .isTrue();
+        assertThat(holder.changes).containsExactly("granted", "prohibited", "granted");
+    }
+
+    private void loseToARivalThatThenReleasesIt() {
+        Consumer rival = new Consumer("the-rival");
+        seedExpiresAt(Instant.now().minus(MARGIN));
+        assertThat(rival.register()).isTrue();
+        rival.release();
+    }
+
     /**
      * One competing consumer with a support of its own, standing in for one application instance. Its refresh is held
      * rather than scheduled, so {@link #refresh()} is the only thing that runs it.
@@ -306,6 +369,14 @@ class MongoLeaseTimingTest {
 
         private boolean hasLock() {
             return support.hasLock(SUBSCRIPTION, subscriberId);
+        }
+
+        private void stopAcquiring() {
+            support.stopAcquiringLease(SUBSCRIPTION, subscriberId);
+        }
+
+        private void resumeAcquiring() {
+            support.resumeAcquiringLease(SUBSCRIPTION, subscriberId);
         }
 
         private void refresh() {

@@ -158,6 +158,9 @@ public class MongoLeaseCompetingConsumerStrategySupport {
     private volatile boolean running;
     // Cleared by stopAcquiringLeases(), and by shutdown()
     private volatile boolean acquiring = true;
+    // The consumers stopAcquiringLease(...) stopped, which a refresh round renews while held and never acquires for.
+    // Left by resumeAcquiringLease(...) and by an unregister.
+    private final Set<CompetingConsumer> notAcquiring = ConcurrentHashMap.newKeySet();
 
     /**
      * Set by a refresh attempt that fails, keeping the {@code since} of the failure before it, and cleared by an
@@ -301,6 +304,8 @@ public class MongoLeaseCompetingConsumerStrategySupport {
         CompetingConsumer competingConsumer = new CompetingConsumer(subscriptionId, subscriberId);
         ConsumerState[] unregistered = new ConsumerState[1];
         long own = inConsumerLock(competingConsumer, () -> {
+            // In the locked step that leaves the consumer UNREGISTERING, so no round acquires for it in between
+            notAcquiring.remove(competingConsumer);
             ConsumerState c = competingConsumers.get(competingConsumer);
             if (c == null) {
                 return giveUpLease(collection, competingConsumer, null, null);
@@ -545,6 +550,27 @@ public class MongoLeaseCompetingConsumerStrategySupport {
         acquiring = false;
     }
 
+    /**
+     * Stops taking the lease of one consumer while this node doesn't hold it. The refresh goes on extending that lease
+     * while this node holds it, and once it is lost no round takes it again until
+     * {@link #resumeAcquiringLease(String, String)} or an unregister of the consumer. A register still tries to take it.
+     * Waits for a refresh of that consumer under way, so no round acquires its lease once this has returned.
+     */
+    public void stopAcquiringLease(String subscriptionId, String subscriberId) {
+        logDebug("Stopping to acquire the lease (subscriberId={}, subscriptionId={})", subscriberId, subscriptionId);
+        CompetingConsumer competingConsumer = new CompetingConsumer(subscriptionId, subscriberId);
+        // Under the consumer's lock, so a round already acquiring for it has finished once this returns
+        inConsumerLock(competingConsumer, () -> {
+            notAcquiring.add(competingConsumer);
+            return OWN_NOTHING;
+        });
+    }
+
+    public void resumeAcquiringLease(String subscriptionId, String subscriberId) {
+        logDebug("Resuming to acquire the lease (subscriberId={}, subscriptionId={})", subscriberId, subscriptionId);
+        notAcquiring.remove(new CompetingConsumer(subscriptionId, subscriberId));
+    }
+
     public void shutdown() {
         logDebug("Shutting down");
         acquiring = false;
@@ -656,7 +682,7 @@ public class MongoLeaseCompetingConsumerStrategySupport {
                 c.status = Status.LOCK_NOT_ACQUIRED;
             }
             case LOCK_NOT_ACQUIRED -> {
-                if (acquiring) {
+                if (acquiring && !notAcquiring.contains(cc)) {
                     recordLease(c, status, MongoListenerLockService.acquireOrRefreshFor(collection, cappedRetryStrategy, whileRunning, leaseTime, cc.subscriptionId, cc.subscriberId, clock));
                 } else {
                     logDebug("Not acquiring a lease once acquiring has stopped (subscriberId={}, subscriptionId={})", cc.subscriberId, cc.subscriptionId);

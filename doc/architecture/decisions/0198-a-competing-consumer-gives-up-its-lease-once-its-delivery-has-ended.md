@@ -60,14 +60,24 @@ node holds while an action or a checkpoint save still runs. Any other strategy i
 document, which is no longer renewed and expires after the lease time, and its checkpoint is left as it is. Its late writes are refused by the fence of ADR 139 once another node has written.
 
 A system pause after the strategy prohibited the consumer still releases at once. The strategy prohibits once the lease
-is lost or may have expired, so another node can already hold it and keeping it would protect nothing. For the same
-reason a prohibition ends a pending give-up and unregisters the consumer, so a paused consumer doesn't take a lost lease
-back and renew it while its action is blocked.
-The model unregisters early only if `hasLock` still answers `false` when it acts. If the strategy has acquired the lease
-again by then, the consumer keeps it until the delivery has ended, since unregistering would let another node deliver
-the same event while this node still handles it.
-A consumer paused while it holds no lease is unregistered at once. A cancel also
-gives the lease up at once, since it removes the subscription.
+is lost or may have expired, so another node can already hold it and keeping it would protect nothing.
+
+A consumer whose give-up is pending stays registered, so a strategy left to itself could take a lost lease back for it
+and renew it while its action is blocked. A lease strategy that implements the internal
+`StoppableSubscriptionLeaseAcquisition`, as the MongoDB lease strategies do, is told to stop taking the lease of that
+consumer when the give-up is recorded. It goes on renewing a lease this node holds and takes none it doesn't hold. The
+unregister once the drain has ended ends the stop, and so does a resume.
+
+With such a strategy the model keeps the registration until the drain has ended, whatever `hasLock` answers. Both
+MongoDB lease strategies answer `false` while their listeners haven't all been told of a lost lease, also when they
+already hold a newer lease, and unregistering on that answer gave the newer lease to another node while the delivery
+still ran.
+
+With any other strategy the model unregisters a consumer whose give-up is pending once `hasLock` answers `false`, at the
+pause or after a prohibition, so the strategy can't take the lease back for it. If the strategy has acquired the lease
+again by the time the model acts, the consumer keeps it until the delivery has ended.
+
+A cancel gives the lease up at once, since it removes the subscription.
 
 ## Consequences
 
