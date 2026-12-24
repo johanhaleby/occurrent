@@ -213,7 +213,8 @@ public final class SagaSubscription implements AutoCloseable {
 
     /**
      * Stop the poller and then release the timer lease (if gated). A running poll finishes the timer fire or replayed
-     * input it is on and starts no other. It gets 5 seconds before it is interrupted, and 5 more after that.
+     * input it is on and starts no other. A timer fire that loses its write from then on doesn't try it again, and leaves
+     * the timer to the instance that takes the lease over, which dispatches its commands again. The poll gets 5 seconds before it is interrupted, and 5 more after that.
      * <p>
      * The lease is released even if the poll is still running then, since it would otherwise be renewed for as long as
      * the application runs and no instance would fire this saga's timers. Another instance can then dispatch that
