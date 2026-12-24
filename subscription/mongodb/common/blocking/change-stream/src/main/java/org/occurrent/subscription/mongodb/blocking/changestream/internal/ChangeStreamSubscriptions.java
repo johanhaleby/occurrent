@@ -164,6 +164,9 @@ public final class ChangeStreamSubscriptions {
     // Each subscription's run and whether it is paused, in one entry, so a pause or a resume changes it in one write.
     // isRunning(..) and isPaused(..) read it without the model's monitor and find the subscription running or paused
     private final ConcurrentMap<String, Held> held = new ConcurrentHashMap<>();
+    // The ids a subscribe has claimed and not registered yet, each with the claim of that subscribe. Changed under the
+    // model's monitor. A cancel or a shutdown removes the claim, and the subscribe then registers nothing
+    private final ConcurrentMap<String, Object> claimed = new ConcurrentHashMap<>();
     // The run each handle a resume returned stands for, so hasStoppedOpening(..) answers for that run rather than for
     // whichever run the subscription has now. Weak, so an entry goes once nobody holds its handle
     private final Map<Subscription, InternalSubscription> resumedRuns = Collections.synchronizedMap(new WeakHashMap<>());
@@ -222,40 +225,62 @@ public final class ChangeStreamSubscriptions {
      * Registers a subscription and opens its change stream, or holds it paused when {@code holdPaused} is true or the
      * model doesn't run.
      *
-     * Builds the pipeline and checks the start position before it takes the model's monitor, takes the monitor itself
-     * while it registers the subscription, and hands the subscription to the executor without it. A subscription held
-     * paused instead asks MongoDB for the present once without the monitor, so a start, a pause or a cancel doesn't
-     * wait for that attempt.
+     * Claims the id under the model's monitor, builds the pipeline and checks the start position without it, takes the
+     * monitor again while it registers the subscription, and hands the subscription to the executor without it. A
+     * subscription held paused instead asks MongoDB for the present once without the monitor, so a start, a pause or a
+     * cancel doesn't wait for that attempt. A second subscribe of a claimed id throws
+     * {@link DuplicateSubscriptionIdException}. A cancel or a shutdown while the pipeline is built or the start position
+     * is checked takes the claim away, and subscribe then registers nothing and returns the handle of a cancelled
+     * subscription. A pause or a resume meanwhile finds no subscription under the id.
      *
      * @param pipeline Builds the pipeline of the change stream, and throws when the model can't apply the filter it
-     *                 builds it from. Called after the id is found free and before the monitor is taken, and the id is
-     *                 checked again under the monitor.
+     *                 builds it from. Called without the monitor, after the id is claimed.
      */
     public Subscription subscribe(String subscriptionId, Supplier<List<Bson>> pipeline, StartAt startAt, Consumer<CloudEvent> action, boolean holdPaused) {
         requireNonNull(subscriptionId, "subscriptionId cannot be null");
         requireNonNull(action, "Action cannot be null");
         requireNonNull(startAt, StartAt.class.getSimpleName() + " cannot be null");
-        // Checked first, so a duplicate id is refused before a filter or a start position the model can't apply, unless
-        // another subscribe registers the id meanwhile
-        requireFree(subscriptionId);
-        // Built here rather than on the executor thread, so a filter the model cannot apply is refused to the caller
-        // instead of failing where nobody is listening. Without the monitor, since a filter stage can be the caller's
-        // own Bson
-        List<Bson> changeStreamPipeline = pipeline.get();
-        // The start position for the same reason. A checkpoint the model cannot parse would fail on the executor
-        // thread, where the retry wrapper throws it again forever and the caller holds a subscription whose latch
-        // never counts down. A dynamic position is a no-op in there, for a reason checkStartPosition documents.
-        // Without the monitor, since both call the checkpoint's own asString()
-        MongoCommons.checkStartPosition(startAt, subscriptionModelContext());
-        MongoCommons.refuseCatchupPosition(startAt);
+        // Claimed first, so a duplicate id is refused before a filter or a start position the model can't apply, and a
+        // cancel or a shutdown that comes while they are checked takes the claim away instead of finding nothing
+        Object claim = new Object();
+        synchronized (monitor) {
+            requireFree(subscriptionId);
+            claimed.put(subscriptionId, claim);
+        }
+        List<Bson> changeStreamPipeline;
+        try {
+            // Built here rather than on the executor thread, so a filter the model cannot apply is refused to the caller
+            // instead of failing where nobody is listening. Without the monitor, since a filter stage can be the
+            // caller's own Bson
+            changeStreamPipeline = pipeline.get();
+            // The start position for the same reason. A checkpoint the model cannot parse would fail on the executor
+            // thread, where the retry wrapper throws it again forever and the caller holds a subscription whose latch
+            // never counts down. A dynamic position is a no-op in there, for a reason checkStartPosition documents.
+            // Without the monitor, since both call the checkpoint's own asString()
+            MongoCommons.checkStartPosition(startAt, subscriptionModelContext());
+            MongoCommons.refuseCatchupPosition(startAt);
+        } catch (RuntimeException | Error e) {
+            synchronized (monitor) {
+                claimed.remove(subscriptionId, claim);
+            }
+            throw e;
+        }
 
         InternalSubscription internalSubscription;
         boolean heldPaused;
+        boolean cancelledWhileChecked;
         synchronized (monitor) {
             heldPaused = !running || holdPaused;
-            internalSubscription = registered(subscriptionId, changeStreamPipeline, startAt, action, heldPaused);
+            cancelledWhileChecked = !claimed.remove(subscriptionId, claim);
+            internalSubscription = cancelledWhileChecked
+                    ? newRun(subscriptionId, changeStreamPipeline, startAt, action, heldPaused)
+                    : registered(subscriptionId, changeStreamPipeline, startAt, action, heldPaused);
         }
-        if (heldPaused) {
+        if (cancelledWhileChecked) {
+            // Never registered and never handed to the executor, so the caller gets the handle of a subscription that
+            // was cancelled, as it would after a cancel that came right after the subscribe returned
+            internalSubscription.cancel(subscriptionId);
+        } else if (heldPaused) {
             askForThePresentOnce(subscriptionId, internalSubscription);
         } else {
             startSubscription(subscriptionId, internalSubscription);
@@ -265,8 +290,9 @@ public final class ChangeStreamSubscriptions {
         return model.subscription(subscriptionId, internalSubscription.firstStart.latch, failureOf(subscriptionId, internalSubscription));
     }
 
+    // Called with the monitor held. An id another subscribe has claimed is refused too, as it would be once registered
     private void requireFree(String subscriptionId) {
-        if (isKnown(subscriptionId)) {
+        if (isKnown(subscriptionId) || claimed.containsKey(subscriptionId)) {
             throw new DuplicateSubscriptionIdException(subscriptionId);
         }
     }
@@ -276,18 +302,21 @@ public final class ChangeStreamSubscriptions {
         if (shutdown || model.executorIsShutDown()) {
             throw new IllegalStateException("Cannot start subscription because the executor is shutdown or terminated.");
         }
-
-        FirstStart firstStart = new FirstStart();
-        StartAt subscribedAt = MongoCommons.refusingCatchupPositionUntilOpened(ownInstanceOf(startAt), subscriptionId, firstStart::hasStarted);
-        AtomicReference<StartAt> currentStartAt = new AtomicReference<>(subscribedAt);
-        PresentAtSubscribe presentAtSubscribe = new PresentAtSubscribe(subscribedAt, log, (present, cancelled) -> recordThePresent(subscriptionId, currentStartAt, present, cancelled), heldPaused);
-        InternalSubscription internalSubscription = new InternalSubscription(log, currentStartAt, new RefusedResumeTokens(), action, changeStreamPipeline, presentAtSubscribe, firstStart, 0);
+        InternalSubscription internalSubscription = newRun(subscriptionId, changeStreamPipeline, startAt, action, heldPaused);
         // Known from here on rather than once its change stream opens, so a pause or a cancel reaches it while MongoDB
         // cannot be reached, and a wrapper asking which subscriptions the model runs gets the right answer. On a
         // running model a run that opens at the present asks for it first.
         // A subscription held paused opens nothing until start() or a resume does, like a subscription that stop() paused
         held.put(subscriptionId, heldPaused ? Held.paused(internalSubscription) : Held.running(internalSubscription));
         return internalSubscription;
+    }
+
+    private InternalSubscription newRun(String subscriptionId, List<Bson> changeStreamPipeline, StartAt startAt, Consumer<CloudEvent> action, boolean heldPaused) {
+        FirstStart firstStart = new FirstStart();
+        StartAt subscribedAt = MongoCommons.refusingCatchupPositionUntilOpened(ownInstanceOf(startAt), subscriptionId, firstStart::hasStarted);
+        AtomicReference<StartAt> currentStartAt = new AtomicReference<>(subscribedAt);
+        PresentAtSubscribe presentAtSubscribe = new PresentAtSubscribe(subscribedAt, log, (present, cancelled) -> recordThePresent(subscriptionId, currentStartAt, present, cancelled), heldPaused);
+        return new InternalSubscription(log, currentStartAt, new RefusedResumeTokens(), action, changeStreamPipeline, presentAtSubscribe, firstStart, 0);
     }
 
     // Asks for the present once on the subscribing thread, so an event written after subscribe returns is delivered
@@ -1260,6 +1289,7 @@ public final class ChangeStreamSubscriptions {
     // run that finds the mark and gives up on the present finds no run to refuse once refuseStart(..) gets the update
     // for the id. A subscribe whose attempt tests the mark asks MongoDB nothing. The cursor closes after the update
     public void cancelSubscription(String subscriptionId) {
+        claimed.remove(subscriptionId);
         AtomicReference<@Nullable Held> removed = new AtomicReference<>();
         held.computeIfPresent(subscriptionId, (__, current) -> {
             current.run().presentAtSubscribe.cancelStarted();
@@ -1292,6 +1322,7 @@ public final class ChangeStreamSubscriptions {
                 });
             }
             shutdown = true;
+            claimed.clear();
             // Every run is cancelled here, running and paused, so a question for the present still waiting for an
             // executor thread isn't asked while the executor shuts down below. Through this class's own cancel, not the
             // model's, so an override of cancelSubscription runs no code under the monitor and a second shutdown finds

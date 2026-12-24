@@ -59,6 +59,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -79,6 +80,7 @@ import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.awaitility.Awaitility.await;
 
 /**
  * A checkpoint that is not one of the library's own is read with its {@code asString()}, which is application code that
@@ -217,6 +219,72 @@ class NativeMongoSubscriptionModelCustomCheckpointOutsideTheMonitorTest {
         // When, and then
         assertThatThrownBy(() -> subscriptionModel.subscribe("another-id", StartAt.checkpoint(GlobalCheckpoint.of(7)), __ -> {
         })).isExactlyInstanceOf(UnsupportedStartAtException.class);
+    }
+
+    @Test
+    void a_cancel_while_a_subscribe_waits_in_its_custom_checkpoints_string_keeps_that_subscribe_from_delivering_events() {
+        // Given a subscribe that waits while its checkpoint is asked for its string
+        String eventCollection = "events-" + UUID.randomUUID();
+        subscriptionModel.shutdown();
+        // Shutting the model down shut its executor down too
+        executor = Executors.newCachedThreadPool();
+        subscriptionModel = new NativeMongoSubscriptionModel(database, eventCollection, TimeRepresentation.RFC_3339_STRING, executor);
+        CheckpointThatWaitsOnALatch custom = new CheckpointThatWaitsOnALatch();
+        List<CloudEvent> receivedByTheCancelled = new CopyOnWriteArrayList<>();
+        ExecutorService callers = Executors.newCachedThreadPool();
+        try {
+            CompletableFuture<Subscription> subscribing = CompletableFuture.supplyAsync(() -> subscriptionModel.subscribe(SUBSCRIPTION_ID, StartAt.checkpoint(custom), receivedByTheCancelled::add), callers);
+            await().atMost(Duration.ofSeconds(10)).untilTrue(custom.asStringInvoked);
+
+            // When the id is cancelled before the checkpoint answers
+            assertThat(CompletableFuture.runAsync(() -> subscriptionModel.cancelSubscription(SUBSCRIPTION_ID), callers))
+                    .as("the cancel returns while the subscribe waits").succeedsWithin(Duration.ofSeconds(10));
+            custom.release.countDown();
+            assertThat(subscribing).as("the cancelled subscribe returns").succeedsWithin(Duration.ofSeconds(10));
+            // A subscription that did start has its change stream open before the event is written, so the event cannot be missed
+            catchThrowable(() -> subscribing.join().waitUntilStarted(Duration.ofSeconds(5)));
+            writeAnEventTo(eventCollection);
+
+            // Then
+            await().during(Duration.ofMillis(1500)).atMost(Duration.ofSeconds(3)).untilAsserted(() ->
+                    assertThat(receivedByTheCancelled).as("events delivered to the subscription that was cancelled").isEmpty());
+            assertThat(subscriptionModel.subscriptionIds()).doesNotContain(SUBSCRIPTION_ID);
+
+            // and the id can be used again
+            List<CloudEvent> receivedByTheNext = new CopyOnWriteArrayList<>();
+            assertThat(subscriptionModel.subscribe(SUBSCRIPTION_ID, StartAt.now(), receivedByTheNext::add).waitUntilStarted(Duration.ofSeconds(10))).isTrue();
+            writeAnEventTo(eventCollection);
+            await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(receivedByTheNext).hasSize(1));
+        } finally {
+            custom.release.countDown();
+            callers.shutdownNow();
+        }
+    }
+
+    @Test
+    void a_second_subscribe_while_the_first_waits_in_its_custom_checkpoints_string_throws_duplicate_subscription_id() {
+        // Given a subscribe that waits while its checkpoint is asked for its string
+        CheckpointThatWaitsOnALatch custom = new CheckpointThatWaitsOnALatch();
+        ExecutorService callers = Executors.newCachedThreadPool();
+        try {
+            CompletableFuture<Subscription> first = CompletableFuture.supplyAsync(() -> subscriptionModel.subscribe(SUBSCRIPTION_ID, StartAt.checkpoint(custom), __ -> {
+            }), callers);
+            await().atMost(Duration.ofSeconds(10)).untilTrue(custom.asStringInvoked);
+
+            // When
+            Throwable thrown = catchThrowable(() -> subscriptionModel.subscribe(SUBSCRIPTION_ID, StartAt.now(), __ -> {
+            }));
+
+            // Then
+            assertThat(thrown).as("what the second subscribe of the id threw").isExactlyInstanceOf(DuplicateSubscriptionIdException.class);
+            custom.release.countDown();
+            assertThat(first).as("the first subscribe completes").succeedsWithin(Duration.ofSeconds(10));
+            assertThat(subscriptionModel.subscriptionIds()).contains(SUBSCRIPTION_ID);
+        } finally {
+            custom.release.countDown();
+            callers.shutdown();
+            await().atMost(Duration.ofSeconds(10)).until(callers::isTerminated);
+        }
     }
 
     @Test
