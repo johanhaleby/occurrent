@@ -2080,6 +2080,9 @@ final class NamedCatchupSupport {
             throw new UnknownSubscriptionException(subscriptionId);
         }
         routes.forEach(route -> route.refuseIfHistoryLost(subscriptionId));
+        // The registration this resume is for on each route. Read before the start below, which a cancel and a subscribe
+        // of the id can overtake
+        List<@Nullable Owned> registrations = routes.stream().map(route -> route.registrationOf(subscriptionId)).toList();
         // Resuming one subscription starts a stopped model without resuming the others, as the life-cycle contract
         // says, whether its replay is parked or it has handed over. A start that throws resumes nothing.
         if (stopped && isPaused(subscriptionId) && !startUnlessShutdown(false, null)) {
@@ -2088,8 +2091,10 @@ final class NamedCatchupSupport {
         List<CountedResume> counted = new ArrayList<>();
         Resumed replay = null;
         try {
-            for (NamedCatchupSupport route : routes) {
-                Resumed resumed = route.underIdLock(subscriptionId, () -> route.resumeHoldingIdLock(subscriptionId));
+            for (int i = 0; i < routes.size(); i++) {
+                NamedCatchupSupport route = routes.get(i);
+                Owned registration = registrations.get(i);
+                Resumed resumed = route.underIdLock(subscriptionId, () -> route.resumeHoldingIdLock(subscriptionId, registration));
                 if (resumed.state() != null) {
                     replay = resumed;
                     break;
@@ -2160,6 +2165,13 @@ final class NamedCatchupSupport {
             }
         }
         return failure;
+    }
+
+    // The record that stands for the subscription of the id here, or null when there's none. A cancelled record stands
+    // for none, since it only holds the id until what its subscribe left is cancelled
+    private @Nullable Owned registrationOf(String subscriptionId) {
+        Owned record = owned.get(subscriptionId);
+        return record == null || record.cancelled ? null : record;
     }
 
     private void refuseIfHistoryLost(String subscriptionId) {
@@ -2307,7 +2319,11 @@ final class NamedCatchupSupport {
     // taking it over, for instance after the takeover replay failed or a cancel of the takeover was refused. Resuming
     // the wrapped model would open the subscription where it lost the history, so the takeover is registered instead,
     // and runs unless this model is stopped or shut down meanwhile.
-    private Resumed resumeHoldingIdLock(String subscriptionId) {
+    private Resumed resumeHoldingIdLock(String subscriptionId, @Nullable Owned registration) {
+        // First, so a resume refused here changes nothing of a replacement
+        if (registrationOf(subscriptionId) != registration) {
+            throw new UnknownSubscriptionException(subscriptionId);
+        }
         // Again under the lock, since a replay that loses its live start records the loss under it, and a resume that
         // read no loss before it took the lock would otherwise get the handle of the failed start
         refuseIfHistoryLost(subscriptionId);
