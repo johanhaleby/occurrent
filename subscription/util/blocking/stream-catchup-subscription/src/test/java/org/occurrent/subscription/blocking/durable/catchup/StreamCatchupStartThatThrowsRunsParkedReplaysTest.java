@@ -68,6 +68,7 @@ class StreamCatchupStartThatThrowsRunsParkedReplaysTest {
 
     private static final String X = "x";
     private static final String Y = "y";
+    private static final String W = "w";
     private static final Duration LONG_ENOUGH_FOR_A_REPLAY_TO_DELIVER = Duration.ofSeconds(2);
 
     private final CountDownLatch inTheListener = new CountDownLatch(1);
@@ -88,6 +89,10 @@ class StreamCatchupStartThatThrowsRunsParkedReplaysTest {
     private volatile boolean resumeLeavesTheWrappedModelStopped;
     private volatile CountDownLatch releaseTheWrappedResume = new CountDownLatch(0);
     private final CountDownLatch wrappedResumeEntered = new CountDownLatch(1);
+    private final AtomicBoolean failTheProbeAfterTheNextResume = new AtomicBoolean();
+    private final AtomicReference<Thread> threadWhoseNextProbeFails = new AtomicReference<>();
+    private final CountDownLatch probeAfterTheResumeThrew = new CountDownLatch(1);
+    private final IllegalStateException probeFailure = new IllegalStateException("the wrapped model couldn't tell whether it runs");
     private HookedSubscriptionModel wrapped;
     private InMemorySubscriptionModel inMemory;
     private InMemoryCheckpointStorage storage;
@@ -119,7 +124,19 @@ class StreamCatchupStartThatThrowsRunsParkedReplaysTest {
                 if (resumeLeavesTheWrappedModelStopped) {
                     inMemory.stop();
                 }
+                if (failTheProbeAfterTheNextResume.compareAndSet(true, false)) {
+                    threadWhoseNextProbeFails.set(Thread.currentThread());
+                }
                 return resumed;
+            }
+
+            @Override
+            public boolean isRunning() {
+                if (threadWhoseNextProbeFails.compareAndSet(Thread.currentThread(), null)) {
+                    probeAfterTheResumeThrew.countDown();
+                    throw probeFailure;
+                }
+                return super.isRunning();
             }
         };
         storage = new InMemoryCheckpointStorage() {
@@ -642,6 +659,104 @@ class StreamCatchupStartThatThrowsRunsParkedReplaysTest {
         assertThat(thrown).as("what start(false) threw").isSameAs(failure);
         assertThat(wrapped.isRunning()).as("whether the wrapped model runs").isTrue();
         assertThat(model.isRunning()).as("whether the model runs").isTrue();
+    }
+
+    @ParameterizedTest(name = "start({0})")
+    @ValueSource(booleans = {false, true})
+    void a_subscribe_after_a_start_that_threw_parks_its_replay_when_the_later_of_two_resumes_during_the_start_left_the_wrapped_model_stopped(boolean resumeSubscriptionsAutomatically) {
+        // Given y and w paused and the model stopped
+        givenYAndWPausedAndTheModelStopped();
+
+        // When a start is made whose wrapped model throws before it started, once a resume of y left the wrapped model running and a later resume of w left it stopped
+        startThrowingAfterAResumeOfYAndThenOneOfW(resumeSubscriptionsAutomatically, false, true);
+
+        // Then the wrapped model doesn't run, and a subscribe of z parks its replay
+        assertThat(wrapped.isRunning()).as("whether the wrapped model runs").isFalse();
+        assertThat(model.isRunning()).as("whether the model runs").isFalse();
+        assertThatASubscribeOfZParksItsReplay();
+    }
+
+    @ParameterizedTest(name = "start({0})")
+    @ValueSource(booleans = {false, true})
+    void a_subscribe_after_a_start_that_threw_replays_and_goes_live_when_the_later_of_two_resumes_during_the_start_left_the_wrapped_model_running(boolean resumeSubscriptionsAutomatically) {
+        // Given y and w paused and the model stopped
+        givenYAndWPausedAndTheModelStopped();
+
+        // When a start is made whose wrapped model throws before it started, once a resume of y left the wrapped model stopped and a later resume of w left it running
+        startThrowingAfterAResumeOfYAndThenOneOfW(resumeSubscriptionsAutomatically, true, false);
+
+        // Then the model runs like the wrapped model, and a subscribe of z replays its history and goes live
+        assertThat(wrapped.isRunning()).as("whether the wrapped model runs").isTrue();
+        assertThat(model.isRunning()).as("whether the model runs").isTrue();
+        assertThatASubscribeOfZReplaysAndGoesLive();
+    }
+
+    @Test
+    void a_subscribe_after_a_start_that_threw_replays_when_a_later_resume_restarted_the_wrapped_model_and_the_probe_of_whether_it_runs_threw() {
+        // Given y paused and the model stopped, and a start that threw before it started with no resume made
+        givenYPausedAndTheModelStopped();
+        throwBeforeStarting.set(true);
+        assertThat(catchThrowable(() -> model.start(true))).as("what the start threw").isSameAs(failure);
+        assertThat(wrapped.isRunning()).as("whether the wrapped model runs after the start").isFalse();
+
+        // When y is resumed at a position, which starts the wrapped model, and the first probe of whether the wrapped model runs after that resume throws
+        failTheProbeAfterTheNextResume.set(true);
+        Object resumeOutcome = outcomeOf(() -> model.resumeSubscription(Y, StartAt.now()));
+
+        // Then the resume returns, the model runs like the wrapped model, and a subscribe of z replays its history and goes live
+        assertThat(probeAfterTheResumeThrew.getCount()).as("the probes after the resume of y that are still to throw").isZero();
+        assertThat(resumeOutcome).as("what the resume of y returned").isInstanceOf(Subscription.class);
+        assertThat(wrapped.isRunning()).as("whether the wrapped model runs").isTrue();
+        assertThat(model.isRunning()).as("whether the model runs").isTrue();
+        assertThatASubscribeOfZReplaysAndGoesLive();
+    }
+
+    private void givenYAndWPausedAndTheModelStopped() {
+        model.subscribe(W, StartAt.now(), event -> {
+        });
+        eventually(10, () -> assertThat(model.isRunning(W)).as("whether w runs").isTrue());
+        model.pauseSubscription(W);
+        givenYPausedAndTheModelStopped();
+    }
+
+    // The wrapped start holds until the resume of y returned and then the resume of w did, each on its own thread, and only then throws
+    private void startThrowingAfterAResumeOfYAndThenOneOfW(boolean resumeSubscriptionsAutomatically, boolean resumeOfYLeavesTheWrappedModelStopped, boolean resumeOfWLeavesTheWrappedModelStopped) {
+        AtomicReference<CompletableFuture<Subscription>> resumeOfY = new AtomicReference<>();
+        AtomicReference<CompletableFuture<Subscription>> resumeOfW = new AtomicReference<>();
+        AtomicBoolean resumeOfYReturnedDuringTheStart = new AtomicBoolean();
+        AtomicBoolean resumeOfWReturnedDuringTheStart = new AtomicBoolean();
+        inTheStartBeforeItThrows = () -> {
+            resumeLeavesTheWrappedModelStopped = resumeOfYLeavesTheWrappedModelStopped;
+            resumeOfY.set(CompletableFuture.supplyAsync(() -> model.resumeSubscription(Y, StartAt.now()), daemonExecutor("resume-of-y")));
+            resumeOfYReturnedDuringTheStart.set(completesWithin(resumeOfY.get(), Duration.ofSeconds(10)));
+            resumeLeavesTheWrappedModelStopped = resumeOfWLeavesTheWrappedModelStopped;
+            resumeOfW.set(CompletableFuture.supplyAsync(() -> model.resumeSubscription(W, StartAt.now()), daemonExecutor("resume-of-w")));
+            resumeOfWReturnedDuringTheStart.set(completesWithin(resumeOfW.get(), Duration.ofSeconds(10)));
+        };
+        throwBeforeStarting.set(true);
+        CompletableFuture<Throwable> start = CompletableFuture.supplyAsync(() -> catchThrowable(() -> model.start(resumeSubscriptionsAutomatically)), daemonExecutor("start-of-the-model"));
+        assertThat(start).as("the start whose wrapped model threw").succeedsWithin(30, TimeUnit.SECONDS);
+        assertThat(resumeOfYReturnedDuringTheStart).as("whether the resume of y returned while the start ran").isTrue();
+        assertThat(resumeOfWReturnedDuringTheStart).as("whether the resume of w returned while the start ran").isTrue();
+        assertThat(resumeOfY.get()).as("the resume of y").succeedsWithin(10, TimeUnit.SECONDS);
+        assertThat(resumeOfW.get()).as("the resume of w").succeedsWithin(10, TimeUnit.SECONDS);
+        assertThat(start.join()).as("what the start threw").isSameAs(failure);
+    }
+
+    private void assertThatASubscribeOfZReplaysAndGoesLive() {
+        String z = "z";
+        CopyOnWriteArrayList<String> idsDeliveredToZ = new CopyOnWriteArrayList<>();
+        List<String> history = idsOf(writeEvents(2));
+        CompletableFuture<Subscription> subscribe = CompletableFuture.supplyAsync(() -> model.subscribe(z, StartAtTime.beginningOfTime(), event -> idsDeliveredToZ.add(event.getId())),
+                daemonExecutor("subscribe-of-z"));
+        assertThat(subscribe).as("the subscribe of z").succeedsWithin(10, TimeUnit.SECONDS);
+        eventually(10, () -> assertThat(idsDeliveredToZ).as("the events z replayed, its replay parked: %s", model.hasParkedReplay(z)).containsExactlyElementsOf(history));
+        eventually(10, () -> assertThat(model.isRunning(z)).as("whether z runs live").isTrue());
+        List<String> live = idsOf(writeEvents(1));
+        List<String> all = new ArrayList<>(history);
+        all.addAll(live);
+        eventually(10, () -> assertThat(idsDeliveredToZ).as("the events z delivered once live").containsExactlyElementsOf(all));
+        assertThat(model.hasParkedReplay(z)).as("whether the replay of z is parked").isFalse();
     }
 
     private void givenYPausedAndTheModelStopped() {

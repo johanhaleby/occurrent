@@ -177,9 +177,13 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // read then, so a replay that left currentAttempt before that list finds the stop when it parks
     private long attemptListings = 0;
     private long relaunchesBegunAtTheLastListing = 0;
-    // Moves on with every resume of the live delegate that returned, so a start whose live delegate failed can tell
-    // whether one came after it
+    // Moves on the moment a resume of the live delegate returns, before it asks whether the delegate runs, so the
+    // resumes that returned are ordered by the ticket each took
+    private long liveDelegateResumeTickets = 0;
+    // The highest ticket whose resume has recorded whether the delegate runs after it, so a start whose live delegate
+    // failed can tell whether one came after it, and what the latest of them found
     private long liveDelegateResumes = 0;
+    private boolean lastLiveDelegateResumeRan = false;
     // Whether stopped was set by a start whose live delegate failed, rather than by a stop
     private boolean stoppedByFailedStart = false;
     // The start that found this model stopped and whose live start hasn't returned or thrown yet. A start made from inside
@@ -8780,8 +8784,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * Keeps this model stopped after starting the live delegate threw, when the model was stopped before, the delegate
      * is not running, and no other start or stop of this model and no resume of the delegate came since, and counts that
      * as a stop. A delegate that runs after all starts this model as {@link #liveStartReturned(StartAttempt)} does, so a
-     * later subscription replays and hands over to it, and so does a resume of the delegate that came since and left it
-     * running.
+     * later subscription replays and hands over to it, and so does the latest resume of the delegate that came since,
+     * when it left the delegate running.
      * <p>
      * It parks the replays in flight as {@link #stopReplay()} does, and tells each call to the subscriber's action that
      * one of them let through that its event is no longer wanted, without waiting for the action to return.
@@ -8805,10 +8809,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             if (attempt.generation() != lifecycleGeneration) {
                 return;
             }
-            // A resume of the delegate that returned after it was asked, with the delegate running, has moved
-            // liveDelegateResumes by now and starts the model as resuming a subscription does, and one still under way
-            // clears this stop in liveDelegateResumed() once it returns with the delegate running
-            if (attempt.liveDelegateResumes() != liveDelegateResumes) {
+            // A resume of the delegate recorded since it was asked has moved liveDelegateResumes by now, and when the
+            // latest of them left the delegate running it starts the model as resuming a subscription does. An earlier
+            // one that left it running never outweighs a later one that left it stopped. One still under way clears
+            // this stop in liveDelegateResumed() once it records the delegate running
+            if (attempt.liveDelegateResumes() != liveDelegateResumes && lastLiveDelegateResumeRan) {
                 startedUnlessStoppedSince(attempt);
                 return;
             }
@@ -8834,27 +8839,34 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     }
 
     /**
-     * Records that a resume of the live delegate returned with the delegate running, and allows replays to run again
-     * when a start whose live delegate failed stopped this model again, as resuming a subscription starts the delegate.
-     * A resume that leaves the delegate stopped isn't counted, so a start whose live delegate threw still stops
-     * this model and a later subscription parks its replay instead of waiting for a delegate that never runs. A failure
-     * to tell whether the delegate runs counts as not running.
+     * Records whether the live delegate runs after a resume of it returned, and allows replays to run again when it
+     * runs and a start whose live delegate failed stopped this model again, as resuming a subscription starts the
+     * delegate. Each resume takes a ticket as it returns, and only the latest ticket's outcome counts, so an earlier
+     * resume that left the delegate running never outweighs a later one that left it stopped. When the latest leaves
+     * the delegate stopped, a start whose live delegate threw still stops this model and a later subscription parks its
+     * replay instead of waiting for a delegate that never runs. A failure to tell whether the delegate runs counts as
+     * running, so the resume starts this model as it would if it asked nothing.
      */
     void liveDelegateResumed() {
-        // Asked before the lifecycle lock is taken, so the lock is never held while the delegate is called
+        long ticket;
+        synchronized (lifecycleLock) {
+            ticket = ++liveDelegateResumeTickets;
+        }
+        // Asked outside the lifecycle lock, so the lock is never held while the delegate is called
         boolean liveDelegateRuns;
         try {
             liveDelegateRuns = getWrappedSubscriptionModel().isRunning();
         } catch (Throwable e) {
-            log.warn("Couldn't tell whether the live delegate runs after a resume of it returned, so the resume doesn't start the catch-up model.", e);
-            liveDelegateRuns = false;
-        }
-        if (!liveDelegateRuns) {
-            return;
+            log.warn("Couldn't tell whether the live delegate runs after a resume of it returned, so the resume starts the catch-up model as if it runs.", e);
+            liveDelegateRuns = true;
         }
         synchronized (lifecycleLock) {
-            liveDelegateResumes++;
-            if (stopped && stoppedByFailedStart) {
+            if (ticket <= liveDelegateResumes) {
+                return;
+            }
+            liveDelegateResumes = ticket;
+            lastLiveDelegateResumeRan = liveDelegateRuns;
+            if (liveDelegateRuns && stopped && stoppedByFailedStart) {
                 stopped = false;
                 stoppedByFailedStart = false;
                 lifecycleGeneration++;
