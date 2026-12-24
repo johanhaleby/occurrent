@@ -87,10 +87,15 @@ This passage owns what a reactor catch-up start reads, replays, resumes after an
 On the reactor `CatchupThenPushSubscriptionModel`, `CatchupProjectionFeed` and `DomainEventFeed`, a catch-up
 start does this:
 
-1. Read the stored marker P. No marker means the start has none.
+1. Read the stored marker P. No stored marker, or a stored `unconfirmed:` value, means the start has none.
 2. Read the head H with `reader.currentPosition()`, before the replay.
-3. Replay `PositionRange.afterPosition(P)`, or `PositionRange.fromBeginning()` when there is no marker.
-4. Write H as the marker, before the live drain, at the point where 0.34.0 writes it, as ADR 110 orders it.
+3. Replay `PositionRange.afterPosition(P)`, or `PositionRange.fromBeginning()` when the start has none.
+4. Save `unconfirmed:position:H` before the live drain, at the point where 0.34.0 writes the marker, as ADR 110 orders
+   it.
+5. Save `position:H` after the drain, only when every event the catch-up held was delivered and the handover has not
+   started failing. A delete or a later marker write asked for since step 4 also skips
+   this save. After a skipped save the unconfirmed value stays stored, unless something deletes or overwrites it. An error from this save is
+   logged and doesn't fail the catch-up.
 
 Four cases change what a start replays:
 
@@ -98,31 +103,33 @@ Four cases change what a start replays:
   start of a delete until a delete or a marker write of that model succeeds. While the id is there, a start of it in
   the same process deletes the marker again and replays from the beginning, whether or not that delete succeeds. The
   set is in memory, so a start after a restart reads the stored marker. The feeds keep no such set.
-* A start skips step 4 while an event that its own handover's code fed back, and that its replay did not deliver,
-  waits in the live feed. Its handover's code is the source's own handler and callbacks, not other code in the same
-  process. The stored marker stays as it was, so a later start that reads it replays after P and not after H. Only a
-  catch-up that runs after its source has gone live can meet such an event, and "Fed-back events on the reactor
-  stack" says why the write waits.
-* A marker write the store loses keeps the previous marker stored, so a start that reads it replays more. When no
-  marker was stored before, as on the id's first catch-up or after a delete, a start that finds none replays from the
-  beginning.
+* A start skips steps 4 and 5 while an event that its own handover's code fed back, and that its replay did not
+  deliver, waits in the live feed. Its handover's code is the source's own handler and callbacks, not other code in the
+  same process. The stored marker stays as it was, so a later start replays after P and not after H, or from the
+  beginning when this start had none. Only a catch-up that runs after its source has gone live can meet such an event,
+  and "Fed-back events on the reactor stack" says why the save waits.
+* A save the store loses keeps what was stored before it. After a lost second save that is the unconfirmed value of
+  step 4, so a start that reads it replays from the beginning. After a lost first save with no second save it is the
+  value from before the catch-up. A start that reads a position there replays more, and one that finds none or an
+  `unconfirmed:` value replays from the beginning.
 * A start that reads a stored position at or above the position of an event that was never applied skips that event,
-  unless something delivers it again. An H that a catch-up stores while an event that other code fed back waits
-  undelivered is such a position. Other code can be another replica, or another subscription in the same process. So
-  is a marker write the store applies after a delete. "Fed-back events on the reactor stack" lists which failures
-  leave such an event.
+  unless something delivers it again. A `position:H` that a catch-up stores while an event that other code fed back
+  waits undelivered is such a position. Other code can be another replica, or another subscription in the same process.
+  So is a `position:H` save the store applies after a delete. "Fed-back events on the reactor stack" lists which
+  failures leave such an event.
 
 A catch-up that one of these sources asks for from its own code, such as a view calling `catchUp()` from the code
 that applies an event, takes its steps when it gets its turn to replay, not when it is asked.
 
 The reactor stack still asks for the marker's delete on some failures, as in 0.34.0, and "Fed-back events on the
-reactor stack" below lists which, and when a later start can skip an event. A catch-up that writes H writes it before
-its drain delivers anything. An event from the broker that the drain fails or does not deliver was handed in by a call
-that has not completed, so its listener does not acknowledge it and the broker delivers it again, whether or not a
-delete removes H. An event a handler fed back is the exception, and the same section says when the reactor stack holds
-H back for such an event, and what a feed that runs on more than one replica needs for it.
+reactor stack" below lists which, and when a later start can skip an event. A catch-up that saves H saves only
+`unconfirmed:position:H` before its drain delivers anything, and `position:H` after the drain. An event from the broker
+that the drain fails or does not deliver was handed in by a call that has not completed, so its listener does not
+acknowledge it and the broker delivers it again, whether or not a delete removes the marker. An event a handler fed
+back is the exception, and the same section says when the reactor stack holds H back for such an event, and what a feed
+that runs on more than one replica needs for it.
 
-The write takes no new condition.
+Neither save takes a new condition.
 
 ADR 62 rejected a resume watermark that the live feed moves with each delivery. Occurrent reserves positions outside
 the write transaction, so a missing position in the delivery stream is either a hole that fills in later or a
@@ -130,17 +137,16 @@ permanent gap, and the feed cannot tell which. The reactor marker is not that wa
 only a head it read before its replay, never a position derived from deliveries. Live resume stays the broker's job,
 and the overlap between the replay and the live feed is still de-duplicated by event id.
 
-A checkpoint stored under the id that is not a global position, such as a resume token a durable subscription stored
-when it used the id before, fails a reactor catch-up that reads it with an `IllegalStateException` that names the id
-and says to subscribe under a new id, or to delete the checkpoint when nothing else uses it. Reading it as no marker
-would replay from the beginning
-and then write H over a checkpoint that something else owns, so that catch-up fails instead, and the checkpoint stays
-stored. On the blocking stack a checkpoint that a durable subscription stored still reads as a finished catch-up, as in
+A checkpoint stored under the id that is neither a global position nor an `unconfirmed:` value, such as a resume token
+a durable subscription stored when it used the id before, fails a reactor catch-up that reads it with an
+`IllegalStateException` that names the id and says to subscribe under a new id, or to delete the checkpoint when
+nothing else uses it. Reading it as no marker would replay from the beginning and then save a marker over a checkpoint
+that something else owns, so that catch-up fails instead, and the checkpoint stays stored. On the blocking stack a checkpoint that a durable subscription stored still reads as a finished catch-up, as in
 0.34.0.
 
 The check looks at the stored value, not at who stored it. A durable subscription that stores a global position, such
 as the reactor catch-up subscription while it catches up, stores a checkpoint that a reactor catch-up which reads it
-takes as its marker. That catch-up resumes after it and can then replace it with H. So a subscription id must not be
+takes as its marker. That catch-up resumes after it and can then replace it with its own marker. So a subscription id must not be
 shared between a durable subscription and a catch-up-then-push model or a projection feed, and the 0.35.0 migration
 guide has to say so. 0.34.0 read any checkpoint under the id as the marker as well.
 [#1564](https://github.com/johanhaleby/occurrent/issues/1564) is about storing markers under a key of their own.
@@ -151,11 +157,11 @@ guide has to say so. 0.34.0 read any checkpoint under the id as the marker as we
 
 The reactor failure delete is what makes a done flag lose events there. Under a done flag, a delete the store loses,
 or a marker write it applies after that delete, means a marker is stored, and a start that reads it skips its replay and
-does not deliver again the event whose delivery failed. That is #1150. Under a resume position the same late write
-stores an H that its own catch-up read before its replay. The write comes before the drain, so the live buffer can
-still hold an event at or below H when the store applies it. A start that reads H skips no such event that the broker
-delivers again, and the next section shows why. "What a reactor catch-up start replays" says which other events it
-can skip.
+does not deliver again the event whose delivery failed. That is #1150. Under a resume position a late save stores an H
+that its own catch-up read before its replay. The `position:H` that a later start resumes after is saved only once the
+drain has delivered every event the catch-up held, and until then the stored `unconfirmed:position:H` makes a start
+replay from the beginning. A start that reads `position:H` skips no event at or below H that the broker delivers again,
+and the next section shows why. "What a reactor catch-up start replays" says which other events it can skip.
 
 The blocking stack has no failure delete, so a done flag loses nothing there that the broker does not deliver again,
 apart from an event a handler fed back with no durable path of its own, which "Fed-back events on the reactor stack"
@@ -186,13 +192,14 @@ states for a restart. Reading H after the live registration is part of this deci
 earlier would break it.
 
 When a start stores a marker it stores H, not the head read at mark time, because H is the head the replay read up
-to. The reactor stack writes the marker before the live drain, so a crash between the write and the drain would leave
-events above H that only the buffer held. With H stored, a start that reads it replays them. With the head at mark
-time stored, only the broker would deliver them again.
+to. After a crash before the second save, `unconfirmed:position:H` is still stored, unless the first save was lost, so
+the next start replays the whole history. Once `position:H` is stored, a later start replays the events above H. With the head
+at mark time stored, it would resume past some of them, and only the broker would deliver those again.
 
-Every value a reactor start writes is the head its own replay read up to. So after a lost marker write an older
-position stays stored, or none when no marker was stored before, and an old H that reaches the store after a newer one
-stores an older position. Either way a start that follows can replay more than it had to. The handover's cache de-duplicates the overlap between the replay and the live feed
+Every value a reactor start saves holds the head its own replay read up to. So after a lost second save the unconfirmed
+value stays stored, and an old `position:H` that reaches the store after a newer one stores an older position. An old
+`unconfirmed:` value that reaches the store late makes a start replay from the beginning. In each case a start that
+follows can replay more than it had to. The handover's cache de-duplicates the overlap between the replay and the live feed
 within `CatchupThenLiveOptions.dedupCacheSize()`, and beyond that the at-least-once contract already applies. "What a
 reactor catch-up start replays" says when a stored position makes a start skip an event.
 
@@ -262,19 +269,19 @@ describes.
 
 A handler or a view can write an event to the event store and feed it back, and `ReactiveHandover` answers such an
 event as taken in once it is queued. Say the live delivery of an event W is running when a catch-up A reads H. A holds
-live delivery back and waits for W's delivery to end before it replays, so that delivery is over before A writes H.
-What W's handler fed back is not. Take an event X that W's handler wrote and fed back, at a position at or below H,
-whose write committed after A's replay read past that position. A's replay does not read X, X waits in the live feed
-behind A's hold, and it is delivered only after A's write of H has completed, since the hold lasts until then. If the
-process stops before it delivers X, or that delivery fails while W's answer waits for X, nothing deletes the marker,
-so a start that reads H resumes after it and does not replay X.
+live delivery back and waits for W's delivery to end before it replays, so that delivery is over before A saves
+anything. What W's handler fed back is not. Take an event X that W's handler wrote and fed back, at a position at or
+below H, whose write committed after A's replay read past that position. A's replay does not read X, X waits in the
+live feed behind A's hold, and it is delivered only after A's first save has completed, since the hold lasts until
+then. A saves `position:H` only after X is delivered, so A stores no `position:H` when the process stops before that or
+the delivery of X fails.
 
-So `ReactiveHandover` does not write H while an event its own code fed, and that A's replay did not deliver, waits in
-the live feed. A does not replace P, and a start that reads P replays after P. When an earlier catch-up of this
+`ReactiveHandover` also saves neither value while an event its own code fed, and that A's replay did not deliver, waits
+in the live feed. A does not replace P, and a start that reads a position P replays after it. When an earlier catch-up of this
 handover stored P, X lies after P, because an X written before that catch-up read its head would have been replayed
 by that catch-up or kept it from storing P. A P stored any other way can lie at or above X's position, see "What a
-reactor catch-up start replays". An event A's replay did read is delivered before H is written, and its live copy is
-skipped as a repeat. Only a catch-up that runs after its source has gone live, which is a feed's `catchUp()` after
+reactor catch-up start replays". An event A's replay did read is delivered before A saves anything, and its live copy
+is skipped as a repeat. Only a catch-up that runs after its source has gone live, which is a feed's `catchUp()` after
 `goLive()` or one a view asks for, can meet an event its handover's own code fed back. A push model runs each
 catch-up before its subscription goes live.
 
@@ -307,7 +314,7 @@ of four. The table says nothing about whether a start that replays X applies it,
 |---|---|---|
 | B's process stops before B delivers X | Yes, while the stored position is H or a later head. This path deletes nothing. | The same. |
 | X fails after B's handover already started failing | Yes, while the stored position is H or a later head. This path deletes nothing. | The same. |
-| X fails as B's handover's first failure, whether W's answer waits for it or not | Yes, when the store still holds H, or a marker write at or above X's position followed the delete. The store still holds H when every attempt failed before the delete applied, or when the store acknowledged the delete and then lost it, as a Redis failover can. An attempt that errors or times out can have applied anyway, and a start that then finds no marker replays from the beginning. | Yes, under the same conditions. The feeds keep no set like `markersNotYetDeleted`, so a new feed in B's process skips X under them too. |
+| X fails as B's handover's first failure, whether W's answer waits for it or not | Yes, when the store still holds H, or a `position:<n>` save at or above X's position followed the delete. The store still holds H when every attempt failed before the delete applied, or when the store acknowledged the delete and then lost it, as a Redis failover can. An attempt that errors or times out can have applied anyway, and a start that then finds no marker replays from the beginning. | Yes, under the same conditions. The feeds keep no set like `markersNotYetDeleted`, so a new feed in B's process skips X under them too. |
 
 0.34.0 can skip X in these rows too, since its marker made a start skip the replay altogether.
 
@@ -343,8 +350,8 @@ written, as `BlockingHandover` does, which would let the marker move on under st
 beginning, as in 0.34.0. On the reactor stack a start is one of three kinds:
 
 * No replay. `goLive()` replays nothing and sends none of these callbacks, as in 0.34.0.
-* A replay from the beginning, when the start finds no marker, or when the push model skips its marker read after a
-  failed delete, see "What a reactor catch-up start replays". The view gets `replayStarted()`, then
+* A replay from the beginning, when the start finds no marker or an `unconfirmed:` value, or when the push model skips
+  its marker read after a failed delete, see "What a reactor catch-up start replays". The view gets `replayStarted()`, then
   `replayCompleted()` or `replayAbandoned()`, and `alreadyDeliveredByReplay()` for a live copy of an event the replay
   delivered.
 * A replay after a stored position. Its events reach the view the way live events do, and none of these callbacks is
@@ -426,7 +433,8 @@ every third-party `CheckpointStorage` and needed a rolling-upgrade precondition.
   the store applies after that delete, makes a later subscribe of the same id skip its replay when a `position:<n>`
   marker is what stays stored. 0.34.0 had the same gap and promised a rebuild anyway. Once a rebuild means a new
   subscription id, the same id is only ever subscribed again to resume, and the gap costs nothing.
-* On the reactor stack a start that reads a marker replays after it, per event, without the replay callbacks. After a
+* On the reactor stack a start that reads a `position:<n>` marker replays after it, per event, without the replay
+  callbacks. After a
   restart a view can apply again events the live feed delivered before the restart, since the de-duplication cache is
   in memory. The at-least-once contract already allows that, and a projection has to tolerate it. The first 0.35.0 start
   that reads a 0.34.0 marker can replay most of the history.
@@ -437,13 +445,14 @@ every third-party `CheckpointStorage` and needed a rolling-upgrade precondition.
   push `@Saga` caveat from "Cancel". The javadoc that promises the rebuild changes with it: `CancellableSubscriptions`
   on both stacks and the class javadoc of both `CatchupThenPushSubscriptionModel`s, and on the documentation site the
   push subscription pages.
-* `CheckpointStorage` is unchanged. The reactor stack reads the stored value as a global position, either the
-  `GlobalCheckpoint` it saved or the `StringBasedCheckpoint` form a store reads back, as `ReactorCheckpointStorage`
-  does for MongoDB. So a third-party storage keeps working as a reactor marker store as long as `read` returns a value
-  `GlobalCheckpoint` can read as the position `save` stored. A store that loses a marker write, or applies an old one
+* `CheckpointStorage` is unchanged. The reactor stack reads an `unconfirmed:` value as no marker, and any other stored
+  value as a global position, either the `GlobalCheckpoint` it saved or the `StringBasedCheckpoint` form a store reads
+  back, as `ReactorCheckpointStorage` does for MongoDB. So a third-party storage keeps working as a reactor marker
+  store as long as `read` returns a value `GlobalCheckpoint` can read as the position `save` stored, and returns an
+  unconfirmed value with its `unconfirmed:` prefix. A store that loses a marker write, or applies an old one
   after a newer one, costs replays there. "Fed-back events on the reactor stack" says what a lost delete, or a write
-  the store applies after a delete, costs. A checkpoint under the id that is not a global position now fails a reactor
-  catch-up that reads it, which is a breaking change for the changelog.
+  the store applies after a delete, costs. A checkpoint under the id that is neither a global position nor an
+  `unconfirmed:` value now fails a reactor catch-up that reads it, which is a breaking change for the changelog.
 * A subscription id must not be shared between a durable subscription and a catch-up-then-push model or a projection
   feed, on either stack, and the migration guide has to say so.
   [#1564](https://github.com/johanhaleby/occurrent/issues/1564) is about a key space for markers that would lift that.
@@ -464,13 +473,13 @@ every third-party `CheckpointStorage` and needed a rolling-upgrade precondition.
   succeeds first.
 * ADR 62 is amended for the reactor stack. It calls the marker a one-shot catch-up-complete marker that is not a
   moving resume watermark, calls the catch-up one-time and run once per subscription id, and says the catch-up always
-  replays from the beginning. Those hold on the blocking stack. On the reactor stack the marker is a resume position,
-  so a later catch-up under the same id replays the events after it, as "What a reactor catch-up start replays"
+  replays from the beginning. Those hold on the blocking stack. On the reactor stack a `position:<n>` marker is a resume
+  position, so a later catch-up under the same id replays the events after it, as "What a reactor catch-up start replays"
   describes. ADR 62's Status section points here, and its body is unchanged.
 * ADR 177's marker order is amended for the reactor stack. Step 1 reads the marker on both stacks, apart from the
-  push-model case "What a reactor catch-up start replays" lists. The blocking stack writes it after the drain, and the
-  reactor stack, when it writes H, writes it before the drain on purpose, so
-  [#1293](https://github.com/johanhaleby/occurrent/issues/1293) item 31 no longer applies to the reactor stack.
+  push-model case "What a reactor catch-up start replays" lists. The blocking stack writes it after the drain. The
+  reactor stack, when it saves H, saves `unconfirmed:position:H` before the drain on purpose and `position:H` after it,
+  so [#1293](https://github.com/johanhaleby/occurrent/issues/1293) item 31 no longer applies to the reactor stack.
 * The reactor push model still takes no `CheckpointWriteVersionSource`
   ([#1293](https://github.com/johanhaleby/occurrent/issues/1293) item 29), so its marker writes pass `any()`. Nothing
   here depends on it.
