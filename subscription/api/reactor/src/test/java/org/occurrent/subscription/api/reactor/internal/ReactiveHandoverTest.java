@@ -3598,7 +3598,8 @@ class ReactiveHandoverTest {
     }
 
     // The marker read fails while L1's fold, which fed N1, is still running, so N1 is queued when the handover starts
-    // failing. The marker is forgotten, so the catch-up of whatever replaces the handover replays the history.
+    // failing. The live source's marker is forgotten, so the catch-up of whatever replaces the handover replays the
+    // history. The failed read never told the unreadable source what is stored under its id, so it forgets nothing.
     @Test
     void a_payload_a_live_fold_fed_back_is_delivered_when_a_catch_up_fails_to_read_the_marker() throws Exception {
         List<String> log = new CopyOnWriteArrayList<>();
@@ -3624,7 +3625,7 @@ class ReactiveHandoverTest {
         assertThat(answers).containsExactly(true);
         assertThat(log).containsExactly("L1", "N1");
         l1.get(5, TimeUnit.SECONDS);
-        assertThat(unreadable.forgetCaughtUpCallCount()).isEqualTo(1);
+        assertThat(unreadable.forgetCaughtUpCallCount()).isZero();
         assertThat(live.forgetCaughtUpCallCount()).isEqualTo(1);
         StepVerifier.create(handover.accept("L2"))
                 .expectErrorSatisfies(error -> assertThat(error)
@@ -3729,8 +3730,9 @@ class ReactiveHandoverTest {
         assertThat(source.forgetCaughtUpCallCount()).isEqualTo(4);
     }
 
-    // Neither marker store ever answers the delete. Each attempt gives up after the timeout, so the catch-up is
-    // answered and the handover delivers what its fold fed it and fails for good, as it does when the delete errors.
+    // The live source's marker store never answers the delete. Each attempt gives up after the timeout, so the catch-up
+    // is answered and the handover delivers what its fold fed it and fails for good, as it does when the delete errors.
+    // The unreadable source's failed read never told it what is stored under its id, so it is not asked to forget.
     @Test
     void a_forget_that_never_completes_still_answers_the_catch_up_and_the_handover_fails_for_good() throws Exception {
         List<String> log = new CopyOnWriteArrayList<>();
@@ -3749,7 +3751,6 @@ class ReactiveHandoverTest {
         assertThat(foldingL1.await(5, TimeUnit.SECONDS)).isTrue();
         FakeSource unreadable = source(List.of(), true);
         unreadable.caughtUpFailure = new IllegalStateException("marker read failed");
-        unreadable.forgetNeverCompletes = true;
 
         StepVerifier.create(handover.catchUp(unreadable)).expectErrorMessage("marker read failed").verify(Duration.ofSeconds(10));
         releaseL1.countDown();
@@ -3757,7 +3758,7 @@ class ReactiveHandoverTest {
         l1.get(5, TimeUnit.SECONDS);
         awaitSize(log, 2);
         assertThat(log).containsExactly("L1", "N1");
-        assertThat(unreadable.forgetCaughtUpCallCount()).isEqualTo(4);
+        assertThat(unreadable.forgetCaughtUpCallCount()).isZero();
         assertThat(live.forgetCaughtUpCallCount()).isEqualTo(4);
         StepVerifier.create(handover.accept("L2"))
                 .expectErrorSatisfies(error -> assertThat(error)
