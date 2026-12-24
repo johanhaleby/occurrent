@@ -527,6 +527,40 @@ class SpringMongoSagaStateStoreHeldEventTest {
     }
 
     @Test
+    void deleting_a_started_instance_whose_held_events_are_not_yet_applied_removes_them_so_a_new_instance_never_applies_them() {
+        failing.add("book");
+        runSaga();
+        write(new ItemAdded(ORDER, "book", 2));
+        write(new OrderPlaced(ORDER));
+        await().atMost(Duration.ofSeconds(20)).untilAsserted(() -> assertThat(instance().started()).isTrue());
+        assertAll(
+                () -> assertThat(instance().quarantineId()).isNull(),
+                () -> assertThat(heldBeforeTheStart(ORDER)).hasSize(1),
+                () -> assertThat(dispatched).isEmpty()
+        );
+        // Stops the failing delivery, as a crash between the start and the held event would
+        subscription.close();
+        subscriptionModel.shutdown();
+
+        stateStore.delete(ORDER);
+        List<SkippedInput> heldAfterDelete = heldBeforeTheStart(ORDER);
+        failing.clear();
+        subscriptionModel = new InMemorySubscriptionModel();
+        eventStore = new InMemoryEventStore(subscriptionModel);
+        runSaga();
+        write(new OrderPlaced(ORDER));
+        write(new ItemAdded(ORDER, "ink", 1));
+
+        // The held event would be applied by the start, so before the event written after it
+        await().atMost(Duration.ofSeconds(20)).untilAsserted(() -> assertThat(dispatched).contains(new Pack("ink", 1)));
+        assertAll(
+                () -> assertThat(heldAfterDelete).isEmpty(),
+                () -> assertThat(dispatched).containsExactly(new Pack("ink", 1)),
+                () -> assertThat(heldBeforeTheStart(ORDER)).isEmpty()
+        );
+    }
+
+    @Test
     void events_held_before_the_start_are_applied_in_stream_version_order_once_the_start_applies() {
         // A store with no listener, so the test picks the delivery order
         eventStore = new InMemoryEventStore();

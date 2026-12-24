@@ -28,6 +28,7 @@ import org.occurrent.application.converter.CloudEventConverter;
 import org.occurrent.application.converter.jackson.JacksonCloudEventConverter;
 import org.occurrent.cloudevents.OccurrentCloudEventExtension;
 import org.occurrent.dsl.saga.*;
+import org.occurrent.dsl.saga.blocking.SagaSubscription.ReleaseResult;
 import org.occurrent.dsl.saga.codec.SagaStateCodec;
 import org.occurrent.dsl.saga.codec.StoredSaga;
 import org.occurrent.dsl.saga.internal.SagaEnvelopes;
@@ -281,29 +282,34 @@ class SagaEventBeforeTheStartTest {
     }
 
     @Test
-    void a_held_event_whose_reaction_fails_never_quarantines_and_applies_once_when_the_reaction_works_again() {
+    void a_held_event_whose_reaction_keeps_failing_quarantines_the_instance_and_lets_the_subscription_past_it() {
         SagaExecution<OrderEvent, Order, Object> execution = execution(inMemory);
         CloudEvent placed = append(ORDER, placed());
         CloudEvent item = append(ORDER, added("a"));
         execution.onCloudEvent(item);
         itemFails = true;
 
-        Throwable first = catchThrowable(() -> execution.onCloudEvent(placed));
+        Throwable withinTheBudget = catchThrowable(() -> execution.onCloudEvent(placed));
         now.set(now.get().plus(BUDGET.multipliedBy(2)));
         Throwable pastTheBudget = catchThrowable(() -> execution.onCloudEvent(placed));
-        SagaEnvelope<Order> whileFailing = instance();
-        List<String> heldWhileFailing = heldKeys();
+        SagaEnvelope<Order> quarantined = instance();
+        List<String> heldWhenQuarantined = heldKeys();
+        execution.onCloudEvent(append("o2", new OrderPlaced(nextEventId(), "o2")));
+        Optional<SagaEnvelope<Order>> otherInstance = envelopes.find("o2");
         itemFails = false;
-        execution.onCloudEvent(placed);
+        ReleaseResult released = execution.release(ORDER);
 
         assertAll(
-                () -> assertThat(first).hasStackTraceContaining("cannot pack a"),
-                () -> assertThat(pastTheBudget).hasStackTraceContaining("cannot pack a"),
-                () -> assertThat(whileFailing.isQuarantined()).isFalse(),
-                () -> assertThat(whileFailing.failure()).isNull(),
-                () -> assertThat(heldWhileFailing).containsExactly(keyOf(item)),
+                () -> assertThat(withinTheBudget).hasStackTraceContaining("cannot pack a"),
+                () -> assertThat(pastTheBudget).isNull(),
+                () -> assertThat(quarantined.isQuarantined()).isTrue(),
+                () -> assertThat(quarantined.failure()).isNotNull(),
+                () -> assertThat(heldWhenQuarantined).containsExactly(keyOf(item)),
+                () -> assertThat(otherInstance).isPresent(),
+                () -> assertThat(released).isEqualTo(ReleaseResult.RELEASED),
+                () -> assertThat(instance().isQuarantined()).isFalse(),
                 () -> assertThat(items()).containsExactly("a"),
-                () -> assertThat(dispatched).containsExactly(open(), pack("a")),
+                () -> assertThat(dispatched).containsExactly(open(), new Open("o2"), pack("a")),
                 () -> assertThat(heldKeys()).isEmpty());
     }
 
