@@ -3006,7 +3006,7 @@ class SagaReleaseTest {
         }
 
         @Override
-        public boolean compareAndSaveReplayed(StoredSaga saga, long expectedVersion, String quarantineId, SkippedInput replayed) {
+        public boolean compareAndSaveReplayed(StoredSaga saga, long expectedVersion, String quarantineId, StoredSagaWithFirstSkippedInputKey.RecordKey replayed) {
             run(beforeNextStateWrite);
             run(beforeNextDeleteOfARecord);
             boolean saved = delegate.compareAndSaveReplayed(saga, expectedVersion, quarantineId, replayed);

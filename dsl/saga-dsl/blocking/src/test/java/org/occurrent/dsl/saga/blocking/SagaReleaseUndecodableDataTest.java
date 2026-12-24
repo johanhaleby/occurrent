@@ -410,7 +410,7 @@ class SagaReleaseUndecodableDataTest {
         }
 
         @Override
-        public boolean compareAndSaveReplayed(StoredSaga saga, long expectedVersion, String quarantineId, SkippedInput replayed) {
+        public boolean compareAndSaveReplayed(StoredSaga saga, long expectedVersion, String quarantineId, StoredSagaWithFirstSkippedInputKey.RecordKey replayed) {
             boolean saved = inMemory.compareAndSaveReplayed(saga, expectedVersion, quarantineId, replayed);
             if (saved && stopsDecodingAfterTheLastReplay && inMemory.findSkippedInputs(saga.sagaId(), quarantineId, 1).isEmpty()) {
                 stateSavedByTheLastReplay = inMemory.find(saga.sagaId()).orElseThrow().encoded().fields().get(SagaCodec.STATE);
