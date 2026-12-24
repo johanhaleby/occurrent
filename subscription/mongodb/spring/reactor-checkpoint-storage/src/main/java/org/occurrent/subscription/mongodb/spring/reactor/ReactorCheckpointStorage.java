@@ -27,10 +27,13 @@ import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.CheckpointWriteCondition;
 import org.occurrent.subscription.CheckpointWriteConditionNotFulfilledException;
 import org.occurrent.subscription.api.reactor.CheckpointStorage;
+import org.occurrent.subscription.api.reactor.internal.CheckpointGeneration;
+import org.occurrent.subscription.internal.NewerCheckpointRefusal;
 import org.occurrent.subscription.mongodb.MongoOperationTimeCheckpoint;
 import org.occurrent.subscription.mongodb.internal.MongoCommons;
 import org.springframework.data.mongodb.core.ReactiveMongoOperations;
 import reactor.core.publisher.Mono;
+import reactor.util.context.ContextView;
 import reactor.util.retry.Retry;
 
 import java.time.Duration;
@@ -91,18 +94,40 @@ public class ReactorCheckpointStorage implements CheckpointStorage {
         this.retry = retry;
     }
 
+    /**
+     * {@inheritDoc}
+     * <p>
+     * A save the reactor durable model makes for one of its subscriptions is also refused, atomically with the write,
+     * once a {@link #resolveFirstCheckpointRace} by another node moved the stored checkpoint to an earlier position
+     * after that subscription started. The model then ends the subscription's delivery, and the stored checkpoint stays
+     * as the resolution wrote it. No other caller's save is refused for it. See #1598.
+     */
     @Override
     public Mono<Checkpoint> save(String subscriptionId, Checkpoint checkpoint, CheckpointWriteCondition condition) {
-        Document newCheckpointDocument = MongoCommons.generateCheckpointDocument(subscriptionId, checkpoint);
-        @Nullable BsonTimestamp lineageOrigin = lineageOriginRead(subscriptionId, checkpoint);
-        return persistConditionalCheckpointDocument(subscriptionId, newCheckpointDocument, condition, lineageOrigin)
-                .retryWhen(retry)
-                // Interpreting the outcome happens outside retryWhen, so a refusal is signalled once and never
-                // retried, see ADR 116, "A refused write throws, and it must never be retried".
-                .map(afterDocument -> {
-                    MongoCommons.assertCheckpointWriteSucceeded(subscriptionId, checkpoint, condition, afterDocument);
-                    return checkpoint;
-                });
+        return Mono.deferContextual(context -> {
+            @Nullable CheckpointGeneration generation = CheckpointGeneration.in(context);
+            // An ifAbsent() write goes only over nothing stored, which no resolution can have moved earlier
+            @Nullable Long madeUnder = generation == null || condition instanceof CheckpointWriteCondition.IfAbsent || generation.current().isEmpty() ? null
+                    : generation.current().getAsLong();
+            Document newCheckpointDocument = MongoCommons.generateCheckpointDocument(subscriptionId, checkpoint);
+            @Nullable BsonTimestamp lineageOrigin = lineageOriginRead(subscriptionId, checkpoint);
+            return persistConditionalCheckpointDocument(subscriptionId, newCheckpointDocument, condition, lineageOrigin, madeUnder)
+                    .retryWhen(retry)
+                    // Interpreting the outcome happens outside retryWhen, so a refusal is signalled once and never
+                    // retried, see ADR 116, "A refused write throws, and it must never be retried".
+                    .map(afterDocument -> {
+                        // A write keeps the stored generation, so a later one after it shows the write was refused
+                        long storedGeneration = MongoCommons.extractGeneration(afterDocument);
+                        if (madeUnder != null && storedGeneration > madeUnder) {
+                            throw NewerCheckpointRefusal.ofGeneration(subscriptionId, storedGeneration, madeUnder);
+                        }
+                        MongoCommons.assertCheckpointWriteSucceeded(subscriptionId, checkpoint, condition, afterDocument);
+                        if (generation != null) {
+                            generation.observed(storedGeneration);
+                        }
+                        return checkpoint;
+                    });
+        });
     }
 
     @Override
@@ -169,23 +194,32 @@ public class ReactorCheckpointStorage implements CheckpointStorage {
      * {@link org.occurrent.subscription.mongodb.internal.MongoCommons#buildConditionalCheckpointWrite}.
      */
     private Mono<Document> persistConditionalCheckpointDocument(String subscriptionId, Document newCheckpointDocument, CheckpointWriteCondition condition,
-                                                                @Nullable BsonTimestamp lineageOrigin) {
+                                                                @Nullable BsonTimestamp lineageOrigin, @Nullable Long generation) {
         return mongo.getCollection(checkpointCollection)
                 .flatMap(collection -> Mono.from(collection.findOneAndUpdate(
                         Filters.eq(ID, subscriptionId),
-                        singletonList(MongoCommons.buildConditionalCheckpointWrite(newCheckpointDocument, condition, lineageOrigin, false)),
+                        singletonList(MongoCommons.buildConditionalCheckpointWrite(newCheckpointDocument, condition, lineageOrigin, false, generation)),
                         new FindOneAndUpdateOptions().returnDocument(ReturnDocument.AFTER).upsert(true))));
     }
 
     @Override
     public Mono<Checkpoint> read(String subscriptionId) {
-        return mongo.findOne(query(where(ID).is(subscriptionId)), Document.class, checkpointCollection)
+        return Mono.deferContextual(context -> mongo.findOne(query(where(ID).is(subscriptionId)), Document.class, checkpointCollection)
                 .retryWhen(retry)
                 .map(document -> {
                     Checkpoint checkpoint = MongoCommons.calculateCheckpointFromMongoStreamPositionDocument(document);
                     rememberLineageRead(subscriptionId, checkpoint, document);
+                    observeGeneration(context, document);
                     return checkpoint;
-                });
+                }));
+    }
+
+    // Records the generation of the checkpoint the durable model's start began from, see CheckpointGeneration
+    private static void observeGeneration(ContextView context, Document document) {
+        @Nullable CheckpointGeneration generation = CheckpointGeneration.in(context);
+        if (generation != null) {
+            generation.observed(MongoCommons.extractGeneration(document));
+        }
     }
 
     // Remembered so a write back of this checkpoint over nothing stored, as when a subscribe takes over the delete of
@@ -222,11 +256,15 @@ public class ReactorCheckpointStorage implements CheckpointStorage {
             return Mono.empty();
         }
         Document candidateDocument = MongoCommons.generateCheckpointDocument(subscriptionId, candidate);
-        return persistFirstCheckpointRaceResolution(subscriptionId, candidateDocument)
+        // A write over a stored checkpoint raises its generation, so the start that wrote it records the raised one
+        return Mono.deferContextual(context -> persistFirstCheckpointRaceResolution(subscriptionId, candidateDocument)
                 .retryWhen(retry)
                 .flatMap(afterDocument -> MongoCommons.interpretFirstCheckpointRaceResolution(afterDocument)
-                        .map(Mono::just)
-                        .orElseGet(Mono::empty));
+                        .map(governing -> {
+                            observeGeneration(context, afterDocument);
+                            return Mono.just(governing);
+                        })
+                        .orElseGet(Mono::empty)));
     }
 
     /**

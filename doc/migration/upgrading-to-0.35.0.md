@@ -185,6 +185,9 @@ other sections compile fine and behave differently, so read them first.
 - [A save from a later position is refused once a start position moved it earlier](#a-save-from-a-later-position-is-refused-once-a-start-position-moved-it-earlier).
   On the MongoDB checkpoint storages, a durable subscription stops delivering at a refused save until it is paused and
   resumed, which `CompetingConsumerSubscriptionModel` does. Compiles unchanged.
+- [A reactor save is refused once another node moved its checkpoint earlier](#a-reactor-save-is-refused-once-another-node-moved-its-checkpoint-earlier).
+  On `ReactorCheckpointStorage`, a reactor durable subscription stops delivering when its save would write over a
+  checkpoint another node moved earlier after it started. Compiles unchanged.
 - [A first-position race compares a resume token by where its delivery started](#a-first-position-race-compares-a-resume-token-by-where-its-delivery-started).
   On the MongoDB checkpoint storages, `resolveFirstCheckpointRace` writes an earlier operation time over a stored
   resume token whose delivery started later, where 0.34.0 answered empty. Compiles unchanged.
@@ -818,8 +821,8 @@ There is no OpenRewrite recipe for this.
 
 An application whose blocking `DurableSubscriptionModel` has a `CheckpointWriteVersionSource` and stores its
 checkpoints in `NativeMongoCheckpointStorage` or `SpringMongoCheckpointStorage`, with the same subscription started on
-more than one node, as under `CompetingConsumerSubscriptionModel`. Compiles unchanged. The reactor stack refuses no
-such save, as in 0.34.0.
+more than one node, as under `CompetingConsumerSubscriptionModel`. Compiles unchanged. For the reactor stack, see
+[A reactor save is refused once another node moved its checkpoint earlier](#a-reactor-save-is-refused-once-another-node-moved-its-checkpoint-earlier).
 
 ### What changes
 
@@ -843,10 +846,9 @@ model stores after a lost change stream history, store this node's version with 
 refuses them this way, and write once more. When the wrapped model's resume then throws, the durable model puts back
 the checkpoint it stored the version with, B's position, and not the one it read before B's position was stored.
 
-`ReactorCheckpointStorage` refuses no such save, so on the reactor stack H's next save stores its later position over
-B's, as in 0.34.0. B starts from its earlier position and delivers the events between the
-two, but when B stops before it has delivered them all and a save of H's is the last one stored, the events B hadn't
-delivered are skipped. [#1598](https://github.com/johanhaleby/occurrent/issues/1598) tracks that.
+`ReactorCheckpointStorage` refuses such a save by a generation it stores with the checkpoint, not by its version, and
+the reactor durable model then stops the subscription's delivery. See
+[A reactor save is refused once another node moved its checkpoint earlier](#a-reactor-save-is-refused-once-another-node-moved-its-checkpoint-earlier).
 
 ### What to do
 
@@ -857,6 +859,45 @@ which a pause from that thread would wait for.
 
 If you treat every `CheckpointWriteConditionNotFulfilledException` as a moved lease, a stored version that isn't newer
 than the version of the write means this refusal instead.
+
+There is no OpenRewrite recipe for this.
+
+## A reactor save is refused once another node moved its checkpoint earlier
+
+### Who is affected
+
+An application whose `ReactorDurableSubscriptionModel` wraps a `ReactorMongoSubscriptionModel` and stores its
+checkpoints in `ReactorCheckpointStorage`, with the same subscription started on more than one node. Compiles
+unchanged.
+
+### What changes
+
+Node H stores its first position and delivers from it. Node B starts the same subscription from an earlier position,
+for example one read when B registered the subscription while its model was stopped, and `resolveFirstCheckpointRace`
+writes B's position over H's checkpoint. In 0.34.0 the next save of H, after an event or of a quiet position, stored a
+later position over B's. When B stopped before it had delivered the events between the two positions, no node
+delivered them.
+
+From 0.35.0 `ReactorCheckpointStorage` stores a `generation` field with the checkpoint, and adds one to it each time
+`resolveFirstCheckpointRace` writes a position over a stored checkpoint. The durable model sends each save with the
+generation its start read, and the storage refuses a save made under an older generation in the same write. H's
+delivery of the subscription then stops, the refusal is logged at ERROR, and the stored checkpoint stays at B's
+position. Nothing resumes H's subscription on its own, and a new subscribe of the id on H starts from the stored
+checkpoint.
+
+A subscription started from a `StartAt` passed to the subscribe, and not from the stored checkpoint, reads no
+generation, so its first save is not refused. From its second save on it is.
+
+A checkpoint stored by 0.34.0 has no `generation` and counts as 0 until a node on 0.35.0 writes a position over it.
+During a rolling upgrade a 0.34.0 node writes its checkpoints without the field, so it behaves as in 0.34.0. Its saves
+are never refused, each of its writes removes the generation again, and a position it writes over a stored checkpoint
+stops no 0.35.0 node.
+
+### What to do
+
+Watch for the error log `Delivery of subscription <id> ends, since its checkpoint save was refused`, and subscribe to
+the id again on that node if it should keep delivering there. A call to `ReactorCheckpointStorage.save` that doesn't
+come from the durable model is never refused this way.
 
 There is no OpenRewrite recipe for this.
 
