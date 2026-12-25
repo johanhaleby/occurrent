@@ -2355,8 +2355,11 @@ public final class ChangeStreamSubscriptions {
             refusal.compareAndSet(null, failure);
         }
 
-        void recordHeld(UnsupportedStartAtException refusal, int run) {
+        // Answers the run in the same locked step, so no cancel comes between a wait that reads the hold and the run
+        // being answered, and no cancel counts a run whose waiter saw the hold as unanswered
+        synchronized void recordHeld(UnsupportedStartAtException refusal, int run) {
             hold = new Hold(refusal, run);
+            failed(run);
         }
 
         // A cancel or a shutdown ends a hold, since no resume can start the subscription any more. One that had
