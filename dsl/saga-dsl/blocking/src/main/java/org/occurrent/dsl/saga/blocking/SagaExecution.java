@@ -1662,7 +1662,8 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
     // restating it, and a timer carries EventMeta.NONE, which that rule answers no for.
     // Asked through findWithoutState, which never decodes the state, so the state that failed to load isn't read again
     // here. An instance that has not started holds a non-start event as process does, through a write that leaves the
-    // undecodable state alone, and skips nothing else, since it has applied nothing an input could be a redelivery of.
+    // undecodable state alone, or with keeping off skips it unrecorded, and skips nothing else, since it has applied
+    // nothing an input could be a redelivery of.
     private boolean wouldHaveSkippedThisInput(String sagaId, SagaInput<E> input, EventMeta meta, @Nullable CloudEvent cloudEvent, Throwable loadFailure) {
         try {
             SagaEnvelope<S> withoutState = envelopes.findWithoutState(sagaId).orElse(null);
@@ -1670,7 +1671,10 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
                 return false;
             }
             if (!withoutState.started()) {
-                return cloudEvent != null && !SagaExecutionSupport.isStartEvent(saga, input) && heldWithoutState(sagaId, withoutState, cloudEvent);
+                if (cloudEvent == null || SagaExecutionSupport.isStartEvent(saga, input)) {
+                    return false;
+                }
+                return !config.keepEventsBeforeTheStart() || heldWithoutState(sagaId, withoutState, cloudEvent);
             }
             if (withoutState.isCompleted()) {
                 return true;

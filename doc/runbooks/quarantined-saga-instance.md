@@ -699,6 +699,18 @@ commands in step 6. The release in step 5 throws on a standalone server before i
 timer poller doesn't go on with an instance marked releasing there. The Java `delete(sagaId)` in step 6 doesn't work on
 a standalone server either, since it writes in a transaction that the server refuses.
 
+An event that an instance held on the replica set because it came before the instance's start event isn't applied on a
+standalone server either, quarantined instance or not, and the replica set acknowledged it already. Each one is a record
+with `quarantineId: "held"` in `<sagaCollection>_skipped_inputs`. Before you move the data, release or delete every
+quarantined instance, and let the instances that hold events apply them on the replica set, until this finds nothing:
+
+```javascript
+db.getCollection("saga-order-fulfilment_skipped_inputs").find({ quarantineId: "held" }, { sagaId: 1, key: 1 })
+```
+
+An instance that has not started applies the events it holds once its start event applies, and one that has started
+applies what is left at its next event. Deleting the instance by hand instead loses the events it holds.
+
 Lower it when you would rather find out sooner and are willing to quarantine an instance whose downstream service was
 only briefly unavailable. Raise it when your dispatcher talks to something that is routinely down for longer than five
 minutes, so an instance is not quarantined for an outage that would have resolved.

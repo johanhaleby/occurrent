@@ -2357,6 +2357,20 @@ any later one, as a MongoDB subscription does, holds up every later event of tha
 the data back to a replica set and release the instance there, or delete it by hand in the database, as the
 [quarantined saga instance runbook](../runbooks/quarantined-saga-instance.md) describes.
 
+An event that an instance held on the replica set because it came before the instance's start event isn't applied on
+the standalone server, quarantined instance or not. A held event is applied only on a store that writes atomically, so
+once the start event applies there the instance goes on without it, and the replica set acknowledged it already. Each
+one is a record with `quarantineId: "held"` in `<sagaCollection>_skipped_inputs`. Before you move the data, check that
+this finds nothing, with your saga's collection in place of `saga-order-fulfilment`:
+
+```javascript
+db.getCollection("saga-order-fulfilment_skipped_inputs").find({ quarantineId: "held" }, { sagaId: 1, key: 1 })
+```
+
+On the replica set, an instance that has not started applies the events it holds once its start event applies, and
+one that has started applies what is left at its next event. Wait for that before you move the data, or delete the instance by
+hand, which loses the events it holds.
+
 `SagaSubscription.release(sagaId)` throws an `IllegalStateException` on the standalone server before it reads or writes
 anything, so it dispatches none of the held inputs' commands there. The timer poller doesn't replay an instance marked
 releasing there either, and the first poll that lists one logs an `ERROR` that names it. A `delete` of such an instance
@@ -2409,7 +2423,8 @@ bean.
   event that reaches an instance before its start event. Before you move data from a
   replica set onto a standalone server, release or delete every quarantined instance in it. On a MongoDB subscription,
   an input that one left quarantined has to record as skipped holds up every later event of its saga subscription
-  there, for every instance of the saga.
+  there, for every instance of the saga. Check too that no record with `quarantineId: "held"` is left in
+  `<sagaCollection>_skipped_inputs`, since a held event isn't applied on the standalone server.
 - Pass the `MongoTemplate` bean to `SpringMongoSagaStateStore`. The Spring Boot starter already does.
 - With the starter and a `MongoOperations` decorator, declare the `MongoTemplate` it wraps as a bean.
 - Run the transitions outside a transaction of yours, or commit yours at `majority` with `j: true`.

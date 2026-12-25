@@ -576,6 +576,32 @@ class SagaEventBeforeTheStartTest {
                 () -> assertThat(heldKeys()).isEmpty());
     }
 
+    @Test
+    void an_event_reaching_an_unstarted_instance_whose_state_cannot_be_loaded_is_dropped_and_recorded_nowhere_when_events_before_the_start_are_dropped() {
+        SagaExecution<OrderEvent, Order, Object> execution = execution(new FaultyStore(), CONFIG.dropEventsBeforeTheStart());
+        CloudEvent placed = append(ORDER, placed());
+        CloudEvent item = append(ORDER, added("a"));
+        // A start that fails once leaves a stored instance that has not started
+        startFailsOnce = true;
+        catchThrowable(() -> execution.onCloudEvent(placed));
+        boolean startedBeforeTheEvent = instance().started();
+        stateUnreadable = true;
+
+        Throwable delivery = catchThrowable(() -> execution.onCloudEvent(item));
+        List<String> heldBeforeTheStart = heldKeys();
+        stateUnreadable = false;
+        execution.onCloudEvent(placed);
+
+        assertAll(
+                () -> assertThat(startedBeforeTheEvent).isFalse(),
+                () -> assertThat(delivery).isNull(),
+                () -> assertThat(heldBeforeTheStart).isEmpty(),
+                () -> assertThat(instance().started()).isTrue(),
+                () -> assertThat(items()).isEmpty(),
+                () -> assertThat(dispatched).containsExactly(open()),
+                () -> assertThat(heldKeys()).isEmpty());
+    }
+
     private SagaExecution<OrderEvent, Order, Object> execution(SagaStateStore<Order> store) {
         return execution(store, CONFIG);
     }
