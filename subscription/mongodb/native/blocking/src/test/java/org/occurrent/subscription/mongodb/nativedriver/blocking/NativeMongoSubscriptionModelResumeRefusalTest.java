@@ -69,7 +69,7 @@ class NativeMongoSubscriptionModelResumeRefusalTest {
     private static final String ID = "reader";
     private static final Duration START_TIMEOUT = Duration.ofSeconds(5);
     private final List<ChangeStreamDocument<Document>> events = new ArrayList<>();
-    private final CountDownLatch firstCursorClosed = new CountDownLatch(2);
+    private final CountDownLatch firstWorkerClosedItsCursor = new CountDownLatch(1);
     private Runnable onWatch = () -> {};
     private Runnable onOpen = () -> {};
     private Runnable onReadRestartPosition = () -> {};
@@ -153,7 +153,7 @@ class NativeMongoSubscriptionModelResumeRefusalTest {
                 assertStarted(original);
                 assertThat(delivered.poll(5, SECONDS)).isEqualTo("first");
                 model.pauseSubscription(ID);
-                await(firstCursorClosed, "first worker recorded its position");
+                await(firstWorkerClosedItsCursor, "first worker recorded its position");
                 write("during-pause");
 
                 model.resumeSubscription(ID, rewind);
@@ -224,7 +224,7 @@ class NativeMongoSubscriptionModelResumeRefusalTest {
                 finishAction.countDown();
                 assertThat(delivered.poll(5, SECONDS)).isEqualTo("in-flight");
                 // The worker closes the cursor in its finally block after recording the read position.
-                await(firstCursorClosed, "first cursor closed by the pause and the worker");
+                await(firstWorkerClosedItsCursor, "first worker closed its cursor");
                 returnInvalidPosition.countDown();
 
                 Subscription refused = attempted;
@@ -318,7 +318,7 @@ class NativeMongoSubscriptionModelResumeRefusalTest {
                     assertThat(resolvingPosition.tryAcquire(5, SECONDS)).as("last dynamic request reached").isTrue();
                     if (actionReturns == ActionReturns.BEFORE_REFUSAL) {
                         finishAction.countDown();
-                        await(firstCursorClosed, "old worker finished recording its position");
+                        await(firstWorkerClosedItsCursor, "old worker finished recording its position");
                     }
                     returnInvalidPosition.countDown();
                     assertRefused(attempted, invalid);
@@ -326,7 +326,7 @@ class NativeMongoSubscriptionModelResumeRefusalTest {
                 assertThat(model.isPaused(ID)).isTrue();
                 if (actionReturns == ActionReturns.AFTER_REFUSAL) {
                     finishAction.countDown();
-                    await(firstCursorClosed, "old worker finished recording its position");
+                    await(firstWorkerClosedItsCursor, "old worker finished recording its position");
                 }
 
                 // The handle must answer while the action is blocked, as when an action resumes itself.
@@ -367,7 +367,7 @@ class NativeMongoSubscriptionModelResumeRefusalTest {
                 assertStarted(model.subscribe(ID, rewind, event -> delivered.add(event.getId())));
                 assertThat(delivered.poll(5, SECONDS)).isEqualTo("first");
                 model.pauseSubscription(ID);
-                await(firstCursorClosed, "first worker recorded its position");
+                await(firstWorkerClosedItsCursor, "first worker recorded its position");
                 write("during-pause");
 
                 Subscription pending = model.resumeSubscription(ID, StartAt.dynamic(() -> {
@@ -439,7 +439,7 @@ class NativeMongoSubscriptionModelResumeRefusalTest {
                 assertStarted(model.subscribe(ID, StartAt.checkpoint(rewindCheckpoint), event -> delivered.add(event.getId())));
                 assertThat(delivered.poll(5, SECONDS)).isEqualTo("first");
                 model.pauseSubscription(ID);
-                await(firstCursorClosed, "first worker recorded its position");
+                await(firstWorkerClosedItsCursor, "first worker recorded its position");
                 write("during-pause");
 
                 onWatch = () -> {
@@ -575,6 +575,8 @@ class NativeMongoSubscriptionModelResumeRefusalTest {
     private MongoChangeStreamCursor<?> cursor(List<ChangeStreamDocument<Document>> readableEvents) {
         var documents = readableEvents.iterator();
         CountDownLatch closed = new CountDownLatch(1);
+        // The worker that opens a cursor closes it last, after it recorded its position. A pause may close it too, or not
+        Thread worker = Thread.currentThread();
         return proxy(MongoChangeStreamCursor.class, (self, method, args) -> switch (method.getName()) {
             case "tryNext" -> {
                 if (documents.hasNext()) {
@@ -586,7 +588,9 @@ class NativeMongoSubscriptionModelResumeRefusalTest {
             case "getResumeToken" -> null;
             case "close" -> {
                 closed.countDown();
-                firstCursorClosed.countDown();
+                if (Thread.currentThread() == worker) {
+                    firstWorkerClosedItsCursor.countDown();
+                }
                 yield null;
             }
             default -> throw new AssertionError(method);
