@@ -258,11 +258,10 @@ class LateFactoryBeanProductLiveStartTest {
 
     /**
      * A prototype factory whose getObject threw stays reachable, and a second creation on the same thread then registers
-     * from the boundary of the failed one. Once it is collected, a third creation still registers from that earlier
-     * boundary, so it gets events again and misses none.
+     * from the boundary of the failed one. Once it is collected, a third creation registers from its own.
      */
     @Test
-    void a_prototype_product_registers_from_the_boundary_of_a_failed_factory_both_before_and_after_that_is_collected() {
+    void a_prototype_product_registers_from_the_boundary_of_an_uncollected_failed_factory_and_from_its_own_once_that_is_collected() {
         runner.run(context -> {
             assertThat(context).hasNotFailed();
 
@@ -280,7 +279,7 @@ class LateFactoryBeanProductLiveStartTest {
             assertThat(uncollectedAfterGc(STALE_FACTORIES.subList(0, 1))).describedAs("the failed factory still reachable after gc").isZero();
             BOUNDARY.set(4);
             context.getBean("staleFactory");
-            assertThat(ConcurrentLateFactoryBeanLiveStartTest.startOfLateRegistration(context, "stale-third-handler")).isEqualTo(GlobalCheckpoint.of(2));
+            assertThat(ConcurrentLateFactoryBeanLiveStartTest.startOfLateRegistration(context, "stale-third-handler")).isEqualTo(GlobalCheckpoint.of(4));
         });
     }
 

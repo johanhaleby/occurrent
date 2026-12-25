@@ -58,12 +58,9 @@ import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 
 /**
- * Spring calls no post-processor when a FactoryBean's initialization or its {@code getObject} throws, so the failed
- * creation never takes the boundary it read. Once the failed factory is collected, the next product under its name on
- * the same thread registers from that earlier boundary, so it also gets the events written since then and misses none.
- * That claim drops the failed creation's entry. When the failed creation's thread has ended, another thread must not
- * take the boundary, and the boundary must not stay reachable. Container-free, with an event store whose boundary the
- * test moves.
+ * Spring calls no post-processor when a FactoryBean's initialization or its {@code getObject} throws, so the boundary
+ * the failed creation read is not taken by anything. That boundary must not reach a later creation, and must not
+ * stay reachable once its factory is collected. Container-free, with an event store whose boundary the test moves.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 class FailedLateFactoryBeanLiveStartTest {
@@ -94,7 +91,7 @@ class FailedLateFactoryBeanLiveStartTest {
 
     @ParameterizedTest
     @EnumSource(FailsAt.class)
-    void a_later_creation_under_the_same_name_on_the_same_thread_registers_from_the_earlier_boundary_the_failed_creation_read(FailsAt point) {
+    void a_later_creation_under_the_same_name_on_the_same_thread_registers_from_its_own_boundary_not_the_one_the_failed_creation_read(FailsAt point) {
         failsAt = point;
         runner.run(context -> {
             assertThat(context).hasNotFailed();
@@ -104,7 +101,7 @@ class FailedLateFactoryBeanLiveStartTest {
             BOUNDARY.set(2);
             context.getBean("failingOnceFactory");
 
-            assertThat(ConcurrentLateFactoryBeanLiveStartTest.startOfLateRegistration(context, "failing-once-handler")).isEqualTo(GlobalCheckpoint.of(1));
+            assertThat(ConcurrentLateFactoryBeanLiveStartTest.startOfLateRegistration(context, "failing-once-handler")).isEqualTo(GlobalCheckpoint.of(2));
         });
     }
 

@@ -157,12 +157,14 @@ class LateFactoryLiveStartsTest {
     }
 
     @Test
-    void a_prototype_claim_returns_the_boundary_of_an_older_factory_that_was_collected() {
-        Object kept = new Object();
-        collectPrototypeFactoryHoldingABoundary("factory");
-        liveStarts.factoryCreated("factory", kept, true, "kept");
+    void a_prototype_claim_returns_the_boundary_of_a_later_factory_after_a_failed_one_was_collected_and_leaves_none_behind() {
+        collectPrototypeFactory("factory", "failed");
+        Object later = new Object();
+        liveStarts.factoryCreated("factory", later, true, "later");
 
-        assertThat(liveStarts.claimPrototypeFactory("factory")).isEqualTo("boundary");
+        assertThat(liveStarts.claimPrototypeFactory("factory")).isEqualTo("later");
+        assertThat(liveStarts.claimPrototypeFactory("factory")).isNull();
+        Reference.reachabilityFence(later);
     }
 
     @Test
@@ -180,32 +182,6 @@ class LateFactoryLiveStartsTest {
     }
 
     @Test
-    void a_prototype_claim_returns_the_outer_boundary_after_the_outer_factory_was_collected_and_the_nested_one_is_held() {
-        Object nested = new Object();
-        collectOuterPrototypeFactoryOnceTheNestedOneWasCreated("factory", nested);
-
-        assertThat(liveStarts.claimPrototypeFactory("factory")).isEqualTo("outer");
-    }
-
-    @Test
-    void a_prototype_claim_returns_the_boundary_of_an_outer_factory_collected_before_the_nested_one_was_created() {
-        collectPrototypeFactory("factory", "outer");
-        liveStarts.factoryCreated("factory", new Object(), true, "nested");
-
-        assertThat(liveStarts.claimPrototypeFactory("factory")).isEqualTo("outer");
-    }
-
-    @Test
-    void an_inner_product_takes_the_boundary_of_a_collected_outer_factory_and_the_outer_product_takes_none() {
-        collectPrototypeFactory("factory", "outer");
-        Object inner = new Object();
-        liveStarts.factoryCreated("factory", inner, true, "inner");
-
-        assertThat(liveStarts.claimPrototypeFactory("factory")).isEqualTo("outer");
-        assertThat(liveStarts.claimPrototypeFactory("factory")).isNull();
-    }
-
-    @Test
     void a_prototype_claim_that_leaves_only_collected_factories_drops_them() {
         Object nested = new Object();
         collectOuterPrototypeFactoryOnceTheNestedOneWasCreated("factory", nested);
@@ -214,6 +190,17 @@ class LateFactoryLiveStartsTest {
 
         assertThat(liveStarts.newestUnclaimedLiveStart("factory")).isNull();
         assertThat(liveStarts.claimPrototypeFactory("factory")).isNull();
+    }
+
+    @Test
+    void a_prototype_claim_returns_the_boundary_of_a_live_factory_and_drops_a_newer_collected_one() {
+        Object live = new Object();
+        liveStarts.factoryCreated("factory", live, true, "live");
+        collectPrototypeFactory("factory", "failed");
+
+        assertThat(liveStarts.claimPrototypeFactory("factory")).isEqualTo("live");
+        assertThat(liveStarts.claimPrototypeFactory("factory")).isNull();
+        Reference.reachabilityFence(live);
     }
 
     @Test
