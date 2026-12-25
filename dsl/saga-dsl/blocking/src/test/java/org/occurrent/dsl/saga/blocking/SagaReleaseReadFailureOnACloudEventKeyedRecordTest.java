@@ -219,6 +219,28 @@ class SagaReleaseReadFailureOnACloudEventKeyedRecordTest {
         );
     }
 
+    @Test
+    void a_failure_to_list_the_held_records_after_the_first_record_failed_to_read_is_suppressed_on_the_read_failure_and_charges_nothing() {
+        store.failsToListHeldRecords = true;
+        SagaEnvelope<Order> before = instance();
+
+        Throwable thrown = catchThrowable(() -> execution.release(ORDER));
+
+        SagaEnvelope<Order> after = instance();
+        String evidence = evidence(null, thrown);
+        assertAll(
+                () -> assertThat(store.firstRecordFailedToRead).as("the release read the next record and it failed. " + evidence).isTrue(),
+                () -> assertThat(thrown).as("the read failure propagates as it is. " + evidence).isSameAs(store.readFailure),
+                () -> assertThat(thrown.getSuppressed()).as("the listing failure is suppressed on it. " + evidence).contains(store.heldListingFailure),
+                () -> assertThat(store.writesAfterTheFailedRead.get()).as("nothing is written. " + evidence).isZero(),
+                () -> assertThat(after.version()).as("the instance is as the failed read found it. " + evidence).isEqualTo(store.versionAtTheFailedRead),
+                () -> assertThat(after.status()).as(evidence).isEqualTo(SagaStatus.QUARANTINED),
+                () -> assertThat(after.isReleasing()).as(evidence).isTrue(),
+                () -> assertThat(Objects.requireNonNull(after.failure()).input()).as("no failure is charged, it is still on the input it was quarantined on. " + evidence)
+                        .isEqualTo(Objects.requireNonNull(before.failure()).input())
+        );
+    }
+
     private class Delegating implements SagaStateStore<Order>, SagaStateStoreSkippedInputs {
         @Override
         public boolean fits(StoredSaga candidate) {
@@ -276,7 +298,7 @@ class SagaReleaseReadFailureOnACloudEventKeyedRecordTest {
         }
 
         @Override
-        public boolean compareAndSaveReplayed(StoredSaga saga, long expectedVersion, String quarantineId, SkippedInput replayed) {
+        public boolean compareAndSaveReplayed(StoredSaga saga, long expectedVersion, String quarantineId, StoredSagaWithFirstSkippedInputKey.RecordKey replayed) {
             return inMemory.compareAndSaveReplayed(saga, expectedVersion, quarantineId, replayed);
         }
 
@@ -288,6 +310,11 @@ class SagaReleaseReadFailureOnACloudEventKeyedRecordTest {
         @Override
         public List<SkippedInput> findSkippedInputs(String sagaId, String quarantineId, int limit) {
             return inMemory.findSkippedInputs(sagaId, quarantineId, limit);
+        }
+
+        @Override
+        public List<StoredSagaWithFirstSkippedInputKey.RecordKey> findSkippedInputKeys(String sagaId, String quarantineId, int limit) {
+            return inMemory.findSkippedInputKeys(sagaId, quarantineId, limit);
         }
 
         @Override
@@ -313,6 +340,8 @@ class SagaReleaseReadFailureOnACloudEventKeyedRecordTest {
         volatile boolean armed = false;
         volatile boolean replayedTheFirstRecord = false;
         volatile boolean firstRecordFailedToRead = false;
+        final RuntimeException heldListingFailure = new IllegalStateException("the held records cannot be listed");
+        volatile boolean failsToListHeldRecords = false;
         volatile @Nullable String firstRecordKeyOverride = null;
         volatile long versionAtTheFailedRead = -1;
         final AtomicInteger writesAfterTheFailedRead = new AtomicInteger();
@@ -349,6 +378,14 @@ class SagaReleaseReadFailureOnACloudEventKeyedRecordTest {
         }
 
         @Override
+        public List<StoredSagaWithFirstSkippedInputKey.RecordKey> findSkippedInputKeys(String sagaId, String quarantineId, int limit) {
+            if (failsToListHeldRecords && firstRecordFailedToRead && SagaStateStoreSkippedInputs.HOLD_ID.equals(quarantineId)) {
+                throw heldListingFailure;
+            }
+            return super.findSkippedInputKeys(sagaId, quarantineId, limit);
+        }
+
+        @Override
         public Optional<StoredSagaWithFirstSkippedInputKey> findWithFirstSkippedInputKey(String sagaId) {
             Optional<StoredSagaWithFirstSkippedInputKey> read = super.findWithFirstSkippedInputKey(sagaId);
             String override = firstRecordKeyOverride;
@@ -370,7 +407,7 @@ class SagaReleaseReadFailureOnACloudEventKeyedRecordTest {
         }
 
         @Override
-        public boolean compareAndSaveReplayed(StoredSaga saga, long expectedVersion, String quarantineId, SkippedInput replayed) {
+        public boolean compareAndSaveReplayed(StoredSaga saga, long expectedVersion, String quarantineId, StoredSagaWithFirstSkippedInputKey.RecordKey replayed) {
             boolean saved = counted(super.compareAndSaveReplayed(saga, expectedVersion, quarantineId, replayed));
             replayedTheFirstRecord = true;
             return saved;

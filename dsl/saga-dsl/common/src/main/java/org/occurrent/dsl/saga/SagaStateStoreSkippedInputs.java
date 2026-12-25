@@ -247,11 +247,16 @@ public interface SagaStateStoreSkippedInputs {
      * {@code replayed} already, so writing the instance would apply it a second time, and completing it would delete
      * records no release applied. A release calls this for every record it applies, and with {@code saga} one version
      * up and nothing else changed for a record the instance applied already.
+     * <p>
+     * {@code replayed} is the {@code seq} and {@code key} of the record alone, so the store reads no event to delete it.
+     * The runner deletes a held record the instance applied already this way before it reads its event, so a record
+     * whose event no longer decodes, such as one whose chunks are missing, is deleted rather than failing every
+     * attempt to apply the held records, by a delivery or by a release.
      *
      * @return {@code true} when the instance is written and the records deleted, {@code false} when the stored version
      * is not {@code expectedVersion} or the record is gone, and then nothing is written or deleted
      */
-    boolean compareAndSaveReplayed(StoredSaga saga, long expectedVersion, String quarantineId, SkippedInput replayed);
+    boolean compareAndSaveReplayed(StoredSaga saga, long expectedVersion, String quarantineId, StoredSagaWithFirstSkippedInputKey.RecordKey replayed);
 
     /**
      * Save {@code saga} and delete every record under the quarantine {@code quarantineId} of its saga id, in one atomic

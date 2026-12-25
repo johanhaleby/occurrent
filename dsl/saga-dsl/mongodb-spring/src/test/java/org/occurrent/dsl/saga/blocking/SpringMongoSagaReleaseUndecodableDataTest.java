@@ -438,7 +438,7 @@ class SpringMongoSagaReleaseUndecodableDataTest {
         }
 
         @Override
-        public boolean compareAndSaveReplayed(StoredSaga saga, long expectedVersion, String quarantineId, SkippedInput replayed) {
+        public boolean compareAndSaveReplayed(StoredSaga saga, long expectedVersion, String quarantineId, StoredSagaWithFirstSkippedInputKey.RecordKey replayed) {
             boolean saved = mongo.compareAndSaveReplayed(saga, expectedVersion, quarantineId, replayed);
             if (saved && stopsDecodingAfterTheLastReplay && recordKeys(quarantineId).isEmpty()) {
                 stateSavedByTheLastReplay = rawState();

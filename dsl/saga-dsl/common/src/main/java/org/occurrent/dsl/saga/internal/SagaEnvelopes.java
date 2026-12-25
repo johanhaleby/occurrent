@@ -162,6 +162,12 @@ public final class SagaEnvelopes<S extends @Nullable Object> {
 
     /** Apply or drop a replayed input, see {@link SagaStateStoreSkippedInputs#compareAndSaveReplayed}. The whole envelope is written. */
     public boolean compareAndSaveReplayed(SagaStateStoreSkippedInputs records, SagaEnvelope<S> envelope, long expectedVersion, String quarantineId, SkippedInput replayed) {
+        return compareAndSaveReplayed(records, envelope, expectedVersion, quarantineId, StoredSagaWithFirstSkippedInputKey.RecordKey.of(replayed));
+    }
+
+    /** As {@link #compareAndSaveReplayed(SagaStateStoreSkippedInputs, SagaEnvelope, long, String, SkippedInput)}, for a record known by its seq and key alone. */
+    public boolean compareAndSaveReplayed(SagaStateStoreSkippedInputs records, SagaEnvelope<S> envelope, long expectedVersion, String quarantineId,
+                                          StoredSagaWithFirstSkippedInputKey.RecordKey replayed) {
         requireNonNull(records, "records cannot be null");
         return records.compareAndSaveReplayed(codec.encode(envelope), expectedVersion, quarantineId, replayed);
     }

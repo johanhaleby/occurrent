@@ -1683,7 +1683,7 @@ class SagaQuarantineTest {
         }
 
         @Override
-        public boolean compareAndSaveReplayed(StoredSaga saga, long expectedVersion, String quarantineId, SkippedInput replayed) {
+        public boolean compareAndSaveReplayed(StoredSaga saga, long expectedVersion, String quarantineId, StoredSagaWithFirstSkippedInputKey.RecordKey replayed) {
             return delegate.compareAndSaveReplayed(saga, expectedVersion, quarantineId, replayed);
         }
 
@@ -1804,7 +1804,7 @@ class SagaQuarantineTest {
         }
 
         @Override
-        public boolean compareAndSaveReplayed(StoredSaga saga, long expectedVersion, String quarantineId, SkippedInput replayed) {
+        public boolean compareAndSaveReplayed(StoredSaga saga, long expectedVersion, String quarantineId, StoredSagaWithFirstSkippedInputKey.RecordKey replayed) {
             return delegate.compareAndSaveReplayed(saga, expectedVersion, quarantineId, replayed);
         }
 

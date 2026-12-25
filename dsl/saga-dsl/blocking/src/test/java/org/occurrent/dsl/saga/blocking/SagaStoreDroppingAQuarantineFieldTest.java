@@ -330,7 +330,7 @@ class SagaStoreDroppingAQuarantineFieldTest {
         }
 
         @Override
-        public boolean compareAndSaveReplayed(StoredSaga saga, long expectedVersion, String quarantineId, SkippedInput replayed) {
+        public boolean compareAndSaveReplayed(StoredSaga saga, long expectedVersion, String quarantineId, StoredSagaWithFirstSkippedInputKey.RecordKey replayed) {
             return delegate.compareAndSaveReplayed(withoutTheField(saga), expectedVersion, quarantineId, replayed);
         }
 

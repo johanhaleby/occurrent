@@ -44,6 +44,7 @@ import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
@@ -94,12 +95,16 @@ class SagaEventBeforeTheStartTest {
     private boolean itemFails = false;
     // The held record with this key is still listed by key but its payload no longer decodes
     private @Nullable String unreadableHeldKey;
+    // The same for a record of an input that reached the quarantined instance
+    private @Nullable String unreadableRecordedKey;
     private boolean crashOnNextHeldFold = false;
     private boolean crashOnNextHeldRead = false;
     private boolean stopBeforeTheNextFold = false;
     private boolean loseNextFailureRecord = false;
     private String failingItem = "";
     private boolean stateUnreadable = false;
+    // Reads without the state still work
+    private boolean stateUndecodable = false;
     private boolean writesAreNotAtomic = false;
     private final AtomicReference<Instant> now = new AtomicReference<>(Instant.parse("2026-01-01T00:00:00Z"));
     private final InMemoryEventStore eventStore = new InMemoryEventStore();
@@ -469,10 +474,11 @@ class SagaEventBeforeTheStartTest {
         loseNextFailureRecord = true;
         Throwable crash = catchThrowable(() -> execution.onCloudEvent(placed));
         SagaEnvelope<Order> afterTheCrash = instance();
-        execution.onCloudEvent(append(ORDER, added("b")));
-        execution.onCloudEvent(append(ORDER, added("c")));
-        execution.onCloudEvent(append(ORDER, added("d")));
         failingItem = "a";
+        // Each later event applies, and its delivery then fails on the held event it folds
+        List<Throwable> laterDeliveries = Stream.of("b", "c", "d")
+                .map(item -> catchThrowable(() -> execution.onCloudEvent(append(ORDER, added(item)))))
+                .toList();
 
         Throwable withinTheBudget = catchThrowable(() -> execution.onCloudEvent(placed));
         now.set(now.get().plus(BUDGET.multipliedBy(2)));
@@ -481,6 +487,7 @@ class SagaEventBeforeTheStartTest {
         assertAll(
                 () -> assertThat(crash).hasMessage("crashed before the fold was saved"),
                 () -> assertThat(afterTheCrash.failure()).isNull(),
+                () -> assertThat(laterDeliveries).hasSize(3).allSatisfy(thrown -> assertThat(thrown).hasStackTraceContaining("cannot pack a")),
                 () -> assertThat(withinTheBudget).hasStackTraceContaining("cannot pack a"),
                 () -> assertThat(pastTheBudget).isNull(),
                 () -> assertThat(instance().isQuarantined()).isTrue(),
@@ -614,6 +621,131 @@ class SagaEventBeforeTheStartTest {
                 : SkippedInputKey.cloudEventKey(event.getId(), event.getSource().toString());
     }
 
+    @Test
+    void a_held_event_already_applied_has_its_record_deleted_when_the_record_no_longer_reads() {
+        SagaExecution<OrderEvent, Order, Object> execution = execution(new FaultyStore());
+        CloudEvent placed = append(ORDER, placed());
+        CloudEvent held = append(ORDER, added("a"));
+        execution.onCloudEvent(held);
+        stopBeforeTheNextFold = true;
+        Throwable stopAfterTheStart = catchThrowable(() -> execution.onCloudEvent(placed));
+        // Stops again, so the redelivery applies the event and leaves its record behind
+        stopBeforeTheNextFold = true;
+        Throwable stopAfterTheRedelivery = catchThrowable(() -> execution.onCloudEvent(held));
+        List<String> itemsAfterTheRedelivery = items();
+        List<String> heldAfterTheRedelivery = heldKeys();
+        unreadableHeldKey = keyOf(held);
+
+        Throwable failure = catchThrowable(() -> execution.onCloudEvent(placed));
+
+        assertAll(
+                () -> assertThat(stopAfterTheStart).hasMessage("stopped before the fold"),
+                () -> assertThat(stopAfterTheRedelivery).hasMessage("stopped before the fold"),
+                () -> assertThat(itemsAfterTheRedelivery).containsExactly("a"),
+                () -> assertThat(heldAfterTheRedelivery).containsExactly(keyOf(held)),
+                () -> assertThat(failure).isNull(),
+                () -> assertThat(heldKeys()).isEmpty(),
+                () -> assertThat(items()).containsExactly("a"),
+                () -> assertThat(dispatched).containsExactly(open(), pack("a")),
+                () -> assertThat(instance().isQuarantined()).isFalse(),
+                () -> assertThat(instance().isCompleted()).isFalse(),
+                () -> assertThat(instance().failure()).isNull());
+    }
+
+    @Test
+    void a_later_event_applies_a_held_event_left_behind_by_a_start_event_the_broker_parked() {
+        SagaExecution<OrderEvent, Order, Object> execution = execution(inMemory);
+        CloudEvent placed = append(ORDER, placed());
+        CloudEvent held = append(ORDER, added("a"));
+        execution.onCloudEvent(held);
+        itemFails = true;
+        // The start event is not delivered again, as when the broker parks it
+        Throwable parked = catchThrowable(() -> execution.onCloudEvent(placed));
+        List<String> heldAfterTheFailure = heldKeys();
+        itemFails = false;
+
+        execution.onCloudEvent(append(ORDER, added("b")));
+
+        assertAll(
+                () -> assertThat(parked).hasStackTraceContaining("cannot pack a"),
+                () -> assertThat(heldAfterTheFailure).containsExactly(keyOf(held)),
+                () -> assertThat(items()).containsExactlyInAnyOrder("a", "b"),
+                () -> assertThat(dispatched).containsExactlyInAnyOrder(open(), pack("a"), pack("b")),
+                () -> assertThat(heldKeys()).isEmpty(),
+                () -> assertThat(instance().isQuarantined()).isFalse());
+    }
+
+    @Test
+    void a_release_that_cannot_decode_the_state_keeps_the_instance_quarantined_until_the_held_event_has_applied() {
+        SagaExecution<OrderEvent, Order, Object> execution = execution(new FaultyStore());
+        CloudEvent placed = append(ORDER, placed());
+        CloudEvent item = append(ORDER, added("a"));
+        execution.onCloudEvent(item);
+        itemFails = true;
+        catchThrowable(() -> execution.onCloudEvent(placed));
+        now.set(now.get().plus(BUDGET.multipliedBy(2)));
+        execution.onCloudEvent(placed);
+        // A release of a quarantined instance whose state does not decode is refused before it starts, so the state
+        // stops decoding only once the instance is releasing
+        ReleaseResult beforeTheStateStoppedDecoding = execution.release(ORDER);
+        stateUndecodable = true;
+
+        ReleaseResult whileUndecodable = execution.release(ORDER);
+        SagaEnvelope<Order> afterTheUndecodableRelease = instance();
+        List<String> heldAfterTheUndecodableRelease = heldKeys();
+        List<Object> dispatchedAfterTheUndecodableRelease = List.copyOf(dispatched);
+        stateUndecodable = false;
+        itemFails = false;
+        ReleaseResult onceItDecodes = execution.release(ORDER);
+
+        assertAll(
+                () -> assertThat(beforeTheStateStoppedDecoding).isEqualTo(ReleaseResult.STILL_RELEASING),
+                () -> assertThat(whileUndecodable).isEqualTo(ReleaseResult.STILL_RELEASING),
+                () -> assertThat(afterTheUndecodableRelease.isQuarantined()).isTrue(),
+                () -> assertThat(heldAfterTheUndecodableRelease).containsExactly(keyOf(item)),
+                () -> assertThat(dispatchedAfterTheUndecodableRelease).containsExactly(open()),
+                () -> assertThat(onceItDecodes).isEqualTo(ReleaseResult.RELEASED),
+                () -> assertThat(items()).containsExactly("a"),
+                () -> assertThat(dispatched).containsExactly(open(), pack("a")),
+                () -> assertThat(heldKeys()).isEmpty(),
+                () -> assertThat(instance().isQuarantined()).isFalse());
+    }
+
+    @Test
+    void a_release_whose_first_quarantine_record_cannot_be_read_applies_the_held_event_and_charges_the_read_failure_to_that_record() {
+        SagaExecution<OrderEvent, Order, Object> execution = execution(new FaultyStore());
+        CloudEvent placed = append(ORDER, placed());
+        CloudEvent item = append(ORDER, added("a"));
+        CloudEvent later = append(ORDER, added("b"));
+        execution.onCloudEvent(item);
+        itemFails = true;
+        catchThrowable(() -> execution.onCloudEvent(placed));
+        now.set(now.get().plus(BUDGET.multipliedBy(2)));
+        execution.onCloudEvent(placed);
+        execution.onCloudEvent(later);
+        // The recorded event stops reading only after the first release, which fails on the held event and leaves the instance releasing
+        ReleaseResult beforeTheRecordStoppedReading = execution.release(ORDER);
+        String chargedBefore = instance().failure().input();
+        unreadableRecordedKey = keyOf(later);
+        itemFails = false;
+
+        ReleaseResult whileUnreadable = execution.release(ORDER);
+        SagaEnvelope<Order> after = instance();
+        List<String> recordedKeys = inMemory.findSkippedInputs(ORDER, after.quarantineId(), Integer.MAX_VALUE).stream()
+                .map(SkippedInput::key)
+                .toList();
+
+        assertAll(
+                () -> assertThat(beforeTheRecordStoppedReading).isEqualTo(ReleaseResult.STILL_RELEASING),
+                () -> assertThat(chargedBefore).isEqualTo(keyOf(item)),
+                () -> assertThat(whileUnreadable).isEqualTo(ReleaseResult.STILL_RELEASING),
+                () -> assertThat(after.state().items()).as("the held event applied").containsExactly("a"),
+                () -> assertThat(dispatched).containsExactly(open(), pack("a")),
+                () -> assertThat(heldKeys()).isEmpty(),
+                () -> assertThat(after.failure().input()).as("the read failure is charged to the recorded event").isEqualTo(keyOf(later)),
+                () -> assertThat(recordedKeys).containsExactly(keyOf(later)));
+    }
+
     // The in-memory store with the faults a test switches on
     private class FaultyStore implements SagaStateStore<Order>, SagaStateStoreSkippedInputs {
         @Override
@@ -636,7 +768,21 @@ class SagaEventBeforeTheStartTest {
 
         @Override
         public SagaStateCodec<Order> stateCodec() {
-            return inMemory.stateCodec();
+            SagaStateCodec<Order> codec = inMemory.stateCodec();
+            return new SagaStateCodec<>() {
+                @Override
+                public Object encode(Order state) {
+                    return codec.encode(state);
+                }
+
+                @Override
+                public Order decode(Object encoded) {
+                    if (stateUndecodable) {
+                        throw new IllegalStateException("the state can no longer be decoded");
+                    }
+                    return codec.decode(encoded);
+                }
+            };
         }
 
         @Override
@@ -686,7 +832,7 @@ class SagaEventBeforeTheStartTest {
         }
 
         @Override
-        public boolean compareAndSaveReplayed(StoredSaga saga, long expectedVersion, String quarantineId, SkippedInput replayed) {
+        public boolean compareAndSaveReplayed(StoredSaga saga, long expectedVersion, String quarantineId, StoredSagaWithFirstSkippedInputKey.RecordKey replayed) {
             if (crashOnNextHeldFold && SagaStateStoreSkippedInputs.HOLD_ID.equals(quarantineId)) {
                 crashOnNextHeldFold = false;
                 throw new IllegalStateException("crashed before the fold was saved");
@@ -705,12 +851,19 @@ class SagaEventBeforeTheStartTest {
             if (SagaStateStoreSkippedInputs.HOLD_ID.equals(quarantineId)) {
                 found.forEach(input -> requireReadable(input.key()));
             }
+            found.forEach(input -> requireReadableRecord(input.key()));
             return found;
         }
 
         private void requireReadable(String key) {
             if (key.equals(unreadableHeldKey)) {
                 throw new IllegalStateException("cannot decode the held event " + key);
+            }
+        }
+
+        private void requireReadableRecord(String key) {
+            if (key.equals(unreadableRecordedKey)) {
+                throw new IllegalStateException("cannot decode the recorded event " + key);
             }
         }
 
@@ -733,12 +886,15 @@ class SagaEventBeforeTheStartTest {
             if (SagaStateStoreSkippedInputs.HOLD_ID.equals(quarantineId)) {
                 requireReadable(key);
             }
+            requireReadableRecord(key);
             return inMemory.findSkippedInput(sagaId, quarantineId, key);
         }
 
         @Override
         public Optional<StoredSagaWithFirstSkippedInput> findWithFirstSkippedInput(String sagaId) {
-            return inMemory.findWithFirstSkippedInput(sagaId);
+            Optional<StoredSagaWithFirstSkippedInput> found = inMemory.findWithFirstSkippedInput(sagaId);
+            found.map(StoredSagaWithFirstSkippedInput::firstSkippedInput).ifPresent(input -> requireReadableRecord(input.key()));
+            return found;
         }
 
         @Override

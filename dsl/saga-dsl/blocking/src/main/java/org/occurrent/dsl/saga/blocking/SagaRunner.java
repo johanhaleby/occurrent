@@ -173,9 +173,16 @@ import static java.util.Objects.requireNonNull;
  * {@link org.occurrent.dsl.saga.SagaStateStoreSkippedInputs#HOLD_ID} before the subscription moves past it. Once the
  * start event is applied, the runner applies every kept event, the events of each stream in stream version order,
  * whatever versions the start event applied. When the subscription delivers the start event again, the runner applies
- * whatever the instance still keeps, so a crash between the start event and the kept events loses none of them. A kept
- * event whose reaction throws fails the delivery of the start event, which the subscription then delivers again, and
- * it never counts towards quarantine. A release applies what the instance kept right after it applies the start event.
+ * whatever the instance still keeps, so a crash between the start event and the kept events loses none of them. A later
+ * event of the instance with a stream id and version does the same while the instance lists a kept event's stream
+ * version as pending. So the kept events still apply when the subscription's source parks the start event and
+ * acknowledges it once its retries run out. A kept event without a stream id and version leaves no pending version
+ * behind, so for that one the instance waits on the start event being delivered again, or on a release. A kept event
+ * whose reaction throws fails the delivery of the event that applies it, which the subscription then delivers again,
+ * and the failure counts towards the instance's quarantine budget as the failure of any other event does. Until the
+ * kept event applies or the instance is quarantined, each later event of the instance with a stream id and version is
+ * applied and then fails its delivery the same way. A release applies what the instance kept right after it applies
+ * the start event.
  * The runner refuses a store that doesn't implement {@code SagaStateStoreSkippedInputs}, with quarantine on or off. A
  * store that can't write a record atomically, such as {@code SpringMongoSagaStateStore} on a standalone server, fails
  * each delivery of such an event.
