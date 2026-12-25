@@ -846,7 +846,7 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
                 }
                 @Nullable Subscription delegated = handOver(delegate, subscriptionId, filter, startAt, answered, action, writer, false);
                 if (delegated != null) {
-                    return startedOnceGenerationIsRead(subscriptionId, writer, delegated);
+                    return delegated;
                 }
             }
             // A cancel of the id ended the subscribe before it was registered. That cancel's own delete goes ahead, and
@@ -1024,7 +1024,7 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
                             @Nullable Subscription delegated = handOver(delegate, subscriptionId, filter, startAt, resolved.orElse(null), action, writer, true);
                             return delegated == null
                                     ? Mono.<Subscription>error(cancelledBeforeItStarted(subscriptionId))
-                                    : Mono.just(startedOnceGenerationIsRead(subscriptionId, writer, delegated));
+                                    : Mono.just(delegated);
                         } catch (RuntimeException | Error e) {
                             return Mono.error(e);
                         }
@@ -2565,22 +2565,25 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
         } else if (startAt.isNow() && present != null) {
             // An empty answer means the wrapped model cannot tell where its feed was, and the feed then opens where it
             // is, as it did before this model read the moment at the call
-            return readGenerationUnlessRecorded(subscriptionId, writer)
+            return Mono.fromRunnable(() -> readGenerationUnlessRecorded(subscriptionId, writer))
                     .then(untilPresentIsRead(present).map(read -> read.map(StartAt::checkpoint).orElse(startAt)));
         }
-        return readGenerationUnlessRecorded(subscriptionId, writer).thenReturn(startAt);
+        return Mono.fromRunnable(() -> readGenerationUnlessRecorded(subscriptionId, writer)).thenReturn(startAt);
     }
 
     // An explicit start position chooses where to start without storage, which is read here only so the generation
     // stored at the call is recorded, and a first save after another node moved the checkpoint earlier is refused, see
     // CheckpointGeneration. A dynamic start position that answered with it recorded the generation already.
-    private Mono<Void> readGenerationUnlessRecorded(String subscriptionId, PositionWriter writer) {
-        return Mono.defer(() -> writer.checkpointGeneration.current().isPresent() ? Mono.<Void>empty() : readGeneration(subscriptionId, writer));
+    private void readGenerationUnlessRecorded(String subscriptionId, PositionWriter writer) {
+        if (writer.checkpointGeneration.current().isEmpty()) {
+            readGenerationAtTheCall(subscriptionId, writer);
+        }
     }
 
-    // The same for a subscription handed to the wrapped model, which takes a start position other than the
-    // subscription-model default at once. So storage is read on a thread of this model's own from the call on, and
-    // the writes of the generation wait for that read, see writePosition. Read once per generation.
+    // The feed opens without waiting for that read, on this model's feed and the wrapped model's alike, so a storage
+    // that never answers holds up the saves and never the start, as before generations were kept. Storage is read on
+    // a thread of this model's own from the call on, and the writes of the generation wait for that read, see
+    // writePosition. Read once per generation.
     private void readGenerationAtTheCall(String subscriptionId, PositionWriter writer) {
         if (writer.generationAtTheCall != null) {
             return;
@@ -2588,15 +2591,6 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
         Mono<Void> read = readGeneration(subscriptionId, writer).subscribeOn(Schedulers.boundedElastic()).cache();
         writer.generationAtTheCall = read;
         read.subscribe();
-    }
-
-    // Started once the read of readGenerationAtTheCall has ended too, so no storage read made for the call is left
-    // running after the subscription started. That read never fails, see readGeneration.
-    private static Subscription startedOnceGenerationIsRead(String subscriptionId, PositionWriter writer, Subscription delegated) {
-        @Nullable Mono<Void> generationAtTheCall = writer.generationAtTheCall;
-        return generationAtTheCall == null
-                ? delegated
-                : new ReactorDurableSubscription(subscriptionId, generationAtTheCall.then(delegated.waitUntilStarted()));
     }
 
     // A read that fails records nothing, and the first save is then made as it was before generations were kept, so a
@@ -3887,9 +3881,11 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
     // write can go at a higher version while the try runs. A refusal means that write came first, and ends the delete
     // as a success does. Otherwise the takeover writes the checkpoint back once the try has ended.
     //
-    // Each try records the generation of what it read, and deletes and is written back under it, so neither removes
-    // nor replaces a checkpoint another node moved earlier after the read, see CheckpointGeneration. That refusal ends
-    // the delete as a success does too. A try of its own, since a try whose read answers after a takeover deletes
+    // Each try records the generation of what it read, and is written back under it. A conditional delete is made under
+    // the generation the first try read, see PositionDelete.fenceOfTheFirstTry, so a try after a failed one removes
+    // nothing another node moved earlier during the backoff. So neither the delete nor the write back removes or
+    // replaces a checkpoint another node moved earlier after the cancel read it, see CheckpointGeneration. That refusal
+    // ends the delete as a success does too. A try of its own, since a try whose read answers after a takeover deletes
     // nothing and must not change what the write back of an earlier try is made under.
     private Mono<Void> tryDelete(String subscriptionId, PositionDelete delete) {
         if (!delete.conditional) {
@@ -3916,6 +3912,7 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
                     .flatMap(version -> storage.read(subscriptionId)
                             .flatMap(stored -> deleteUnlessTakenOver(delete, stored, version.orElse(0), tried,
                                     () -> storage.delete(subscriptionId, CheckpointWriteCondition.notOlderThan(version.orElse(0)))
+                                            .contextWrite(delete.fenceOfTheFirstTry(tried)::putIn)
                                             .onErrorResume(e -> e instanceof CheckpointWriteConditionNotFulfilledException || e instanceof NewerCheckpointRefusal,
                                                     __ -> Mono.empty()))))
                     .contextWrite(tried::putIn);
@@ -4652,8 +4649,7 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
         // every write of writePosition.
         private final CheckpointGeneration checkpointGeneration = new CheckpointGeneration();
         // The read of the generation stored at the call, for a start position other than the subscription-model
-        // default handed to the wrapped model, which every write of writePosition waits for, and null otherwise, see
-        // readGenerationAtTheCall
+        // default, which every write of writePosition waits for, and null otherwise, see readGenerationAtTheCall
         private volatile @Nullable Mono<Void> generationAtTheCall;
         // Where the feed was at the call, for a subscribe handed to the wrapped model, and null otherwise. Logged at
         // WARN once the writer no longer starts when globalCheckpointAsOfNow() threw and nothing read it, see
@@ -4877,6 +4873,9 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
         // The generation storedWhenTried was read at, which a write back is made under, so it replaces nothing another
         // node moved earlier after the try read, see CheckpointGeneration
         private final CheckpointGeneration generationWhenTried = new CheckpointGeneration();
+        // The generation the first try that read one read, which every later try deletes under too, so a try after a
+        // peer moved the checkpoint earlier removes nothing, see fenceOfTheFirstTry
+        private final CheckpointGeneration generationOfTheFirstTry = new CheckpointGeneration();
         // What a subscription that took the delete over waits for, set by the first one that came once a try had
         // read a checkpoint, or while a try that read nothing was under way
         private @Nullable Mono<Void> takeOver;
@@ -4907,6 +4906,18 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
             this.earlier = earlier;
             this.earlierFailure = earlier == null ? null : earlier.lastFailure;
             this.runsAfter = runsAfter;
+        }
+
+        // What the storage delete of a try is made under, the generation the first try that read one read, recorded
+        // from tried when no try read one before. A fresh instance, so what the delete records changes neither that
+        // generation nor tried. The tries run one after the other.
+        private CheckpointGeneration fenceOfTheFirstTry(CheckpointGeneration tried) {
+            if (generationOfTheFirstTry.current().isEmpty()) {
+                generationOfTheFirstTry.observedAs(tried);
+            }
+            CheckpointGeneration fence = new CheckpointGeneration();
+            fence.observedAs(generationOfTheFirstTry);
+            return fence;
         }
     }
 

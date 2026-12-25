@@ -267,6 +267,7 @@ class ReactorDurableSubscriptionModelRefusedHandOverTest {
     void a_subscribe_that_waits_for_one_call_to_the_wrapped_model_after_another_is_logged_at_warn_counted_from_the_first_wait() throws Exception {
         // Given
         model.subscribe(SUBSCRIPTION_ID, null, StartAt.now(), cloudEvent -> Mono.empty()).waitUntilStarted().block(TIMEOUT);
+        await().atMost(TIMEOUT).until(() -> storage.endedReads() > 0);
         CompletableFuture<Subscription> duplicate = subscribeFromTheModelDefaultWhileTheWrappedModelPausesTheSubscription();
         feed.resumeSubscription(SUBSCRIPTION_ID);
         AtomicInteger callsLeft = new AtomicInteger(4);
@@ -295,6 +296,7 @@ class ReactorDurableSubscriptionModelRefusedHandOverTest {
     void a_subscribe_that_waits_for_a_call_to_the_wrapped_model_before_and_after_its_start_position_is_read_is_logged_at_warn_counted_from_the_start_of_the_hand_over() throws Exception {
         // Given
         model.subscribe(SUBSCRIPTION_ID, null, StartAt.now(), cloudEvent -> Mono.empty()).waitUntilStarted().block(TIMEOUT);
+        await().atMost(TIMEOUT).until(() -> storage.endedReads() > 0);
         storage.holdNextRead();
         storage.releaseRead.complete(null);
         CountDownLatch pausedByTheWrappedModel = new CountDownLatch(1);
@@ -342,6 +344,7 @@ class ReactorDurableSubscriptionModelRefusedHandOverTest {
     void a_subscribe_that_waits_again_before_the_thread_that_ended_the_call_before_has_gone_on_is_logged_at_warn() throws Exception {
         // Given
         model.subscribe(SUBSCRIPTION_ID, null, StartAt.now(), cloudEvent -> Mono.empty()).waitUntilStarted().block(TIMEOUT);
+        await().atMost(TIMEOUT).until(() -> storage.endedReads() > 0);
         CompletableFuture<Subscription> duplicate = subscribeFromTheModelDefaultWhileTheWrappedModelPausesTheSubscription();
         feed.resumeSubscription(SUBSCRIPTION_ID);
         AtomicReference<@Nullable Thread> endsTheFirstCall = new AtomicReference<>();
@@ -428,6 +431,7 @@ class ReactorDurableSubscriptionModelRefusedHandOverTest {
     void a_stop_kept_for_a_duplicate_refused_at_the_hand_over_does_not_undo_a_resume_made_after_it() throws Exception {
         // Given
         model.subscribe(SUBSCRIPTION_ID, null, StartAt.now(), cloudEvent -> Mono.empty()).waitUntilStarted().block(TIMEOUT);
+        await().atMost(TIMEOUT).until(() -> storage.endedReads() > 0);
         CompletableFuture<Subscription> duplicate = subscribeFromTheModelDefaultWhileTheWrappedModelPausesTheSubscription();
         feed.resumeSubscription(SUBSCRIPTION_ID);
 
@@ -528,9 +532,14 @@ class ReactorDurableSubscriptionModelRefusedHandOverTest {
         private final CountDownLatch heldSaveEntered = new CountDownLatch(1);
         private final AtomicBoolean holdsNextRead = new AtomicBoolean();
         private final AtomicBoolean holdsNextSave = new AtomicBoolean();
+        private final AtomicInteger endedReads = new AtomicInteger();
 
         void holdNextRead() {
             holdsNextRead.set(true);
+        }
+
+        int endedReads() {
+            return endedReads.get();
         }
 
         void holdNextSave() {
@@ -550,7 +559,7 @@ class ReactorDurableSubscriptionModelRefusedHandOverTest {
                     return Mono.fromFuture(releaseRead, true).then(storage.read(subscriptionId));
                 }
                 return storage.read(subscriptionId);
-            });
+            }).doFinally(signal -> endedReads.incrementAndGet());
         }
 
         @Override

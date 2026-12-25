@@ -32,7 +32,9 @@ import java.util.concurrent.atomic.AtomicLong;
  * {@code resolveFirstCheckpointRace} writes its candidate over a stored checkpoint, which moves the position earlier.
  * The model puts one instance per start in the Reactor context of the storage calls that start makes, under
  * {@link #CONTEXT_KEY}, from the read or pin of its first position to its last save, and one per try of the delete a
- * cancel makes, which the write back of a subscribe that took that delete over is made under too. The storage records
+ * cancel makes, which the write back of a subscribe that took that delete over is made under too. Every try's
+ * conditional delete is made under the generation the first try read, so a try after a failed one removes nothing a peer
+ * moved earlier in between. The storage records
  * there the generation of the checkpoint a read, a resolve or a successful write answered with. It refuses a save or a
  * conditional delete while it stores a later generation than the one recorded, in the same single-document write,
  * with {@link org.occurrent.subscription.internal.NewerCheckpointRefusal}. So once a peer moved the position earlier, a

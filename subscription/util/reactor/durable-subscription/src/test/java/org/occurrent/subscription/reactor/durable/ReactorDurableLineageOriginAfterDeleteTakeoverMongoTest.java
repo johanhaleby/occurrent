@@ -47,6 +47,7 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.reactor.CheckpointAwareSubscriptionModel;
 import org.occurrent.subscription.api.reactor.CheckpointStorage;
+import org.occurrent.subscription.api.reactor.Subscription;
 import org.occurrent.subscription.internal.NewerCheckpointRefusal;
 import org.occurrent.subscription.mongodb.MongoOperationTimeCheckpoint;
 import org.occurrent.subscription.mongodb.internal.MongoCommons;
@@ -81,6 +82,7 @@ import java.util.function.Function;
 
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.occurrent.filter.Filter.type;
@@ -772,6 +774,57 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
         }
 
         @Test
+        void a_node_driving_the_feed_itself_started_at_an_explicit_position_starts_and_delivers_without_saving_while_the_read_of_the_checkpoint_generation_does_not_complete() {
+            assertANodeStartedAtAnExplicitPositionStartsAndDeliversWithoutSavingWhileNoReadCompletes(new FeedOnly(mongoModelWithShortBackoffs()));
+        }
+
+        @Test
+        void a_node_started_at_an_explicit_position_starts_and_delivers_without_saving_while_the_read_of_the_checkpoint_generation_does_not_complete() {
+            assertANodeStartedAtAnExplicitPositionStartsAndDeliversWithoutSavingWhileNoReadCompletes(mongoModelWithShortBackoffs());
+        }
+
+        private void assertANodeStartedAtAnExplicitPositionStartsAndDeliversWithoutSavingWhileNoReadCompletes(CheckpointAwareSubscriptionModel wrapped) {
+            // Given
+            ReactorDurableSubscriptionModel node = keep(new ReactorDurableSubscriptionModel(wrapped, holdingStorage, eventSavingConfig()));
+            Checkpoint explicitPosition = requireNonNull(wrapped.globalCheckpointAsOfNow().block(TIMEOUT));
+            List<CloudEvent> delivered = new CopyOnWriteArrayList<>();
+            holdingStorage.holdEveryReadUntilReleased();
+
+            // When
+            Subscription subscription = node.subscribe(SUBSCRIPTION_ID, null, StartAt.checkpoint(explicitPosition), recording(delivered));
+
+            // Then
+            assertThatCode(() -> subscription.waitUntilStarted().block(TIMEOUT)).as("the start while no read of the checkpoint completes").doesNotThrowAnyException();
+            assertThat(holdingStorage.readHeld()).as("whether the read of the checkpoint generation is held").isTrue();
+            eventStore.write("stream-e1", Flux.just(event("e1"))).block(TIMEOUT);
+            awaitTheDeliveredEvents(delivered, "e1");
+            letManyBackoffsPass();
+            assertSoftly(softly -> {
+                softly.assertThat(holdingStorage.saves()).as("checkpoint saves that reached storage").isZero();
+                softly.assertThat(findStoredDocument()).as("the stored document").isNull();
+            });
+        }
+
+        @Test
+        void a_cancels_delete_retried_after_another_node_moved_the_checkpoint_earlier_keeps_the_earlier_checkpoint() {
+            // Given
+            ReactorDurableSubscriptionModel earlierNode = anEarlierNodeRegisteredWhileStopped();
+            ReactorDurableSubscriptionModel runningNode = aNodeRunningTheId(eventSavingConfig(), null, recording(new CopyOnWriteArrayList<>()));
+            theDeleteOfACancelIsHeldAfterItsRead(runningNode);
+            Checkpoint movedTo = theEarlierNodeMovesTheStoredCheckpointEarlier(earlierNode);
+
+            // When
+            holdingStorage.failTheHeldDelete();
+            boolean retriedDeleteEnded = holdingStorage.retriedDeleteEnded();
+            @Nullable Document stored = findStoredDocument();
+
+            // Then
+            assertThat(retriedDeleteEnded).as("whether the retry of the failed delete ended").isTrue();
+            assertThat(stored).as("the stored document once the retried delete ended").isNotNull();
+            assertThat(MongoCommons.calculateCheckpointFromMongoStreamPositionDocument(requireNonNull(stored))).as("the checkpoint stored once the retried delete ended, in %s", stored).isEqualTo(movedTo);
+        }
+
+        @Test
         void a_subscribe_that_takes_over_a_cancels_delete_held_while_another_node_moved_the_checkpoint_earlier_starts_from_the_earlier_checkpoint() {
             try (LoggedByTheModel logged = new LoggedByTheModel()) {
                 // Given
@@ -1062,6 +1115,10 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
         private final AtomicInteger savesSinceTheLastRefusal = new AtomicInteger();
         private final AtomicInteger savesRefusedForTheirGeneration = new AtomicInteger();
         private final AtomicInteger savesInFlight = new AtomicInteger();
+        private final AtomicInteger saves = new AtomicInteger();
+        private volatile boolean holdEveryRead;
+        private volatile boolean heldDeleteFailed;
+        private final CountDownLatch retriedDeleteEnded = new CountDownLatch(1);
         private final AtomicReference<CheckpointWriteCondition> lastNotOlderThan = new AtomicReference<>(CheckpointWriteCondition.notOlderThan(0));
 
         private HoldingStorage(CheckpointStorage storage) {
@@ -1086,6 +1143,24 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
 
         private boolean heldDeleteEnded() {
             return awaited(heldDeleteEnded);
+        }
+
+        // The held delete never reaches the store, and the model tries the delete again
+        private void failTheHeldDelete() {
+            heldDeleteFailed = true;
+            heldDeleteReleased.tryEmitError(new IllegalStateException("The delete did not reach the store"));
+        }
+
+        private boolean retriedDeleteEnded() {
+            return awaited(retriedDeleteEnded);
+        }
+
+        private void holdEveryReadUntilReleased() {
+            holdEveryRead = true;
+        }
+
+        private int saves() {
+            return saves.get();
         }
 
         // Whatever the next save does is in the store before the next read reads it
@@ -1185,6 +1260,9 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
                         .doOnSubscribe(__ -> deleteHeld.countDown())
                         .doFinally(__ -> heldDeleteEnded.countDown());
             }
+            if (heldDeleteFailed) {
+                return storage.delete(subscriptionId, condition).doFinally(__ -> retriedDeleteEnded.countDown());
+            }
             if (!holdTheNextDelete || !(condition instanceof CheckpointWriteCondition.NotOlderThan notOlderThan)) {
                 return storage.delete(subscriptionId, condition);
             }
@@ -1217,6 +1295,7 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
 
         @Override
         public Mono<Checkpoint> save(String subscriptionId, Checkpoint checkpoint, CheckpointWriteCondition condition) {
+            saves.incrementAndGet();
             savesSinceTheLastRefusal.incrementAndGet();
             if (condition instanceof CheckpointWriteCondition.NotOlderThan) {
                 lastNotOlderThan.set(condition);
@@ -1245,6 +1324,11 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
 
         @Override
         public Mono<Checkpoint> read(String subscriptionId) {
+            if (holdEveryRead) {
+                return released.asMono()
+                        .then(Mono.defer(() -> storage.read(subscriptionId)))
+                        .doOnSubscribe(__ -> readHeld.countDown());
+            }
             if (holdTheNextReadUntilTheNextSave.compareAndSet(true, false)) {
                 return theNextSaveEnded.asMono().then(Mono.defer(() -> storage.read(subscriptionId)));
             }
