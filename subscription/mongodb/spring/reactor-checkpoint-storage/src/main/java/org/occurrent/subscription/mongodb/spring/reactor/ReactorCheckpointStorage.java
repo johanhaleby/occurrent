@@ -99,8 +99,8 @@ public class ReactorCheckpointStorage implements CheckpointStorage {
      * <p>
      * A save the reactor durable model makes for one of its subscriptions is also refused, atomically with the write,
      * once a {@link #resolveFirstCheckpointRace} by another node moved the stored checkpoint to an earlier position
-     * after that subscription started. The model then ends the subscription's delivery, and the stored checkpoint stays
-     * as the resolution wrote it. No other caller's save is refused for it. See #1598.
+     * after that subscription started. The stored checkpoint stays as the resolution wrote it, and the model starts the
+     * subscription again from it. No other caller's save is refused for it. See #1598.
      */
     @Override
     public Mono<Checkpoint> save(String subscriptionId, Checkpoint checkpoint, CheckpointWriteCondition condition) {
