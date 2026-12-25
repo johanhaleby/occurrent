@@ -62,6 +62,8 @@ import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.net.URI;
 import java.time.Duration;
 import java.time.OffsetDateTime;
@@ -71,6 +73,7 @@ import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -442,7 +445,8 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
         private static final SubscriptionFilter MATCHING_ONLY = AgnosticSubscriptionFilter.filter(type("Matching"));
         // The earlier node then saves nothing of its own, so the stored checkpoint stays as its resolution wrote it
         private static final SubscriptionFilter NOTHING_WRITTEN = AgnosticSubscriptionFilter.filter(type("NeverWritten"));
-        private static final String ENDED = "Delivery of subscription " + SUBSCRIPTION_ID + " ends, since its checkpoint save was refused";
+        private static final String STARTS_AGAIN = "Checkpoint save of subscription " + SUBSCRIPTION_ID + " was refused, since another node moved its checkpoint to an earlier position. "
+                + "The subscription starts again from the checkpoint stored now, and the events after it are delivered again.";
 
         private final List<ReactorDurableSubscriptionModel> nodes = new CopyOnWriteArrayList<>();
 
@@ -452,26 +456,28 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
         }
 
         @Test
-        void the_event_save_of_the_running_node_is_refused_and_the_earlier_checkpoint_stays() {
+        void the_running_node_whose_event_save_is_refused_starts_again_from_the_earlier_checkpoint_and_delivers_the_events_after_it_again() {
             try (LoggedByTheModel logged = new LoggedByTheModel()) {
                 // Given
                 ReactorDurableSubscriptionModel earlierNode = anEarlierNodeRegisteredWhileStopped();
                 List<CloudEvent> delivered = new CopyOnWriteArrayList<>();
                 ReactorDurableSubscriptionModel runningNode = aNodeRunningTheId(eventSavingConfig(), null, recording(delivered));
-                Checkpoint movedTo = theEarlierNodeMovesTheStoredCheckpointEarlier(earlierNode);
+                theEarlierNodeMovesTheStoredCheckpointEarlier(earlierNode);
 
                 // When
                 eventStore.write("stream-e1", Flux.just(event("e1"))).block(TIMEOUT);
-                awaitTheEndOfTheRunOrAnotherStoredCheckpointThan(runningNode, movedTo, TIMEOUT);
+                awaitTheRefusals(1);
+                eventStore.write("stream-e2", Flux.just(event("e2"))).block(TIMEOUT);
 
                 // Then
-                assertTheSaveWasRefusedAndTheEarlierCheckpointStays(logged, runningNode, movedTo);
-                assertThat(delivered).as("the events the action of the running node received").extracting(CloudEvent::getId).containsExactly("e1");
+                awaitTheDeliveredEvents(delivered, "e1", "e1", "e2");
+                awaitTheStoredCheckpointOf(delivered.getLast());
+                assertTheSubscriptionStartedAgainAndRuns(logged, runningNode, 1);
             }
         }
 
         @Test
-        void the_quiet_position_save_of_the_running_node_is_refused_and_the_earlier_checkpoint_stays() {
+        void the_running_node_whose_quiet_position_save_is_refused_starts_again_from_the_earlier_checkpoint_and_saves_past_it() {
             try (LoggedByTheModel logged = new LoggedByTheModel()) {
                 // Given
                 ReactorDurableSubscriptionModel earlierNode = anEarlierNodeRegisteredWhileStopped();
@@ -482,16 +488,20 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
 
                 // When
                 eventStore.write("stream-other", Flux.just(eventOfType("other", "Other"))).block(TIMEOUT);
-                awaitTheEndOfTheRunOrAnotherStoredCheckpointThan(runningNode, movedTo, QUIET_POSITION_IS_REPORTED_WITHIN);
+                await().atMost(QUIET_POSITION_IS_REPORTED_WITHIN).until(() -> holdingStorage.savesRefusedForTheirGeneration() >= 1);
+                eventStore.write("stream-e1", Flux.just(eventOfType("e1", "Matching"))).block(TIMEOUT);
 
                 // Then
-                assertTheSaveWasRefusedAndTheEarlierCheckpointStays(logged, runningNode, movedTo);
-                assertThat(delivered).as("the events the action of the running node received").isEmpty();
+                awaitTheDeliveredEvents(delivered, "e1");
+                // Quiet saves can move the checkpoint past e1 at any moment, so this asserts the move off the earlier checkpoint
+                await().atMost(QUIET_POSITION_IS_REPORTED_WITHIN).untilAsserted(() -> assertThat(storedCheckpoint())
+                        .as("the checkpoint stored once the subscription started again").isNotEqualTo(movedTo));
+                assertTheSubscriptionStartedAgainAndRuns(logged, runningNode, 1);
             }
         }
 
         @Test
-        void the_event_save_of_a_running_node_whose_stored_checkpoint_is_a_resume_token_is_refused_and_the_earlier_checkpoint_stays() {
+        void the_running_node_whose_event_save_is_refused_after_it_stored_a_resume_token_starts_again_from_the_earlier_checkpoint() {
             try (LoggedByTheModel logged = new LoggedByTheModel()) {
                 // Given
                 ReactorDurableSubscriptionModel earlierNode = anEarlierNodeRegisteredWhileStopped();
@@ -499,15 +509,172 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
                 ReactorDurableSubscriptionModel runningNode = aNodeRunningTheId(eventSavingConfig(), null, recording(delivered));
                 eventStore.write("stream-e1", Flux.just(event("e1"))).block(TIMEOUT);
                 await().atMost(TIMEOUT).untilAsserted(() -> assertThat(storedDocument().get("resumeToken")).as("the resume token stored after e1").isNotNull());
-                Checkpoint movedTo = theEarlierNodeMovesTheStoredCheckpointEarlier(earlierNode);
+                theEarlierNodeMovesTheStoredCheckpointEarlier(earlierNode);
 
                 // When
                 eventStore.write("stream-e2", Flux.just(event("e2"))).block(TIMEOUT);
-                awaitTheEndOfTheRunOrAnotherStoredCheckpointThan(runningNode, movedTo, TIMEOUT);
 
                 // Then
-                assertTheSaveWasRefusedAndTheEarlierCheckpointStays(logged, runningNode, movedTo);
-                assertThat(delivered).as("the events the action of the running node received").extracting(CloudEvent::getId).containsExactly("e1", "e2");
+                awaitTheDeliveredEvents(delivered, "e1", "e2", "e1", "e2");
+                awaitTheStoredCheckpointOf(delivered.getLast());
+                assertTheSubscriptionStartedAgainAndRuns(logged, runningNode, 1);
+            }
+        }
+
+        @Test
+        void a_node_driving_the_feed_itself_whose_event_save_is_refused_starts_again_from_the_earlier_checkpoint() {
+            try (LoggedByTheModel logged = new LoggedByTheModel()) {
+                // Given
+                ReactorDurableSubscriptionModel earlierNode = anEarlierNodeRegisteredWhileStopped();
+                List<CloudEvent> delivered = new CopyOnWriteArrayList<>();
+                ReactorDurableSubscriptionModel runningNode = running(new ReactorDurableSubscriptionModel(new FeedOnly(mongoModelWithShortBackoffs()), holdingStorage, eventSavingConfig()),
+                        null, recording(delivered));
+                theEarlierNodeMovesTheStoredCheckpointEarlier(earlierNode);
+
+                // When
+                eventStore.write("stream-e1", Flux.just(event("e1"))).block(TIMEOUT);
+                awaitTheRefusals(1);
+                eventStore.write("stream-e2", Flux.just(event("e2"))).block(TIMEOUT);
+
+                // Then
+                awaitTheDeliveredEvents(delivered, "e1", "e1", "e2");
+                awaitTheStoredCheckpointOf(delivered.getLast());
+                assertTheSubscriptionStartedAgainAndRuns(logged, runningNode, 1);
+            }
+        }
+
+        @Test
+        void a_subscription_cancelled_while_it_reads_the_checkpoint_to_start_again_from_does_not_start_again() {
+            try (LoggedByTheModel logged = new LoggedByTheModel()) {
+                // Given
+                ReactorDurableSubscriptionModel earlierNode = anEarlierNodeRegisteredWhileStopped();
+                List<CloudEvent> delivered = new CopyOnWriteArrayList<>();
+                ReactorMongoSubscriptionModel wrapped = mongoModelWithShortBackoffs();
+                ReactorDurableSubscriptionModel runningNode = running(new ReactorDurableSubscriptionModel(wrapped, holdingStorage, eventSavingConfig()), null, recording(delivered));
+                theEarlierNodeMovesTheStoredCheckpointEarlier(earlierNode);
+                theReadToStartAgainFromIsHeldAfterTheRefusalOf("e1");
+
+                // When
+                runningNode.cancelSubscription(SUBSCRIPTION_ID).block(TIMEOUT);
+                boolean readCancelledBeforeItAnswered = holdingStorage.heldReadCancelled();
+                holdingStorage.releaseTheHeldRead();
+                eventStore.write("stream-e2", Flux.just(event("e2"))).block(TIMEOUT);
+                letManyBackoffsPass();
+
+                // Then
+                assertSoftly(softly -> {
+                    softly.assertThat(readCancelledBeforeItAnswered).as("whether the cancel cancelled the read before it answered").isTrue();
+                    softly.assertThat(delivered).as("the events the action of the cancelled subscription received").extracting(CloudEvent::getId).containsExactly("e1");
+                    softly.assertThat(runningNode.isRunning(SUBSCRIPTION_ID)).as("whether the running node runs the id").isFalse();
+                    softly.assertThat(wrapped.isRunning(SUBSCRIPTION_ID)).as("whether the wrapped model of the running node runs the id").isFalse();
+                    softly.assertThat(logged.at(Level.ERROR)).as("the errors the model logged").isEmpty();
+                });
+            }
+        }
+
+        @Test
+        void a_shutdown_during_a_read_of_the_checkpoint_to_start_again_from_ends_the_read_without_cancelling_in_the_wrapped_model() {
+            // Given
+            ReactorDurableSubscriptionModel earlierNode = anEarlierNodeRegisteredWhileStopped();
+            List<String> cancelledInTheWrappedModel = new CopyOnWriteArrayList<>();
+            CheckpointAwareSubscriptionModel wrapped = recordingCancellations(mongoModelWithShortBackoffs(), cancelledInTheWrappedModel);
+            ReactorDurableSubscriptionModel runningNode = running(new ReactorDurableSubscriptionModel(wrapped, holdingStorage, eventSavingConfig()), null, recording(new CopyOnWriteArrayList<>()));
+            theEarlierNodeMovesTheStoredCheckpointEarlier(earlierNode);
+            theReadToStartAgainFromIsHeldAfterTheRefusalOf("e1");
+            Checkpoint storedBeforeTheShutdown = holdingStorage.read(SUBSCRIPTION_ID).block(TIMEOUT);
+
+            // When
+            runningNode.shutdown();
+
+            // Then
+            assertSoftly(softly -> {
+                softly.assertThat(holdingStorage.heldReadCancelled()).as("whether the shutdown cancelled the read that never answers").isTrue();
+                softly.assertThat(cancelledInTheWrappedModel).as("the subscriptions the shutdown cancelled in the wrapped model").isEmpty();
+                softly.assertThat(holdingStorage.read(SUBSCRIPTION_ID).block(TIMEOUT)).as("the checkpoint stored after the shutdown").isNotNull().isEqualTo(storedBeforeTheShutdown);
+            });
+        }
+
+        @Test
+        void a_replacement_subscribed_while_the_refused_subscription_reads_the_checkpoint_to_start_again_from_keeps_receiving_events() {
+            try (LoggedByTheModel logged = new LoggedByTheModel()) {
+                // Given
+                ReactorDurableSubscriptionModel earlierNode = anEarlierNodeRegisteredWhileStopped();
+                List<CloudEvent> delivered = new CopyOnWriteArrayList<>();
+                ReactorDurableSubscriptionModel runningNode = aNodeRunningTheId(eventSavingConfig(), null, recording(delivered));
+                theEarlierNodeMovesTheStoredCheckpointEarlier(earlierNode);
+                theReadToStartAgainFromIsHeldAfterTheRefusalOf("e1");
+
+                // When
+                runningNode.cancelSubscription(SUBSCRIPTION_ID).block(TIMEOUT);
+                List<CloudEvent> deliveredToTheReplacement = new CopyOnWriteArrayList<>();
+                runningNode.subscribe(SUBSCRIPTION_ID, null, StartAt.subscriptionModelDefault(), recording(deliveredToTheReplacement)).waitUntilStarted().block(TIMEOUT);
+                holdingStorage.releaseTheHeldRead();
+                letManyBackoffsPass();
+                eventStore.write("stream-e2", Flux.just(event("e2"))).block(TIMEOUT);
+
+                // Then
+                await().atMost(TIMEOUT).untilAsserted(() -> assertThat(deliveredToTheReplacement).as("the events the replacement received").extracting(CloudEvent::getId).endsWith("e2"));
+                letManyBackoffsPass();
+                assertSoftly(softly -> {
+                    // Where the replacement starts is up to its own subscribe, so the test only checks that it gets e2 once
+                    softly.assertThat(deliveredToTheReplacement).as("the events the replacement received").extracting(CloudEvent::getId).endsWith("e2").doesNotHaveDuplicates();
+                    softly.assertThat(delivered).as("the events the action of the cancelled subscription received").extracting(CloudEvent::getId).containsExactly("e1");
+                    softly.assertThat(runningNode.isRunning(SUBSCRIPTION_ID)).as("whether the running node runs the id").isTrue();
+                    softly.assertThat(logged.at(Level.ERROR)).as("the errors the model logged").isEmpty();
+                });
+            }
+        }
+
+        @Test
+        void a_subscription_paused_while_it_reads_the_checkpoint_to_start_again_from_starts_again_paused_and_delivers_from_the_earlier_checkpoint_once_resumed() {
+            try (LoggedByTheModel logged = new LoggedByTheModel()) {
+                // Given
+                ReactorDurableSubscriptionModel earlierNode = anEarlierNodeRegisteredWhileStopped();
+                List<CloudEvent> delivered = new CopyOnWriteArrayList<>();
+                ReactorDurableSubscriptionModel runningNode = aNodeRunningTheId(eventSavingConfig(), null, recording(delivered));
+                theEarlierNodeMovesTheStoredCheckpointEarlier(earlierNode);
+                theReadToStartAgainFromIsHeldAfterTheRefusalOf("e1");
+
+                // When
+                Throwable thrownByThePause = catchThrowable(() -> runningNode.pauseSubscription(SUBSCRIPTION_ID));
+                holdingStorage.releaseTheHeldRead();
+                eventStore.write("stream-e2", Flux.just(event("e2"))).block(TIMEOUT);
+                letManyBackoffsPass();
+                List<String> deliveredWhilePaused = delivered.stream().map(CloudEvent::getId).toList();
+                Throwable thrownByTheResume = catchThrowable(() -> runningNode.resumeSubscription(SUBSCRIPTION_ID).waitUntilStarted().block(TIMEOUT));
+
+                // Then
+                assertAll(
+                        () -> assertThat(thrownByThePause).as("what the pause threw").isNull(),
+                        () -> assertThat(deliveredWhilePaused).as("the events the action received while the subscription was paused").containsExactly("e1"),
+                        () -> assertThat(thrownByTheResume).as("what the resume threw").isNull());
+                awaitTheDeliveredEvents(delivered, "e1", "e1", "e2");
+                awaitTheStoredCheckpointOf(delivered.getLast());
+                assertTheSubscriptionStartedAgainAndRuns(logged, runningNode, 1);
+            }
+        }
+
+        @Test
+        void a_subscription_whose_checkpoint_another_node_moves_earlier_again_before_it_started_again_starts_again_from_the_later_move() {
+            try (LoggedByTheModel logged = new LoggedByTheModel()) {
+                // Given
+                ReactorDurableSubscriptionModel firstToRegister = anEarlierNodeRegisteredWhileStopped();
+                ReactorDurableSubscriptionModel earlierNode = anEarlierNodeRegisteredWhileStopped();
+                List<CloudEvent> delivered = new CopyOnWriteArrayList<>();
+                ReactorDurableSubscriptionModel runningNode = aNodeRunningTheId(eventSavingConfig(), null, recording(delivered));
+                theEarlierNodeMovesTheStoredCheckpointEarlier(earlierNode);
+                theReadToStartAgainFromIsHeldAfterTheRefusalOf("e1");
+
+                // When
+                theEarlierNodeMovesTheStoredCheckpointEarlier(firstToRegister);
+                holdingStorage.releaseTheHeldRead();
+                awaitTheRefusals(2);
+                eventStore.write("stream-e2", Flux.just(event("e2"))).block(TIMEOUT);
+
+                // Then
+                awaitTheDeliveredEvents(delivered, "e1", "e1", "e1", "e2");
+                awaitTheStoredCheckpointOf(delivered.getLast());
+                assertTheSubscriptionStartedAgainAndRuns(logged, runningNode, 2);
             }
         }
 
@@ -555,10 +722,13 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
         }
 
         private ReactorDurableSubscriptionModel aNodeRunningTheId(ReactorDurableSubscriptionModelConfig config, @Nullable SubscriptionFilter filter, Function<CloudEvent, Mono<Void>> action) {
-            ReactorDurableSubscriptionModel running = keep(new ReactorDurableSubscriptionModel(mongoModelWithShortBackoffs(), holdingStorage, config));
-            running.subscribe(SUBSCRIPTION_ID, filter, StartAt.subscriptionModelDefault(), action).waitUntilStarted().block(TIMEOUT);
+            return running(new ReactorDurableSubscriptionModel(mongoModelWithShortBackoffs(), holdingStorage, config), filter, action);
+        }
+
+        private ReactorDurableSubscriptionModel running(ReactorDurableSubscriptionModel node, @Nullable SubscriptionFilter filter, Function<CloudEvent, Mono<Void>> action) {
+            keep(node).subscribe(SUBSCRIPTION_ID, filter, StartAt.subscriptionModelDefault(), action).waitUntilStarted().block(TIMEOUT);
             await().atMost(TIMEOUT).until(() -> findStoredDocument() != null && holdingStorage.noSaveInFlight());
-            return running;
+            return node;
         }
 
         // The earlier node's start resolves its position at registration against the stored checkpoint, whose lineage
@@ -576,20 +746,44 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
             return movedTo;
         }
 
-        private void awaitTheEndOfTheRunOrAnotherStoredCheckpointThan(ReactorDurableSubscriptionModel runningNode, Checkpoint movedTo, Duration atMost) {
-            await().atMost(atMost).until(() -> !runningNode.isRunning(SUBSCRIPTION_ID)
-                    || !MongoCommons.calculateCheckpointFromMongoStreamPositionDocument(storedDocument()).equals(movedTo));
+        // The answer of the read is held, so what happens before it is released happens before the subscription starts again
+        private void theReadToStartAgainFromIsHeldAfterTheRefusalOf(String eventId) {
+            holdingStorage.holdTheAnswerOfTheNextRead();
+            eventStore.write("stream-" + eventId, Flux.just(event(eventId))).block(TIMEOUT);
+            assertAll(
+                    () -> assertThat(holdingStorage.readHeld()).as("whether the read of the checkpoint to start again from is held").isTrue(),
+                    () -> assertThat(holdingStorage.savesRefusedForTheirGeneration()).as("saves of the running node refused for their generation").isEqualTo(1));
+        }
+
+        private void awaitTheRefusals(int refusals) {
+            await().atMost(TIMEOUT).until(() -> holdingStorage.savesRefusedForTheirGeneration() >= refusals);
+        }
+
+        private void awaitTheDeliveredEvents(List<CloudEvent> delivered, String... eventIds) {
+            await().atMost(TIMEOUT).untilAsserted(() -> assertThat(delivered).as("the events the action received").extracting(CloudEvent::getId).containsExactly(eventIds));
+        }
+
+        private void awaitTheStoredCheckpointOf(CloudEvent event) {
+            Checkpoint position = CheckpointAwareCloudEvent.getCheckpointOrThrowIAE(event);
+            await().atMost(TIMEOUT).untilAsserted(() -> assertThat(storedCheckpoint()).as("the checkpoint stored once %s was delivered", event.getId()).isEqualTo(position));
+        }
+
+        private Checkpoint storedCheckpoint() {
+            return MongoCommons.calculateCheckpointFromMongoStreamPositionDocument(storedDocument());
+        }
+
+        private void letManyBackoffsPass() {
             await().pollDelay(MANY_BACKOFFS).atMost(MANY_BACKOFFS.plusSeconds(1)).until(() -> true);
         }
 
-        private void assertTheSaveWasRefusedAndTheEarlierCheckpointStays(LoggedByTheModel logged, ReactorDurableSubscriptionModel runningNode, Checkpoint movedTo) {
+        private void assertTheSubscriptionStartedAgainAndRuns(LoggedByTheModel logged, ReactorDurableSubscriptionModel runningNode, int refusals) {
             assertSoftly(softly -> {
-                softly.assertThat(MongoCommons.calculateCheckpointFromMongoStreamPositionDocument(storedDocument())).as("the stored checkpoint").isEqualTo(movedTo);
-                softly.assertThat(holdingStorage.savesRefusedForTheirGeneration()).as("saves of the running node refused for their generation").isEqualTo(1);
-                softly.assertThat(runningNode.isRunning(SUBSCRIPTION_ID)).as("whether the running node runs the id").isFalse();
-                softly.assertThat(logged.at(Level.ERROR)).as("the errors the model logged").containsExactly(ENDED);
-                softly.assertThat(logged.thrownWith(ENDED)).as("the refusal logged with the end of the delivery")
-                        .satisfiesExactly(refusal -> assertThat(refusal).isInstanceOf(NewerCheckpointRefusal.class).hasMessageContaining(SUBSCRIPTION_ID)
+                softly.assertThat(holdingStorage.savesRefusedForTheirGeneration()).as("saves of the running node refused for their generation").isEqualTo(refusals);
+                softly.assertThat(runningNode.isRunning(SUBSCRIPTION_ID)).as("whether the running node runs the id").isTrue();
+                softly.assertThat(logged.at(Level.ERROR)).as("the errors the model logged").isEmpty();
+                softly.assertThat(logged.at(Level.WARN)).as("the warnings the model logged").filteredOn(STARTS_AGAIN::equals).hasSize(refusals);
+                softly.assertThat(logged.thrownWith(STARTS_AGAIN)).as("the refusals logged with the start again").hasSize(refusals)
+                        .allSatisfy(refusal -> assertThat(refusal).isInstanceOf(NewerCheckpointRefusal.class).hasMessageContaining(SUBSCRIPTION_ID)
                                 .hasMessageContaining("another node moved its checkpoint to an earlier position"));
             });
         }
@@ -695,6 +889,20 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
         return CloudEventBuilder.v1().withId(id).withSource(URI.create("urn:test")).withType(type).withTime(OffsetDateTime.now()).build();
     }
 
+    // A proxy over every interface of the model, so the durable model treats it as it treats the model itself
+    private static CheckpointAwareSubscriptionModel recordingCancellations(ReactorMongoSubscriptionModel model, List<String> cancelled) {
+        return (CheckpointAwareSubscriptionModel) Proxy.newProxyInstance(model.getClass().getClassLoader(), model.getClass().getInterfaces(), (proxy, method, arguments) -> {
+            if (method.getName().equals("cancelSubscription")) {
+                cancelled.add((String) arguments[0]);
+            }
+            try {
+                return method.invoke(model, arguments);
+            } catch (InvocationTargetException e) {
+                throw e.getCause();
+            }
+        });
+    }
+
     // Hides that the model is a SubscriptionModel, so the durable model drives the feed itself and can keep a
     // subscription registered while stopped with the position of the feed at its registration
     private static final class FeedOnly implements CheckpointAwareSubscriptionModel {
@@ -721,7 +929,8 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
     }
 
     // The real storage, except that the next conditional delete is held once it applied, which is after the model has
-    // read the version in its condition and before the delete answers, and that a save of a given version is held
+    // read the version in its condition and before the delete answers, that a save of a given version is held, and that
+    // the answer of the next read can be held
     private static final class HoldingStorage implements CheckpointStorage {
         private final CheckpointStorage storage;
         private final CountDownLatch deleteApplied = new CountDownLatch(1);
@@ -732,6 +941,10 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
         private volatile boolean holdTheNextSave;
         private final CountDownLatch saveHeld = new CountDownLatch(1);
         private final Sinks.Empty<Void> heldSaveReleased = Sinks.empty();
+        private final AtomicBoolean holdTheNextRead = new AtomicBoolean();
+        private final CountDownLatch readHeld = new CountDownLatch(1);
+        private final Sinks.Empty<Void> heldReadReleased = Sinks.empty();
+        private final CountDownLatch heldReadCancelled = new CountDownLatch(1);
         private final AtomicInteger refusedSaves = new AtomicInteger();
         private final AtomicInteger savesSinceTheLastRefusal = new AtomicInteger();
         private final AtomicInteger savesRefusedForTheirGeneration = new AtomicInteger();
@@ -780,9 +993,37 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
             return versionTheDeleteRead.get();
         }
 
+        // The read answers once it has read, so a write made while it is held is not in the answer
+        private void holdTheAnswerOfTheNextRead() {
+            holdTheNextRead.set(true);
+        }
+
+        private boolean readHeld() {
+            try {
+                return readHeld.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
+            }
+        }
+
+        private void releaseTheHeldRead() {
+            heldReadReleased.tryEmitEmpty();
+        }
+
+        private boolean heldReadCancelled() {
+            try {
+                return heldReadCancelled.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
+            }
+        }
+
         private void release() {
             released.tryEmitEmpty();
             releaseTheHeldSave();
+            releaseTheHeldRead();
         }
 
         @Override
@@ -842,7 +1083,13 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
 
         @Override
         public Mono<Checkpoint> read(String subscriptionId) {
-            return storage.read(subscriptionId);
+            if (!holdTheNextRead.compareAndSet(true, false)) {
+                return storage.read(subscriptionId);
+            }
+            return storage.read(subscriptionId)
+                    .doOnSuccess(__ -> readHeld.countDown())
+                    .delayUntil(__ -> heldReadReleased.asMono())
+                    .doOnCancel(heldReadCancelled::countDown);
         }
 
         @Override

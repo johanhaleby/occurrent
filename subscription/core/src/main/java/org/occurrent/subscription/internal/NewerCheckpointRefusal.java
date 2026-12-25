@@ -45,16 +45,25 @@ public final class NewerCheckpointRefusal extends IllegalStateException {
      */
     public final String subscriptionId;
 
+    /**
+     * {@code true} for a refusal by a later stored generation, see {@link #ofGeneration}, and {@code false} for a
+     * refusal by a newer stored version, see {@link #of}. The durable model starts the run again from the stored
+     * checkpoint after a refusal by generation, and ends it after a refusal by version.
+     */
+    public final boolean byGeneration;
+
     private NewerCheckpointRefusal(CheckpointWriteConditionNotFulfilledException refusal, long storedVersion) {
         super(String.format("Checkpoint save for subscription %s was refused by a newer stored checkpoint. Condition was %s but stored version was %d, so another node holds a newer checkpoint for this id.",
                 refusal.subscriptionId, refusal.condition, storedVersion), refusal);
         this.subscriptionId = refusal.subscriptionId;
+        this.byGeneration = false;
     }
 
     private NewerCheckpointRefusal(String subscriptionId, long storedGeneration, long generation) {
         super(String.format("Checkpoint save for subscription %s was refused, since another node moved its checkpoint to an earlier position after this subscription started. The save was made under generation %d but generation %d is stored, and the stored checkpoint is left as that node wrote it.",
                 subscriptionId, generation, storedGeneration));
         this.subscriptionId = subscriptionId;
+        this.byGeneration = true;
     }
 
     /**
