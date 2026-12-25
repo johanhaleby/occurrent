@@ -111,12 +111,12 @@ class InMemorySagaStateStoreTest {
     }
 
     private boolean replayed(String sagaId, String quarantineId, SkippedInput replayed) {
-        return store.compareAndSaveReplayed(codec.encode(next(sagaId)), store.find(sagaId).orElseThrow().version(), quarantineId, replayed);
+        return store.compareAndSaveReplayed(codec.encode(next(sagaId)), store.find(sagaId).orElseThrow().version(), quarantineId, StoredSagaWithFirstSkippedInputKey.RecordKey.of(replayed));
     }
 
     private boolean replayedByCompletion(String sagaId, String quarantineId, SkippedInput replayed) {
         long version = store.find(sagaId).orElseThrow().version();
-        return store.compareAndSaveReplayed(codec.encode(completedEnvelope(sagaId, "a", version + 1, List.of())), version, quarantineId, replayed);
+        return store.compareAndSaveReplayed(codec.encode(completedEnvelope(sagaId, "a", version + 1, List.of())), version, quarantineId, StoredSagaWithFirstSkippedInputKey.RecordKey.of(replayed));
     }
 
     private boolean quarantineEnded(String sagaId, String quarantineId) {
@@ -932,7 +932,7 @@ class InMemorySagaStateStoreTest {
             instance("s1");
             skip("s1", "q1", new SkippedInput(0, "a@1", heldEvent("a@1")));
 
-            assertThatThrownBy(() -> store.compareAndSaveReplayed(unreadable("s1", 3), 2, "q1", new SkippedInput(0, "a@1", heldEvent("a@1")))).isInstanceOf(RuntimeException.class);
+            assertThatThrownBy(() -> store.compareAndSaveReplayed(unreadable("s1", 3), 2, "q1", new StoredSagaWithFirstSkippedInputKey.RecordKey(0, "a@1"))).isInstanceOf(RuntimeException.class);
 
             assertAll(
                     () -> assertThat(store.find("s1").orElseThrow().version()).isEqualTo(2),
@@ -945,7 +945,7 @@ class InMemorySagaStateStoreTest {
             skip("s1", "q1", new SkippedInput(0, "a@1", heldEvent("a@1")));
             skip("s1", "q1", new SkippedInput(1, "b@2", heldEvent("b@2")));
 
-            assertThatThrownBy(() -> store.compareAndSaveReplayed(unreadableCompleted("s1", 4), 3, "q1", new SkippedInput(0, "a@1", heldEvent("a@1")))).isInstanceOf(RuntimeException.class);
+            assertThatThrownBy(() -> store.compareAndSaveReplayed(unreadableCompleted("s1", 4), 3, "q1", new StoredSagaWithFirstSkippedInputKey.RecordKey(0, "a@1"))).isInstanceOf(RuntimeException.class);
 
             assertAll(
                     () -> assertThat(store.find("s1").orElseThrow().version()).isEqualTo(3),
@@ -984,7 +984,7 @@ class InMemorySagaStateStoreTest {
             skip("s1", "q1", new SkippedInput(0, "a@1", heldEvent("a@1")));
             StoredSaga written = codec.encode(next("s1"));
 
-            boolean saved = store.compareAndSaveReplayed(written, 7, "q1", new SkippedInput(0, "a@1", heldEvent("a@1")));
+            boolean saved = store.compareAndSaveReplayed(written, 7, "q1", new StoredSagaWithFirstSkippedInputKey.RecordKey(0, "a@1"));
 
             assertAll(
                     () -> assertThat(saved).isFalse(),

@@ -428,7 +428,7 @@ class SagaRefusesAnInputItCannotRecordTest {
         }
 
         @Override
-        public boolean compareAndSaveReplayed(StoredSaga saga, long expectedVersion, String quarantineId, SkippedInput replayed) {
+        public boolean compareAndSaveReplayed(StoredSaga saga, long expectedVersion, String quarantineId, StoredSagaWithFirstSkippedInputKey.RecordKey replayed) {
             writes.incrementAndGet();
             throw new IllegalStateException("the server refuses the transaction");
         }
