@@ -1314,7 +1314,7 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
     }
 
     @Override
-    public boolean compareAndSaveReplayed(StoredSaga saga, long expectedVersion, String quarantineId, SkippedInput replayed) {
+    public boolean compareAndSaveReplayed(StoredSaga saga, long expectedVersion, String quarantineId, StoredSagaWithFirstSkippedInputKey.RecordKey replayed) {
         return joiningCallersTransaction(() -> {
             Objects.requireNonNull(saga, "saga cannot be null");
             Objects.requireNonNull(replayed, "replayed cannot be null");

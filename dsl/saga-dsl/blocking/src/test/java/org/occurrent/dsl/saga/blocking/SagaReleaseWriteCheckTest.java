@@ -479,7 +479,7 @@ class SagaReleaseWriteCheckTest {
         }
 
         @Override
-        public boolean compareAndSaveReplayed(StoredSaga saga, long expectedVersion, String quarantineId, SkippedInput replayed) {
+        public boolean compareAndSaveReplayed(StoredSaga saga, long expectedVersion, String quarantineId, StoredSagaWithFirstSkippedInputKey.RecordKey replayed) {
             Runnable hook = beforeTheNextReplayedWrite;
             if (hook != null) {
                 beforeTheNextReplayedWrite = null;

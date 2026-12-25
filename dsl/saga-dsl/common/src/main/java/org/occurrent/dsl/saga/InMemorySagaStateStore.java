@@ -155,7 +155,7 @@ public final class InMemorySagaStateStore<S extends @Nullable Object> implements
     }
 
     @Override
-    public boolean compareAndSaveReplayed(StoredSaga saga, long expectedVersion, String quarantineId, SkippedInput replayed) {
+    public boolean compareAndSaveReplayed(StoredSaga saga, long expectedVersion, String quarantineId, StoredSagaWithFirstSkippedInputKey.RecordKey replayed) {
         requireNonNull(saga, "saga cannot be null");
         requireNonNull(quarantineId, "quarantineId cannot be null");
         requireNonNull(replayed, "replayed cannot be null");
@@ -173,7 +173,7 @@ public final class InMemorySagaStateStore<S extends @Nullable Object> implements
     }
 
     // Another seq for the key means the input was recorded again after a release applied the record it read
-    private static boolean isStillRecorded(Map<String, SkippedInput> records, SkippedInput replayed) {
+    private static boolean isStillRecorded(Map<String, SkippedInput> records, StoredSagaWithFirstSkippedInputKey.RecordKey replayed) {
         SkippedInput recorded = records.get(replayed.key());
         return recorded != null && recorded.seq() == replayed.seq();
     }
