@@ -2764,7 +2764,9 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
         }
         log.warn("Checkpoint save of subscription {} was refused, since another node moved its checkpoint to an earlier position. The subscription starts again from the checkpoint stored now, and the events after it are delivered again.",
                 subscriptionId, refusal);
-        Mono.defer(() -> storage.read(subscriptionId))
+        // A cancel of the id or a shutdown cancels the read, its retries and their delays, so a read that never answers
+        // keeps nothing of the subscription running
+        untilEnded(writer, Mono.defer(() -> storage.read(subscriptionId))
                 .contextWrite(writer.checkpointGeneration::putIn)
                 .retryWhen(Retry.from(retries -> retries.concatMap(retry -> {
                     // Read here, since Reactor reuses the signal once this returns
@@ -2774,8 +2776,8 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
                         return Mono.<Long>error(failure);
                     }
                     log.warn("Could not read the stored checkpoint of subscription {} to start it again from, on attempt {}. Trying again.", subscriptionId, failedAttempts, failure);
-                    return Mono.firstWithSignal(Mono.delay(retryAfter(failedAttempts)), shutDown.asMono().then(Mono.<Long>error(failure)));
-                })))
+                    return Mono.delay(retryAfter(failedAttempts));
+                }))))
                 .switchIfEmpty(Mono.error(() -> new IllegalStateException("No checkpoint of subscription " + subscriptionId + " is stored to start it again from")))
                 // A pause or a resume that passed to the wrapped model before the refusal has returned, so the state read
                 // there is the one it asked for
@@ -2888,8 +2890,8 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
             Sinks.Empty<Void> ended = Sinks.empty();
             Mono<Void> writeEnded = ended.asMono();
             synchronized (positionLock) {
-                // An overtaken writer belongs to a subscribe that a cancel ended before it was registered, so what it
-                // would write is a position of a subscription that no longer exists
+                // An overtaken writer belongs to a subscription that a cancel ended, so what it would write is a
+                // position of a subscription that no longer exists
                 if (writer.retired || writer.overtakenByCancel) {
                     return whenRetired;
                 }
@@ -3604,6 +3606,10 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
             cancelled = positionWriters.remove(subscriptionId);
             if (cancelled != null) {
                 cancelled.retired = true;
+                // Ends a read of the checkpoint to start again from after a refusal, see startAgainAfterRefusal. A
+                // subscribe that is still starting is overtaken below as well, and its second emit fails quietly.
+                cancelled.overtakenByCancel = true;
+                overtaken.add(cancelled);
                 // A subscription handed to the wrapped model that is being started there again, see
                 // startAgainInWrappedModel
                 Sinks.@Nullable Empty<Void> handingOver = cancelled.handingOver;
@@ -4577,7 +4583,8 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
         // own.
         private boolean retired;
         // Set by a cancel of the id while the subscribe was still reading where to start or handing the subscription
-        // over, after which none of its writes start, its action does not run and the subscribe ends
+        // over, after which none of its writes start, its action does not run and the subscribe ends. Set with retired
+        // as well on the writer a cancel removes from positionWriters.
         private boolean overtakenByCancel;
         // Set with retired, for a writer not retired already, by a shutdown of a model that hands its subscriptions to
         // a wrapped model, so a start again in the wrapped model that the shutdown ends fails with
@@ -4591,7 +4598,8 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
         // cancel in the wrapped model that a cancel or a shutdown which came meanwhile makes it send
         private Sinks.@Nullable Empty<Void> handingOver;
         // Fails with OvertakenByCancel once overtakenByCancel is set, which ends the read of the start position that
-        // the subscribe waits for before its hand-over
+        // the subscribe waits for before its hand-over, and the read of the checkpoint to start again from after a
+        // refusal, see startAgainAfterRefusal
         private final Sinks.Empty<Void> overtaken = Sinks.empty();
         // Set by a subscribe handed to the wrapped model from the subscription-model default, and ends once the start
         // position it was handed from is recorded, with the position to start it again from, if any, see

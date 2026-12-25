@@ -554,18 +554,35 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
 
                 // When
                 runningNode.cancelSubscription(SUBSCRIPTION_ID).block(TIMEOUT);
+                boolean readCancelledBeforeItAnswered = holdingStorage.heldReadCancelled();
                 holdingStorage.releaseTheHeldRead();
                 eventStore.write("stream-e2", Flux.just(event("e2"))).block(TIMEOUT);
                 letManyBackoffsPass();
 
                 // Then
                 assertSoftly(softly -> {
+                    softly.assertThat(readCancelledBeforeItAnswered).as("whether the cancel cancelled the read before it answered").isTrue();
                     softly.assertThat(delivered).as("the events the action of the cancelled subscription received").extracting(CloudEvent::getId).containsExactly("e1");
                     softly.assertThat(runningNode.isRunning(SUBSCRIPTION_ID)).as("whether the running node runs the id").isFalse();
                     softly.assertThat(wrapped.isRunning(SUBSCRIPTION_ID)).as("whether the wrapped model of the running node runs the id").isFalse();
                     softly.assertThat(logged.at(Level.ERROR)).as("the errors the model logged").isEmpty();
                 });
             }
+        }
+
+        @Test
+        void a_shutdown_ends_a_read_of_the_checkpoint_to_start_again_from_that_never_answers() {
+            // Given
+            ReactorDurableSubscriptionModel earlierNode = anEarlierNodeRegisteredWhileStopped();
+            ReactorDurableSubscriptionModel runningNode = running(new ReactorDurableSubscriptionModel(mongoModelWithShortBackoffs(), holdingStorage, eventSavingConfig()), null, recording(new CopyOnWriteArrayList<>()));
+            theEarlierNodeMovesTheStoredCheckpointEarlier(earlierNode);
+            theReadToStartAgainFromIsHeldAfterTheRefusalOf("e1");
+
+            // When
+            runningNode.shutdown();
+
+            // Then
+            assertThat(holdingStorage.heldReadCancelled()).as("whether the shutdown cancelled the read that never answers").isTrue();
         }
 
         @Test
@@ -904,6 +921,7 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
         private final AtomicBoolean holdTheNextRead = new AtomicBoolean();
         private final CountDownLatch readHeld = new CountDownLatch(1);
         private final Sinks.Empty<Void> heldReadReleased = Sinks.empty();
+        private final CountDownLatch heldReadCancelled = new CountDownLatch(1);
         private final AtomicInteger refusedSaves = new AtomicInteger();
         private final AtomicInteger savesSinceTheLastRefusal = new AtomicInteger();
         private final AtomicInteger savesRefusedForTheirGeneration = new AtomicInteger();
@@ -968,6 +986,15 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
 
         private void releaseTheHeldRead() {
             heldReadReleased.tryEmitEmpty();
+        }
+
+        private boolean heldReadCancelled() {
+            try {
+                return heldReadCancelled.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
+            }
         }
 
         private void release() {
@@ -1038,7 +1065,8 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
             }
             return storage.read(subscriptionId)
                     .doOnSuccess(__ -> readHeld.countDown())
-                    .delayUntil(__ -> heldReadReleased.asMono());
+                    .delayUntil(__ -> heldReadReleased.asMono())
+                    .doOnCancel(heldReadCancelled::countDown);
         }
 
         @Override
