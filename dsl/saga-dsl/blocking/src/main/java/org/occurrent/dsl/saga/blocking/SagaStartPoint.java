@@ -36,13 +36,16 @@ import org.slf4j.LoggerFactory;
 
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 
 /**
  * Tells the events a saga's subscription delivers before the saga's start point from the live ones, as
  * {@link SagaStateStoreActivations} describes. A delivery between a catch-up's start and the end of its history read is
  * history while the store records {@link SagaActivation#HISTORY}. Every other delivery is live. The end of the history
- * read records {@link SagaActivation#LIVE}, and a delivery outside a history read records it too if nothing has yet, so
- * every catch-up after that delivers live events only, whether or not a live event arrived before a restart.
+ * read starts the write of {@link SagaActivation#LIVE} on the executor {@link #goLiveOn} names, and a delivery outside a
+ * history read records it too if nothing has yet, so every catch-up after that delivers live events only, whether or
+ * not a live event arrived before a restart.
  * <p>
  * A held or skipped record keeps an event of the history with {@link #HISTORY_EXTENSION} on it, so the runner still
  * applies it as history when it applies the record long after the start point. {@link #classify} takes the extension
@@ -67,6 +70,8 @@ final class SagaStartPoint implements CatchupListener {
     // The catch-up whose history read is still delivering, null outside one
     private volatile @Nullable Object replayingHistory;
     private volatile boolean historyWasRead;
+    // Where the go-live write runs once the history is read, null until the runner wires its poller in
+    private volatile @Nullable Executor goLiveExecutor;
 
     private SagaStartPoint(String subscriptionId, @Nullable SagaStateStoreActivations activations, boolean appliesHistory, boolean live) {
         this.subscriptionId = subscriptionId;
@@ -110,22 +115,45 @@ final class SagaStartPoint implements CatchupListener {
     }
 
     /**
-     * Records the saga live as soon as the history is read, so a saga stopped before its first live delivery doesn't
-     * read an event written while it was down as history on restart. A failed write is retried by the next delivery,
-     * which fails with it, and by every poll of the saga's timers.
+     * Starts recording the saga live on the executor {@link #goLiveOn} names and returns without waiting for the store,
+     * so a slow store doesn't hold up the catch-up. A saga stopped before its first live delivery then doesn't read an
+     * event written while it was down as history on restart. A failed write is retried by the next delivery, which
+     * fails with it, and by every poll of the saga's timers.
      */
     @Override
     public void historyRead(Object episode) {
         if (replayingHistory == episode) {
             historyWasRead = true;
             replayingHistory = null;
-            retryGoingLive();
+            handOffGoingLive();
+        }
+    }
+
+    /**
+     * Writes the record of the saga going live on {@code executor} from now on, and starts that write at once when the
+     * history is already read.
+     */
+    void goLiveOn(Executor executor) {
+        goLiveExecutor = executor;
+        handOffGoingLive();
+    }
+
+    // Both historyRead and goLiveOn can submit the write when they race, and the second one finds the saga live
+    private void handOffGoingLive() {
+        Executor executor = goLiveExecutor;
+        if (executor == null || live || !historyWasRead) {
+            return;
+        }
+        try {
+            executor.execute(this::retryGoingLive);
+        } catch (RejectedExecutionException e) {
+            log.debug("Saga '{}' is closed, so it records that it went live on its next start instead.", subscriptionId);
         }
     }
 
     /**
      * Records the saga live when the history is read and the record is still missing. Never throws, so the timer poller
-     * can call it on every tick.
+     * can call it on every tick, and a failed write is tried again on the next tick and the next delivery.
      */
     void retryGoingLive() {
         // Not before a history read ends, since a catch-up can tell this it started after the first tick

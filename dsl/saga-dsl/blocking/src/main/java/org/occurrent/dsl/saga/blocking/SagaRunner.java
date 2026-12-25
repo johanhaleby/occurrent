@@ -329,6 +329,8 @@ public final class SagaRunner<E, C> {
         final @Nullable String holderId;
         final Runnable pollTask;
         ScheduledExecutorService poller = Executors.newSingleThreadScheduledExecutor(daemonThreadFactory("occurrent-saga-timer-" + subscriptionId));
+        // The go-live write runs here rather than on the catch-up's thread, and close() lets it finish
+        startPoint.goLiveOn(poller);
         if (strategy != null) {
             String key = timerLeaseKey(subscriptionId);
             String holder = UUID.randomUUID().toString();

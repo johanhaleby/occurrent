@@ -56,6 +56,8 @@ import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
 import org.occurrent.subscription.push.blocking.CatchupThenPushSubscriptionModel;
 import org.occurrent.subscription.push.blocking.PushSubscriptionModel;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.net.URI;
 import java.time.Duration;
 import java.time.Instant;
@@ -827,6 +829,97 @@ class SagaRunnerTest {
 
             // Then
             awaitIssued("an event written while the saga was down is not history", "onStart offline", "placed offline");
+        }
+
+        @Test
+        void a_catch_up_is_told_its_history_is_read_without_waiting_for_the_store_to_record_the_saga_live() throws InterruptedException {
+            // Given a store that doesn't finish recording the saga live until it is released
+            writeHistory("old", new OrderPlaced("e1", "old"));
+            CountDownLatch recordingLive = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            ManualCatchUpModel model = new ManualCatchUpModel();
+            SagaSubscription subscription = SagaRunner.<OrderEvent, String>agnostic(model, converter)
+                    .run(SAGA_ID, saga(), storeThatHoldsGoingLive(recordingLive, release), issued::add, null, FAST_POLL_CONFIG.applyHistoryWithoutEffects());
+            subscriptionsToClose.add(subscription);
+            CountDownLatch catchUpReturned = new CountDownLatch(1);
+            Thread catchUp = new Thread(() -> {
+                model.replayHistory(storedEvent("old"));
+                catchUpReturned.countDown();
+            });
+
+            try {
+                // When
+                catchUp.start();
+
+                // Then
+                assertThat(catchUpReturned.await(5, TimeUnit.SECONDS)).as("the catch-up is not held up by the store").isTrue();
+                model.handOver();
+                assertThat(recordingLive.await(5, TimeUnit.SECONDS)).as("control: the timer poll records the saga live, and the store is holding it").isTrue();
+            } finally {
+                release.countDown();
+                catchUp.join(Duration.ofSeconds(10));
+                subscription.close();
+            }
+        }
+
+        @Test
+        void a_close_while_the_saga_is_recording_that_it_went_live_waits_for_that_write() throws InterruptedException {
+            // Given a catch-up that has read its history, and a store holding the write that records the saga live
+            writeHistory("old", new OrderPlaced("e1", "old"));
+            CountDownLatch recordingLive = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            ManualCatchUpModel model = new ManualCatchUpModel();
+            // No timer poll comes due during the test, so no poll can be what records the saga live
+            SagaRunnerConfig noPoll = SagaRunnerConfig.defaults().withTimerPollInterval(Duration.ofHours(1)).applyHistoryWithoutEffects();
+            SagaSubscription subscription = SagaRunner.<OrderEvent, String>agnostic(model, converter)
+                    .run(SAGA_ID, saga(), storeThatHoldsGoingLive(recordingLive, release), issued::add, null, noPoll);
+            subscriptionsToClose.add(subscription);
+            model.replayHistory(storedEvent("old"));
+            boolean writeStarted = recordingLive.await(5, TimeUnit.SECONDS);
+            CountDownLatch closeReturned = new CountDownLatch(1);
+            Thread closing = new Thread(() -> {
+                subscription.close();
+                closeReturned.countDown();
+            });
+
+            // When close starts while the write is held, and the write is released within the time close waits
+            boolean returnedWhileHeld;
+            try {
+                closing.start();
+                returnedWhileHeld = closeReturned.await(500, TimeUnit.MILLISECONDS);
+            } finally {
+                release.countDown();
+            }
+            boolean returnedAfterRelease = closeReturned.await(10, TimeUnit.SECONDS);
+
+            // Then
+            assertAll(
+                    () -> assertThat(writeStarted).as("the write recording the saga live started without a timer poll").isTrue(),
+                    () -> assertThat(returnedWhileHeld).as("close waits for the write").isFalse(),
+                    () -> assertThat(returnedAfterRelease).as("close returns once the write is done").isTrue(),
+                    () -> assertThat(((SagaStateStoreActivations) store).activate(SAGA_ID)).as("the saga is recorded live when close has returned")
+                            .isEqualTo(SagaStateStoreActivations.SagaActivation.LIVE)
+            );
+        }
+
+        // The in-memory store with every capability it has, except that goLive waits until released
+        @SuppressWarnings("unchecked")
+        private SagaStateStore<OrderState> storeThatHoldsGoingLive(CountDownLatch entered, CountDownLatch release) {
+            return (SagaStateStore<OrderState>) Proxy.newProxyInstance(getClass().getClassLoader(),
+                    new Class<?>[]{SagaStateStore.class, SagaStateStoreQueries.class, SagaStateStoreActivations.class, SagaStateStoreSkippedInputs.class},
+                    (proxy, method, args) -> {
+                        if (method.getName().equals("goLive")) {
+                            entered.countDown();
+                            if (!release.await(30, TimeUnit.SECONDS)) {
+                                throw new IllegalStateException("goLive was never released");
+                            }
+                        }
+                        try {
+                            return method.invoke(store, args);
+                        } catch (InvocationTargetException e) {
+                            throw e.getCause();
+                        }
+                    });
         }
 
         @Test
