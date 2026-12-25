@@ -35,6 +35,7 @@ import org.slf4j.LoggerFactory;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -44,8 +45,11 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.Supplier;
 
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.junit.jupiter.api.Assertions.assertAll;
 
 // A cancel marks the question for the present of a run that is about to ask for it again, and the run gives up on the
 // present once it finds the mark. Nothing lets a test stop a cancel between that mark and the removal of the
@@ -110,9 +114,98 @@ class ChangeStreamSubscriptionsCancelRefusesNoStartTest {
         assertThat(model.startFailure.get().get()).isNotInstanceOf(UnsupportedStartAtException.class).hasMessage("Subscription \"id\" was cancelled before it started.");
     }
 
+    // The run of the resume is interrupted while the subscribe still asks for the present, which holds it paused. The
+    // map delays that run's change of its entry until the woken resume has asked about its refusal, or for a second
+    @Test
+    void a_resume_woken_by_a_hold_finds_the_subscription_held_paused_for_its_refusal() throws Exception {
+        // Given
+        CountDownLatch subscribeAsking = new CountDownLatch(1);
+        CountDownLatch subscribeAnswered = new CountDownLatch(1);
+        CountDownLatch resumeHasAsked = new CountDownLatch(1);
+        UnreachableModel model = new UnreachableModel(() -> {
+            subscribeAsking.countDown();
+            awaitOrFail(subscribeAnswered);
+        });
+        ChangeStreamSubscriptions subscriptions = new ChangeStreamSubscriptions(new Object(), model, ChangeStreamSubscriptionsCancelRefusesNoStartTest.class,
+                LoggerFactory.getLogger(ChangeStreamSubscriptionsCancelRefusesNoStartTest.class), TimeRepresentation.RFC_3339_STRING, RetryStrategy.none(), false, null, null, true);
+        heldIn(subscriptions, new RegistrationsKeepingARunUntilAsked(model.run, resumeHasAsked));
+        // The subscribe throws once MongoDB answers it, which is after the asserted values are read
+        Thread subscribing = new Thread(() -> catchThrowable(() -> subscriptions.subscribe("id", List::of, StartAt.now(), __ -> {
+        }, true)), "subscribe of the subscription");
+        subscribing.start();
+        assertThat(subscribeAsking.await(WAIT_SECONDS, SECONDS)).isTrue();
+        Subscription resumed = subscriptions.resumeSubscription("id", null);
+
+        // When
+        model.run.get().interrupt();
+        Throwable thrown = catchThrowable(() -> resumed.waitUntilStarted(Duration.ofSeconds(WAIT_SECONDS)));
+        boolean heldForIt = thrown instanceof UnsupportedStartAtException refusal && subscriptions.isHeldPausedFor("id", refusal);
+        resumeHasAsked.countDown();
+        subscribeAnswered.countDown();
+        awaitTheEndOf(model.run.get());
+        awaitTheEndOf(subscribing);
+
+        // Then
+        assertAll(
+                () -> assertThat(thrown).isInstanceOf(UnsupportedStartAtException.class),
+                () -> assertThat(heldForIt).as("isHeldPausedFor the refusal the woken resume got").isTrue());
+    }
+
+    // The run of the resume is interrupted while the subscribe still asks for the present, which holds it paused. The
+    // map keeps that run right after it replaces its registration, until the handle has been asked, or for a second
+    @Test
+    void a_handle_that_finds_the_run_no_longer_running_reads_the_refusal_of_the_hold() throws Exception {
+        // Given
+        CountDownLatch subscribeAsking = new CountDownLatch(1);
+        CountDownLatch subscribeAnswered = new CountDownLatch(1);
+        CountDownLatch runHasLeft = new CountDownLatch(1);
+        CountDownLatch handleHasBeenAsked = new CountDownLatch(1);
+        UnreachableModel model = new UnreachableModel(() -> {
+            subscribeAsking.countDown();
+            awaitOrFail(subscribeAnswered);
+        });
+        ChangeStreamSubscriptions subscriptions = new ChangeStreamSubscriptions(new Object(), model, ChangeStreamSubscriptionsCancelRefusesNoStartTest.class,
+                LoggerFactory.getLogger(ChangeStreamSubscriptionsCancelRefusesNoStartTest.class), TimeRepresentation.RFC_3339_STRING, RetryStrategy.none(), false, null, null, true);
+        RegistrationsKeepingARunThatLeft registrations = new RegistrationsKeepingARunThatLeft(model.run, runHasLeft, handleHasBeenAsked);
+        heldIn(subscriptions, registrations);
+        // The subscribe throws once MongoDB answers it, which is after the asserted values are read
+        Thread subscribing = new Thread(() -> catchThrowable(() -> subscriptions.subscribe("id", List::of, StartAt.now(), __ -> {
+        }, true)), "subscribe of the subscription");
+        subscribing.start();
+        assertThat(subscribeAsking.await(WAIT_SECONDS, SECONDS)).isTrue();
+        Subscription resumed = subscriptions.resumeSubscription("id", null);
+
+        // When
+        model.run.get().interrupt();
+        assertThat(runHasLeft.await(WAIT_SECONDS, SECONDS)).isTrue();
+        boolean running = subscriptions.isRunning("id");
+        Throwable thrown = catchThrowable(() -> resumed.waitUntilStarted(Duration.ZERO));
+        handleHasBeenAsked.countDown();
+        subscribeAnswered.countDown();
+        awaitTheEndOf(model.run.get());
+        awaitTheEndOf(subscribing);
+
+        // Then
+        assertAll(
+                () -> assertThat(registrations.askedWhileKept).as("both were asked while the run was kept").isTrue(),
+                () -> assertThat(running).as("isRunning once the run replaced its registration").isFalse(),
+                () -> assertThat(thrown).as("what waitUntilStarted threw once the run was no longer running")
+                        .isInstanceOf(UnsupportedStartAtException.class));
+    }
+
     private static final class UnreachableModel implements Model {
         private final AtomicReference<Thread> run = new AtomicReference<>();
         private final AtomicReference<Supplier<RuntimeException>> startFailure = new AtomicReference<>();
+        private final Runnable beforeItFails;
+
+        private UnreachableModel() {
+            this(() -> {
+            });
+        }
+
+        private UnreachableModel(Runnable beforeItFails) {
+            this.beforeItFails = beforeItFails;
+        }
 
         @Override
         public ChangeStreamIterable<Document> watch(List<Bson> pipeline) {
@@ -121,6 +214,7 @@ class ChangeStreamSubscriptionsCancelRefusesNoStartTest {
 
         @Override
         public Document runCommand(Document command) {
+            beforeItFails.run();
             throw new IllegalStateException("MongoDB is unreachable");
         }
 
@@ -143,7 +237,85 @@ class ChangeStreamSubscriptionsCancelRefusesNoStartTest {
         @Override
         public Subscription subscription(String subscriptionId, CountDownLatch started, Supplier<RuntimeException> startFailure) {
             this.startFailure.set(startFailure);
-            return null;
+            return new WaitingHandle(subscriptionId, started, startFailure);
+        }
+    }
+
+    // Waits as the handle of the native driver's model does
+    private record WaitingHandle(String id, CountDownLatch started, Supplier<RuntimeException> startFailure) implements Subscription {
+        @Override
+        public boolean waitUntilStarted(Duration timeout) {
+            try {
+                boolean released = started.await(timeout.toMillis(), MILLISECONDS);
+                RuntimeException failure = startFailure.get();
+                if (failure != null) {
+                    throw failure;
+                }
+                return released;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
+            }
+        }
+    }
+
+    // Delays the run thread's replacement of its own entry until asked opens, for at most a second. A run that wakes
+    // the resume only after the replacement always waits the full second
+    private static final class RegistrationsKeepingARunUntilAsked extends ConcurrentHashMap<String, Object> {
+        private final AtomicReference<Thread> run;
+        private final CountDownLatch asked;
+
+        private RegistrationsKeepingARunUntilAsked(AtomicReference<Thread> run, CountDownLatch asked) {
+            this.run = run;
+            this.asked = asked;
+        }
+
+        @Override
+        public boolean replace(String key, Object oldValue, Object newValue) {
+            if (Thread.currentThread() == run.get()) {
+                awaitForASecondKeepingTheInterrupt(asked);
+            }
+            return super.replace(key, oldValue, newValue);
+        }
+
+        // The run is interrupted here, and an await on an interrupted thread throws at once
+        private static void awaitForASecondKeepingTheInterrupt(CountDownLatch latch) {
+            boolean interrupted = Thread.interrupted();
+            try {
+                latch.await(1, SECONDS);
+            } catch (InterruptedException e) {
+                throw new IllegalStateException(e);
+            } finally {
+                if (interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
+    }
+
+    // Keeps the run thread right after it replaces its registration, counting left down, until asked opens or a second
+    // has passed
+    private static final class RegistrationsKeepingARunThatLeft extends ConcurrentHashMap<String, Object> {
+        private final AtomicReference<Thread> run;
+        private final CountDownLatch left;
+        private final CountDownLatch asked;
+        private final AtomicBoolean askedWhileKept = new AtomicBoolean();
+
+        private RegistrationsKeepingARunThatLeft(AtomicReference<Thread> run, CountDownLatch left, CountDownLatch asked) {
+            this.run = run;
+            this.left = left;
+            this.asked = asked;
+        }
+
+        @Override
+        public boolean replace(String key, Object oldValue, Object newValue) {
+            boolean replaced = super.replace(key, oldValue, newValue);
+            if (Thread.currentThread() == run.get()) {
+                left.countDown();
+                RegistrationsKeepingARunUntilAsked.awaitForASecondKeepingTheInterrupt(asked);
+                askedWhileKept.set(asked.getCount() == 0);
+            }
+            return replaced;
         }
     }
 
