@@ -281,7 +281,8 @@ public class MongoLeaseCompetingConsumerStrategySupport {
         ConsumerState[] registered = new ConsumerState[1];
         long own = inConsumerLock(competingConsumer, () -> {
             ConsumerState mapped = competingConsumers.get(competingConsumer);
-            Optional<ListenerLock> lock = MongoListenerLockService.acquireOrRefreshFor(collection, retryStrategy, whileAcquiring, leaseTime, subscriptionId, subscriberId, clock);
+            // A register takes the lease also while acquiring is stopped
+            Optional<ListenerLock> lock = MongoListenerLockService.acquireOrRefreshFor(collection, retryStrategy, whileAcquiring, leaseTime, subscriptionId, subscriberId, clock, () -> false);
             // Reused when mapped, so a prohibition its record still owes is not lost with it. Put only once its status is
             // set, since fencingToken reads the status of every consumer in the map.
             ConsumerState c = mapped == null ? new ConsumerState(competingConsumer) : mapped;
@@ -555,8 +556,9 @@ public class MongoLeaseCompetingConsumerStrategySupport {
      * while this node holds it, and once it is lost no round takes it again until
      * {@link #resumeAcquiringLease(String, String)} or an unregister of the consumer. A register still tries to take it.
      * Never waits for the consumer's lock, which a register or a round can hold across MongoDB calls and their retries,
-     * also for another consumer on the same stripe. A round acquiring for the consumer when this is called looks for the
-     * stop again once it has the lease, and gives the lease up when it finds it, see refreshOne.
+     * also for another consumer on the same stripe. A round already taking the lease when this is called takes it in no
+     * later attempt. It keeps a lease an earlier attempt took, since MongoDB may have granted it before the stop, and
+     * that lease then goes when the consumer is unregistered or released, see refreshOne.
      */
     public void stopAcquiringLease(String subscriptionId, String subscriberId) {
         logDebug("Stopping to acquire the lease (subscriberId={}, subscriptionId={})", subscriberId, subscriptionId);
@@ -680,15 +682,14 @@ public class MongoLeaseCompetingConsumerStrategySupport {
             }
             case LOCK_NOT_ACQUIRED -> {
                 if (acquiring && !notAcquiring.contains(cc)) {
-                    Optional<ListenerLock> lock = MongoListenerLockService.acquireOrRefreshFor(collection, cappedRetryStrategy, whileRunning, leaseTime, cc.subscriptionId, cc.subscriberId, clock);
-                    if (lock.isPresent() && notAcquiring.contains(cc)) {
-                        // Stopped while the lease was being taken, and the stop takes no lease this node doesn't hold.
-                        // After a removal that fails the lease expires, since no round acquires or extends it now
-                        logDebug("Giving up a lease acquired after acquiring it was stopped (subscriberId={}, subscriptionId={})", cc.subscriberId, cc.subscriptionId);
-                        MongoListenerLockService.remove(collection, cappedRetryStrategy, whileRunning, cc.subscriptionId, cc.subscriberId);
-                    } else {
-                        recordLease(c, status, lock);
-                    }
+                    // Looks for the stop again before every attempt, so a retry after a stop takes no lease. It only
+                    // extends one an earlier attempt may have taken without its reply arriving. That lease is
+                    // recorded, since MongoDB may have granted it before the stop, while the delivery the stop waits
+                    // for still runs, so removing it here would let another node deliver the same events. The model
+                    // gives it up once that delivery has ended
+                    Optional<ListenerLock> lock = MongoListenerLockService.acquireOrRefreshFor(collection, cappedRetryStrategy, whileRunning, leaseTime, cc.subscriptionId, cc.subscriberId, clock,
+                            () -> !acquiring || notAcquiring.contains(cc));
+                    recordLease(c, status, lock);
                 } else {
                     logDebug("Not acquiring a lease once acquiring has stopped (subscriberId={}, subscriptionId={})", cc.subscriberId, cc.subscriptionId);
                 }

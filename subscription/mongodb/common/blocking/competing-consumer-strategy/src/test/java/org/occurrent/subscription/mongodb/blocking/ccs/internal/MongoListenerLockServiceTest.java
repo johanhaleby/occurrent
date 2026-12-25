@@ -85,7 +85,7 @@ class MongoListenerLockServiceTest {
     }
 
     private ListenerLock acquire(String subscriberId) {
-        return MongoListenerLockService.acquireOrRefreshFor(locks, RetryStrategy.none(), __ -> true, LEASE, SUBSCRIPTION, subscriberId, System::nanoTime)
+        return MongoListenerLockService.acquireOrRefreshFor(locks, RetryStrategy.none(), __ -> true, LEASE, SUBSCRIPTION, subscriberId, System::nanoTime, () -> false)
                 .orElseThrow(() -> new IllegalStateException("Expected " + subscriberId + " to acquire the lock"));
     }
 

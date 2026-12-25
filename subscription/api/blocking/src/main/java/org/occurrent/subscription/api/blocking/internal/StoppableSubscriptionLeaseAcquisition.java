@@ -34,8 +34,9 @@ public interface StoppableSubscriptionLeaseAcquisition {
 
     /**
      * Stops taking the lease of the given consumer while this node doesn't hold it. A lease this node holds goes on
-     * being renewed until it is lost, released or unregistered. A register of the consumer still tries to take the
-     * lease, and an unregister ends the stop. Calling it again does nothing more.
+     * being renewed until it is lost, released or unregistered, and so does a lease that an attempt already under way
+     * when this is called gets. A register of the consumer still tries to take the lease, and an unregister ends the
+     * stop. Calling it again does nothing more.
      *
      * @param subscriptionId The id of the subscription
      * @param subscriberId   The id of the subscriber
