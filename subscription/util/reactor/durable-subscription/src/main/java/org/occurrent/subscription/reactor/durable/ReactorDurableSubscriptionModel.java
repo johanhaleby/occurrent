@@ -2787,12 +2787,13 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
     }
 
     // Ends a start again after a refusal that failed, as endUnsettled ends a start again from a recorded position. A
-    // cancel or a shutdown that retired the fresh writer ended it, and there is nothing to log then.
+    // cancel or a shutdown that retired the fresh writer ended it, and there is nothing to log then. A shutdown cancels
+    // nothing in the wrapped model, since a cancel there can delete the checkpoint it stores.
     private void endStartAgainAfterRefusal(SubscriptionModel delegate, String subscriptionId, PositionWriter writer, KeptLifecycle kept, Throwable failure) {
         final boolean registered;
         synchronized (positionLock) {
             writer.retired = true;
-            registered = positionWriters.remove(subscriptionId, writer);
+            registered = !shutdown && positionWriters.remove(subscriptionId, writer);
             if (registered) {
                 delegatedSubscriptionIds.remove(subscriptionId);
             }

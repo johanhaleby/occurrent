@@ -62,6 +62,8 @@ import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.net.URI;
 import java.time.Duration;
 import java.time.OffsetDateTime;
@@ -571,18 +573,25 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
         }
 
         @Test
-        void a_shutdown_ends_a_read_of_the_checkpoint_to_start_again_from_that_never_answers() {
+        void a_shutdown_during_a_read_of_the_checkpoint_to_start_again_from_ends_the_read_without_cancelling_in_the_wrapped_model() {
             // Given
             ReactorDurableSubscriptionModel earlierNode = anEarlierNodeRegisteredWhileStopped();
-            ReactorDurableSubscriptionModel runningNode = running(new ReactorDurableSubscriptionModel(mongoModelWithShortBackoffs(), holdingStorage, eventSavingConfig()), null, recording(new CopyOnWriteArrayList<>()));
+            List<String> cancelledInTheWrappedModel = new CopyOnWriteArrayList<>();
+            CheckpointAwareSubscriptionModel wrapped = recordingCancellations(mongoModelWithShortBackoffs(), cancelledInTheWrappedModel);
+            ReactorDurableSubscriptionModel runningNode = running(new ReactorDurableSubscriptionModel(wrapped, holdingStorage, eventSavingConfig()), null, recording(new CopyOnWriteArrayList<>()));
             theEarlierNodeMovesTheStoredCheckpointEarlier(earlierNode);
             theReadToStartAgainFromIsHeldAfterTheRefusalOf("e1");
+            Checkpoint storedBeforeTheShutdown = holdingStorage.read(SUBSCRIPTION_ID).block(TIMEOUT);
 
             // When
             runningNode.shutdown();
 
             // Then
-            assertThat(holdingStorage.heldReadCancelled()).as("whether the shutdown cancelled the read that never answers").isTrue();
+            assertSoftly(softly -> {
+                softly.assertThat(holdingStorage.heldReadCancelled()).as("whether the shutdown cancelled the read that never answers").isTrue();
+                softly.assertThat(cancelledInTheWrappedModel).as("the subscriptions the shutdown cancelled in the wrapped model").isEmpty();
+                softly.assertThat(holdingStorage.read(SUBSCRIPTION_ID).block(TIMEOUT)).as("the checkpoint stored after the shutdown").isNotNull().isEqualTo(storedBeforeTheShutdown);
+            });
         }
 
         @Test
@@ -878,6 +887,20 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
 
     private static CloudEvent eventOfType(String id, String type) {
         return CloudEventBuilder.v1().withId(id).withSource(URI.create("urn:test")).withType(type).withTime(OffsetDateTime.now()).build();
+    }
+
+    // A proxy over every interface of the model, so the durable model treats it as it treats the model itself
+    private static CheckpointAwareSubscriptionModel recordingCancellations(ReactorMongoSubscriptionModel model, List<String> cancelled) {
+        return (CheckpointAwareSubscriptionModel) Proxy.newProxyInstance(model.getClass().getClassLoader(), model.getClass().getInterfaces(), (proxy, method, arguments) -> {
+            if (method.getName().equals("cancelSubscription")) {
+                cancelled.add((String) arguments[0]);
+            }
+            try {
+                return method.invoke(model, arguments);
+            } catch (InvocationTargetException e) {
+                throw e.getCause();
+            }
+        });
     }
 
     // Hides that the model is a SubscriptionModel, so the durable model drives the feed itself and can keep a
