@@ -30,9 +30,10 @@ import java.util.Map;
  * for the products it builds.
  * <p>
  * Spring calls a post-processor before a factory's own initialization but none before its {@code getObject}, so the
- * boundary belongs to the creation of the factory. A product never takes a boundary read after its {@code getObject}
- * started, so a write the factory or {@code getObject} makes, or one made on another thread meanwhile, reaches it. It
- * can get events written before it was built, and which ones depends on its factory:
+ * boundary belongs to the creation of the factory. Apart from one case with a prototype factory, described below, a
+ * product never takes a boundary read after its {@code getObject} started, so a write the factory or
+ * {@code getObject} makes, or one made on another thread meanwhile, reaches it. It can get events written before it was
+ * built, and which ones depends on its factory:
  * <ul>
  *     <li>A singleton or scoped factory's product takes the boundary that factory read. When the product is built in
  *     the {@code getBean} call that created the factory, that's every event written from that call on. When the factory
@@ -40,12 +41,18 @@ import java.util.Map;
  *     factory whose products aren't cached, it's also every event written between the factory's creation and the
  *     product's.</li>
  *     <li>A prototype factory is created in the same call as its product. The product takes the boundary of the oldest
- *     factory under its bean name that was created on its thread and hasn't been claimed by a product. An older one
- *     that was garbage collected is left out, but its own factory counts even then, since nothing holds a prototype
- *     factory once its {@code getObject} has returned. So that boundary is never later than its own. It's earlier
- *     when an older one is still there, which is the factory whose {@code getObject} asked for this product under its
- *     own name, one asked for with {@code getBean} of the factory itself, or one whose creation failed and that isn't
- *     collected yet. The product then also gets every event written since that older factory was created.</li>
+ *     factory under its bean name that was created on its thread and hasn't been claimed by a product, collected or
+ *     not, since the JVM can collect a prototype factory once its {@code getObject} no longer uses it. A claim can't
+ *     tell which factory is the product's own, as its {@code getObject} can create a newer one with {@code getBean} of
+ *     the factory itself, which makes no product, so it removes the newest. Its boundary is the product's own when its
+ *     factory is the oldest one left. It's earlier when an older one is still there, which is the factory whose
+ *     {@code getObject} asked for this product under its own name, one asked for with {@code getBean} of the factory
+ *     itself, or one whose creation failed, and the product then also gets every event written since that older
+ *     factory was created. When the only factories left after a claim are collected, they're dropped, and a product
+ *     whose factory was one of them starts at the boundary of the context, which is earlier still. The exception is a
+ *     {@code getObject} that, after such a drop, creates another factory under the name that no product claims, with
+ *     {@code getBean} of the factory itself or a creation that fails. Its product then takes the boundary of that newer
+ *     factory, which is later than its own.</li>
  * </ul>
  * A new prototype factory reads its boundary with {@link #newestUnclaimedLiveStart(String)} as the earliest the event
  * store may return, so of those factories the oldest is the earliest even when two reads of the store could go back,
@@ -56,12 +63,14 @@ import java.util.Map;
  * <p>
  * Keyed by the factory instance and held weakly, so a factory whose creation failed, or a prototype factory whose
  * product is built, isn't kept alive by this class. A boundary looked up by its factory goes at the next access after
- * the factory is collected. A prototype factory's boundary is also kept with the factory on its thread, until its
- * product claims it or the next factory created under its name on that thread finds the factory collected.
+ * the factory is collected. A prototype factory's boundary is also kept with the factory on its thread, until a claim
+ * under its name removes it as the newest or finds only collected factories left, or the factory is collected and isn't
+ * the oldest when a claim or a new factory under its name comes along.
  */
 public final class LateFactoryLiveStarts {
     private final LateLiveStarts liveStartByFactory = new LateLiveStarts();
-    // Oldest first, and dropped with the thread
+    // Oldest first, and dropped with the thread. No boundary is earlier than one before it, since a factory reads its
+    // own no earlier than the newest one, and the factories with none were built before any that read one
     private final ThreadLocal<Map<String, List<UnclaimedFactory>>> unclaimedPrototypeFactoriesOfThisThread =
             new ThreadLocal<>();
 
@@ -81,7 +90,7 @@ public final class LateFactoryLiveStarts {
                 unclaimedPrototypeFactoriesOfThisThread.set(unclaimedByName);
             }
             List<UnclaimedFactory> unclaimed = unclaimedByName.computeIfAbsent(beanName, ignored -> new ArrayList<>());
-            unclaimed.removeIf(UnclaimedFactory::collected);
+            dropCollectedAfterTheOldest(unclaimed);
             unclaimed.add(new UnclaimedFactory(new WeakReference<>(factory), liveStart));
         }
     }
@@ -95,8 +104,8 @@ public final class LateFactoryLiveStarts {
     }
 
     /**
-     * @return The boundary of the newest unclaimed, uncollected factory under {@code beanName} on this thread that read
-     * one, for the next factory under that name to read its own from, or null when there is none
+     * @return The boundary of the newest unclaimed factory under {@code beanName} on this thread that read one,
+     * collected or not, for the next factory under that name to read its own from, or null when there is none
      */
     public @Nullable String newestUnclaimedLiveStart(String beanName) {
         List<UnclaimedFactory> unclaimed = unclaimedOfThisThread(beanName);
@@ -105,7 +114,7 @@ public final class LateFactoryLiveStarts {
         }
         for (int i = unclaimed.size() - 1; i >= 0; i--) {
             UnclaimedFactory factory = unclaimed.get(i);
-            if (!factory.collected() && factory.liveStart() != null) {
+            if (factory.liveStart() != null) {
                 return factory.liveStart();
             }
         }
@@ -114,9 +123,11 @@ public final class LateFactoryLiveStarts {
 
     /**
      * Claims the prototype factory created last under {@code beanName} on this thread, for a product that has just been
-     * built on it.
+     * built on it. That factory isn't always the product's own, when a factory asked for with {@code getBean} of the
+     * factory itself was created after it, so the boundary returned is the oldest one's.
      *
-     * @return The boundary of the oldest unclaimed factory under that name on this thread, or null when there is none
+     * @return The boundary of the oldest unclaimed factory under that name on this thread, collected or not, or null when
+     * there is none
      */
     public @Nullable String claimPrototypeFactory(String beanName) {
         Map<String, List<UnclaimedFactory>> unclaimedByName = unclaimedPrototypeFactoriesOfThisThread.get();
@@ -124,14 +135,24 @@ public final class LateFactoryLiveStarts {
         if (unclaimed == null) {
             return null;
         }
-        // The product's own factory, which counts even once it's collected
-        UnclaimedFactory ownFactory = unclaimed.removeLast();
-        unclaimed.removeIf(UnclaimedFactory::collected);
-        if (unclaimed.isEmpty()) {
+        @Nullable String oldestLiveStart = unclaimed.getFirst().liveStart();
+        unclaimed.removeLast();
+        // A product whose factory is among those left then takes the boundary of the context, which is earlier, unless
+        // another factory under the name is created before the product is built
+        if (unclaimed.stream().allMatch(UnclaimedFactory::collected)) {
             unclaimedByName.remove(beanName);
-            return ownFactory.liveStart();
+        } else {
+            dropCollectedAfterTheOldest(unclaimed);
         }
-        return unclaimed.getFirst().liveStart();
+        return oldestLiveStart;
+    }
+
+    // The oldest is kept even when it's collected, since it can be the factory of a product not yet claimed, and no
+    // factory after it read an earlier boundary
+    private static void dropCollectedAfterTheOldest(List<UnclaimedFactory> unclaimed) {
+        if (!unclaimed.isEmpty()) {
+            unclaimed.subList(1, unclaimed.size()).removeIf(UnclaimedFactory::collected);
+        }
     }
 
     private @Nullable List<UnclaimedFactory> unclaimedOfThisThread(String beanName) {
