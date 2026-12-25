@@ -349,8 +349,9 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
     // and its writer, in the order they started. No checkpoint for a resolveFirstCheckpointRace, which may end without
     // writing anything.
     private final Map<String, SequencedMap<Mono<Void>, WriteInFlight>> positionWritesInFlight = new HashMap<>();
-    // By subscription id, what ends once the position a resumeSubscription(String, StartAt) resumed at is stored, or
-    // once the wrapped model refused that resume, see resumeStoreFor. Read and changed under positionLock only.
+    // By subscription id, what ends once the position the latest resumeSubscription(String, StartAt) resumed at is
+    // stored, or once the wrapped model refused that resume, see resumeStoreFor. A store whose entry is gone or replaced
+    // is superseded. Read and changed under positionLock only.
     private final Map<String, Mono<Void>> resumeStoresInFlight = new HashMap<>();
     // The latest delete of a stored position that cancelSubscription started for each id, until it has ended. A
     // subscription of the id that starts meanwhile takes it over, see takeOverPositionDelete.
@@ -593,10 +594,11 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
      * <ul>
      * <li>{@link StartAt#checkpoint(Checkpoint)} stores that checkpoint.</li>
      * <li>{@link StartAt#now()} is passed on to the wrapped model, and this model stores the position the wrapped
-     * model's {@link CheckpointAwareSubscriptionModel#globalCheckpointAsOfNow()} answers after the call. The resumed
-     * subscription reads nothing until that position is stored, so the stored position is no later than where it
-     * resumes, and a restart before the next event can deliver the events between the two again. When it answers
-     * nothing, nothing is stored and an error is logged.</li>
+     * model's {@link CheckpointAwareSubscriptionModel#globalCheckpointAsOfNow()} answers for a call made before the
+     * wrapped model resumes. So the stored position is no later than where the subscription resumes, and a restart
+     * before the next event can deliver the events between the two again. A save that is tried again stores that same
+     * position. A read that fails or answers nothing is read again, as a failed save is tried again. When
+     * {@code globalCheckpointAsOfNow()} throws, nothing is resumed or stored, and this throws what it threw.</li>
      * <li>{@link StartAt#subscriptionModelDefault()} is passed on to the wrapped model as it is, and the stored
      * checkpoint stays.</li>
      * <li>A dynamic {@code StartAt} is asked once, on the calling thread, and the wrapped model resumes at its answer,
@@ -613,6 +615,10 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
      * save is. Any other failure is logged at {@code WARN} and the save is tried
      * again after a delay that starts at 100 milliseconds and about doubles, never past 5 seconds, until it succeeds,
      * the subscription is cancelled or this model is shut down.
+     * <p>
+     * A later resume of the id, made while the position of an earlier one is still to be stored, supersedes it. The
+     * earlier position is then not saved or tried again, unless its save had already started, and then the later
+     * position is saved after it. The subscription the later resume starts reads once its own position is stored.
      * <p>
      * A subscription this model doesn't write checkpoints for, and one the wrapped model doesn't hold paused, are passed on to
      * the wrapped model as they are and nothing is stored. The wrapped model then throws for a subscription it doesn't
@@ -687,15 +693,17 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
         if (resolved.isDefault()) {
             return null;
         }
-        // For now, where the feed is, read after this call and before the gate opens, so before the run the resume
-        // starts opens at the present. The stored position is then no later than where that run starts.
+        // For now, the moment is taken here, before the wrapped model resumes and takes its own, so the stored position
+        // is no later than where the run the resume starts opens. What the moment answers is kept, so a retry of the
+        // save stores the same position, and a failed or empty read is read again. A throw from here resumes nothing.
         Mono<Checkpoint> position = resolved instanceof StartAt.StartAtCheckpoint at ? Mono.just(storedPositionOf(at.checkpoint))
-                : Mono.defer(subscription::globalCheckpointAsOfNow);
+                : subscription.globalCheckpointAsOfNow().cache(__ -> Duration.ofMillis(Long.MAX_VALUE), __ -> Duration.ZERO, () -> Duration.ZERO);
         Sinks.Empty<Void> gate = Sinks.empty();
+        Mono<Void> opened = gate.asMono();
         synchronized (positionLock) {
-            @Nullable Mono<Void> earlier = resumeStoresInFlight.get(subscriptionId);
-            Mono<Void> opened = gate.asMono();
-            resumeStoresInFlight.put(subscriptionId, earlier == null ? opened : Mono.when(earlier, opened));
+            // Replaces the gate of an earlier resume of the id, whose run is paused, so the new run waits only for its
+            // own position. The earlier store is then superseded, see storeResumePosition.
+            resumeStoresInFlight.put(subscriptionId, opened);
             opened.doFinally(__ -> {
                 synchronized (positionLock) {
                     resumeStoresInFlight.remove(subscriptionId, opened);
@@ -704,7 +712,8 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
             }, __ -> {
             });
         }
-        return new ResumeStore(resolved, gate, () -> storeResumePosition(subscriptionId, writer, position, resolved)
+        return new ResumeStore(resolved, gate, () -> storeResumePosition(subscriptionId, writer, position, resolved,
+                () -> resumeStoresInFlight.get(subscriptionId) != opened)
                 .doFinally(__ -> gate.tryEmitEmpty())
                 .subscribe(unused -> {
                 }, __ -> {
@@ -716,19 +725,22 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
     // an event that the pause cut off doesn't put the earlier checkpoint back over it. A refusal is handled as for the
     // save of an event, see savePosition. Any other failure is logged at WARN and the save is tried again after a delay
     // that about doubles, until it succeeds, the writer is retired or the model is shut down, so the run the resume
-    // started delivers nothing before the position is stored. Never fails.
-    private Mono<Void> storeResumePosition(String subscriptionId, PositionWriter writer, Mono<Checkpoint> position, StartAt resumedAt) {
+    // started delivers nothing before the position is stored. A later resume of the id supersedes the store, which then
+    // starts no write. That is decided under the lock that registers a write, so a write it had already started is one
+    // the later store waits for. Never fails.
+    private Mono<Void> storeResumePosition(String subscriptionId, PositionWriter writer, Mono<Checkpoint> position, StartAt resumedAt,
+                                           BooleanSupplier superseded) {
         return position
                 .switchIfEmpty(Mono.error(() -> new IllegalStateException(subscription.getClass().getName() + " answered no position for the present")))
                 .flatMap(at -> writesInFlightEnded(subscriptionId)
-                        .then(writePosition(subscriptionId, writer, at, () -> savePosition(subscriptionId, writer, at), Mono.empty())))
+                        .then(writePosition(subscriptionId, writer, at, () -> savePosition(subscriptionId, writer, at), Mono.empty(), true, superseded)))
                 .then()
                 .onErrorResume(NewerCheckpointRefusal.class, __ -> Mono.empty())
                 .retryWhen(Retry.from(retries -> retries.concatMap(retry -> {
                     // Read here, since Reactor reuses the signal once this returns
                     Throwable failure = retry.failure();
                     long failedAttempts = retry.totalRetries() + 1;
-                    if (shutdown || retiredOrOvertaken(writer)) {
+                    if (shutdown || retiredOrOvertaken(writer) || isSuperseded(superseded)) {
                         return Mono.<Long>error(failure);
                     }
                     log.warn("Could not store the position subscription {} was resumed at, {}, on attempt {}. Trying again. The subscription delivers nothing until it is stored.",
@@ -736,11 +748,17 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
                     return Mono.firstWithSignal(Mono.delay(retryAfter(failedAttempts)), shutDown.asMono().then(Mono.<Long>error(failure)));
                 })))
                 .onErrorResume(failure -> {
-                    if (!shutdown && !retiredOrOvertaken(writer)) {
+                    if (!shutdown && !retiredOrOvertaken(writer) && !isSuperseded(superseded)) {
                         log.error("Could not store the position subscription {} was resumed at, {}", subscriptionId, resumedAt, failure);
                     }
                     return Mono.empty();
                 });
+    }
+
+    private boolean isSuperseded(BooleanSupplier superseded) {
+        synchronized (positionLock) {
+            return superseded.getAsBoolean();
+        }
     }
 
     // The position a resume hands the wrapped model, the gate its run waits for, and what stores the position and then
@@ -3073,23 +3091,29 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
 
     private <T> Mono<T> writePosition(String subscriptionId, PositionWriter writer, Checkpoint writing, Supplier<Mono<T>> write, Mono<T> whenRetired,
                                       boolean emptyMayHaveWritten) {
+        return writePosition(subscriptionId, writer, writing, write, whenRetired, emptyMayHaveWritten, () -> false);
+    }
+
+    // superseded is asked under the lock that registers the write, and answers whenRetired without writing when true
+    private <T> Mono<T> writePosition(String subscriptionId, PositionWriter writer, Checkpoint writing, Supplier<Mono<T>> write, Mono<T> whenRetired,
+                                      boolean emptyMayHaveWritten, BooleanSupplier superseded) {
         return writer.takeOver.beforeStorage
                 .then(Mono.defer(() -> {
                     @Nullable Mono<Void> generationAtTheCall = writer.generationAtTheCall;
                     return generationAtTheCall == null ? Mono.<Void>empty() : generationAtTheCall;
                 }))
-                .then(reservePositionWrite(subscriptionId, writer, writing, write, whenRetired, emptyMayHaveWritten));
+                .then(reservePositionWrite(subscriptionId, writer, writing, write, whenRetired, emptyMayHaveWritten, superseded));
     }
 
     private <T> Mono<T> reservePositionWrite(String subscriptionId, PositionWriter writer, Checkpoint writing, Supplier<Mono<T>> write, Mono<T> whenRetired,
-                                             boolean emptyMayHaveWritten) {
+                                             boolean emptyMayHaveWritten, BooleanSupplier superseded) {
         return Mono.defer(() -> {
             Sinks.Empty<Void> ended = Sinks.empty();
             Mono<Void> writeEnded = ended.asMono();
             synchronized (positionLock) {
                 // An overtaken writer belongs to a subscription that a cancel ended, so what it would write is a
                 // position of a subscription that no longer exists
-                if (writer.retired || writer.overtakenByCancel) {
+                if (writer.retired || writer.overtakenByCancel || superseded.getAsBoolean()) {
                     return whenRetired;
                 }
                 // A write an earlier generation of the id started can still reach the store after this write, and
@@ -3099,7 +3123,7 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
                 // was held starts from the older position and can deliver the events after it again, as ADR 59 allows.
                 @Nullable Mono<Void> earlier = writesOfOtherWriters(subscriptionId, writer);
                 if (earlier != null) {
-                    return earlier.onErrorComplete().then(reservePositionWrite(subscriptionId, writer, writing, write, whenRetired, emptyMayHaveWritten));
+                    return earlier.onErrorComplete().then(reservePositionWrite(subscriptionId, writer, writing, write, whenRetired, emptyMayHaveWritten, superseded));
                 }
                 // A resolveFirstCheckpointRace that answers nothing wrote nothing, so until it answers a delete
                 // waits for it, and a takeover doesn't start from its candidate, see takeOverPositionDelete. Once it

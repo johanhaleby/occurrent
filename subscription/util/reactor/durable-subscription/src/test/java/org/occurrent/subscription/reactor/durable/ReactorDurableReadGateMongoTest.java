@@ -73,6 +73,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -297,6 +298,70 @@ class ReactorDurableReadGateMongoTest {
                 assertThat(storedPosition(ID)).isNotEqualTo(atE1.asString()));
     }
 
+    @Test
+    void a_resume_at_now_whose_first_save_fails_stores_a_position_that_delivers_the_events_written_before_the_retried_save() {
+        // Given a paused subscription, and a storage that holds the next save
+        witness.letTheNextRunOn();
+        Deliveries deliveries = subscribeRecordingDeliveries(ID);
+        writeAnEvent("e1");
+        Checkpoint atE1 = checkpointStoredFor(deliveries, "e1");
+        durable.pauseSubscription(ID);
+        storage.holdTheNextSave();
+
+        // When it is resumed at now, events are written while the first save runs, and that save then fails
+        deliveries.holdEveryCallFromNowOn();
+        durable.resumeSubscription(ID, StartAt.now());
+        awaitLatch(storage.saveHeld, "The position the subscription was resumed at was not saved");
+        writeAnEvent("e2");
+        writeAnEvent("e3");
+        storage.failTheHeldSave();
+        Awaitility.await("The retried save stores the position").atMost(DEADLINE).untilAsserted(() ->
+                assertThat(storedPosition(ID)).isNotEqualTo(atE1.asString()));
+
+        // Then a restart from the stored position delivers the events
+        durable.shutdown();
+        List<String> receivedAfterRestart = new CopyOnWriteArrayList<>();
+        durable = new ReactorDurableSubscriptionModel(new ReactorMongoSubscriptionModel(template, "events", TimeRepresentation.RFC_3339_STRING),
+                storage, new ReactorDurableSubscriptionModelConfig(1).neverSaveQuietPosition());
+        durable.subscribe(ID, FILTER, StartAt.subscriptionModelDefault(), cloudEvent -> Mono.fromRunnable(() -> receivedAfterRestart.add(cloudEvent.getId())))
+                .waitUntilStarted().block(STARTUP);
+        Awaitility.await("The restarted subscription delivers the events").atMost(DEADLINE).untilAsserted(() ->
+                assertThat(receivedAfterRestart).as("the events delivered after the restart").contains("e2", "e3"));
+    }
+
+    @Test
+    void a_resume_whose_save_is_in_backoff_does_not_overwrite_the_position_of_a_later_resume() {
+        // Given a paused subscription whose stored checkpoint is the one of e2, and a storage that fails every save of
+        // the checkpoint of e3. A second subscription shows where e3 is in the feed
+        witness.letTheNextRunOn();
+        Deliveries deliveries = subscribeRecordingDeliveries(ID);
+        Deliveries observer = subscribeRecordingDeliveries("observer");
+        writeAnEvent("e1");
+        Checkpoint atE1 = checkpointStoredFor(deliveries, "e1");
+        checkpointStoredFor(observer, "e1");
+        writeAnEvent("e2");
+        checkpointStoredFor(deliveries, "e2");
+        checkpointStoredFor(observer, "e2");
+        durable.pauseSubscription(ID);
+        writeAnEvent("e3");
+        Checkpoint atE3 = checkpointStoredFor(observer, "e3");
+        storage.failSavesOf(ID, atE3);
+        deliveries.holdEveryCallFromNowOn();
+        durable.resumeSubscription(ID, StartAt.checkpoint(atE3));
+        awaitLatch(storage.saveFailed, "The save of the checkpoint of e3 did not fail");
+
+        // When it is paused, resumed at the checkpoint of e1, and the storage then accepts every save again
+        durable.pauseSubscription(ID);
+        durable.resumeSubscription(ID, StartAt.checkpoint(atE1));
+        Awaitility.await("The checkpoint of e1 is stored").atMost(DEADLINE).untilAsserted(() ->
+                assertThat(storedPosition(ID)).isEqualTo(atE1.asString()));
+        storage.acceptEverySave();
+
+        // Then the checkpoint of e1 stays stored past the retry delay of the earlier resume
+        Awaitility.await("The checkpoint of e1 stays stored").during(Duration.ofSeconds(5)).atMost(DEADLINE).untilAsserted(() ->
+                assertThat(storedPosition(ID)).as("the stored position").isEqualTo(atE1.asString()));
+    }
+
     private void thenTheNewRunWaitsUntil(CompletableFuture<Void> lifecycle, Runnable whatTheRunWaitsForEnds) {
         awaitLatch(witness.nextRunAsked, "The new run did not reach its read gates");
         boolean lifecycleReturnedWhileItRan = returnsWithin(lifecycle);
@@ -434,15 +499,40 @@ class ReactorDurableReadGateMongoTest {
         }
     }
 
-    // Holds the next save once the test asks it to, until the test releases it
+    // Holds the next save once the test asks it to, until the test releases or fails it. Also fails every save of one
+    // position of one subscription while the test asks it to
     private static final class HeldNextSave implements CheckpointStorage {
         private final CheckpointStorage delegate;
         private final AtomicBoolean holdsTheNextSave = new AtomicBoolean();
         private final Sinks.Empty<Void> heldSaveGoesOn = Sinks.empty();
         final CountDownLatch saveHeld = new CountDownLatch(1);
+        private final AtomicReference<@Nullable String> failingSave = new AtomicReference<>();
+        final CountDownLatch saveFailed = new CountDownLatch(1);
 
         HeldNextSave(CheckpointStorage delegate) {
             this.delegate = delegate;
+        }
+
+        void failTheHeldSave() {
+            heldSaveGoesOn.tryEmitError(new IllegalStateException("The held save fails"));
+        }
+
+        void failSavesOf(String subscriptionId, Checkpoint checkpoint) {
+            failingSave.set(subscriptionId + " " + checkpoint.asString());
+        }
+
+        void acceptEverySave() {
+            failingSave.set(null);
+        }
+
+        private Mono<Checkpoint> failingOr(String subscriptionId, Checkpoint checkpoint, Mono<Checkpoint> save) {
+            return Mono.defer(() -> {
+                if (!(subscriptionId + " " + checkpoint.asString()).equals(failingSave.get())) {
+                    return held(save);
+                }
+                saveFailed.countDown();
+                return Mono.error(new IllegalStateException("The save of " + checkpoint.asString() + " fails"));
+            });
         }
 
         void holdTheNextSave() {
@@ -470,12 +560,12 @@ class ReactorDurableReadGateMongoTest {
 
         @Override
         public Mono<Checkpoint> save(String subscriptionId, Checkpoint checkpoint) {
-            return held(delegate.save(subscriptionId, checkpoint));
+            return failingOr(subscriptionId, checkpoint, delegate.save(subscriptionId, checkpoint));
         }
 
         @Override
         public Mono<Checkpoint> save(String subscriptionId, Checkpoint checkpoint, CheckpointWriteCondition condition) {
-            return held(delegate.save(subscriptionId, checkpoint, condition));
+            return failingOr(subscriptionId, checkpoint, delegate.save(subscriptionId, checkpoint, condition));
         }
 
         @Override
