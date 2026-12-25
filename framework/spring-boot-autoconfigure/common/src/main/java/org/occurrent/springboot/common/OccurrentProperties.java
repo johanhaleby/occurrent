@@ -815,7 +815,7 @@ public class OccurrentProperties {
          * Every saga quarantines, whichever subscription model feeds it and whether or not an event store is around,
          * because a quarantined instance holds the events it skips itself. Deleting a quarantined instance deletes the
          * only copy the saga keeps of them. A saga whose state store does not implement
-         * {@code SagaStateStoreSkippedInputs} stops the application from starting while quarantine is enabled.
+         * {@code SagaStateStoreSkippedInputs} stops the application from starting, with quarantine on or off.
          */
         private @Nullable Duration quarantineAfter;
 

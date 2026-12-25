@@ -278,20 +278,23 @@ class SagaReleaseFailureOnARecordAnotherCallAppliedTest {
         }
     }
 
-    // Its separate read of the records serves once the records as they were when recordsAsTheyAreNow was called, which is
-    // older than the store after that. Its read of the instance and its first record is the store's own
+    // Its separate read of the records under one quarantine id serves once the records as they were when
+    // recordsAsTheyAreNow was called, which is older than the store after that. A read under any other id, and its read of
+    // the instance and its first record, is the store's own
     private final class OlderRecordsStore extends Delegating {
         private final AtomicReference<@Nullable List<SkippedInput>> older = new AtomicReference<>();
+        private volatile @Nullable String olderId;
         volatile boolean otherCallRan = false;
 
         void recordsAsTheyAreNow(String quarantineId) {
+            olderId = quarantineId;
             older.set(inMemory.findSkippedInputs(ORDER, quarantineId, Integer.MAX_VALUE));
             otherCallRan = true;
         }
 
         @Override
         public List<SkippedInput> findSkippedInputs(String sagaId, String quarantineId, int limit) {
-            List<SkippedInput> served = older.getAndSet(null);
+            List<SkippedInput> served = quarantineId.equals(olderId) ? older.getAndSet(null) : null;
             if (served == null) {
                 return super.findSkippedInputs(sagaId, quarantineId, limit);
             }

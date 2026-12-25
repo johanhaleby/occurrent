@@ -679,6 +679,24 @@ class InMemorySagaStateStoreTest {
         }
 
         @Test
+        void held_before_the_instance_started_are_deleted_with_it_whether_or_not_it_has_a_quarantine_id() {
+            compareAndSave("s1", envelope("s1", "a", 1, List.of()), 0);
+            instance("s2", "s3");
+            skip("s1", SagaStateStoreSkippedInputs.HOLD_ID, new SkippedInput(0, "a@1", heldEvent("a@1")));
+            skip("s2", SagaStateStoreSkippedInputs.HOLD_ID, new SkippedInput(0, "b@1", heldEvent("b@1")));
+            skip("s3", SagaStateStoreSkippedInputs.HOLD_ID, new SkippedInput(0, "c@1", heldEvent("c@1")));
+
+            store.delete("s1");
+            store.delete("s2");
+
+            assertAll(
+                    () -> assertThat(store.findSkippedInputs("s1", SagaStateStoreSkippedInputs.HOLD_ID, Integer.MAX_VALUE)).isEmpty(),
+                    () -> assertThat(store.findSkippedInputs("s2", SagaStateStoreSkippedInputs.HOLD_ID, Integer.MAX_VALUE)).isEmpty(),
+                    () -> assertThat(store.findSkippedInputs("s3", SagaStateStoreSkippedInputs.HOLD_ID, Integer.MAX_VALUE)).containsExactly(new SkippedInput(0, "c@1", heldEvent("c@1")))
+            );
+        }
+
+        @Test
         void are_deleted_for_one_quarantine_id_only_by_the_write_that_ends_the_quarantine() {
             instance("s1", "s2");
             skip("s1", "q1", new SkippedInput(0, "a@1", heldEvent("a@1")));

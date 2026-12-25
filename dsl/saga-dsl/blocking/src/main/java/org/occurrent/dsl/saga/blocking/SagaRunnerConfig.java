@@ -145,9 +145,9 @@ public record SagaRunnerConfig(Duration timerPollInterval, int timerBatchLimit, 
 
     /**
      * A copy of this configuration that quarantines an instance once it has kept failing for {@code quarantineAfter}.
-     * {@link #defaults()} quarantines after five minutes. It applies on every subscription model. A runner with
-     * quarantine on and a state store that does not implement {@link org.occurrent.dsl.saga.SagaStateStoreSkippedInputs}
-     * refuses to start, since it could not record the inputs a quarantined instance skips or release it.
+     * {@link #defaults()} quarantines after five minutes. It applies on every subscription model. A runner with a state
+     * store that does not implement {@link org.occurrent.dsl.saga.SagaStateStoreSkippedInputs} refuses to start, with
+     * quarantine on or off, see {@link SagaRunner}.
      * <p>
      * Five minutes is a reasonable budget. Once a MongoDB subscription model's backoff saturates it retries every two
      * seconds, so five minutes is about a hundred and fifty attempts. A replica-set election takes seconds and a

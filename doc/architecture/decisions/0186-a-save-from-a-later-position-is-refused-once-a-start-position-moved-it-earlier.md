@@ -88,13 +88,13 @@ log, until something pauses and resumes it.
 A save with `any()`, which a `DurableSubscriptionModel` without a version source writes, isn't refused and removes the
 field. Such a node has no fence against an older lease either.
 
-The reactor stack refuses no save from a later position, as in 0.34.0. `ReactorCheckpointStorage` stores no
-`positionMovedEarlier` field, so H's saves on the reactor stack still store a position after P_H over P_B. B starts
-from P_B, the checkpoint the first-position race settled, so B delivers the events between P_B and P_H. When B stops
-before it has delivered them all and a save of H's is the last one stored, B's next start resumes after P_H, and no
-node delivers the events between P_B and P_H that B hadn't reached.
-[#1598](https://github.com/johanhaleby/occurrent/issues/1598) tracks it, with a replay from P_B as the blocking stack
-runs one.
+The reactor stack refuses H's save by a different field. `ReactorCheckpointStorage` stores no `positionMovedEarlier`
+field. It stores a `generation`, which goes up by one each time the first-position race writes a position over a
+stored checkpoint, and it refuses a save of the reactor durable model made under an older generation than the stored
+one. H's reactor durable model then starts the subscription again from P_B on its own and delivers the events between
+P_B and P_H again, as the blocking stack replays them under `CompetingConsumerSubscriptionModel`. A start from a
+`StartAt` passed to the subscribe reads no generation, so its first save isn't refused.
+[#1598](https://github.com/johanhaleby/occurrent/issues/1598) tracks what is left.
 
 Under `CompetingConsumerSubscriptionModel` the blocking starter starts B at the model default, which reads the stored
 checkpoint once B holds the lease. With `occurrent.subscription.competing-consumer.fence-checkpoints=false` the
