@@ -79,7 +79,8 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 
 /**
  * Docker-based, on a standalone MongoDB, which has no replica set, no failover and refuses transactions and read concern
- * {@code linearizable}. With quarantine off a saga runs on it, and with quarantine on the runner refuses to start it.
+ * {@code linearizable}. With quarantine and keeping events before the start both off a saga runs on it. With either on
+ * the runner refuses to start it.
  */
 @Testcontainers
 @DisplayNameGeneration(ReplaceUnderscores.class)
@@ -174,9 +175,9 @@ class SpringMongoSagaStateStoreStandaloneRunnerTest {
                 .build();
     }
 
-    private SagaSubscription runWithQuarantineOff() {
+    private SagaSubscription runWithQuarantineAndKeepingOff() {
         subscription = SagaRunner.<OrderEvent, OrderCommand>agnostic(subscriptionModel, converter)
-                .run(STREAM, saga(), stateStore, dispatched::add, null, SagaRunnerConfig.defaults().disableQuarantine().withTimerPollInterval(Duration.ofMillis(50)));
+                .run(STREAM, saga(), stateStore, dispatched::add, null, SagaRunnerConfig.defaults().disableQuarantine().dropEventsBeforeTheStart().withTimerPollInterval(Duration.ofMillis(50)));
         return subscription;
     }
 
@@ -199,8 +200,8 @@ class SpringMongoSagaStateStoreStandaloneRunnerTest {
     }
 
     @Test
-    void a_saga_with_quarantine_off_starts_updates_fires_its_timer_and_completes_on_a_standalone_server() {
-        runWithQuarantineOff().waitUntilStarted();
+    void a_saga_with_quarantine_and_keeping_off_starts_updates_fires_its_timer_and_completes_on_a_standalone_server() {
+        runWithQuarantineAndKeepingOff().waitUntilStarted();
 
         write(new OrderPlaced(ORDER));
         write(new ItemAdded(ORDER, "book"));
@@ -222,7 +223,7 @@ class SpringMongoSagaStateStoreStandaloneRunnerTest {
 
     @Test
     void the_store_reads_and_deletes_instances_on_a_standalone_server() {
-        runWithQuarantineOff().waitUntilStarted();
+        runWithQuarantineAndKeepingOff().waitUntilStarted();
         assertThat(envelopes().find(ORDER)).as("an absent instance is read as absent").isEmpty();
         assertThat(envelopes().findWithoutState(ORDER)).as("also without its state").isEmpty();
         write(new OrderPlaced(ORDER));
@@ -242,7 +243,9 @@ class SpringMongoSagaStateStoreStandaloneRunnerTest {
         assertThatThrownBy(this::runWithQuarantineOn)
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("occurrent.saga.quarantine-enabled=false")
-                .hasMessageContaining("SagaRunnerConfig.disableQuarantine()");
+                .hasMessageContaining("SagaRunnerConfig.disableQuarantine()")
+                .hasMessageContaining("dropEventsBeforeTheStart()")
+                .hasMessageContaining("occurrent.saga.keep-events-before-the-start=false");
 
         write(new OrderPlaced(ORDER));
 
@@ -269,29 +272,59 @@ class SpringMongoSagaStateStoreStandaloneRunnerTest {
     }
 
     @Test
-    void an_event_before_the_start_is_refused_on_a_standalone_server_and_not_acknowledged() {
+    void an_event_before_the_start_is_acknowledged_and_dropped_on_a_standalone_server_when_keeping_is_off() {
         List<Throwable> failures = new CopyOnWriteArrayList<>();
         InMemorySubscriptionModel model = new InMemorySubscriptionModel(RetryStrategy.fixed(Duration.ofMillis(100)).onError((Consumer<Throwable>) failures::add));
         InMemoryEventStore store = new InMemoryEventStore(model);
         subscription = SagaRunner.<OrderEvent, OrderCommand>agnostic(model, converter)
-                .run(STREAM, saga(), stateStore, dispatched::add, null, SagaRunnerConfig.defaults().disableQuarantine().withTimerPollInterval(Duration.ofMillis(50)));
+                .run(STREAM, saga(), stateStore, dispatched::add, null, SagaRunnerConfig.defaults().disableQuarantine().dropEventsBeforeTheStart().withTimerPollInterval(Duration.ofMillis(50)));
         subscription.waitUntilStarted();
         try {
             store.write(ORDER, converter.toCloudEvents(List.of(new ItemAdded(ORDER, "book"))));
+            store.write("order-2", converter.toCloudEvents(List.of(new OrderPlaced("order-2"))));
+            store.write("order-2", converter.toCloudEvents(List.of(new ItemAdded("order-2", "pen"))));
 
-            await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertThat(failures).hasSizeGreaterThanOrEqualTo(2));
+            await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertThat(dispatched)
+                    .as("the subscription goes on past the early event and applies a later instance's events")
+                    .contains(new Pack("pen")));
             assertAll(
-                    () -> assertThat(failures.getFirst())
-                            .isInstanceOf(IllegalStateException.class)
-                            .hasMessageContaining("cannot hold the event"),
-                    () -> assertThat(envelopes().find(ORDER).map(SagaEnvelope::started)).as("the failed delivery leaves an instance that has not started").contains(false),
-                    () -> assertThat(heldRecords()).as("no record is written").isEmpty(),
-                    () -> assertThat(dispatched).isEmpty()
+                    () -> assertThat(failures).as("the early event is not refused").isEmpty(),
+                    () -> assertThat(itemAddedDeliveries).as("each ItemAdded is delivered once, so the early one is acknowledged").hasValue(2),
+                    () -> assertThat(envelopes().find(ORDER)).as("the early event leaves no instance").isEmpty(),
+                    () -> assertThat(heldRecords()).as("the early event is not held").isEmpty()
+            );
+
+            store.write(ORDER, converter.toCloudEvents(List.of(new OrderPlaced(ORDER))));
+
+            await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertThat(dispatched)
+                    .as("the first order starts on its own start event and arms its timer")
+                    .contains(new Remind(ORDER)));
+            assertAll(
+                    () -> assertThat(envelopes().find(ORDER).map(SagaEnvelope::state)).as("the dropped item never reached its state").contains("placed"),
+                    () -> assertThat(dispatched).as("the dropped item is never packed").doesNotContain(new Pack("book"))
             );
         } finally {
             subscription.close();
             model.shutdown();
         }
+    }
+
+    @Test
+    void a_saga_with_quarantine_off_and_keeping_on_refuses_to_run_on_a_standalone_server_before_it_handles_an_input() {
+        SagaRunnerConfig keepingOn = SagaRunnerConfig.defaults().disableQuarantine().withTimerPollInterval(Duration.ofMillis(50));
+
+        assertThatThrownBy(() -> subscription = SagaRunner.<OrderEvent, OrderCommand>agnostic(subscriptionModel, converter)
+                .run(STREAM, saga(), stateStore, dispatched::add, null, keepingOn))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage(SpringMongoSagaStateStore.STANDALONE_SERVER_MESSAGE);
+
+        write(new OrderPlaced(ORDER));
+
+        await().during(Duration.ofMillis(500)).atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertAll(
+                () -> assertThat(handled).as("no input is handled").hasValue(0),
+                () -> assertThat(dispatched).as("no command is issued").isEmpty(),
+                () -> assertThat(envelopes().find(ORDER)).as("no instance is stored").isEmpty()
+        ));
     }
 
     @Test
@@ -303,7 +336,7 @@ class SpringMongoSagaStateStoreStandaloneRunnerTest {
                 now.minusSeconds(600), now, null, null, true, failure, Map.of(), 1L), 0)).as("control: the instance is written").isTrue();
         Document restored = requireNonNull(mongoTemplate.findById(ORDER, Document.class, COLLECTION));
         assertThat(restored.getString("status")).as("control: stored as a quarantine that records skipped inputs").isEqualTo("QUARANTINED_RECORDING");
-        runWithQuarantineOff().waitUntilStarted();
+        runWithQuarantineAndKeepingOff().waitUntilStarted();
 
         write(ORDER, new ItemAdded(ORDER, "book"));
         write("order-2", new OrderPlaced("order-2"));
@@ -357,7 +390,7 @@ class SpringMongoSagaStateStoreStandaloneRunnerTest {
         restoredQuarantinedOnItemAdded(null);
         Document instanceBefore = requireNonNull(mongoTemplate.findById(ORDER, Document.class, COLLECTION));
         List<Document> recordsBefore = heldRecords();
-        SagaSubscription running = runWithQuarantineOff();
+        SagaSubscription running = runWithQuarantineAndKeepingOff();
         running.waitUntilStarted();
 
         Throwable thrown = catchThrowable(() -> running.release(ORDER));
@@ -381,7 +414,7 @@ class SpringMongoSagaStateStoreStandaloneRunnerTest {
         Document instanceBefore = requireNonNull(mongoTemplate.findById(ORDER, Document.class, COLLECTION));
         List<Document> recordsBefore = heldRecords();
 
-        runWithQuarantineOff().waitUntilStarted();
+        runWithQuarantineAndKeepingOff().waitUntilStarted();
 
         await().during(Duration.ofSeconds(1)).atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertAll(
                 () -> assertThat(dispatched).as("no command is dispatched by any poll").isEmpty(),

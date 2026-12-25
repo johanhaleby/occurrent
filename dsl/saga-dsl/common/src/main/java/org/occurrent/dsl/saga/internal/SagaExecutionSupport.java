@@ -219,6 +219,24 @@ public final class SagaExecutionSupport {
                                                                            EventMeta meta,
                                                                            Instant now,
                                                                            int reorderWindow) {
+        return process(saga, sagaId, current, input, meta, now, reorderWindow, true);
+    }
+
+    /**
+     * As {@link #process(Saga, String, SagaEnvelope, SagaInput, EventMeta, Instant, int)}, deciding what happens to an
+     * event that reaches an instance that has not started.
+     *
+     * @param keepEventsBeforeTheStart true to hold such an event, which comes back {@link Outcome#held()}, and false to
+     *                                 skip it, so the event is acknowledged and never applied, as in 0.34.0
+     */
+    public static <E, S extends @Nullable Object, C> Outcome<S, C> process(Saga<E, S, C> saga,
+                                                                           String sagaId,
+                                                                           @Nullable SagaEnvelope<S> current,
+                                                                           SagaInput<E> input,
+                                                                           EventMeta meta,
+                                                                           Instant now,
+                                                                           int reorderWindow,
+                                                                           boolean keepEventsBeforeTheStart) {
         // Whether a start transition was saved, which is neither "onStart was called" nor "a document exists". An
         // instance whose very first event failed has an envelope holding nothing but that failure. Keying on the
         // document would leave such an instance permanently "already started", so a later redelivery of its start event
@@ -228,8 +246,9 @@ public final class SagaExecutionSupport {
         if (!hasStarted && startEvent == null) {
             // A timeout never starts an instance, and an instance that has not started arms none. A non-start event is
             // held until the start applies, quarantined or not, whatever its key and whatever the marks say, since an
-            // instance that has not started has applied nothing it could be a redelivery of
-            return input instanceof SagaInput.Event<E> ? Outcome.hold() : Outcome.skip();
+            // instance that has not started has applied nothing it could be a redelivery of. With keeping off it is
+            // skipped and lost, as in 0.34.0, so a store that cannot write atomically can run the saga
+            return input instanceof SagaInput.Event<E> && keepEventsBeforeTheStart ? Outcome.hold() : Outcome.skip();
         }
         if (current != null && current.isCompleted()) {
             return Outcome.skip();

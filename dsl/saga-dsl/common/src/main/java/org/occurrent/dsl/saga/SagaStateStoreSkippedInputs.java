@@ -106,10 +106,10 @@ public interface SagaStateStoreSkippedInputs {
     /**
      * Throws when the store cannot write the three {@code compareAndSave} methods below atomically in the database it is
      * connected to. The runner calls it when it starts a saga, before the saga receives its first input. With quarantine
-     * on a throw refuses the saga, so a store that cannot write them fails at startup rather than when an instance is
-     * first quarantined. With quarantine off the saga starts anyway, and the delivery of an input that an instance
-     * quarantined earlier has to record as skipped fails, so the input is delivered again. So does the delivery of an
-     * event an instance that has not started has to hold, see {@link #HOLD_ID}. An input it needs no record
+     * on, or with the saga keeping the events that reach an instance before its start event, a throw refuses the saga,
+     * so a store that cannot write them fails at startup rather than when an instance is first quarantined or first
+     * holds an event, see {@link #HOLD_ID}. With both off the saga starts anyway, and the delivery of an input that an
+     * instance quarantined earlier has to record as skipped fails, so the input is delivered again. An input it needs no record
      * for, such as a redelivery of one it applied before it was quarantined, is skipped and acknowledged.
      * {@code SagaSubscription.release(sagaId)}
      * then throws before it reads or writes anything, and the timer poller replays nothing, so an instance marked

@@ -677,11 +677,12 @@ only a store of your own can hit this. A decorator around one of them, for metri
 unless it implements `SagaStateStoreSkippedInputs` too and passes each call on, so make every decorator around such a
 store do that.
 
-On a standalone MongoDB server, `SpringMongoSagaStateStore` makes a saga with quarantine on refuse to start too, since
-the server refuses the transactions a quarantine writes. A saga with quarantine off starts there, but every delivery of
-an event that reaches an instance before its start event fails, since keeping it takes a transaction. Set
-`occurrent.saga.quarantine-enabled=false` on the annotation path, or call `SagaRunnerConfig.disableQuarantine()` on a
-`SagaRunner`, or run MongoDB as a replica set, which can have a single member. Restart the application after you
+On a standalone MongoDB server, `SpringMongoSagaStateStore` makes a saga refuse to start too, since the server refuses
+the transactions that a quarantine writes and that keeping an event that reaches an instance before its start event
+writes. Run MongoDB as a replica set, which can have a single member, or turn both off. On the annotation path set
+`occurrent.saga.quarantine-enabled=false` and `occurrent.saga.keep-events-before-the-start=false`, and on a
+`SagaRunner` call `SagaRunnerConfig.disableQuarantine().dropEventsBeforeTheStart()`. With keeping off such an event is
+acknowledged and never applied, so it is lost. Restart the application after you
 convert a standalone server to a replica set. The store asks the server what it is once, when it's created, so until
 the restart it still refuses quarantine, and it skips the read that makes sure an instance it doesn't find right after
 an election really is missing.

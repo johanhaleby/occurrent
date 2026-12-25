@@ -87,6 +87,40 @@ class SagaQuarantineBudgetPropertyTest {
     }
 
     @Test
+    void keeps_events_before_the_start_when_the_property_is_not_set() {
+        OccurrentProperties.SagaProperties properties = new OccurrentProperties.SagaProperties();
+
+        SagaRunnerConfig config = SagaAnnotationRegistrar.withEventsBeforeTheStart(SagaRunnerConfig.defaults(), properties);
+
+        assertThat(config.keepEventsBeforeTheStart()).isTrue();
+    }
+
+    @Test
+    void drops_events_before_the_start_when_keeping_them_is_turned_off() {
+        OccurrentProperties.SagaProperties properties = new OccurrentProperties.SagaProperties();
+        properties.setKeepEventsBeforeTheStart(false);
+
+        SagaRunnerConfig config = SagaAnnotationRegistrar.withEventsBeforeTheStart(SagaRunnerConfig.defaults(), properties);
+
+        assertThat(config.keepEventsBeforeTheStart()).isFalse();
+    }
+
+    @Test
+    void keeps_the_configured_quarantine_budget_when_events_before_the_start_are_dropped() {
+        OccurrentProperties.SagaProperties properties = new OccurrentProperties.SagaProperties();
+        properties.setQuarantineAfter(Duration.ofSeconds(30));
+        properties.setKeepEventsBeforeTheStart(false);
+
+        SagaRunnerConfig config = SagaAnnotationRegistrar.withEventsBeforeTheStart(
+                SagaAnnotationRegistrar.withQuarantine(SagaRunnerConfig.defaults(), properties), properties);
+
+        assertAll(
+                () -> assertThat(config.keepEventsBeforeTheStart()).isFalse(),
+                () -> assertThat(config.quarantineAfter()).contains(Duration.ofSeconds(30))
+        );
+    }
+
+    @Test
     void turns_quarantine_on_with_five_minutes() {
         assertThat(SagaAnnotationRegistrar.withQuarantineBudget(SagaRunnerConfig.defaults(), Duration.ofMinutes(5)).quarantineAfter())
                 .isEqualTo(Optional.of(Duration.ofMinutes(5)));

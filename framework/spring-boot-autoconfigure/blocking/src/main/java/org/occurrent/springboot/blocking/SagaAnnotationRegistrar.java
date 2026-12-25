@@ -149,8 +149,8 @@ class SagaAnnotationRegistrar {
         // A push model ignores StartAt, and a replay in front of it always starts at the beginning, so there is no
         // start position to compute. rejectStartPositionAttributes has already refused the four that would imply one.
         StartAt startAt = push ? null : startPositionSupport.generateAgnosticStartAt(id, annotation.startAt(), annotation.startAtGlobalPosition(), annotation.resumeBehavior());
-        SagaRunnerConfig config = withQuarantine(SagaRunnerConfig.defaults(), occurrentProperties().getSaga(),
-                        applicationContext.getEnvironment().getProperty(QUARANTINE_AFTER_PROPERTY))
+        SagaRunnerConfig config = withEventsBeforeTheStart(withQuarantine(SagaRunnerConfig.defaults(), occurrentProperties().getSaga(),
+                        applicationContext.getEnvironment().getProperty(QUARANTINE_AFTER_PROPERTY)), occurrentProperties().getSaga())
                 .withTimerPollInterval(sagaTimerPollInterval())
                 .withRedeliveryDetection(redeliveryDetectionOf(annotation));
         boolean stream = annotation.capability() == org.occurrent.annotation.Capability.STREAM;
@@ -648,7 +648,7 @@ class SagaAnnotationRegistrar {
         if (!(stateStore instanceof SagaStateStoreSkippedInputs skippedInputs)) {
             throw new IllegalStateException("@Saga '%s' has a state store %s that does not implement SagaStateStoreSkippedInputs, so an instance could neither hold an event that arrives before its start event, nor record the inputs it skips while quarantined. Implement SagaStateStoreSkippedInputs on the store, as the in-memory and MongoDB stores do. A decorator around such a store has to implement it too and pass each call on.".formatted(id, stateStore.getClass().getName()));
         }
-        if (config.quarantineAfter().isPresent()) {
+        if (config.quarantineAfter().isPresent() || config.keepEventsBeforeTheStart()) {
             skippedInputs.requireAtomicTransitions();
         }
     }
@@ -674,11 +674,15 @@ class SagaAnnotationRegistrar {
         return withQuarantineBudget(config, properties.getQuarantineAfter());
     }
 
+    static SagaRunnerConfig withEventsBeforeTheStart(SagaRunnerConfig config, OccurrentProperties.SagaProperties properties) {
+        return properties.isKeepEventsBeforeTheStart() ? config : config.dropEventsBeforeTheStart();
+    }
+
     // Zero is refused because a reader can take it to mean "never" or "immediately"
     static SagaRunnerConfig withQuarantineBudget(SagaRunnerConfig config, @Nullable Duration configured) {
         if (configured == null) {
             return new SagaRunnerConfig(config.timerPollInterval(), config.timerBatchLimit(), config.maxCasAttempts(), config.redeliveryDetection(),
-                    Optional.of(SagaRunnerConfig.DEFAULT_QUARANTINE_AFTER), config.reorderWindow());
+                    Optional.of(SagaRunnerConfig.DEFAULT_QUARANTINE_AFTER), config.reorderWindow(), config.keepEventsBeforeTheStart());
         }
         if (configured.isZero() || configured.isNegative()) {
             throw new IllegalArgumentException("occurrent.saga.quarantine-after must be a positive duration, such as 5m, but was " + configured + ". Leave the property out for the default of 5m, or set occurrent.saga.quarantine-enabled=false to turn quarantine off.");

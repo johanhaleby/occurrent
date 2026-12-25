@@ -558,6 +558,24 @@ class SagaEventBeforeTheStartTest {
                 () -> assertThat(heldKeys()).isEmpty());
     }
 
+    @Test
+    void an_early_event_is_dropped_and_never_applies_when_events_before_the_start_are_dropped() {
+        SagaExecution<OrderEvent, Order, Object> execution = execution(inMemory, CONFIG.dropEventsBeforeTheStart());
+        CloudEvent placed = append(ORDER, placed());
+        CloudEvent item = append(ORDER, added("a"));
+
+        execution.onCloudEvent(item);
+        List<String> heldBeforeTheStart = heldKeys();
+        execution.onCloudEvent(placed);
+
+        assertAll(
+                () -> assertThat(heldBeforeTheStart).isEmpty(),
+                () -> assertThat(instance().started()).isTrue(),
+                () -> assertThat(items()).isEmpty(),
+                () -> assertThat(dispatched).containsExactly(open()),
+                () -> assertThat(heldKeys()).isEmpty());
+    }
+
     private SagaExecution<OrderEvent, Order, Object> execution(SagaStateStore<Order> store) {
         return execution(store, CONFIG);
     }

@@ -46,6 +46,7 @@ import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
@@ -112,6 +113,20 @@ class SagaQuarantineBudgetStartupTest {
                         .satisfies(failure -> assertThat(Throwables.getStackTrace(failure))
                                 .contains("@Saga 'saga-quarantine-budget'", "SagaStateStoreSkippedInputs", "hold an event that arrives before its start event")
                                 .doesNotContain("occurrent.saga.quarantine-enabled")));
+    }
+
+    @Test
+    void refuses_to_start_a_saga_that_keeps_early_events_when_its_state_store_cannot_write_atomically_even_with_quarantine_off() {
+        contextRunnerOn(StoreThatCannotWriteAtomically.class).withPropertyValues("occurrent.saga.quarantine-enabled=false")
+                .run(context -> assertThat(context).getFailure()
+                        .hasStackTraceContaining("this store cannot write atomically"));
+    }
+
+    @Test
+    void starts_on_a_state_store_that_cannot_write_atomically_when_quarantine_and_keeping_early_events_are_both_off() {
+        contextRunnerOn(StoreThatCannotWriteAtomically.class)
+                .withPropertyValues("occurrent.saga.quarantine-enabled=false", "occurrent.saga.keep-events-before-the-start=false")
+                .run(context -> assertThat(context).hasNotFailed());
     }
 
     private static ApplicationContextRunner contextRunner() {
@@ -189,6 +204,20 @@ class SagaQuarantineBudgetStartupTest {
         SagaStateStore<TestState> sagaStateStore() {
             SagaStateStore<TestState> store = mock(SagaStateStore.class);
             when(store.stateCodec()).thenReturn(SagaStateCodec.identity());
+            return store;
+        }
+    }
+
+    // A store that records skipped inputs but cannot write them together with the instance, as on a standalone MongoDB
+    @Configuration(proxyBeanMethods = false)
+    static class StoreThatCannotWriteAtomically {
+        @SuppressWarnings("unchecked")
+        @Bean
+        SagaStateStore<TestState> sagaStateStore() {
+            SagaStateStore<TestState> store = mock(SagaStateStore.class, withSettings().extraInterfaces(SagaStateStoreSkippedInputs.class));
+            when(store.stateCodec()).thenReturn(SagaStateCodec.identity());
+            doThrow(new IllegalStateException("this store cannot write atomically"))
+                    .when((SagaStateStoreSkippedInputs) store).requireAtomicTransitions();
             return store;
         }
     }

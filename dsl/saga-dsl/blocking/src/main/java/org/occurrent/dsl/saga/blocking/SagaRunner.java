@@ -183,9 +183,11 @@ import static java.util.Objects.requireNonNull;
  * kept event applies or the instance is quarantined, each later event of the instance with a stream id and version is
  * applied and then fails its delivery the same way. A release applies what the instance kept right after it applies
  * the start event.
- * The runner refuses a store that doesn't implement {@code SagaStateStoreSkippedInputs}, with quarantine on or off. A
- * store that can't write a record atomically, such as {@code SpringMongoSagaStateStore} on a standalone server, fails
- * each delivery of such an event.
+ * The runner refuses a store that doesn't implement {@code SagaStateStoreSkippedInputs}, with quarantine on or off. It
+ * refuses a store that can't write a record atomically, such as {@code SpringMongoSagaStateStore} on a standalone
+ * server, unless {@link SagaRunnerConfig#disableQuarantine()} and {@link SagaRunnerConfig#dropEventsBeforeTheStart()}
+ * turn off both quarantine and keeping. With keeping off, an event that reaches an instance before its start event is
+ * acknowledged and never applied, so it is lost.
  *
  * @param <E> the domain event type
  * @param <C> the command type
@@ -301,7 +303,7 @@ public final class SagaRunner<E, C> {
         requireNonNull(timersEnabled, "timersEnabled cannot be null");
 
         refuseWithoutSkippedInputs(subscriptionId, stateStore);
-        if (config.quarantineAfter().isPresent() && stateStore instanceof SagaStateStoreSkippedInputs skippedInputs) {
+        if ((config.quarantineAfter().isPresent() || config.keepEventsBeforeTheStart()) && stateStore instanceof SagaStateStoreSkippedInputs skippedInputs) {
             skippedInputs.requireAtomicTransitions();
         }
         SagaExecution<E, S, C> execution = new SagaExecution<>(subscriptionId, saga, stateStore, commandDispatcher, cloudEventConverter, config);

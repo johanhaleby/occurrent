@@ -165,7 +165,7 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
     // quarantine on without it, so with null the poller has nothing to continue and release refuses
     private final @Nullable SagaStateStoreSkippedInputs skippedInputs;
     // True when the store has skip records but cannot write a skip and its record in one atomic write, as
-    // SpringMongoSagaStateStore on a standalone server. The runner refuses quarantine on there, yet an instance quarantined
+    // SpringMongoSagaStateStore on a standalone server. The runner refuses quarantine or keeping on there, yet an instance quarantined
     // earlier can still be in its data, such as data restored from a replica set. An input such an instance has to record
     // as skipped is refused, since skipping it unrecorded would acknowledge an input no release replays
     private final boolean cannotRecordSkips;
@@ -1599,7 +1599,8 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
                     if (requireTimer != null && !hasDueTimer(current, requireTimer, now)) {
                         return null; // stale/superseded/rescheduled timer, or the instance completed: nothing to fire.
                     }
-                    Outcome<S, C> outcome = SagaExecutionSupport.process(saga, sagaId, current, input, meta, now, config.reorderWindow());
+                    Outcome<S, C> outcome = SagaExecutionSupport.process(saga, sagaId, current, input, meta, now, config.reorderWindow(),
+                            config.keepEventsBeforeTheStart());
                     if (outcome.held()) {
                         // An event of an instance that has not started, held before the source may acknowledge it. A
                         // lost write decides again on what it reads, so a start that applied in between applies it
@@ -1766,7 +1767,8 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
         if (records == null || cannotRecordSkips) {
             throw new IllegalStateException(("Saga '%s' instance '%s' has not started and cannot hold the event '%s' that arrived before its start event, because its state store %s cannot write the event and the instance in one atomic write, "
                                              + "and an event it does not hold never folds once the instance starts. The event is not acknowledged, so it is delivered again. "
-                                             + "Run the saga on a store that implements SagaStateStoreSkippedInputs and writes atomically, such as MongoDB on a replica set.")
+                                             + "Run the saga on a store that implements SagaStateStoreSkippedInputs and writes atomically, such as MongoDB on a replica set, "
+                                             + "or drop such events with SagaRunnerConfig.dropEventsBeforeTheStart() or occurrent.saga.keep-events-before-the-start=false, which loses them.")
                     .formatted(subscriptionId, sagaId, event.getId(), stateStore.getClass().getName()));
         }
         long expectedVersion = current == null ? 0 : current.version();

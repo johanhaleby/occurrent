@@ -224,6 +224,75 @@ class SagaRunnerConfigTest {
     }
 
     @Nested
+    @DisplayName("when events before the start are dropped")
+    class When_events_before_the_start_are_dropped {
+
+        @Test
+        void defaults_keep_events_before_the_start() {
+            // When
+            SagaRunnerConfig config = SagaRunnerConfig.defaults();
+
+            // Then
+            assertThat(config.keepEventsBeforeTheStart()).isTrue();
+        }
+
+        @Test
+        void the_shorter_constructors_keep_events_before_the_start() {
+            // When
+            List<SagaRunnerConfig> configs = List.of(
+                    new SagaRunnerConfig(Duration.ofSeconds(7), 13, 9),
+                    new SagaRunnerConfig(Duration.ofSeconds(7), 13, 9, RedeliveryDetection.BEST_EFFORT),
+                    new SagaRunnerConfig(Duration.ofSeconds(7), 13, 9, RedeliveryDetection.BEST_EFFORT, Optional.empty()),
+                    new SagaRunnerConfig(Duration.ofSeconds(7), 13, 9, RedeliveryDetection.BEST_EFFORT, Optional.empty(), 17));
+
+            // Then
+            assertThat(configs).extracting(SagaRunnerConfig::keepEventsBeforeTheStart).containsOnly(true);
+        }
+
+        @Test
+        void dropEventsBeforeTheStart_stops_keeping_them() {
+            // When
+            SagaRunnerConfig config = SagaRunnerConfig.defaults().dropEventsBeforeTheStart();
+
+            // Then
+            assertThat(config.keepEventsBeforeTheStart()).isFalse();
+        }
+
+        @Test
+        void dropEventsBeforeTheStart_keeps_every_other_component_unchanged() {
+            // When
+            SagaRunnerConfig config = NON_DEFAULT.withReorderWindow(17).dropEventsBeforeTheStart();
+
+            // Then
+            assertAll(
+                    () -> assertThat(config.timerPollInterval()).isEqualTo(Duration.ofSeconds(7)),
+                    () -> assertThat(config.timerBatchLimit()).isEqualTo(13),
+                    () -> assertThat(config.maxCasAttempts()).isEqualTo(9),
+                    () -> assertThat(config.redeliveryDetection()).isEqualTo(RedeliveryDetection.BEST_EFFORT),
+                    () -> assertThat(config.quarantineAfter()).contains(Duration.ofSeconds(42)),
+                    () -> assertThat(config.reorderWindow()).isEqualTo(17)
+            );
+        }
+
+        @Test
+        void every_other_copy_method_keeps_dropping_them() {
+            // Given
+            SagaRunnerConfig dropping = NON_DEFAULT.dropEventsBeforeTheStart();
+
+            // When
+            List<SagaRunnerConfig> copies = List.of(
+                    dropping.withTimerPollInterval(Duration.ofSeconds(1)),
+                    dropping.withRedeliveryDetection(RedeliveryDetection.REQUIRED),
+                    dropping.withQuarantineAfter(Duration.ofMinutes(1)),
+                    dropping.disableQuarantine(),
+                    dropping.withReorderWindow(17));
+
+            // Then
+            assertThat(copies).extracting(SagaRunnerConfig::keepEventsBeforeTheStart).containsOnly(false);
+        }
+    }
+
+    @Nested
     @DisplayName("when a reorder window is configured")
     class When_a_reorder_window_is_configured {
 
