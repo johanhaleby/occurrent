@@ -66,7 +66,9 @@ A consumer whose give-up is pending stays registered, so a strategy left to itse
 and renew it while its action is blocked. A lease strategy that implements the internal
 `StoppableSubscriptionLeaseAcquisition`, as the MongoDB lease strategies do, is told to stop taking the lease of that
 consumer when the give-up is recorded. It goes on renewing a lease this node holds and takes none it doesn't hold. The
-unregister once the drain has ended ends the stop, and so does a resume.
+unregister once the drain has ended ends the stop, and so does a resume or a `start(false)` that makes the consumer
+compete again. Recording the stop waits for no MongoDB call. A refresh round that is taking the lease when the stop is
+recorded looks for the stop again once it has the lease, and gives the lease up if it finds it.
 
 With such a strategy the model keeps the registration until the drain has ended, whatever `hasLock` answers. Both
 MongoDB lease strategies answer `false` while their listeners haven't all been told of a lost lease, also when they

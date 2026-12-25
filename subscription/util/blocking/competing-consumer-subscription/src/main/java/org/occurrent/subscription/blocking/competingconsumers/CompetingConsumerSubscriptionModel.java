@@ -2053,6 +2053,10 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
         competingConsumers.put(key, new CompetingConsumer(key, cc.state instanceof CompetingConsumerState.PausedWhileWaiting paused
                 ? paused.waiting.meantToRunBefore(laterStops)
                 : new CompetingConsumerState.Paused(false, laterStops)));
+        // Competing again, so as in a resume a give-up its pause left pending no longer applies, and the strategy may
+        // take the lease again. After the write, so a lease granted in between starts the consumer rather than going back
+        pendingGiveUps.remove(key);
+        resumeAcquiringTheLease(key);
         reconcileLater(key, true);
     }
 
@@ -6389,7 +6393,8 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
             return;
         }
         logDebug("CompetingConsumer gives up its lease once the deliveries running in the wrapped model have ended (subscriberId={}, subscriptionId={})", key.subscriberId(), key.subscriptionId());
-        // Before the give-up is pending, so no refresh in between takes back a lease this node has lost
+        // Before the give-up is pending, so a refresh in between takes back no lease this node has lost. One that kept
+        // the lease before the stop counts as held, and a granted lock is kept until the drain ends, see handBackGrantedLock
         stopAcquiringTheLease(key);
         PendingGiveUp pending = new PendingGiveUp(drained);
         pendingGiveUps.put(key, pending);

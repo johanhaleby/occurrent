@@ -554,16 +554,13 @@ public class MongoLeaseCompetingConsumerStrategySupport {
      * Stops taking the lease of one consumer while this node doesn't hold it. The refresh goes on extending that lease
      * while this node holds it, and once it is lost no round takes it again until
      * {@link #resumeAcquiringLease(String, String)} or an unregister of the consumer. A register still tries to take it.
-     * Waits for a refresh of that consumer under way, so no round acquires its lease once this has returned.
+     * Never waits for the consumer's lock, which a register or a round can hold across MongoDB calls and their retries,
+     * also for another consumer on the same stripe. A round acquiring for the consumer when this is called looks for the
+     * stop again once it has the lease, and gives the lease up when it finds it, see refreshOne.
      */
     public void stopAcquiringLease(String subscriptionId, String subscriberId) {
         logDebug("Stopping to acquire the lease (subscriberId={}, subscriptionId={})", subscriberId, subscriptionId);
-        CompetingConsumer competingConsumer = new CompetingConsumer(subscriptionId, subscriberId);
-        // Under the consumer's lock, so a round already acquiring for it has finished once this returns
-        inConsumerLock(competingConsumer, () -> {
-            notAcquiring.add(competingConsumer);
-            return OWN_NOTHING;
-        });
+        notAcquiring.add(new CompetingConsumer(subscriptionId, subscriberId));
     }
 
     public void resumeAcquiringLease(String subscriptionId, String subscriberId) {
@@ -683,7 +680,15 @@ public class MongoLeaseCompetingConsumerStrategySupport {
             }
             case LOCK_NOT_ACQUIRED -> {
                 if (acquiring && !notAcquiring.contains(cc)) {
-                    recordLease(c, status, MongoListenerLockService.acquireOrRefreshFor(collection, cappedRetryStrategy, whileRunning, leaseTime, cc.subscriptionId, cc.subscriberId, clock));
+                    Optional<ListenerLock> lock = MongoListenerLockService.acquireOrRefreshFor(collection, cappedRetryStrategy, whileRunning, leaseTime, cc.subscriptionId, cc.subscriberId, clock);
+                    if (lock.isPresent() && notAcquiring.contains(cc)) {
+                        // Stopped while the lease was being taken, and the stop takes no lease this node doesn't hold.
+                        // After a removal that fails the lease expires, since no round acquires or extends it now
+                        logDebug("Giving up a lease acquired after acquiring it was stopped (subscriberId={}, subscriptionId={})", cc.subscriberId, cc.subscriptionId);
+                        MongoListenerLockService.remove(collection, cappedRetryStrategy, whileRunning, cc.subscriptionId, cc.subscriberId);
+                    } else {
+                        recordLease(c, status, lock);
+                    }
                 } else {
                     logDebug("Not acquiring a lease once acquiring has stopped (subscriberId={}, subscriptionId={})", cc.subscriberId, cc.subscriptionId);
                 }

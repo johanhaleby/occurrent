@@ -21,6 +21,7 @@ import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import io.cloudevents.CloudEvent;
+import io.cloudevents.core.builder.CloudEventBuilder;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -43,6 +44,7 @@ import org.occurrent.subscription.api.blocking.internal.DrainingSubscriptions;
 import org.occurrent.subscription.api.blocking.internal.StoppableSubscriptionLeaseAcquisition;
 import org.slf4j.LoggerFactory;
 
+import java.net.URI;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -610,6 +612,33 @@ class CompetingConsumerSubscriptionModelDelegatePauseRefusalTest {
         }
 
         @Test
+        void a_start_that_leaves_the_resume_from_a_stop_to_its_try_lets_the_strategy_acquire_a_lost_lease_again() {
+            // Given a model built stopped, so that a start(false) resumes what stop() paused
+            StoppableRecordingStrategy stoppable = new StoppableRecordingStrategy(recording);
+            draining.stop();
+            CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(draining, stoppable);
+            models.add(model);
+            List<CloudEvent> delivered = new CopyOnWriteArrayList<>();
+            model.subscribe(SUBSCRIBER_ID, SUBSCRIPTION_ID, null, StartAt.subscriptionModelDefault(), delivered::add);
+            assertThat(model.isRunning(SUBSCRIPTION_ID)).isTrue();
+            draining.startDelivery(SUBSCRIPTION_ID);
+            returnsInTime(model::stop);
+            returnsInTime(() -> recording.loseTheLease(SUBSCRIPTION_ID, SUBSCRIBER_ID));
+
+            // When
+            returnsInTime(() -> model.start(false));
+
+            // Then
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> {
+                stoppable.theLeaseFreesUpUnlessStopped(SUBSCRIPTION_ID, SUBSCRIBER_ID);
+                assertThat(model.isRunning(SUBSCRIPTION_ID)).as("running after the lease freed up").isTrue();
+            });
+            CloudEvent event = CloudEventBuilder.v1().withId("1").withSource(URI.create("urn:test")).withType("test").build();
+            draining.deliver(SUBSCRIPTION_ID, event);
+            assertThat(delivered).containsExactly(event);
+        }
+
+        @Test
         void a_resume_during_a_pending_give_up_lets_the_strategy_acquire_the_lease_again() {
             // Given
             StoppableRecordingStrategy stoppable = new StoppableRecordingStrategy(recording);
@@ -742,6 +771,14 @@ class CompetingConsumerSubscriptionModelDelegatePauseRefusalTest {
         private volatile @Nullable CountDownLatch pauseEntered;
         private volatile boolean started = true;
 
+        private final Map<String, Consumer<CloudEvent>> actions = new ConcurrentHashMap<>();
+
+        void deliver(String subscriptionId, CloudEvent event) {
+            if (running.contains(subscriptionId)) {
+                actions.get(subscriptionId).accept(event);
+            }
+        }
+
         CompletableFuture<Void> startDelivery(String subscriptionId) {
             CompletableFuture<Void> delivery = new CompletableFuture<>();
             deliveries.put(subscriptionId, delivery);
@@ -803,6 +840,7 @@ class CompetingConsumerSubscriptionModelDelegatePauseRefusalTest {
         @Override
         public Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
             running.add(subscriptionId);
+            actions.put(subscriptionId, action);
             return new FakeSubscription(subscriptionId);
         }
 
@@ -977,13 +1015,23 @@ class CompetingConsumerSubscriptionModelDelegatePauseRefusalTest {
             return mayReturn;
         }
 
+        private final Set<String> stopped = ConcurrentHashMap.newKeySet();
+
+        void theLeaseFreesUpUnlessStopped(String subscriptionId, String subscriberId) {
+            if (!stopped.contains(subscriptionId)) {
+                recording.theLeaseFreesUp(subscriptionId, subscriberId);
+            }
+        }
+
         @Override
         public void stopAcquiringLease(String subscriptionId, String subscriberId) {
+            stopped.add(subscriptionId);
             recording.calls.add("stop:" + subscriptionId + ":" + subscriberId);
         }
 
         @Override
         public void resumeAcquiringLease(String subscriptionId, String subscriberId) {
+            stopped.remove(subscriptionId);
             recording.calls.add("resume:" + subscriptionId + ":" + subscriberId);
         }
 
