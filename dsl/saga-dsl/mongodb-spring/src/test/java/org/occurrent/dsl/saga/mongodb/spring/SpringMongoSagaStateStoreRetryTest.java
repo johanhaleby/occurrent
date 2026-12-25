@@ -19,8 +19,6 @@ package org.occurrent.dsl.saga.mongodb.spring;
 import org.occurrent.dsl.saga.internal.SagaEnvelopes;
 import com.mongodb.ConnectionString;
 import com.mongodb.MongoClientSettings;
-import com.mongodb.ReadConcern;
-import com.mongodb.ReadPreference;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.model.Filters;
@@ -41,7 +39,6 @@ import org.occurrent.dsl.saga.SagaStatus;
 import org.occurrent.retry.Backoff;
 import org.occurrent.retry.RetryStrategy;
 import org.springframework.dao.DataAccessResourceFailureException;
-import org.springframework.data.mongodb.core.CollectionCallback;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -51,7 +48,10 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -74,10 +74,13 @@ class SpringMongoSagaStateStoreRetryTest {
     private static final String COLLECTION = "saga-retry";
 
     private static final int HOST_UNREACHABLE = 6;
-    private static final int WRITE_CONCERN_FAILED = 64;
+    private static final int WRITE_CONFLICT = 112;
 
     private final AtomicInteger finds = new AtomicInteger();
     private final AtomicInteger deletes = new AtomicInteger();
+    private final AtomicInteger transactionalDeletes = new AtomicInteger();
+    private final AtomicReference<Runnable> beforeRemoval = new AtomicReference<>();
+    private final AtomicReference<Exception> beforeRemovalFailure = new AtomicReference<>();
     private MongoClient client;
     private String database;
 
@@ -93,6 +96,12 @@ class SpringMongoSagaStateStoreRetryTest {
                 }
                 if (event.getCommandName().equals("delete") && event.getCommand().getString("delete").getValue().equals(COLLECTION)) {
                     deletes.incrementAndGet();
+                    runBeforeRemoval();
+                }
+                if (event.getCommandName().equals("findAndModify") && event.getCommand().getString("findAndModify").getValue().equals(COLLECTION)
+                        && event.getCommand().containsKey("remove")) {
+                    transactionalDeletes.incrementAndGet();
+                    runBeforeRemoval();
                 }
             }
         }).build());
@@ -102,6 +111,8 @@ class SpringMongoSagaStateStoreRetryTest {
     @AfterEach
     void close() {
         client.close();
+        assertThat(beforeRemovalFailure.get()).as("failure of the write made before the removal").isNull();
+        assertThat(beforeRemoval.get()).as("write armed before the removal that never ran").isNull();
     }
 
     private FlakyMongoTemplate failing(String methodName, int failures) {
@@ -187,41 +198,42 @@ class SpringMongoSagaStateStoreRetryTest {
     void a_transient_failure_deleting_an_instance_is_retried_and_the_instance_is_still_gone() {
         SagaStateStore<Payment> setup = new SpringMongoSagaStateStore<>(healthy(), COLLECTION, Payment.class);
         SagaEnvelopes.of(setup, null).compareAndSave("order-5", payment("order-5"), 0);
-        SagaStateStore<Payment> store = new SpringMongoSagaStateStore<>(failing("execute", 1), COLLECTION, Payment.class);
+        SagaStateStore<Payment> store = new SpringMongoSagaStateStore<>(healthy(), COLLECTION, Payment.class);
 
-        store.delete("order-5");
+        try (FailPoint failure = FailPoint.failing(client, "findAndModify", 1, WRITE_CONFLICT, "TransientTransactionError")) {
+            store.delete("order-5");
+        }
 
+        assertThat(transactionalDeletes.get()).as("instance deletes sent, including the retry").isEqualTo(2);
         assertThat(SagaEnvelopes.of(store, null).find("order-5")).isEmpty();
     }
 
     @Test
-    void a_delete_retried_after_the_first_remove_took_effect_keeps_the_new_instance() {
+    void a_delete_transaction_run_again_keeps_the_instance_that_replaced_the_selected_one() {
         String sagaId = "order-9";
         var envelopes = SagaEnvelopes.of(new SpringMongoSagaStateStore<>(healthy(), COLLECTION, Payment.class), null);
         assertThat(envelopes.compareAndSave(sagaId, payment(sagaId), 0)).isTrue();
         AtomicInteger retries = new AtomicInteger();
         RetryStrategy retry = RetryStrategy.retry().maxAttempts(2).onBeforeRetry(failure -> {
             retries.incrementAndGet();
-            // Local read since the delete did not wait for a majority
-            assertThat(client.getDatabase(database).getCollection(COLLECTION)
-                    .withReadPreference(ReadPreference.primary()).withReadConcern(ReadConcern.LOCAL)
-                    .find(Filters.eq("_id", sagaId)).first()).as("the first remove took effect").isNull();
+            // Another delete removes the selected instance and a new one is created, before the transaction runs again
+            client.getDatabase(database).getCollection(COLLECTION).deleteOne(Filters.eq("_id", sagaId));
             assertThat(envelopes.compareAndSave(sagaId, newPayment(sagaId), 0)).isTrue();
         });
         var store = new SpringMongoSagaStateStore<>(healthy(), COLLECTION, Payment.class, null, retry);
 
-        try (FailPoint failure = FailPoint.answeringWithAWriteConcernError(client, "delete", 1, WRITE_CONCERN_FAILED)) {
+        try (FailPoint failure = FailPoint.failing(client, "findAndModify", 1, WRITE_CONFLICT, "TransientTransactionError")) {
             store.delete(sagaId);
         }
 
         assertThat(retries.get()).isEqualTo(1);
-        assertThat(deletes.get()).as("delete commands sent, including the retry").isEqualTo(2);
+        assertThat(transactionalDeletes.get()).as("instance deletes sent, including the retry").isEqualTo(2);
         assertThat(envelopes.find(sagaId)).as("the instance created before the retry")
                 .hasValueSatisfying(instance -> assertThat(instance.state()).isEqualTo(new Payment(99L)));
     }
 
     @Test
-    void a_delete_retried_after_the_first_remove_took_effect_keeps_a_new_instance_with_the_same_creation_time() {
+    void a_delete_transaction_run_again_keeps_a_new_instance_with_the_same_creation_time() {
         // Given
         String sagaId = "order-12";
         var envelopes = SagaEnvelopes.of(new SpringMongoSagaStateStore<>(healthy(), COLLECTION, Payment.class), null);
@@ -231,22 +243,20 @@ class SpringMongoSagaStateStoreRetryTest {
         AtomicInteger retries = new AtomicInteger();
         RetryStrategy retry = RetryStrategy.retry().maxAttempts(2).onBeforeRetry(failure -> {
             retries.incrementAndGet();
-            assertThat(client.getDatabase(database).getCollection(COLLECTION)
-                    .withReadPreference(ReadPreference.primary()).withReadConcern(ReadConcern.LOCAL)
-                    .find(Filters.eq("_id", sagaId)).first()).as("the first remove took effect").isNull();
+            client.getDatabase(database).getCollection(COLLECTION).deleteOne(Filters.eq("_id", sagaId));
             assertThat(envelopes.compareAndSave(sagaId, sameCreationTime, 0)).isTrue();
         });
         var store = new SpringMongoSagaStateStore<>(healthy(), COLLECTION, Payment.class, null, retry);
 
         // When
-        try (FailPoint failure = FailPoint.answeringWithAWriteConcernError(client, "delete", 1, WRITE_CONCERN_FAILED)) {
+        try (FailPoint failure = FailPoint.failing(client, "findAndModify", 1, WRITE_CONFLICT, "TransientTransactionError")) {
             store.delete(sagaId);
         }
 
         // Then
         assertAll(
                 () -> assertThat(retries.get()).isEqualTo(1),
-                () -> assertThat(deletes.get()).as("delete commands sent, including the retry").isEqualTo(2),
+                () -> assertThat(transactionalDeletes.get()).as("instance deletes sent, including the retry").isEqualTo(2),
                 () -> assertThat(envelopes.find(sagaId)).as("the instance created before the retry")
                         .hasValueSatisfying(instance -> assertThat(instance.state()).isEqualTo(new Payment(99L)))
         );
@@ -279,7 +289,7 @@ class SpringMongoSagaStateStoreRetryTest {
 
         store.delete(sagaId);
 
-        assertThat(deletes.get()).isEqualTo(1);
+        assertThat(transactionalDeletes.get()).isEqualTo(1);
         assertThat(envelopes.find(sagaId)).as("the selected instance after a save").isEmpty();
     }
 
@@ -351,15 +361,24 @@ class SpringMongoSagaStateStoreRetryTest {
                 .hasValueSatisfying(instance -> assertThat(instance.state()).isEqualTo(new Payment(8L)));
     }
 
+    // Runs beforeWrite once, just before the next command that removes an instance is sent, so after the reads of the delete
     private SpringMongoSagaStateStore<Payment> deletingAfter(Runnable beforeWrite) {
-        MongoTemplate template = new MongoTemplate(client, database) {
-            @Override
-            public <T> T execute(String collectionName, CollectionCallback<T> callback) {
-                beforeWrite.run();
-                return super.execute(collectionName, callback);
+        SpringMongoSagaStateStore<Payment> store = new SpringMongoSagaStateStore<>(healthy(), COLLECTION, Payment.class, null, RetryStrategy.none());
+        beforeRemoval.set(beforeWrite);
+        return store;
+    }
+
+    // Another thread, so a write made here does not join the transaction the delete runs in
+    private void runBeforeRemoval() {
+        Runnable beforeWrite = beforeRemoval.getAndSet(null);
+        if (beforeWrite != null) {
+            try {
+                CompletableFuture.runAsync(beforeWrite).get(30, TimeUnit.SECONDS);
+            } catch (Exception e) {
+                // The driver swallows what a command listener throws, so close() checks this
+                beforeRemovalFailure.set(e);
             }
-        };
-        return new SpringMongoSagaStateStore<>(template, COLLECTION, Payment.class, null, RetryStrategy.none());
+        }
     }
 
     @Test

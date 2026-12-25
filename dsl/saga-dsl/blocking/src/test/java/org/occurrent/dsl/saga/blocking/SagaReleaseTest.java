@@ -328,13 +328,17 @@ class SagaReleaseTest {
         }
 
         @Test
-        void an_instance_quarantined_on_its_start_event_records_it_and_what_it_skips_and_starts_when_it_is_released() {
+        void an_instance_quarantined_on_its_start_event_records_it_holds_what_arrives_after_it_and_applies_both_when_it_is_released() {
             failing.add("placed");
             CloudEvent start = placed();
             quarantineOn(start);
+            String quarantineId = instance().quarantineId();
             CloudEvent a = added("a");
             deliver(a);
-            assertThat(recordedKeys()).containsExactly(streamKey(start), streamKey(a));
+            assertAll(
+                    () -> assertThat(recordedKeys()).containsExactly(streamKey(start)),
+                    () -> assertThat(recordedKeysOf(SagaStateStoreSkippedInputs.HOLD_ID)).containsExactly(streamKey(a))
+            );
             failing.clear();
 
             ReleaseResult result = execution.release(ORDER);
@@ -343,7 +347,10 @@ class SagaReleaseTest {
                     () -> assertThat(result).isEqualTo(ReleaseResult.RELEASED),
                     () -> assertThat(instance().status()).isEqualTo(SagaStatus.ACTIVE),
                     () -> assertThat(instance().started()).isTrue(),
-                    () -> assertThat(items()).containsExactly("a")
+                    () -> assertThat(items()).containsExactly("a"),
+                    () -> assertThat(packed()).extracting(Pack::item).containsExactly("a"),
+                    () -> assertThat(recordedKeysOf(quarantineId)).isEmpty(),
+                    () -> assertThat(recordedKeysOf(SagaStateStoreSkippedInputs.HOLD_ID)).isEmpty()
             );
         }
 

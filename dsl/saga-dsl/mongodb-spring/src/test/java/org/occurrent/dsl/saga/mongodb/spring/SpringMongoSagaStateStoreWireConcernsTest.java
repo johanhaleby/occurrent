@@ -203,11 +203,13 @@ class SpringMongoSagaStateStoreWireConcernsTest {
 
         List<Sent> sentByTheDelete = sentBy(() -> store.delete("order-1"));
 
-        List<Sent> deletes = sentByTheDelete.stream().filter(s -> s.command().equals("delete") && s.collection().equals(COLLECTION)).toList();
+        List<Sent> deletes = sentByTheDelete.stream().filter(s -> s.command().equals("findAndModify") && s.collection().equals(COLLECTION)).toList();
+        List<Sent> commits = sentByTheDelete.stream().filter(s -> s.command().equals("commitTransaction")).toList();
         assertAll(
                 () -> assertThat(deletes).as("delete commands on the instances").hasSize(1),
-                () -> assertThat(deletes.getFirst().writeConcern().get("w")).as("w").isEqualTo(new BsonString("majority")),
-                () -> assertThat(deletes.getFirst().writeConcern().get("j")).as("j").isEqualTo(org.bson.BsonBoolean.TRUE),
+                () -> assertThat(commits).as("commits of the delete's transaction").hasSize(1),
+                () -> assertThat(commits.getFirst().writeConcern().get("w")).as("w").isEqualTo(new BsonString("majority")),
+                () -> assertThat(commits.getFirst().writeConcern().get("j")).as("j").isEqualTo(org.bson.BsonBoolean.TRUE),
                 () -> assertThat(store.find("order-1")).as("the instance is gone").isEmpty()
         );
     }

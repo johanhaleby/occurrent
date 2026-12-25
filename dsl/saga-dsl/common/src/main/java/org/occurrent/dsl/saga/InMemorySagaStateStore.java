@@ -509,13 +509,19 @@ public final class InMemorySagaStateStore<S extends @Nullable Object> implements
         return instances.values().stream().map(Instance::saga).filter(Objects::nonNull);
     }
 
-    // Removes the instance and the records under its quarantine id in one write
+    // Removes the instance, the records under its quarantine id and the records it held before it started in one write
     @Override
     public void delete(String sagaId) {
         requireNonNull(sagaId, "sagaId cannot be null");
         instances.computeIfPresent(sagaId, (id, existing) -> {
-            String quarantineId = existing.saga() == null ? null : existing.saga().index().quarantineId();
-            Map<String, Map<String, SkippedInput>> records = quarantineId == null ? existing.records() : withRecords(existing.records(), quarantineId, Map.of());
+            if (existing.saga() == null) {
+                return existing;
+            }
+            String quarantineId = existing.saga().index().quarantineId();
+            Map<String, Map<String, SkippedInput>> records = withRecords(existing.records(), HOLD_ID, Map.of());
+            if (quarantineId != null) {
+                records = withRecords(records, quarantineId, Map.of());
+            }
             return records.isEmpty() ? null : new Instance(null, records);
         });
     }
