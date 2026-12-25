@@ -145,8 +145,11 @@ public interface StartRefusalReportingSubscriptions extends SubscriptionModelCap
          * every copy of one refusal the same cause.
          * <p>
          * Called on the thread that would have read the subscription, without any lock of the model. The model calls
-         * each listener in the order they were added. A listener that throws a {@link RuntimeException} is logged, and
-         * the model goes on to the next listener. What the model did about the refusal stays as it is either way.
+         * each listener in the order they were added, except that the listener of a wrapping model such as
+         * {@code CompetingConsumerSubscriptionModel} is called first even when it was added later. A listener that
+         * throws is logged, and the model goes on to the next listener. When one throws an {@link Error}, the model
+         * throws the first such error again once every listener has been called. What the model did about the refusal
+         * stays as it is either way.
          *
          * @param subscriptionId The subscription whose start position was refused.
          * @param refusal        What the model refused the start position with.
@@ -167,8 +170,7 @@ public interface StartRefusalReportingSubscriptions extends SubscriptionModelCap
          * {@link #handleStartRefusal}.
          * <p>
          * Called the same way as {@link #handleStartRefusal}, on the thread that would have read the subscription,
-         * without any lock of the model, in the order the listeners were added, and a listener that throws a
-         * {@link RuntimeException} is logged.
+         * without any lock of the model, in the same order, and a listener that throws is logged.
          *
          * @param subscriptionId The subscription the model holds paused.
          * @param refusal        What every handle returned up to the held run throws until a resume starts it.
@@ -185,8 +187,7 @@ public interface StartRefusalReportingSubscriptions extends SubscriptionModelCap
          * refuses with {@link CatchupCannotResumeException} otherwise.
          * <p>
          * Called the same way as {@link #handleStartRefusal}: on the thread that would have read the subscription,
-         * without any lock of the model, in the order the listeners were added, and a listener that throws a
-         * {@link RuntimeException} is logged.
+         * without any lock of the model, in the same order, and a listener that throws is logged.
          *
          * @param subscriptionId The subscription the model holds paused.
          * @param refusal        What a handle that waits for the subscription to start throws.
@@ -204,7 +205,8 @@ public interface StartRefusalReportingSubscriptions extends SubscriptionModelCap
          * <p>
          * Called on the thread that delivered the event or reported the quiet position, while the model holds the
          * lock it saves under, so a listener mustn't pause or resume the subscription on that thread. The model calls
-         * each listener in the order they were added, and a listener that throws a {@link RuntimeException} is logged.
+         * the listeners in the same order as for {@link #handleStartRefusal}. A listener that throws is logged, and an
+         * {@link Error} is thrown again once every listener has been called.
          *
          * @param subscriptionId The subscription whose checkpoint save was refused.
          * @param refusal        What the storage refused the save with. Its stored version is not newer than the
