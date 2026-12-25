@@ -454,6 +454,19 @@ public final class SagaExecutionSupport {
         return marks.pending().values().stream().noneMatch(versions -> versions.contains(meta.streamVersion()));
     }
 
+    /**
+     * Whether the active instance {@code current}, which has started, lists a stream version as pending, the mark
+     * {@link #holding} leaves for a held event until it applies. A version a failed input left pending answers yes too,
+     * so the answer can be yes for an instance that holds nothing, and the executor then reads its held records to find
+     * none. A held event without a stream id and version leaves no mark, see {@link #heldApplied}.
+     */
+    public static <S extends @Nullable Object> boolean mayHoldUnapplied(SagaEnvelope<S> current) {
+        if (!current.started() || current.status() != SagaStatus.ACTIVE) {
+            return false;
+        }
+        return current.streamMarks().values().stream().anyMatch(marks -> marks.pending().values().stream().anyMatch(versions -> !versions.isEmpty()));
+    }
+
     private static <S extends @Nullable Object, C> Outcome<S, C> recordingSkip(SagaEnvelope<S> current, EventMeta meta, int reorderWindow) {
         SkipToRecord toRecord = skipToRecord(current, meta, reorderWindow);
         return toRecord == null ? Outcome.skip() : Outcome.skipToRecord(toRecord);

@@ -1762,7 +1762,9 @@ reads no event, and a decorator passes both on.
 compare-and-sets on the instance, `compareAndSaveSkipped`, `compareAndSaveReplayed` and
 `compareAndSaveQuarantineEnded`. Each writes the instance and its records in one atomic write, and on a version
 conflict returns `false` and writes neither. `compareAndSaveReplayed` also returns `false` and writes neither when
-the record it replays is gone or has another `seq`, since another release applied that input already. When the
+the record it replays is gone or has another `seq`, since another release applied that input already. It's given the
+`seq` and `key` of that record alone, as a `RecordKey`, so the runner can delete a held event the instance applied
+already without reading the event, which may no longer decode. When the
 instance it saves is completed, it deletes every record under the quarantine id. `compareAndSaveQuarantineEnded`
 returns `false` and writes neither while a record is under the quarantine id. It's given an instance without its state
 and saves it under the rule of `compareAndSaveWithoutState`, so it doesn't change the stored state, and a release ends
