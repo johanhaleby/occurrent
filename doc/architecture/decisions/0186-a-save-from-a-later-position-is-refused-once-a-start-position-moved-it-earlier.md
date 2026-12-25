@@ -93,8 +93,10 @@ field. It stores a `generation`, which goes up by one each time the first-positi
 stored checkpoint, and it refuses a save of the reactor durable model made under an older generation than the stored
 one. H's reactor durable model then starts the subscription again from P_B on its own and delivers the events between
 P_B and P_H again, as the blocking stack replays them under `CompetingConsumerSubscriptionModel`. A start from a
-`StartAt` passed to the subscribe reads no generation, so its first save isn't refused.
-[#1598](https://github.com/johanhaleby/occurrent/issues/1598) tracks what is left.
+`StartAt` passed to the subscribe reads the stored generation when it starts, so its first save is refused the same
+way. A cancel's delete is made under the generation of the checkpoint it read, and so is the write back of a
+subscribe that took that delete over, so when the race moved the checkpoint to P_B after that read, neither one
+removes or replaces P_B. [#1598](https://github.com/johanhaleby/occurrent/issues/1598) tracks what is left.
 
 Under `CompetingConsumerSubscriptionModel` the blocking starter starts B at the model default, which reads the stored
 checkpoint once B holds the lease. With `occurrent.subscription.competing-consumer.fence-checkpoints=false` the

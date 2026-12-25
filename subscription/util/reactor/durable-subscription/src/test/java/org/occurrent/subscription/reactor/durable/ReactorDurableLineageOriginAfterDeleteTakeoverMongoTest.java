@@ -47,6 +47,7 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.reactor.CheckpointAwareSubscriptionModel;
 import org.occurrent.subscription.api.reactor.CheckpointStorage;
+import org.occurrent.subscription.api.reactor.Subscription;
 import org.occurrent.subscription.internal.NewerCheckpointRefusal;
 import org.occurrent.subscription.mongodb.MongoOperationTimeCheckpoint;
 import org.occurrent.subscription.mongodb.internal.MongoCommons;
@@ -81,6 +82,7 @@ import java.util.function.Function;
 
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.occurrent.filter.Filter.type;
@@ -392,7 +394,7 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
 
             // When
             holdingStorage.refuseTheHeldSave();
-            await().atMost(TIMEOUT).until(() -> holdingStorage.refusedSaves() > 0);
+            await().atMost(TIMEOUT).until(holdingStorage::heldSaveRefused);
             replacement.waitUntilStarted().block(TIMEOUT);
             await().pollDelay(MANY_BACKOFFS).atMost(MANY_BACKOFFS.plusSeconds(1)).until(() -> true);
             eventStore.write("stream-e3", Flux.just(event("e3"))).block(TIMEOUT);
@@ -445,7 +447,8 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
         private static final SubscriptionFilter MATCHING_ONLY = AgnosticSubscriptionFilter.filter(type("Matching"));
         // The earlier node then saves nothing of its own, so the stored checkpoint stays as its resolution wrote it
         private static final SubscriptionFilter NOTHING_WRITTEN = AgnosticSubscriptionFilter.filter(type("NeverWritten"));
-        private static final String STARTS_AGAIN = "Checkpoint save of subscription " + SUBSCRIPTION_ID + " was refused, since another node moved its checkpoint to an earlier position. "
+        private static final String WRITE_BACK_TRIED_AGAIN = "Could not write back the stored checkpoint of subscription " + SUBSCRIPTION_ID;
+        private static final String STARTS_AGAIN ="Checkpoint save of subscription " + SUBSCRIPTION_ID + " was refused, since another node moved its checkpoint to an earlier position. "
                 + "The subscription starts again from the checkpoint stored now, and the events after it are delivered again.";
 
         private final List<ReactorDurableSubscriptionModel> nodes = new CopyOnWriteArrayList<>();
@@ -705,6 +708,161 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
             }
         }
 
+        @Test
+        void a_node_driving_the_feed_itself_started_at_an_explicit_position_whose_first_save_comes_after_another_node_moved_the_checkpoint_earlier_starts_again_from_the_earlier_checkpoint() {
+            try (LoggedByTheModel logged = new LoggedByTheModel()) {
+                // Given
+                ReactorDurableSubscriptionModel earlierNode = anEarlierNodeRegisteredWhileStopped();
+                List<CloudEvent> delivered = new CopyOnWriteArrayList<>();
+                ReactorDurableSubscriptionModel explicitNode = aNodeStartedAtTheStoredCheckpoint(new FeedOnly(mongoModelWithShortBackoffs()), recording(delivered));
+                theEarlierNodeMovesTheStoredCheckpointEarlier(earlierNode);
+
+                // When
+                eventStore.write("stream-e1", Flux.just(event("e1"))).block(TIMEOUT);
+
+                // Then
+                awaitTheDeliveredEvents(delivered, "e1", "e1");
+                awaitTheStoredCheckpointOf(delivered.getLast());
+                assertTheSubscriptionStartedAgainAndRuns(logged, explicitNode, 1);
+            }
+        }
+
+        @Test
+        void a_node_started_at_an_explicit_position_whose_first_save_comes_after_another_node_moved_the_checkpoint_earlier_starts_again_from_the_earlier_checkpoint() {
+            try (LoggedByTheModel logged = new LoggedByTheModel()) {
+                // Given
+                ReactorDurableSubscriptionModel earlierNode = anEarlierNodeRegisteredWhileStopped();
+                List<CloudEvent> delivered = new CopyOnWriteArrayList<>();
+                ReactorDurableSubscriptionModel explicitNode = aNodeStartedAtTheStoredCheckpoint(mongoModelWithShortBackoffs(), recording(delivered));
+                theEarlierNodeMovesTheStoredCheckpointEarlier(earlierNode);
+
+                // When
+                eventStore.write("stream-e1", Flux.just(event("e1"))).block(TIMEOUT);
+
+                // Then
+                awaitTheDeliveredEvents(delivered, "e1", "e1");
+                awaitTheStoredCheckpointOf(delivered.getLast());
+                assertTheSubscriptionStartedAgainAndRuns(logged, explicitNode, 1);
+            }
+        }
+
+        // Another node pins the checkpoint first and never saves again, and this one starts at what it pinned
+        private ReactorDurableSubscriptionModel aNodeStartedAtTheStoredCheckpoint(CheckpointAwareSubscriptionModel wrapped, Function<CloudEvent, Mono<Void>> action) {
+            aNodeRunningTheId(eventSavingConfig(), NOTHING_WRITTEN, recording(new CopyOnWriteArrayList<>()));
+            ReactorDurableSubscriptionModel node = keep(new ReactorDurableSubscriptionModel(wrapped, holdingStorage, eventSavingConfig()));
+            node.subscribe(SUBSCRIPTION_ID, null, StartAt.checkpoint(storedCheckpoint()), action).waitUntilStarted().block(TIMEOUT);
+            return node;
+        }
+
+        @Test
+        void a_cancels_delete_that_reaches_the_store_after_another_node_moved_the_checkpoint_earlier_keeps_the_earlier_checkpoint() {
+            // Given
+            ReactorDurableSubscriptionModel earlierNode = anEarlierNodeRegisteredWhileStopped();
+            ReactorDurableSubscriptionModel runningNode = aNodeRunningTheId(eventSavingConfig(), null, recording(new CopyOnWriteArrayList<>()));
+            theDeleteOfACancelIsHeldAfterItsRead(runningNode);
+            Checkpoint movedTo = theEarlierNodeMovesTheStoredCheckpointEarlier(earlierNode);
+
+            // When
+            holdingStorage.releaseTheHeldDelete();
+            boolean deleteEnded = holdingStorage.heldDeleteEnded();
+            @Nullable Document stored = findStoredDocument();
+
+            // Then
+            assertThat(deleteEnded).as("whether the held delete ended").isTrue();
+            assertThat(stored).as("the stored document once the held delete ended").isNotNull();
+            assertThat(MongoCommons.calculateCheckpointFromMongoStreamPositionDocument(requireNonNull(stored))).as("the checkpoint stored once the held delete ended, in %s", stored).isEqualTo(movedTo);
+        }
+
+        @Test
+        void a_node_driving_the_feed_itself_started_at_an_explicit_position_starts_and_delivers_without_saving_while_the_read_of_the_checkpoint_generation_does_not_complete() {
+            assertANodeStartedAtAnExplicitPositionStartsAndDeliversWithoutSavingWhileNoReadCompletes(new FeedOnly(mongoModelWithShortBackoffs()));
+        }
+
+        @Test
+        void a_node_started_at_an_explicit_position_starts_and_delivers_without_saving_while_the_read_of_the_checkpoint_generation_does_not_complete() {
+            assertANodeStartedAtAnExplicitPositionStartsAndDeliversWithoutSavingWhileNoReadCompletes(mongoModelWithShortBackoffs());
+        }
+
+        private void assertANodeStartedAtAnExplicitPositionStartsAndDeliversWithoutSavingWhileNoReadCompletes(CheckpointAwareSubscriptionModel wrapped) {
+            // Given
+            ReactorDurableSubscriptionModel node = keep(new ReactorDurableSubscriptionModel(wrapped, holdingStorage, eventSavingConfig()));
+            Checkpoint explicitPosition = requireNonNull(wrapped.globalCheckpointAsOfNow().block(TIMEOUT));
+            List<CloudEvent> delivered = new CopyOnWriteArrayList<>();
+            holdingStorage.holdEveryReadUntilReleased();
+
+            // When
+            Subscription subscription = node.subscribe(SUBSCRIPTION_ID, null, StartAt.checkpoint(explicitPosition), recording(delivered));
+
+            // Then
+            assertThatCode(() -> subscription.waitUntilStarted().block(TIMEOUT)).as("the start while no read of the checkpoint completes").doesNotThrowAnyException();
+            assertThat(holdingStorage.readHeld()).as("whether the read of the checkpoint generation is held").isTrue();
+            eventStore.write("stream-e1", Flux.just(event("e1"))).block(TIMEOUT);
+            awaitTheDeliveredEvents(delivered, "e1");
+            letManyBackoffsPass();
+            assertSoftly(softly -> {
+                softly.assertThat(holdingStorage.saves()).as("checkpoint saves that reached storage").isZero();
+                softly.assertThat(findStoredDocument()).as("the stored document").isNull();
+            });
+        }
+
+        @Test
+        void a_cancels_delete_retried_after_another_node_moved_the_checkpoint_earlier_keeps_the_earlier_checkpoint() {
+            // Given
+            ReactorDurableSubscriptionModel earlierNode = anEarlierNodeRegisteredWhileStopped();
+            ReactorDurableSubscriptionModel runningNode = aNodeRunningTheId(eventSavingConfig(), null, recording(new CopyOnWriteArrayList<>()));
+            theDeleteOfACancelIsHeldAfterItsRead(runningNode);
+            Checkpoint movedTo = theEarlierNodeMovesTheStoredCheckpointEarlier(earlierNode);
+
+            // When
+            holdingStorage.failTheHeldDelete();
+            boolean retriedDeleteEnded = holdingStorage.retriedDeleteEnded();
+            @Nullable Document stored = findStoredDocument();
+
+            // Then
+            assertThat(retriedDeleteEnded).as("whether the retry of the failed delete ended").isTrue();
+            assertThat(stored).as("the stored document once the retried delete ended").isNotNull();
+            assertThat(MongoCommons.calculateCheckpointFromMongoStreamPositionDocument(requireNonNull(stored))).as("the checkpoint stored once the retried delete ended, in %s", stored).isEqualTo(movedTo);
+        }
+
+        @Test
+        void a_subscribe_that_takes_over_a_cancels_delete_held_while_another_node_moved_the_checkpoint_earlier_starts_from_the_earlier_checkpoint() {
+            try (LoggedByTheModel logged = new LoggedByTheModel()) {
+                // Given
+                ReactorDurableSubscriptionModel earlierNode = anEarlierNodeRegisteredWhileStopped();
+                // Between the start of the earlier node and the start of the running node, so only a start from the earlier checkpoint delivers it
+                eventStore.write("stream-e0", Flux.just(event("e0"))).block(TIMEOUT);
+                ReactorDurableSubscriptionModel runningNode = aNodeRunningTheId(eventSavingConfig(), null, recording(new CopyOnWriteArrayList<>()));
+                theDeleteOfACancelIsHeldAfterItsRead(runningNode);
+                theEarlierNodeMovesTheStoredCheckpointEarlier(earlierNode);
+                // The write back reaches the store before the subscribe reads where to start from
+                holdingStorage.holdTheNextReadUntilTheNextSaveEnded();
+
+                // When
+                List<CloudEvent> delivered = new CopyOnWriteArrayList<>();
+                runningNode.subscribe(SUBSCRIPTION_ID, null, StartAt.subscriptionModelDefault(), recording(delivered)).waitUntilStarted().block(TIMEOUT);
+                eventStore.write("stream-e1", Flux.just(event("e1"))).block(TIMEOUT);
+
+                // Then
+                awaitTheDeliveredEvents(delivered, "e0", "e1");
+                awaitTheStoredCheckpointOf(delivered.getLast());
+                // A refused write back is never tried again, which a retry due by now would show
+                letManyBackoffsPass();
+                assertSoftly(softly -> {
+                    softly.assertThat(runningNode.isRunning(SUBSCRIPTION_ID)).as("whether the running node runs the id").isTrue();
+                    softly.assertThat(logged.at(Level.ERROR)).as("the errors the model logged").isEmpty();
+                    softly.assertThat(logged.at(Level.WARN)).as("the warnings the model logged")
+                            .filteredOn(warning -> warning.startsWith(WRITE_BACK_TRIED_AGAIN)).isEmpty();
+                });
+            }
+        }
+
+        // The try of the delete has read the checkpoint and its generation, and its delete has not reached the store
+        private void theDeleteOfACancelIsHeldAfterItsRead(ReactorDurableSubscriptionModel node) {
+            holdingStorage.holdTheNextDeleteBeforeItReachesTheStore();
+            node.cancelSubscription(SUBSCRIPTION_ID);
+            assertThat(holdingStorage.deleteHeld()).as("whether the delete of the cancelled subscription is held before it reached the store").isTrue();
+        }
+
         // Registered while stopped, so its position at registration is read now, and the running node started after it
         // begins in a later second, see awaitANewerSecondThanTheOneNodeBWasRegisteredIn
         private ReactorDurableSubscriptionModel anEarlierNodeRegisteredWhileStopped() {
@@ -929,12 +1087,20 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
     }
 
     // The real storage, except that the next conditional delete is held once it applied, which is after the model has
-    // read the version in its condition and before the delete answers, that a save of a given version is held, and that
-    // the answer of the next read can be held
+    // read the version in its condition and before the delete answers, or held before it reaches the store, that a save
+    // of a given version is held, and that the answer of the next read can be held, or the next read until the next
+    // save ended
     private static final class HoldingStorage implements CheckpointStorage {
         private final CheckpointStorage storage;
         private final CountDownLatch deleteApplied = new CountDownLatch(1);
-        private final AtomicLong versionTheDeleteRead = new AtomicLong(-1);
+        private final AtomicBoolean holdTheNextDeleteBeforeTheStore = new AtomicBoolean();
+        private final CountDownLatch deleteHeld = new CountDownLatch(1);
+        private final Sinks.Empty<Void> heldDeleteReleased = Sinks.empty();
+        private final CountDownLatch heldDeleteEnded = new CountDownLatch(1);
+        private final AtomicBoolean holdTheNextReadUntilTheNextSave = new AtomicBoolean();
+        private final AtomicBoolean theNextSaveReleasesTheHeldRead = new AtomicBoolean();
+        private final Sinks.Empty<Void> theNextSaveEnded = Sinks.empty();
+        private final CountDownLatch heldSaveRefused = new CountDownLatch(1);        private final AtomicLong versionTheDeleteRead = new AtomicLong(-1);
         private final Sinks.Empty<Void> released = Sinks.empty();
         private volatile boolean holdTheNextDelete;
         private volatile long heldSaveVersion = -1;
@@ -949,6 +1115,10 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
         private final AtomicInteger savesSinceTheLastRefusal = new AtomicInteger();
         private final AtomicInteger savesRefusedForTheirGeneration = new AtomicInteger();
         private final AtomicInteger savesInFlight = new AtomicInteger();
+        private final AtomicInteger saves = new AtomicInteger();
+        private volatile boolean holdEveryRead;
+        private volatile boolean heldDeleteFailed;
+        private final CountDownLatch retriedDeleteEnded = new CountDownLatch(1);
         private final AtomicReference<CheckpointWriteCondition> lastNotOlderThan = new AtomicReference<>(CheckpointWriteCondition.notOlderThan(0));
 
         private HoldingStorage(CheckpointStorage storage) {
@@ -957,6 +1127,60 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
 
         private void holdTheNextDeleteAfterItApplied() {
             holdTheNextDelete = true;
+        }
+
+        private void holdTheNextDeleteBeforeItReachesTheStore() {
+            holdTheNextDeleteBeforeTheStore.set(true);
+        }
+
+        private boolean deleteHeld() {
+            return awaited(deleteHeld);
+        }
+
+        private void releaseTheHeldDelete() {
+            heldDeleteReleased.tryEmitEmpty();
+        }
+
+        private boolean heldDeleteEnded() {
+            return awaited(heldDeleteEnded);
+        }
+
+        // The held delete never reaches the store, and the model tries the delete again
+        private void failTheHeldDelete() {
+            heldDeleteFailed = true;
+            heldDeleteReleased.tryEmitError(new IllegalStateException("The delete did not reach the store"));
+        }
+
+        private boolean retriedDeleteEnded() {
+            return awaited(retriedDeleteEnded);
+        }
+
+        private void holdEveryReadUntilReleased() {
+            holdEveryRead = true;
+        }
+
+        private int saves() {
+            return saves.get();
+        }
+
+        // Whatever the next save does is in the store before the next read reads it
+        private void holdTheNextReadUntilTheNextSaveEnded() {
+            theNextSaveReleasesTheHeldRead.set(true);
+            holdTheNextReadUntilTheNextSave.set(true);
+        }
+
+        // The refusal refuseTheHeldSave injected, which the refused saves of a takeover's write back do not count towards
+        private boolean heldSaveRefused() {
+            return heldSaveRefused.getCount() == 0;
+        }
+
+        private static boolean awaited(CountDownLatch latch) {
+            try {
+                return latch.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
+            }
         }
 
         private void holdSavesAt(long version) {
@@ -1024,10 +1248,21 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
             released.tryEmitEmpty();
             releaseTheHeldSave();
             releaseTheHeldRead();
+            releaseTheHeldDelete();
+            theNextSaveEnded.tryEmitEmpty();
         }
 
         @Override
         public Mono<Void> delete(String subscriptionId, CheckpointWriteCondition condition) {
+            if (holdTheNextDeleteBeforeTheStore.compareAndSet(true, false)) {
+                return heldDeleteReleased.asMono()
+                        .then(Mono.defer(() -> storage.delete(subscriptionId, condition)))
+                        .doOnSubscribe(__ -> deleteHeld.countDown())
+                        .doFinally(__ -> heldDeleteEnded.countDown());
+            }
+            if (heldDeleteFailed) {
+                return storage.delete(subscriptionId, condition).doFinally(__ -> retriedDeleteEnded.countDown());
+            }
             if (!holdTheNextDelete || !(condition instanceof CheckpointWriteCondition.NotOlderThan notOlderThan)) {
                 return storage.delete(subscriptionId, condition);
             }
@@ -1060,6 +1295,7 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
 
         @Override
         public Mono<Checkpoint> save(String subscriptionId, Checkpoint checkpoint, CheckpointWriteCondition condition) {
+            saves.incrementAndGet();
             savesSinceTheLastRefusal.incrementAndGet();
             if (condition instanceof CheckpointWriteCondition.NotOlderThan) {
                 lastNotOlderThan.set(condition);
@@ -1069,8 +1305,13 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
                     : storage.save(subscriptionId, checkpoint, condition);
             if (holdTheNextSave && condition instanceof CheckpointWriteCondition.NotOlderThan) {
                 holdTheNextSave = false;
-                save = heldSaveReleased.asMono().then(Mono.defer(() -> storage.save(subscriptionId, checkpoint, condition)))
+                save = heldSaveReleased.asMono()
+                        .doOnError(CheckpointWriteConditionNotFulfilledException.class, __ -> heldSaveRefused.countDown())
+                        .then(Mono.defer(() -> storage.save(subscriptionId, checkpoint, condition)))
                         .doOnSubscribe(__ -> saveHeld.countDown());
+            }
+            if (theNextSaveReleasesTheHeldRead.compareAndSet(true, false)) {
+                save = save.doFinally(__ -> theNextSaveEnded.tryEmitEmpty());
             }
             return save.doOnSubscribe(__ -> savesInFlight.incrementAndGet())
                     .doOnError(CheckpointWriteConditionNotFulfilledException.class, __ -> {
@@ -1083,6 +1324,14 @@ class ReactorDurableLineageOriginAfterDeleteTakeoverMongoTest {
 
         @Override
         public Mono<Checkpoint> read(String subscriptionId) {
+            if (holdEveryRead) {
+                return released.asMono()
+                        .then(Mono.defer(() -> storage.read(subscriptionId)))
+                        .doOnSubscribe(__ -> readHeld.countDown());
+            }
+            if (holdTheNextReadUntilTheNextSave.compareAndSet(true, false)) {
+                return theNextSaveEnded.asMono().then(Mono.defer(() -> storage.read(subscriptionId)));
+            }
             if (!holdTheNextRead.compareAndSet(true, false)) {
                 return storage.read(subscriptionId);
             }

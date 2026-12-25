@@ -890,8 +890,15 @@ When the subscription is paused, cancelled or shut down on H before H has starte
 paused subscription starts again paused and delivers nothing until it is resumed, and a cancelled one doesn't start
 again.
 
-A subscription started from a `StartAt` passed to the subscribe, and not from the stored checkpoint, reads no
-generation, so its first save is not refused. From its second save on it is.
+A subscription started from a `StartAt` passed to the subscribe, such as `StartAt.now()`, reads the stored generation
+when it starts, so its first save is refused too when B moves the checkpoint earlier after that. In 0.34.0 that first
+save stored H's position over B's. The subscription starts and delivers events without waiting for that read, and only
+its saves wait for it, so a storage that doesn't answer delays its saves, not its start.
+
+A cancel on H still deletes the stored checkpoint, as in 0.34.0. When B moves the checkpoint earlier after the cancel
+read it, the delete leaves B's checkpoint in place, also when the delete failed and is tried again. A subscribe of the id on H that starts while that cancel runs
+doesn't write H's checkpoint back over B's either, and starts from B's position. In 0.34.0 the delete could remove
+B's checkpoint, and the subscribe could write H's checkpoint back over it.
 
 The `subscribe(filter, startAt)` that returns a `Flux` stores no checkpoint, so none of this applies to it.
 
