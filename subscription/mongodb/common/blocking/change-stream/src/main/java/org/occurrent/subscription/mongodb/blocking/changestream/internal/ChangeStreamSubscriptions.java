@@ -940,8 +940,8 @@ public final class ChangeStreamSubscriptions {
     // run keeps it. The history loss listeners were asked about a loss before the restart, and there is no position to
     // tell them it restarts from. The handle a resume returned for this run throws the refusal from its next wait on,
     // also when an earlier wait counted this run as started, and so does the handle subscribe returned, until a later
-    // run starts. The refusal is recorded before the run is changed to paused, as refuseStart records it before it
-    // removes the run, so a start(true) that finds the run no longer running reads the refusal
+    // run starts. The refusal is recorded under the model's monitor once the run is changed to paused, so a start(true)
+    // that finds the run paused reads the refusal, and a waiter the refusal releases finds the run paused
     private void heldPausedWithoutAPosition(String subscriptionId, InternalSubscription internalSubscription, NoPositionAtThePresent noPosition) {
         UnsupportedStartAtException refusal = noPosition.heldRefusalOf(subscriptionId, internalSubscription.currentStartAt.get());
         if (pausedOnThisRun(subscriptionId, internalSubscription, () -> internalSubscription.recordHeld(refusal))) {
@@ -1073,17 +1073,18 @@ public final class ChangeStreamSubscriptions {
         });
     }
 
-    // beforeItLeaves runs only when the run is paused, while it is still in the map
-    private boolean pausedOnThisRun(String subscriptionId, InternalSubscription internalSubscription, Runnable beforeItLeaves) {
+    // oncePaused runs only when the run is paused, once the map holds it paused, so a waiter it releases finds the run
+    // paused
+    private boolean pausedOnThisRun(String subscriptionId, InternalSubscription internalSubscription, Runnable oncePaused) {
         Runnable close;
         synchronized (monitor) {
             if (shutdown || runningRun(subscriptionId) != internalSubscription) {
                 return false;
             }
-            beforeItLeaves.run();
             // The executor thread only removes a running run, so under the monitor this is still the run's entry
             pauseRunning(subscriptionId, internalSubscription);
             internalSubscription.markClosed();
+            oncePaused.run();
             close = pendingClose(internalSubscription::closeCursors);
         }
         close.run();
