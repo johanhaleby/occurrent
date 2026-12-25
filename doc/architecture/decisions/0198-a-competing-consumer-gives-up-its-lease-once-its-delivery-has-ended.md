@@ -61,8 +61,26 @@ node holds while an action or a checkpoint save still runs. Any other strategy i
 document, which is no longer renewed and expires after the lease time, and its checkpoint is left as it is. Its late writes are refused by the fence of ADR 139 once another node has written.
 
 A system pause after the strategy prohibited the consumer still releases at once. The strategy prohibits once the lease
-is lost or may have expired, so another node can already hold it and keeping it would protect nothing. A cancel also
-gives the lease up at once, since it removes the subscription.
+is lost or may have expired, so another node can already hold it and keeping it would protect nothing.
+
+A consumer whose give-up is pending stays registered, so a strategy left to itself could take a lost lease back for it
+and renew it while its action is blocked. A lease strategy that implements the internal
+`StoppableSubscriptionLeaseAcquisition`, as the MongoDB lease strategies do, is told to stop taking the lease of that
+consumer when the give-up is recorded. It goes on renewing a lease this node holds and takes none it doesn't hold. The
+unregister once the drain has ended ends the stop, and so does a resume or a `start(false)` that makes the consumer
+compete again. Recording the stop waits for no MongoDB call. A refresh round that is taking the lease when the stop is
+recorded looks for the stop again once it has the lease, and gives the lease up if it finds it.
+
+With such a strategy the model keeps the registration until the drain has ended, whatever `hasLock` answers. Both
+MongoDB lease strategies answer `false` while their listeners haven't all been told of a lost lease, also when they
+already hold a newer lease, and unregistering on that answer gave the newer lease to another node while the delivery
+still ran.
+
+With any other strategy the model unregisters a consumer whose give-up is pending once `hasLock` answers `false`, at the
+pause or after a prohibition, so the strategy can't take the lease back for it. If the strategy has acquired the lease
+again by the time the model acts, the consumer keeps it until the delivery has ended.
+
+A cancel gives the lease up at once, since it removes the subscription.
 
 ## Consequences
 

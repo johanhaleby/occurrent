@@ -35,7 +35,13 @@ import java.time.*;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongSupplier;
 
 import static com.mongodb.client.model.Filters.eq;
 import static com.mongodb.client.model.Updates.set;
@@ -268,6 +274,135 @@ class MongoLeaseTimingTest {
                 .isFalse();
     }
 
+    @Test
+    void goes_on_being_renewed_for_a_holder_that_stopped_acquiring_it() {
+        Consumer holder = new Consumer("the-holder");
+        holder.register();
+        holder.stopAcquiring();
+
+        for (int round = 0; round < 2; round++) {
+            seedExpiresAt(Instant.now().plus(MARGIN));
+            holder.refresh();
+
+            assertThat(readExpiresAt())
+                    .as("stopping to acquire leaves a held lease alone, so round %s still has to extend it", round)
+                    .isAfter(Instant.now().plus(LEASE.dividedBy(2)));
+            assertThat(holder.hasLock()).isTrue();
+        }
+        assertThat(holder.changes).containsExactly("granted");
+    }
+
+    @Test
+    void is_not_taken_back_by_a_consumer_that_stopped_acquiring_it() {
+        Consumer holder = new Consumer("the-holder");
+        holder.register();
+        holder.stopAcquiring();
+        loseToARivalThatThenReleasesIt();
+
+        // The first round finds the lease gone, and the second is the first that could take it again
+        holder.refresh();
+        holder.refresh();
+
+        assertThat(holder.hasLock())
+                .as("the lease is free, but this consumer stopped acquiring it")
+                .isFalse();
+        assertThat(holder.changes).containsExactly("granted", "prohibited");
+        assertThat(new Consumer("another-subscriber").register())
+                .as("the lease is left for another subscriber to take")
+                .isTrue();
+    }
+
+    @Test
+    void is_taken_again_by_the_next_round_once_the_consumer_resumes_acquiring_it() {
+        Consumer holder = new Consumer("the-holder");
+        holder.register();
+        holder.stopAcquiring();
+        loseToARivalThatThenReleasesIt();
+        holder.refresh();
+        holder.refresh();
+
+        holder.resumeAcquiring();
+        holder.refresh();
+
+        assertThat(holder.hasLock())
+                .as("the lease is free and the consumer is a candidate again")
+                .isTrue();
+        assertThat(holder.changes).containsExactly("granted", "prohibited", "granted");
+    }
+
+    @Test
+    void can_be_stopped_while_another_consumer_on_the_same_stripe_is_registering() throws Exception {
+        Consumer instance = new Consumer("the-registering-one");
+        CountDownLatch registering = new CountDownLatch(1);
+        CountDownLatch finishRegistering = new CountDownLatch(1);
+        instance.duringNextRequest.set(() -> {
+            registering.countDown();
+            awaitUninterruptibly(finishRegistering);
+        });
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            Future<Boolean> register = executor.submit(instance::register);
+            assertThat(registering.await(10, TimeUnit.SECONDS)).isTrue();
+
+            // Enough consumers that some share the registering consumer's stripe, however their hashes fall
+            Future<?> stops = executor.submit(() -> {
+                for (int i = 0; i < 1_000; i++) {
+                    instance.support.stopAcquiringLease(SUBSCRIPTION, "bystander-" + i);
+                }
+            });
+
+            assertThat(stops)
+                    .as("stopping does not wait for another consumer's register")
+                    .succeedsWithin(Duration.ofSeconds(5));
+            finishRegistering.countDown();
+            assertThat(register.get(10, TimeUnit.SECONDS)).isTrue();
+        } finally {
+            finishRegistering.countDown();
+            executor.shutdown();
+        }
+    }
+
+    @Test
+    void is_given_up_when_acquiring_it_is_stopped_while_a_round_is_taking_it() {
+        Consumer rival = new Consumer("the-rival");
+        assertThat(rival.register()).isTrue();
+        Consumer candidate = new Consumer("the-candidate");
+        assertThat(candidate.register()).isFalse();
+        rival.release();
+        candidate.duringNextRequest.set(candidate::stopAcquiring);
+
+        candidate.refresh();
+
+        assertThat(candidate.duringNextRequest.get()).as("the round tried to acquire").isNull();
+        assertThat(candidate.hasLock()).as("acquiring was stopped before the lease came back").isFalse();
+        assertThat(candidate.changes).isEmpty();
+        assertThat(new Consumer("another-subscriber").register())
+                .as("the lease is left for another subscriber to take")
+                .isTrue();
+    }
+
+    private static void awaitUninterruptibly(CountDownLatch latch) {
+        boolean interrupted = false;
+        while (true) {
+            try {
+                latch.await();
+                break;
+            } catch (InterruptedException e) {
+                interrupted = true;
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private void loseToARivalThatThenReleasesIt() {
+        Consumer rival = new Consumer("the-rival");
+        seedExpiresAt(Instant.now().minus(MARGIN));
+        assertThat(rival.register()).isTrue();
+        rival.release();
+    }
+
     /**
      * One competing consumer with a support of its own, standing in for one application instance. Its refresh is held
      * rather than scheduled, so {@link #refresh()} is the only thing that runs it.
@@ -277,11 +412,20 @@ class MongoLeaseTimingTest {
         private final MongoLeaseCompetingConsumerStrategySupport support;
         private final AtomicReference<Runnable> scheduledRefresh = new AtomicReference<>();
         private final List<String> changes = new ArrayList<>();
+        // Runs once, when the clock is next read, which is just before a request for the lease is sent
+        private final AtomicReference<Runnable> duringNextRequest = new AtomicReference<>();
 
         private Consumer(String subscriberId) {
             this.subscriberId = subscriberId;
             ScheduledRefresh held = new ScheduledRefresh((lease, scheduler) -> scheduledRefresh.set(scheduler.refresh()));
-            this.support = new MongoLeaseCompetingConsumerStrategySupport(LEASE, RetryStrategy.none(), held)
+            LongSupplier clock = () -> {
+                Runnable action = duringNextRequest.getAndSet(null);
+                if (action != null) {
+                    action.run();
+                }
+                return System.nanoTime();
+            };
+            this.support = new MongoLeaseCompetingConsumerStrategySupport(LEASE, RetryStrategy.none(), held, clock)
                     .scheduleRefresh(refreshOrAcquire -> () -> refreshOrAcquire.accept(locks));
             this.support.addListener(new CompetingConsumerListener() {
                 @Override
@@ -306,6 +450,14 @@ class MongoLeaseTimingTest {
 
         private boolean hasLock() {
             return support.hasLock(SUBSCRIPTION, subscriberId);
+        }
+
+        private void stopAcquiring() {
+            support.stopAcquiringLease(SUBSCRIPTION, subscriberId);
+        }
+
+        private void resumeAcquiring() {
+            support.resumeAcquiringLease(SUBSCRIPTION, subscriberId);
         }
 
         private void refresh() {

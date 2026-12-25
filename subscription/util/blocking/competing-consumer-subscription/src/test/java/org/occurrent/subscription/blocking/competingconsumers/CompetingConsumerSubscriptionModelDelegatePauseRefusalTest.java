@@ -21,6 +21,7 @@ import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import io.cloudevents.CloudEvent;
+import io.cloudevents.core.builder.CloudEventBuilder;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -40,8 +41,10 @@ import org.occurrent.subscription.api.blocking.CompetingConsumerStrategy;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.api.blocking.SubscriptionModel;
 import org.occurrent.subscription.api.blocking.internal.DrainingSubscriptions;
+import org.occurrent.subscription.api.blocking.internal.StoppableSubscriptionLeaseAcquisition;
 import org.slf4j.LoggerFactory;
 
+import java.net.URI;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -54,6 +57,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
 
@@ -366,6 +371,165 @@ class CompetingConsumerSubscriptionModelDelegatePauseRefusalTest {
             assertThat(draining.isRunning(SUBSCRIPTION_ID)).isTrue();
         }
 
+        @Test
+        void a_paused_consumer_that_loses_its_lease_while_delivering_is_unregistered_at_once_and_does_not_take_it_back() {
+            // Given
+            CompetingConsumerSubscriptionModel model = subscribedModel(draining, SUBSCRIPTION_ID);
+            CompletableFuture<Void> drain = draining.startDelivery(SUBSCRIPTION_ID);
+            returnsInTime(() -> model.pauseSubscription(SUBSCRIPTION_ID));
+            assertThat(givenUp(SUBSCRIPTION_ID)).isEmpty();
+
+            // When
+            returnsInTime(() -> recording.loseTheLease(SUBSCRIPTION_ID, SUBSCRIBER_ID));
+            List<String> givenUpOnTheLoss = givenUp(SUBSCRIPTION_ID);
+            returnsInTime(() -> recording.theLeaseFreesUp(SUBSCRIPTION_ID, SUBSCRIBER_ID));
+
+            // Then
+            assertAll(
+                    () -> assertThat(drain).isNotDone(),
+                    () -> assertThat(givenUpOnTheLoss).containsExactly("unregister:" + SUBSCRIPTION_ID + ":" + SUBSCRIBER_ID),
+                    () -> assertThat(recording.hasLock(SUBSCRIPTION_ID, SUBSCRIBER_ID)).isFalse(),
+                    () -> assertThat(model.isPaused(SUBSCRIPTION_ID)).isTrue()
+            );
+        }
+
+        @Test
+        void a_lease_lost_and_granted_again_while_the_subscription_is_busy_is_kept_until_its_deliveries_end() throws InterruptedException {
+            // Given
+            CompetingConsumerSubscriptionModel model = subscribedModel(draining, SUBSCRIPTION_ID);
+            CountDownLatch giveUpIsPending = new CountDownLatch(1);
+            CountDownLatch pauseMayReturn = new CountDownLatch(1);
+            CompletableFuture<Void> drain = draining.startDeliveryThatHoldsUpThePause(SUBSCRIPTION_ID, giveUpIsPending, pauseMayReturn);
+            CompletableFuture<Void> pause = onItsOwnThread(() -> model.pauseSubscription(SUBSCRIPTION_ID));
+            assertThat(giveUpIsPending.await(5, TimeUnit.SECONDS)).isTrue();
+
+            // When
+            returnsInTime(() -> recording.loseTheLease(SUBSCRIPTION_ID, SUBSCRIBER_ID));
+            returnsInTime(() -> recording.theLeaseFreesUp(SUBSCRIPTION_ID, SUBSCRIBER_ID));
+            pauseMayReturn.countDown();
+
+            // Then
+            assertThat(pause).succeedsWithin(Duration.ofSeconds(5));
+            staysHeld(SUBSCRIPTION_ID);
+            assertAll(
+                    () -> assertThat(drain).isNotDone(),
+                    () -> assertThat(recording.hasLock(SUBSCRIPTION_ID, SUBSCRIBER_ID)).isTrue(),
+                    () -> assertThat(model.isPaused(SUBSCRIPTION_ID)).isTrue()
+            );
+            drain.complete(null);
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(givenUp(SUBSCRIPTION_ID))
+                    .contains("unregister:" + SUBSCRIPTION_ID + ":" + SUBSCRIBER_ID));
+        }
+
+        @Test
+        void a_lease_lost_and_granted_again_during_the_pause_is_kept_until_its_deliveries_end() throws InterruptedException {
+            // Given
+            CompetingConsumerSubscriptionModel model = subscribedModel(draining, SUBSCRIPTION_ID);
+            CompletableFuture<Void> drain = draining.startDelivery(SUBSCRIPTION_ID);
+            CountDownLatch pauseIsUnderWay = new CountDownLatch(1);
+            CountDownLatch pauseMayReturn = draining.blockPause(pauseIsUnderWay);
+            CompletableFuture<Void> pause = onItsOwnThread(() -> model.pauseSubscription(SUBSCRIPTION_ID));
+            assertThat(pauseIsUnderWay.await(5, TimeUnit.SECONDS)).isTrue();
+
+            // When
+            returnsInTime(() -> recording.loseTheLease(SUBSCRIPTION_ID, SUBSCRIBER_ID));
+            returnsInTime(() -> recording.theLeaseFreesUp(SUBSCRIPTION_ID, SUBSCRIBER_ID));
+            pauseMayReturn.countDown();
+
+            // Then
+            assertThat(pause).succeedsWithin(Duration.ofSeconds(5));
+            staysHeld(SUBSCRIPTION_ID);
+            assertAll(
+                    () -> assertThat(drain).isNotDone(),
+                    () -> assertThat(recording.hasLock(SUBSCRIPTION_ID, SUBSCRIBER_ID)).isTrue(),
+                    () -> assertThat(model.isPaused(SUBSCRIPTION_ID)).isTrue()
+            );
+            drain.complete(null);
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(givenUp(SUBSCRIPTION_ID))
+                    .contains("unregister:" + SUBSCRIPTION_ID + ":" + SUBSCRIBER_ID));
+        }
+
+        @Test
+        void a_lease_loss_reported_once_the_lease_is_held_again_keeps_it_until_its_deliveries_end() {
+            // Given
+            CompetingConsumerSubscriptionModel model = subscribedModel(draining, SUBSCRIPTION_ID);
+            CompletableFuture<Void> drain = draining.startDelivery(SUBSCRIPTION_ID);
+            returnsInTime(() -> model.pauseSubscription(SUBSCRIPTION_ID));
+
+            // When
+            returnsInTime(() -> recording.reportALossAfterTheLeaseIsHeldAgain(SUBSCRIPTION_ID, SUBSCRIBER_ID));
+
+            // Then
+            staysHeld(SUBSCRIPTION_ID);
+            assertAll(
+                    () -> assertThat(drain).isNotDone(),
+                    () -> assertThat(model.isPaused(SUBSCRIPTION_ID)).isTrue()
+            );
+            drain.complete(null);
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(givenUp(SUBSCRIPTION_ID))
+                    .contains("unregister:" + SUBSCRIPTION_ID + ":" + SUBSCRIBER_ID));
+        }
+
+        @Test
+        void a_grant_reported_while_the_paused_subscription_still_delivers_keeps_the_lease_until_its_deliveries_end() {
+            // Given
+            CompetingConsumerSubscriptionModel model = subscribedModel(draining, SUBSCRIPTION_ID);
+            CompletableFuture<Void> drain = draining.startDelivery(SUBSCRIPTION_ID);
+            returnsInTime(() -> model.pauseSubscription(SUBSCRIPTION_ID));
+
+            // When
+            returnsInTime(() -> recording.theLeaseFreesUp(SUBSCRIPTION_ID, SUBSCRIBER_ID));
+
+            // Then
+            staysHeld(SUBSCRIPTION_ID);
+            assertAll(
+                    () -> assertThat(drain).isNotDone(),
+                    () -> assertThat(model.isPaused(SUBSCRIPTION_ID)).isTrue()
+            );
+            drain.complete(null);
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(givenUp(SUBSCRIPTION_ID))
+                    .contains("unregister:" + SUBSCRIPTION_ID + ":" + SUBSCRIBER_ID));
+        }
+
+        @Test
+        void a_lease_lost_and_won_back_before_the_pause_does_not_make_the_pause_give_it_up_while_delivering() {
+            // Given
+            CompetingConsumerSubscriptionModel model = subscribedModel(draining, SUBSCRIPTION_ID);
+            returnsInTime(() -> recording.loseTheLease(SUBSCRIPTION_ID, SUBSCRIBER_ID));
+            returnsInTime(() -> recording.theLeaseFreesUp(SUBSCRIPTION_ID, SUBSCRIBER_ID));
+            assertThat(draining.isRunning(SUBSCRIPTION_ID)).isTrue();
+            List<String> givenUpBeforeThePause = givenUp(SUBSCRIPTION_ID);
+            CompletableFuture<Void> drain = draining.startDelivery(SUBSCRIPTION_ID);
+
+            // When
+            returnsInTime(() -> model.pauseSubscription(SUBSCRIPTION_ID));
+            List<String> givenUpWhileDelivering = givenUp(SUBSCRIPTION_ID);
+            drain.complete(null);
+
+            // Then
+            assertThat(givenUpWhileDelivering).isEqualTo(givenUpBeforeThePause);
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(givenUp(SUBSCRIPTION_ID))
+                    .contains("unregister:" + SUBSCRIPTION_ID + ":" + SUBSCRIBER_ID));
+        }
+
+        @Test
+        void a_consumer_paused_while_it_waits_for_its_lease_is_unregistered_at_once() {
+            // Given
+            recording.holdTheLeaseElsewhere(SUBSCRIPTION_ID);
+            CompetingConsumerSubscriptionModel model = subscribedModel(draining, SUBSCRIPTION_ID);
+            CompletableFuture<Void> drain = draining.startDelivery(SUBSCRIPTION_ID);
+
+            // When
+            returnsInTime(() -> model.pauseSubscription(SUBSCRIPTION_ID));
+
+            // Then
+            assertAll(
+                    () -> assertThat(drain).isNotDone(),
+                    () -> assertThat(givenUp(SUBSCRIPTION_ID)).containsExactly("unregister:" + SUBSCRIPTION_ID + ":" + SUBSCRIBER_ID),
+                    () -> assertThat(model.isPaused(SUBSCRIPTION_ID)).isTrue()
+            );
+        }
+
         private CompetingConsumerSubscriptionModel subscribedModel(SubscriptionModel wrapped, String... subscriptionIds) {
             CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(wrapped, recording);
             models.add(model);
@@ -380,6 +544,123 @@ class CompetingConsumerSubscriptionModelDelegatePauseRefusalTest {
             return recording.calls.stream()
                     .filter(call -> call.startsWith("unregister:" + subscriptionId + ":") || call.startsWith("release:" + subscriptionId + ":"))
                     .toList();
+        }
+
+        @Test
+        void a_pause_keeps_a_lease_the_strategy_holds_but_answers_false_about_until_the_deliveries_end() {
+            // Given
+            StoppableRecordingStrategy stoppable = new StoppableRecordingStrategy(recording);
+            CompetingConsumerSubscriptionModel model = subscribedModelWith(stoppable);
+            CompletableFuture<Void> drain = draining.startDelivery(SUBSCRIPTION_ID);
+            stoppable.answerThatTheLeaseIsNotHeld();
+
+            // When
+            returnsInTime(() -> model.pauseSubscription(SUBSCRIPTION_ID));
+
+            // Then
+            staysHeld(SUBSCRIPTION_ID);
+            assertThat(recording.calls).contains("stop:" + SUBSCRIPTION_ID + ":" + SUBSCRIBER_ID);
+            drain.complete(null);
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(givenUp(SUBSCRIPTION_ID))
+                    .contains("unregister:" + SUBSCRIPTION_ID + ":" + SUBSCRIBER_ID));
+        }
+
+        @Test
+        void a_prohibition_during_a_pending_give_up_keeps_a_newer_lease_until_the_deliveries_end() {
+            // Given
+            StoppableRecordingStrategy stoppable = new StoppableRecordingStrategy(recording);
+            CompetingConsumerSubscriptionModel model = subscribedModelWith(stoppable);
+            CompletableFuture<Void> drain = draining.startDelivery(SUBSCRIPTION_ID);
+            returnsInTime(() -> model.pauseSubscription(SUBSCRIPTION_ID));
+            stoppable.answerThatTheLeaseIsNotHeld();
+
+            // When
+            returnsInTime(() -> recording.reportALossAfterTheLeaseIsHeldAgain(SUBSCRIPTION_ID, SUBSCRIBER_ID));
+
+            // Then
+            staysHeld(SUBSCRIPTION_ID);
+            assertThat(drain).isNotDone();
+            drain.complete(null);
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(givenUp(SUBSCRIPTION_ID))
+                    .contains("unregister:" + SUBSCRIPTION_ID + ":" + SUBSCRIBER_ID));
+        }
+
+        @Test
+        void a_prohibition_while_the_subscription_is_busy_keeps_a_newer_lease_until_the_deliveries_end() throws InterruptedException {
+            // Given
+            StoppableRecordingStrategy stoppable = new StoppableRecordingStrategy(recording);
+            CompetingConsumerSubscriptionModel model = subscribedModelWith(stoppable);
+            CompletableFuture<Void> drain = draining.startDelivery(SUBSCRIPTION_ID);
+            returnsInTime(() -> model.pauseSubscription(SUBSCRIPTION_ID));
+            stoppable.answerThatTheLeaseIsNotHeld();
+            // A grant callback asks the strategy under the subscription's lock, which keeps it busy
+            CountDownLatch grantMayReturn = stoppable.blockTheNextHasLock();
+            CompletableFuture<Void> grant = onItsOwnThread(() -> recording.theLeaseFreesUp(SUBSCRIPTION_ID, SUBSCRIBER_ID));
+            assertThat(stoppable.hasLockEntered.await(5, TimeUnit.SECONDS)).isTrue();
+
+            // When
+            returnsInTime(() -> recording.reportALossAfterTheLeaseIsHeldAgain(SUBSCRIPTION_ID, SUBSCRIBER_ID));
+            grantMayReturn.countDown();
+            assertThat(grant).succeedsWithin(Duration.ofSeconds(5));
+
+            // Then
+            staysHeld(SUBSCRIPTION_ID);
+            assertThat(drain).isNotDone();
+            drain.complete(null);
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(givenUp(SUBSCRIPTION_ID))
+                    .contains("unregister:" + SUBSCRIPTION_ID + ":" + SUBSCRIBER_ID));
+        }
+
+        @Test
+        void a_start_that_leaves_the_resume_from_a_stop_to_its_try_lets_the_strategy_acquire_a_lost_lease_again() {
+            // Given a model built stopped, so that a start(false) resumes what stop() paused
+            StoppableRecordingStrategy stoppable = new StoppableRecordingStrategy(recording);
+            draining.stop();
+            CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(draining, stoppable);
+            models.add(model);
+            List<CloudEvent> delivered = new CopyOnWriteArrayList<>();
+            model.subscribe(SUBSCRIBER_ID, SUBSCRIPTION_ID, null, StartAt.subscriptionModelDefault(), delivered::add);
+            assertThat(model.isRunning(SUBSCRIPTION_ID)).isTrue();
+            draining.startDelivery(SUBSCRIPTION_ID);
+            returnsInTime(model::stop);
+            returnsInTime(() -> recording.loseTheLease(SUBSCRIPTION_ID, SUBSCRIBER_ID));
+
+            // When
+            returnsInTime(() -> model.start(false));
+
+            // Then
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> {
+                stoppable.theLeaseFreesUpUnlessStopped(SUBSCRIPTION_ID, SUBSCRIBER_ID);
+                assertThat(model.isRunning(SUBSCRIPTION_ID)).as("running after the lease freed up").isTrue();
+            });
+            CloudEvent event = CloudEventBuilder.v1().withId("1").withSource(URI.create("urn:test")).withType("test").build();
+            draining.deliver(SUBSCRIPTION_ID, event);
+            assertThat(delivered).containsExactly(event);
+        }
+
+        @Test
+        void a_resume_during_a_pending_give_up_lets_the_strategy_acquire_the_lease_again() {
+            // Given
+            StoppableRecordingStrategy stoppable = new StoppableRecordingStrategy(recording);
+            CompetingConsumerSubscriptionModel model = subscribedModelWith(stoppable);
+            draining.startDelivery(SUBSCRIPTION_ID);
+            returnsInTime(() -> model.pauseSubscription(SUBSCRIPTION_ID));
+
+            // When
+            returnsInTime(() -> model.resumeSubscription(SUBSCRIPTION_ID));
+
+            // Then
+            assertThat(recording.calls).containsSubsequence(
+                    "stop:" + SUBSCRIPTION_ID + ":" + SUBSCRIBER_ID,
+                    "resume:" + SUBSCRIPTION_ID + ":" + SUBSCRIBER_ID);
+        }
+
+        private CompetingConsumerSubscriptionModel subscribedModelWith(CompetingConsumerStrategy strategy) {
+            CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(draining, strategy);
+            models.add(model);
+            model.subscribe(SUBSCRIBER_ID, SUBSCRIPTION_ID, null, StartAt.subscriptionModelDefault(), event -> {
+            });
+            return model;
         }
 
         private void staysHeld(String subscriptionId) {
@@ -486,10 +767,40 @@ class CompetingConsumerSubscriptionModelDelegatePauseRefusalTest {
         private final List<CompletableFuture<Void>> everyDelivery = new CopyOnWriteArrayList<>();
         private final CountDownLatch resumeEntered = new CountDownLatch(1);
         private volatile @Nullable CountDownLatch resumeGate;
+        private volatile @Nullable CountDownLatch pauseGate;
+        private volatile @Nullable CountDownLatch pauseEntered;
         private volatile boolean started = true;
+
+        private final Map<String, Consumer<CloudEvent>> actions = new ConcurrentHashMap<>();
+
+        void deliver(String subscriptionId, CloudEvent event) {
+            if (running.contains(subscriptionId)) {
+                actions.get(subscriptionId).accept(event);
+            }
+        }
 
         CompletableFuture<Void> startDelivery(String subscriptionId) {
             CompletableFuture<Void> delivery = new CompletableFuture<>();
+            deliveries.put(subscriptionId, delivery);
+            everyDelivery.add(delivery);
+            return delivery;
+        }
+
+        // The model subscribes to the drain once its give-up is pending, so blocking there keeps the pause, and with it
+        // the subscription's lock, inside the model
+        CompletableFuture<Void> startDeliveryThatHoldsUpThePause(String subscriptionId, CountDownLatch entered, CountDownLatch mayReturn) {
+            CompletableFuture<Void> delivery = new CompletableFuture<>() {
+                @Override
+                public CompletableFuture<Void> whenComplete(BiConsumer<? super Void, ? super Throwable> action) {
+                    entered.countDown();
+                    try {
+                        mayReturn.await(10, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    return super.whenComplete(action);
+                }
+            };
             deliveries.put(subscriptionId, delivery);
             everyDelivery.add(delivery);
             return delivery;
@@ -501,10 +812,22 @@ class CompetingConsumerSubscriptionModelDelegatePauseRefusalTest {
             return gate;
         }
 
+        // Holds the pause inside the wrapped model, so the model has not yet recorded the give-up it will wait with
+        CountDownLatch blockPause(CountDownLatch entered) {
+            CountDownLatch mayReturn = new CountDownLatch(1);
+            pauseEntered = entered;
+            pauseGate = mayReturn;
+            return mayReturn;
+        }
+
         void releaseEverything() {
             CountDownLatch gate = resumeGate;
             if (gate != null) {
                 gate.countDown();
+            }
+            CountDownLatch heldPause = pauseGate;
+            if (heldPause != null) {
+                heldPause.countDown();
             }
             everyDelivery.forEach(delivery -> delivery.complete(null));
         }
@@ -517,6 +840,7 @@ class CompetingConsumerSubscriptionModelDelegatePauseRefusalTest {
         @Override
         public Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
             running.add(subscriptionId);
+            actions.put(subscriptionId, action);
             return new FakeSubscription(subscriptionId);
         }
 
@@ -578,6 +902,18 @@ class CompetingConsumerSubscriptionModelDelegatePauseRefusalTest {
 
         @Override
         public void pauseSubscription(String subscriptionId) {
+            CountDownLatch gate = pauseGate;
+            if (gate != null) {
+                pauseEntered.countDown();
+                try {
+                    if (!gate.await(10, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("The test never let the pause return");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(e);
+                }
+            }
             running.remove(subscriptionId);
             paused.add(subscriptionId);
         }
@@ -598,16 +934,43 @@ class CompetingConsumerSubscriptionModelDelegatePauseRefusalTest {
         // Written by the threads that give up a lease
         private final List<String> calls = new CopyOnWriteArrayList<>();
         private final List<CompetingConsumerListener> listeners = new CopyOnWriteArrayList<>();
+        private final Set<String> registered = ConcurrentHashMap.newKeySet();
+        // Subscriptions whose lease this node does not hold
+        private final Set<String> notHeld = ConcurrentHashMap.newKeySet();
+
+        void holdTheLeaseElsewhere(String subscriptionId) {
+            notHeld.add(subscriptionId);
+        }
+
+        void loseTheLease(String subscriptionId, String subscriberId) {
+            notHeld.add(subscriptionId);
+            listeners.forEach(listener -> listener.onConsumeProhibited(subscriptionId, subscriberId));
+        }
+
+        // A report that reaches the listener late, after this node has acquired the lease again
+        void reportALossAfterTheLeaseIsHeldAgain(String subscriptionId, String subscriberId) {
+            listeners.forEach(listener -> listener.onConsumeProhibited(subscriptionId, subscriberId));
+        }
+
+        // Like the real strategies, acquires only for a consumer that is registered
+        void theLeaseFreesUp(String subscriptionId, String subscriberId) {
+            if (registered.contains(subscriptionId)) {
+                notHeld.remove(subscriptionId);
+                listeners.forEach(listener -> listener.onConsumeGranted(subscriptionId, subscriberId));
+            }
+        }
 
         @Override
         public boolean registerCompetingConsumer(String subscriptionId, String subscriberId) {
             calls.add("register:" + subscriptionId + ":" + subscriberId);
-            return true;
+            registered.add(subscriptionId);
+            return !notHeld.contains(subscriptionId);
         }
 
         @Override
         public void unregisterCompetingConsumer(String subscriptionId, String subscriberId) {
             calls.add("unregister:" + subscriptionId + ":" + subscriberId);
+            registered.remove(subscriptionId);
         }
 
         @Override
@@ -617,7 +980,7 @@ class CompetingConsumerSubscriptionModelDelegatePauseRefusalTest {
 
         @Override
         public boolean hasLock(String subscriptionId, String subscriberId) {
-            return true;
+            return !notHeld.contains(subscriptionId);
         }
 
         @Override
@@ -628,6 +991,87 @@ class CompetingConsumerSubscriptionModelDelegatePauseRefusalTest {
         @Override
         public void removeListener(CompetingConsumerListener listenerConsumer) {
             listeners.remove(listenerConsumer);
+        }
+    }
+
+    // Records into the wrapped strategy's calls, and can answer that it doesn't hold a lease it holds
+    private static final class StoppableRecordingStrategy implements CompetingConsumerStrategy, StoppableSubscriptionLeaseAcquisition {
+        private final RecordingCompetingConsumerStrategy recording;
+        private final AtomicReference<@Nullable CountDownLatch> hasLockBlock = new AtomicReference<>();
+        private final CountDownLatch hasLockEntered = new CountDownLatch(1);
+        private volatile boolean answersNotHeld;
+
+        StoppableRecordingStrategy(RecordingCompetingConsumerStrategy recording) {
+            this.recording = recording;
+        }
+
+        void answerThatTheLeaseIsNotHeld() {
+            answersNotHeld = true;
+        }
+
+        CountDownLatch blockTheNextHasLock() {
+            CountDownLatch mayReturn = new CountDownLatch(1);
+            hasLockBlock.set(mayReturn);
+            return mayReturn;
+        }
+
+        private final Set<String> stopped = ConcurrentHashMap.newKeySet();
+
+        void theLeaseFreesUpUnlessStopped(String subscriptionId, String subscriberId) {
+            if (!stopped.contains(subscriptionId)) {
+                recording.theLeaseFreesUp(subscriptionId, subscriberId);
+            }
+        }
+
+        @Override
+        public void stopAcquiringLease(String subscriptionId, String subscriberId) {
+            stopped.add(subscriptionId);
+            recording.calls.add("stop:" + subscriptionId + ":" + subscriberId);
+        }
+
+        @Override
+        public void resumeAcquiringLease(String subscriptionId, String subscriberId) {
+            stopped.remove(subscriptionId);
+            recording.calls.add("resume:" + subscriptionId + ":" + subscriberId);
+        }
+
+        @Override
+        public boolean registerCompetingConsumer(String subscriptionId, String subscriberId) {
+            return recording.registerCompetingConsumer(subscriptionId, subscriberId);
+        }
+
+        @Override
+        public void unregisterCompetingConsumer(String subscriptionId, String subscriberId) {
+            recording.unregisterCompetingConsumer(subscriptionId, subscriberId);
+        }
+
+        @Override
+        public void releaseCompetingConsumer(String subscriptionId, String subscriberId) {
+            recording.releaseCompetingConsumer(subscriptionId, subscriberId);
+        }
+
+        @Override
+        public boolean hasLock(String subscriptionId, String subscriberId) {
+            @Nullable CountDownLatch mayReturn = hasLockBlock.getAndSet(null);
+            if (mayReturn != null) {
+                hasLockEntered.countDown();
+                try {
+                    mayReturn.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            return !answersNotHeld && recording.hasLock(subscriptionId, subscriberId);
+        }
+
+        @Override
+        public void addListener(CompetingConsumerListener listenerConsumer) {
+            recording.addListener(listenerConsumer);
+        }
+
+        @Override
+        public void removeListener(CompetingConsumerListener listenerConsumer) {
+            recording.removeListener(listenerConsumer);
         }
     }
 }

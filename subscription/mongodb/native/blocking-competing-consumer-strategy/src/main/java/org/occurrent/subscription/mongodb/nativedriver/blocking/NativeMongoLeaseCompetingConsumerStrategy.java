@@ -9,6 +9,7 @@ import org.jspecify.annotations.NullUnmarked;
 import org.occurrent.retry.RetryStrategy;
 import org.occurrent.subscription.api.blocking.CompetingConsumerStrategy;
 import org.occurrent.subscription.api.blocking.internal.StoppableLeaseAcquisition;
+import org.occurrent.subscription.api.blocking.internal.StoppableSubscriptionLeaseAcquisition;
 import org.occurrent.subscription.mongodb.blocking.ccs.LeaseRefreshFailure;
 import org.occurrent.subscription.mongodb.blocking.ccs.internal.MongoLeaseCompetingConsumerStrategySupport;
 
@@ -27,7 +28,7 @@ import static org.occurrent.subscription.mongodb.blocking.ccs.internal.MongoLeas
  * to get started. Note that this strategy is typically used together with a {@code CompetingConsumerSubscriptionModel}.
  */
 @NullMarked
-public class NativeMongoLeaseCompetingConsumerStrategy implements CompetingConsumerStrategy, StoppableLeaseAcquisition {
+public class NativeMongoLeaseCompetingConsumerStrategy implements CompetingConsumerStrategy, StoppableLeaseAcquisition, StoppableSubscriptionLeaseAcquisition {
 
     private final MongoCollection<BsonDocument> collection;
     private final MongoLeaseCompetingConsumerStrategySupport support;
@@ -151,6 +152,16 @@ public class NativeMongoLeaseCompetingConsumerStrategy implements CompetingConsu
     @Override
     public void stopAcquiringLeases() {
         support.stopAcquiringLeases();
+    }
+
+    @Override
+    public void stopAcquiringLease(String subscriptionId, String subscriberId) {
+        support.stopAcquiringLease(subscriptionId, subscriberId);
+    }
+
+    @Override
+    public void resumeAcquiringLease(String subscriptionId, String subscriberId) {
+        support.resumeAcquiringLease(subscriptionId, subscriberId);
     }
 
     /**
