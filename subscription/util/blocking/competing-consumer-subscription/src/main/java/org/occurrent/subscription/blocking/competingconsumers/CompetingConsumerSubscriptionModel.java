@@ -22,6 +22,7 @@ import org.occurrent.subscription.api.blocking.StartRefusalReportingSubscription
 import org.occurrent.subscription.blocking.competingconsumers.CompetingConsumerSubscription.StartRefusal;
 import org.occurrent.subscription.api.blocking.CompetingConsumerStrategy.CompetingConsumerListener;
 import org.occurrent.subscription.api.blocking.internal.DrainingSubscriptions;
+import org.occurrent.subscription.api.blocking.internal.StartRefusalListeners;
 import org.occurrent.subscription.api.blocking.internal.StoppableLeaseAcquisition;
 import org.occurrent.subscription.api.blocking.internal.StoppableSubscriptionLeaseAcquisition;
 import org.occurrent.subscription.internal.HistoryLossMessages;
@@ -596,7 +597,9 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
     // subscribe of it can't register a lease that the unregister under way would remove. The status is stored whole, so
     // a read of it doesn't ask the lease strategy, which may answer only once the unregister has.
     private final Map<String, CompetingConsumerStatus> leasesGivenBackAfterARefusal = new HashMap<>();
-    private final StartRefusalListener startRefusalListener = new StartRefusalListener() {
+    // Told before the listeners the application added to the wrapped model, so one of those that never returns can't
+    // keep this model from giving back the lease of a refused subscription
+    private final StartRefusalListener startRefusalListener = new StartRefusalListeners.ToldFirst() {
         @Override
         public void handleStartRefusal(String subscriptionId, UnsupportedStartAtException refusal) {
             startRefused(subscriptionId, refusal);

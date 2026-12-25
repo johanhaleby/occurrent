@@ -34,6 +34,7 @@ import org.occurrent.subscription.UnsupportedStartAtException;
 import org.occurrent.subscription.api.blocking.*;
 import org.occurrent.subscription.api.blocking.StartRefusalReportingSubscriptions.StartRefusalListener;
 import org.occurrent.subscription.api.blocking.internal.DrainingSubscriptions;
+import org.occurrent.subscription.api.blocking.internal.StartRefusalListeners;
 import org.occurrent.subscription.util.predicate.EveryN;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -1026,13 +1027,8 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
                       "nothing resumes it. Pause and resume the subscription to replay from the stored position.", subscriptionId, refusal);
             return;
         }
-        for (StartRefusalListener listener : startRefusalListeners) {
-            try {
-                listener.handleStoredPositionMovedEarlier(subscriptionId, refusal);
-            } catch (RuntimeException e) {
-                log.error("A listener failed to handle the refused checkpoint save of subscription {}.", subscriptionId, e);
-            }
-        }
+        StartRefusalListeners.tellEach(startRefusalListeners, listener -> listener.handleStoredPositionMovedEarlier(subscriptionId, refusal),
+                e -> log.error("A listener failed to handle the refused checkpoint save of subscription {}.", subscriptionId, e));
     }
 
     // Thrown on the subscriber's own thread once the wrapped model's subscribe has returned, so the refusal reaches
@@ -2259,15 +2255,13 @@ public class DurableSubscriptionModel implements CheckpointAwareSubscriptionMode
      */
     @Override
     public void addStartRefusalListener(StartRefusalListener listener) {
-        requireNonNull(listener, StartRefusalListener.class.getSimpleName() + " cannot be null");
-        startRefusalListeners.add(listener);
+        StartRefusalListeners.add(startRefusalListeners, listener);
         StartRefusalReportingSubscriptions.findIn(subscriptionModel).ifPresent(wrapped -> wrapped.addStartRefusalListener(listener));
     }
 
     @Override
     public void removeStartRefusalListener(StartRefusalListener listener) {
-        requireNonNull(listener, StartRefusalListener.class.getSimpleName() + " cannot be null");
-        startRefusalListeners.remove(listener);
+        StartRefusalListeners.remove(startRefusalListeners, listener);
         StartRefusalReportingSubscriptions.findIn(subscriptionModel).ifPresent(wrapped -> wrapped.removeStartRefusalListener(listener));
     }
 

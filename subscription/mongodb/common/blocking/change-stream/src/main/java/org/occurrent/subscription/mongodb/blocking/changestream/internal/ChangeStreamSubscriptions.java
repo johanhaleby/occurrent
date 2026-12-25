@@ -49,6 +49,7 @@ import org.occurrent.subscription.api.blocking.QuietPositionReportingSubscriptio
 import org.occurrent.subscription.api.blocking.StartRefusalReportingSubscriptions.StartRefusalListener;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.api.blocking.SubscriptionModel;
+import org.occurrent.subscription.api.blocking.internal.StartRefusalListeners;
 import org.occurrent.subscription.internal.SharedStorageMessages;
 import org.occurrent.subscription.mongodb.MongoOperationTimeCheckpoint;
 import org.occurrent.subscription.mongodb.MongoResumeTokenCheckpoint;
@@ -1154,13 +1155,11 @@ public final class ChangeStreamSubscriptions {
     }
 
     public void addStartRefusalListener(StartRefusalListener listener) {
-        requireNonNull(listener, StartRefusalListener.class.getSimpleName() + " cannot be null");
-        startRefusalListeners.add(listener);
+        StartRefusalListeners.add(startRefusalListeners, listener);
     }
 
     public void removeStartRefusalListener(StartRefusalListener listener) {
-        requireNonNull(listener, StartRefusalListener.class.getSimpleName() + " cannot be null");
-        startRefusalListeners.remove(listener);
+        StartRefusalListeners.remove(startRefusalListeners, listener);
     }
 
     // While the run held for refusal is still the subscription's paused run. A resume, a start(true) and a cancel take
@@ -1175,25 +1174,15 @@ public final class ChangeStreamSubscriptions {
 
     // Each listener gets a copy, so what one adds to it doesn't show up in what a handle throws or another listener gets
     private void startRefused(String subscriptionId, UnsupportedStartAtException refusal) {
-        for (StartRefusalListener listener : startRefusalListeners) {
-            try {
-                listener.handleStartRefusal(subscriptionId, copyOf(refusal));
-            } catch (RuntimeException e) {
-                log.error("A listener failed when told that the start position of subscription {} was refused. The subscription stays refused, and the other listeners are told.", subscriptionId, e);
-            }
-        }
+        StartRefusalListeners.tellEach(startRefusalListeners, listener -> listener.handleStartRefusal(subscriptionId, copyOf(refusal)),
+                e -> log.error("A listener failed when told that the start position of subscription {} was refused. The subscription stays refused, and the other listeners are told.", subscriptionId, e));
     }
 
     // Each listener gets a copy, as in startRefused, with the refusal the run holds as its cause, which
     // isHeldPausedFor(..) knows it by
     private void heldPaused(String subscriptionId, UnsupportedStartAtException refusal) {
-        for (StartRefusalListener listener : startRefusalListeners) {
-            try {
-                listener.handleHeldPaused(subscriptionId, copyOf(refusal));
-            } catch (RuntimeException e) {
-                log.error("A listener failed when told that subscription {} is held paused. The subscription stays paused, and the other listeners are told.", subscriptionId, e);
-            }
-        }
+        StartRefusalListeners.tellEach(startRefusalListeners, listener -> listener.handleHeldPaused(subscriptionId, copyOf(refusal)),
+                e -> log.error("A listener failed when told that subscription {} is held paused. The subscription stays paused, and the other listeners are told.", subscriptionId, e));
     }
 
     public void addQuietPositionListener(QuietPositionListener listener) {

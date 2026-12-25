@@ -49,6 +49,7 @@ import org.occurrent.subscription.CatchupCannotResumeException;
 import org.occurrent.subscription.UnsupportedStartAtException;
 import org.occurrent.subscription.api.blocking.StartRefusalReportingSubscriptions.StartRefusalListener;
 import org.occurrent.subscription.api.blocking.Subscription;
+import org.occurrent.subscription.api.blocking.internal.StartRefusalListeners;
 import org.occurrent.subscription.mongodb.internal.MongoCommons;
 import org.occurrent.subscription.mongodb.nativedriver.blocking.NativeMongoLeaseCompetingConsumerStrategy;
 import org.occurrent.subscription.mongodb.nativedriver.blocking.NativeMongoSubscriptionModel;
@@ -140,7 +141,8 @@ class CompetingConsumerHoldsARestartRefusedAfterHistoryLostTest {
         wrappedA = new NativeMongoSubscriptionModel(databaseThatSendsNoOperationTime(), collectionThatLosesItsHistoryAndRefusesThePresent(), TimeRepresentation.RFC_3339_STRING,
                 Executors.newCachedThreadPool(), NativeMongoSubscriptionModelConfig.withConfig().restartSubscriptionsOnChangeStreamHistoryLost(restarts)
                         .retryStrategy(RetryStrategy.fixed(Duration.ofMillis(100))).maxAwaitTime(Duration.ofSeconds(1)));
-        wrappedA.addStartRefusalListener(new StartRefusalListener() {
+        // Told first, and added before the node's own listener, so it holds back the node's report
+        wrappedA.addStartRefusalListener(new StartRefusalListeners.ToldFirst() {
             @Override
             public void handleStartRefusal(String subscriptionId, UnsupportedStartAtException refusal) {
                 if (refusalsTold.incrementAndGet() > refusalsLetThrough) {

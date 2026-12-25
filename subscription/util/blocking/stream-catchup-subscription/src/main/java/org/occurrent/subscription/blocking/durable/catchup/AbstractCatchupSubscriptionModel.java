@@ -55,6 +55,7 @@ import org.occurrent.subscription.api.blocking.SubscriptionModel;
 import org.occurrent.subscription.api.blocking.SubscriptionModelCapability;
 import org.occurrent.subscription.api.blocking.internal.DrainingSubscriptions;
 import org.occurrent.subscription.api.blocking.internal.RetryExhaustingSubscriptions;
+import org.occurrent.subscription.api.blocking.internal.StartRefusalListeners;
 import org.occurrent.subscription.blocking.durable.catchup.CheckpointStorageConfig.PersistCheckpointDuringCatchupPhase;
 import org.occurrent.subscription.blocking.durable.catchup.CheckpointStorageConfig.UseCheckpointInStorage;
 import org.occurrent.subscription.internal.BoundedIdCache;
@@ -3396,22 +3397,17 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
 
     // Without passing it on to the live delegate, for a dispatcher whose children share one
     void addHeldPausedListener(StartRefusalListener listener) {
-        heldPausedListeners.add(listener);
+        StartRefusalListeners.add(heldPausedListeners, listener);
     }
 
     void removeHeldPausedListener(StartRefusalListener listener) {
-        heldPausedListeners.remove(listener);
+        StartRefusalListeners.remove(heldPausedListeners, listener);
     }
 
     // On the replay's own thread, with no lock of this model held, as the listener contract says
     private void reportHeldPaused(String subscriptionId, CatchupCannotResumeException refusal) {
-        for (StartRefusalListener listener : heldPausedListeners) {
-            try {
-                runCallersCode(() -> listener.handleHeldPaused(subscriptionId, refusal));
-            } catch (RuntimeException e) {
-                log.error("A start refusal listener threw when told that subscription {} is held paused.", subscriptionId, e);
-            }
-        }
+        StartRefusalListeners.tellEach(heldPausedListeners, listener -> runCallersCode(() -> listener.handleHeldPaused(subscriptionId, refusal)),
+                e -> log.error("A start refusal listener threw when told that subscription {} is held paused.", subscriptionId, e));
     }
 
     /**

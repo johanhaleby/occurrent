@@ -50,6 +50,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
@@ -62,6 +63,7 @@ import static java.util.stream.Collectors.toMap;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
+import static org.junit.jupiter.api.Assertions.assertAll;
 
 /**
  * A native subscription model that refuses a dynamic start answering a catch-up's checkpoint does so after subscribe(..)
@@ -82,6 +84,7 @@ class CompetingConsumerRefusedStartOverNativeMongoTest {
     private MongoClient mongoClient;
     private MongoDatabase database;
     private String eventCollection;
+    private String locks;
     private NativeMongoLeaseCompetingConsumerStrategy strategyA;
     private NativeMongoLeaseCompetingConsumerStrategy strategyB;
     private CompetingConsumerSubscriptionModel nodeA;
@@ -93,8 +96,8 @@ class CompetingConsumerRefusedStartOverNativeMongoTest {
         mongoClient = MongoClients.create(connectionString);
         database = mongoClient.getDatabase(requireNonNull(connectionString.getDatabase()));
         eventCollection = requireNonNull(connectionString.getCollection());
-        String locks = "locks-" + UUID.randomUUID();
-        strategyA = new NativeMongoLeaseCompetingConsumerStrategy.Builder(database, locks).leaseTime(LEASE_TIME).build();
+        locks = "locks-" + UUID.randomUUID();
+        strategyA =new NativeMongoLeaseCompetingConsumerStrategy.Builder(database, locks).leaseTime(LEASE_TIME).build();
         strategyB = new NativeMongoLeaseCompetingConsumerStrategy.Builder(database, locks).leaseTime(LEASE_TIME).build();
         nodeA = new CompetingConsumerSubscriptionModel(nativeModel(database, eventCollection), strategyA);
         nodeB = new CompetingConsumerSubscriptionModel(nativeModel(database, eventCollection), strategyB);
@@ -165,6 +168,47 @@ class CompetingConsumerRefusedStartOverNativeMongoTest {
             });
         } finally {
             nodes.forEach(node -> node.model.shutdown());
+        }
+    }
+
+    @Timeout(value = 60, unit = SECONDS)
+    @Test
+    void another_node_takes_over_when_a_listener_the_application_added_to_the_wrapped_model_before_wrapping_it_never_returns_from_the_refusal() throws InterruptedException {
+        // Given a node whose application listener was added first and does not return until the test is over
+        CountDownLatch applicationListenerTold = new CountDownLatch(1);
+        CountDownLatch testIsOver = new CountDownLatch(1);
+        NativeMongoSubscriptionModel wrappedOnC = nativeModel(database, eventCollection);
+        wrappedOnC.addStartRefusalListener(onStartRefusal((subscriptionId, refusal) -> {
+            applicationListenerTold.countDown();
+            awaitRelease(testIsOver);
+        }));
+        NativeMongoLeaseCompetingConsumerStrategy strategyC = new NativeMongoLeaseCompetingConsumerStrategy.Builder(database, locks).leaseTime(LEASE_TIME).build();
+        CompetingConsumerSubscriptionModel nodeC = new CompetingConsumerSubscriptionModel(wrappedOnC, strategyC);
+        try {
+            // When C is refused, and A subscribes the same id with a start that is accepted
+            nodeC.subscribe("C", SUBSCRIPTION_ID, null, refusedStartAt(), __ -> {
+            });
+            assertThat(applicationListenerTold.await(EVENTUALLY.toSeconds(), SECONDS)).as("the application's listener was told of the refusal").isTrue();
+            nodeA.subscribe("A", SUBSCRIPTION_ID, null, StartAt.now(), __ -> {
+            });
+
+            // Then
+            await().atMost(EVENTUALLY).untilAsserted(() -> assertAll(
+                    () -> assertThat(strategyC.hasLock(SUBSCRIPTION_ID, "C")).as("[C still holds the lease after the wrapped model refused the start]").isFalse(),
+                    () -> assertThat(strategyA.hasLock(SUBSCRIPTION_ID, "A")).as("[A has taken over the lease]").isTrue(),
+                    () -> assertThat(nodeA.isRunning(SUBSCRIPTION_ID)).as("[s runs on A]").isTrue(),
+                    () -> assertThat(nodeC.isRunning(SUBSCRIPTION_ID) || nodeC.isPaused(SUBSCRIPTION_ID)).as("[C still has s]").isFalse()));
+        } finally {
+            testIsOver.countDown();
+            nodeC.shutdown();
+        }
+    }
+
+    private static void awaitRelease(CountDownLatch latch) {
+        try {
+            latch.await();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 
