@@ -32,12 +32,15 @@ import org.occurrent.subscription.internal.NewerCheckpointRefusal;
 import org.occurrent.subscription.mongodb.MongoOperationTimeCheckpoint;
 import org.occurrent.subscription.mongodb.internal.MongoCommons;
 import org.springframework.data.mongodb.core.ReactiveMongoOperations;
+import org.springframework.data.mongodb.core.query.Criteria;
 import reactor.core.publisher.Mono;
 import reactor.util.context.ContextView;
 import reactor.util.retry.Retry;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
 
@@ -155,20 +158,43 @@ public class ReactorCheckpointStorage implements CheckpointStorage {
      * a higher version first is never deleted. The {@code _id} matches at most one document, and MongoDB
      * applies a write to one document atomically. When nothing was deleted, a read tells a refusal apart from nothing
      * being stored.
+     * <p>
+     * A delete the reactor durable model makes for a cancel is also refused, in the same remove, once a
+     * {@link #resolveFirstCheckpointRace} by another node moved the stored checkpoint to an earlier position after the
+     * delete read it. The stored checkpoint stays as the resolution wrote it. No other caller's delete is refused for
+     * it. See #2034.
      */
     @Override
     public Mono<Void> delete(String subscriptionId, CheckpointWriteCondition condition) {
         requireNonNull(subscriptionId, "subscriptionId cannot be null");
         requireNonNull(condition, CheckpointWriteCondition.class.getSimpleName() + " cannot be null");
-        return switch (condition) {
-            case CheckpointWriteCondition.Any ignored -> delete(subscriptionId);
-            case CheckpointWriteCondition.IfAbsent ignored -> refusedOrNothingStored(subscriptionId, condition);
-            case CheckpointWriteCondition.NotOlderThan notOlderThan -> mongo.remove(query(where(ID).is(subscriptionId).orOperator(
-                                    where(MongoCommons.WRITE_VERSION).exists(false),
-                                    where(MongoCommons.WRITE_VERSION).lte(notOlderThan.writeVersion()))), checkpointCollection)
+        return Mono.deferContextual(context -> {
+            @Nullable CheckpointGeneration generation = CheckpointGeneration.in(context);
+            @Nullable Long madeUnder = generation == null || generation.current().isEmpty() ? null : generation.current().getAsLong();
+            List<Criteria> refusing = new ArrayList<>();
+            switch (condition) {
+                case CheckpointWriteCondition.Any ignored -> {
+                    if (madeUnder == null) {
+                        return delete(subscriptionId);
+                    }
+                }
+                case CheckpointWriteCondition.IfAbsent ignored -> {
+                    return refusedOrNothingStored(subscriptionId, condition, null);
+                }
+                case CheckpointWriteCondition.NotOlderThan notOlderThan -> refusing.add(new Criteria().orOperator(
+                        where(MongoCommons.WRITE_VERSION).exists(false),
+                        where(MongoCommons.WRITE_VERSION).lte(notOlderThan.writeVersion())));
+            }
+            // A document without a generation is at generation 0, which no generation recorded is below
+            if (madeUnder != null) {
+                refusing.add(new Criteria().orOperator(
+                        where(MongoCommons.GENERATION).exists(false),
+                        where(MongoCommons.GENERATION).lte(madeUnder)));
+            }
+            return mongo.remove(query(where(ID).is(subscriptionId).andOperator(refusing)), checkpointCollection)
                     .retryWhen(retry)
-                    .flatMap(result -> result.getDeletedCount() > 0 ? Mono.empty() : refusedOrNothingStored(subscriptionId, condition));
-        };
+                    .flatMap(result -> result.getDeletedCount() > 0 ? Mono.empty() : refusedOrNothingStored(subscriptionId, condition, madeUnder));
+        });
     }
 
     @Override
@@ -176,14 +202,24 @@ public class ReactorCheckpointStorage implements CheckpointStorage {
         return true;
     }
 
-    private Mono<Void> refusedOrNothingStored(String subscriptionId, CheckpointWriteCondition condition) {
+    private Mono<Void> refusedOrNothingStored(String subscriptionId, CheckpointWriteCondition condition, @Nullable Long madeUnder) {
         return mongo.findOne(query(where(ID).is(subscriptionId)), Document.class, checkpointCollection)
                 .retryWhen(retry)
                 .flatMap(document -> {
                     OptionalLong storedVersion = MongoCommons.extractWriteVersion(document);
-                    boolean refused = !(condition instanceof CheckpointWriteCondition.NotOlderThan notOlderThan)
-                            || storedVersion.isPresent() && storedVersion.getAsLong() > notOlderThan.writeVersion();
-                    return refused ? Mono.<Void>error(new CheckpointWriteConditionNotFulfilledException(subscriptionId, storedVersion, condition)) : Mono.<Void>empty();
+                    boolean refusedByCondition = switch (condition) {
+                        case CheckpointWriteCondition.Any ignored -> false;
+                        case CheckpointWriteCondition.IfAbsent ignored -> true;
+                        case CheckpointWriteCondition.NotOlderThan notOlderThan ->
+                                storedVersion.isPresent() && storedVersion.getAsLong() > notOlderThan.writeVersion();
+                    };
+                    if (refusedByCondition) {
+                        return Mono.<Void>error(new CheckpointWriteConditionNotFulfilledException(subscriptionId, storedVersion, condition));
+                    }
+                    long storedGeneration = MongoCommons.extractGeneration(document);
+                    return madeUnder != null && storedGeneration > madeUnder
+                            ? Mono.<Void>error(NewerCheckpointRefusal.ofGeneration(subscriptionId, storedGeneration, madeUnder))
+                            : Mono.<Void>empty();
                 });
     }
 

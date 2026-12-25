@@ -31,11 +31,12 @@ import java.util.concurrent.atomic.AtomicLong;
  * A checkpoint storage that keeps a generation per subscription id raises it each time a
  * {@code resolveFirstCheckpointRace} writes its candidate over a stored checkpoint, which moves the position earlier.
  * The model puts one instance per start in the Reactor context of the storage calls that start makes, under
- * {@link #CONTEXT_KEY}, from the read or pin of its first position to its last save. The storage records there the
- * generation of the checkpoint a read, a resolve or a successful write answered with. It refuses a save while it
- * stores a later generation than the one recorded, in the same single-document write, with
- * {@link org.occurrent.subscription.internal.NewerCheckpointRefusal}. So once a peer moved the position earlier, a
- * start that began before that writes nothing over it.
+ * {@link #CONTEXT_KEY}, from the read or pin of its first position to its last save, and one per try of the delete a
+ * cancel makes, which the write back of a subscribe that took that delete over is made under too. The storage records
+ * there the generation of the checkpoint a read, a resolve or a successful write answered with. It refuses a save or a
+ * conditional delete while it stores a later generation than the one recorded, in the same single-document write,
+ * with {@link org.occurrent.subscription.internal.NewerCheckpointRefusal}. So once a peer moved the position earlier, a
+ * start or a cancel that read the checkpoint before that neither writes over it nor deletes it.
  * <p>
  * A storage that keeps no generation ignores the context, and nothing is refused then.
  */
