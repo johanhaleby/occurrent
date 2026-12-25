@@ -22,6 +22,7 @@ import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
 
+import java.lang.ref.Reference;
 import java.lang.ref.WeakReference;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
@@ -156,12 +157,50 @@ class LateFactoryLiveStartsTest {
     }
 
     @Test
-    void a_prototype_claim_skips_a_factory_that_was_collected() {
-        Object kept = new Object();
-        collectPrototypeFactoryHoldingABoundary("factory");
-        liveStarts.factoryCreated("factory", kept, true, "kept");
+    void a_prototype_claim_returns_the_boundary_of_a_later_factory_after_a_failed_one_was_collected_and_leaves_none_behind() {
+        collectPrototypeFactory("factory", "failed");
+        Object later = new Object();
+        liveStarts.factoryCreated("factory", later, true, "later");
 
-        assertThat(liveStarts.claimPrototypeFactory("factory")).isEqualTo("kept");
+        assertThat(liveStarts.claimPrototypeFactory("factory")).isEqualTo("later");
+        assertThat(liveStarts.claimPrototypeFactory("factory")).isNull();
+        Reference.reachabilityFence(later);
+    }
+
+    @Test
+    void a_prototype_claim_returns_the_boundary_of_its_own_factory_after_the_factory_was_collected() {
+        collectPrototypeFactoryHoldingABoundary("factory");
+
+        assertThat(liveStarts.claimPrototypeFactory("factory")).isEqualTo("boundary");
+    }
+
+    @Test
+    void a_prototype_claim_returns_the_outer_boundary_after_the_outer_and_the_nested_factory_were_collected() {
+        collectOuterAndNestedPrototypeFactories("factory");
+
+        assertThat(liveStarts.claimPrototypeFactory("factory")).isEqualTo("outer");
+    }
+
+    @Test
+    void a_prototype_claim_that_leaves_only_collected_factories_drops_them() {
+        Object nested = new Object();
+        collectOuterPrototypeFactoryOnceTheNestedOneWasCreated("factory", nested);
+
+        liveStarts.claimPrototypeFactory("factory");
+
+        assertThat(liveStarts.newestUnclaimedLiveStart("factory")).isNull();
+        assertThat(liveStarts.claimPrototypeFactory("factory")).isNull();
+    }
+
+    @Test
+    void a_prototype_claim_returns_the_boundary_of_a_live_factory_and_drops_a_newer_collected_one() {
+        Object live = new Object();
+        liveStarts.factoryCreated("factory", live, true, "live");
+        collectPrototypeFactory("factory", "failed");
+
+        assertThat(liveStarts.claimPrototypeFactory("factory")).isEqualTo("live");
+        assertThat(liveStarts.claimPrototypeFactory("factory")).isNull();
+        Reference.reachabilityFence(live);
     }
 
     @Test
@@ -213,11 +252,13 @@ class LateFactoryLiveStartsTest {
 
     @Test
     void the_newest_unclaimed_boundary_skips_a_factory_that_was_claimed() {
-        liveStarts.factoryCreated("factory", new Object(), true, "one");
+        Object oldest = new Object();
+        liveStarts.factoryCreated("factory", oldest, true, "one");
         liveStarts.factoryCreated("factory", new Object(), true, "two");
         liveStarts.claimPrototypeFactory("factory");
 
         assertThat(liveStarts.newestUnclaimedLiveStart("factory")).isEqualTo("one");
+        Reference.reachabilityFence(oldest);
     }
 
     @Test
@@ -244,19 +285,19 @@ class LateFactoryLiveStartsTest {
     }
 
     @Test
-    void the_newest_unclaimed_boundary_skips_a_factory_that_was_collected() {
+    void the_newest_unclaimed_boundary_is_the_one_of_the_newest_factory_even_when_it_was_collected() {
         Object kept = new Object();
         liveStarts.factoryCreated("factory", kept, true, "kept");
         collectPrototypeFactoryHoldingABoundary("factory");
 
-        assertThat(liveStarts.newestUnclaimedLiveStart("factory")).isEqualTo("kept");
+        assertThat(liveStarts.newestUnclaimedLiveStart("factory")).isEqualTo("boundary");
     }
 
     @Test
-    void the_newest_unclaimed_boundary_is_null_when_the_only_factory_was_collected() {
+    void the_newest_unclaimed_boundary_is_the_one_of_the_only_factory_when_it_was_collected() {
         collectPrototypeFactoryHoldingABoundary("factory");
 
-        assertThat(liveStarts.newestUnclaimedLiveStart("factory")).isNull();
+        assertThat(liveStarts.newestUnclaimedLiveStart("factory")).isEqualTo("boundary");
     }
 
     @Test
@@ -296,11 +337,36 @@ class LateFactoryLiveStartsTest {
     }
 
     private void collectPrototypeFactoryHoldingABoundary(String beanName) {
+        collectPrototypeFactory(beanName, "boundary");
+    }
+
+    private void collectPrototypeFactory(String beanName, String boundary) {
         Object factory = new Object();
-        liveStarts.factoryCreated(beanName, factory, true, new String("boundary"));
+        liveStarts.factoryCreated(beanName, factory, true, new String(boundary));
         WeakReference<Object> factoryReference = new WeakReference<>(factory);
         factory = null;
         assertThat(uncollectedAfterGc(() -> factoryReference.get() != null)).describedAs("factory still reachable after gc").isZero();
+    }
+
+    private void collectOuterAndNestedPrototypeFactories(String beanName) {
+        Object outer = new Object();
+        liveStarts.factoryCreated(beanName, outer, true, new String("outer"));
+        Object nested = new Object();
+        liveStarts.factoryCreated(beanName, nested, true, new String("nested"));
+        WeakReference<Object> outerReference = new WeakReference<>(outer);
+        WeakReference<Object> nestedReference = new WeakReference<>(nested);
+        outer = null;
+        nested = null;
+        assertThat(uncollectedAfterGc(() -> outerReference.get() != null || nestedReference.get() != null)).describedAs("factories still reachable after gc").isZero();
+    }
+
+    private void collectOuterPrototypeFactoryOnceTheNestedOneWasCreated(String beanName, Object nested) {
+        Object outer = new Object();
+        liveStarts.factoryCreated(beanName, outer, true, new String("outer"));
+        liveStarts.factoryCreated(beanName, nested, true, new String("nested"));
+        WeakReference<Object> outerReference = new WeakReference<>(outer);
+        outer = null;
+        assertThat(uncollectedAfterGc(() -> outerReference.get() != null)).describedAs("outer factory still reachable after gc").isZero();
     }
 
     private WeakReference<String> collectFactoryHoldingABoundary() {
