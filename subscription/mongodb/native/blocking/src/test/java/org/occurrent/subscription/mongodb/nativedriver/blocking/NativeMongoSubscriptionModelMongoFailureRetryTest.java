@@ -198,11 +198,12 @@ class NativeMongoSubscriptionModelMongoFailureRetryTest {
 
     @Test
     void globalCheckpoint_ends_the_retry_with_a_runtime_exception_that_wraps_the_failure_when_the_thread_is_interrupted_during_a_backoff() {
-        subscriptionModel = modelWith(RetryStrategy.fixed(Duration.ofMinutes(5)));
+        BackoffGate backoff = new BackoffGate();
+        subscriptionModel = modelWith(RetryStrategy.fixed(Duration.ofMinutes(5)).onRetryableError(backoff::hold));
         FailPoint.closingTheConnectionOf(mongoClient, "hostInfo", FailPoint.ALWAYS_ON);
 
         AsyncCall<Checkpoint> call = AsyncCall.start(() -> subscriptionModel.globalCheckpoint());
-        call.awaitBackoff();
+        backoff.awaitHeld();
         call.interrupt();
 
         Throwable failure = call.failure();
@@ -240,11 +241,12 @@ class NativeMongoSubscriptionModelMongoFailureRetryTest {
     @Test
     void canResumeFrom_ends_the_retry_with_a_runtime_exception_that_wraps_the_failure_when_the_thread_is_interrupted_during_a_backoff() {
         Checkpoint checkpoint = requireNonNull(subscriptionModel.globalCheckpoint());
-        subscriptionModel = modelWith(RetryStrategy.fixed(Duration.ofMinutes(5)));
+        BackoffGate backoff = new BackoffGate();
+        subscriptionModel = modelWith(RetryStrategy.fixed(Duration.ofMinutes(5)).onRetryableError(backoff::hold));
         FailPoint.closingTheConnectionOf(mongoClient, "aggregate", FailPoint.ALWAYS_ON);
 
         AsyncCall<Boolean> call = AsyncCall.start(() -> subscriptionModel.canResumeFrom(checkpoint));
-        call.awaitBackoff();
+        backoff.awaitHeld();
         call.interrupt();
 
         Throwable failure = call.failure();
@@ -353,6 +355,30 @@ class NativeMongoSubscriptionModelMongoFailureRetryTest {
     private int started(String command) {
         AtomicInteger started = commandsStarted.get(command);
         return started == null ? 0 : started.get();
+    }
+
+    // Holds the retry after it has decided to retry and before its backoff sleep, until an interrupt arrives.
+    // The interrupt then lands in the sleep, never between the retry's interrupt check and its shutdown check
+    private static final class BackoffGate {
+        private final CountDownLatch held = new CountDownLatch(1);
+        private final CountDownLatch neverOpened = new CountDownLatch(1);
+
+        void hold(Throwable failure) {
+            held.countDown();
+            try {
+                neverOpened.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        void awaitHeld() {
+            try {
+                assertThat(held.await(30, TimeUnit.SECONDS)).as("the retry was about to back off").isTrue();
+            } catch (InterruptedException e) {
+                throw new AssertionError(e);
+            }
+        }
     }
 
     // A call on a thread of its own, so a test can act while the call waits out a backoff
