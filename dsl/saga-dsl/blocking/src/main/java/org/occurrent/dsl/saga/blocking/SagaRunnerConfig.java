@@ -225,12 +225,15 @@ public record SagaRunnerConfig(Duration timerPollInterval, int timerBatchLimit, 
      * commands of every event it delivers, as in 0.34.0.
      * <p>
      * It's for a rebuild under a new subscription id, which replays the whole history into a new store. The saga goes
-     * live once its subscription model has handed it over from that first catch-up to live delivery, and every event
-     * after that runs {@code onStart} and the reactions as before. The state store records when that happened, so a
-     * restart before it goes on applying the history without effects, and a restart after it reacts to the events it
-     * hasn't applied. This needs a state store that implements
-     * {@link org.occurrent.dsl.saga.SagaStateStoreActivations} and a subscription model that implements
-     * {@link org.occurrent.subscription.api.blocking.ReplayAwareSubscriptions}, and without them every event is live.
+     * live as soon as that first catch-up has read the history, and every event after that runs {@code onStart} and the
+     * reactions as before, whatever extensions it has. The state store records when that happened, so a restart
+     * before it goes on applying the history without effects, and a restart after it reacts to the events it hasn't
+     * applied, even when no live event arrived before the restart. This needs a state store that implements
+     * {@link org.occurrent.dsl.saga.SagaStateStoreActivations} and a subscription model that tells the saga when its
+     * catch-ups begin and end through
+     * {@link org.occurrent.subscription.api.blocking.ReplayAwareSubscriptions#listenForCatchup}, as
+     * {@code CatchupThenPushSubscriptionModel}, {@code StreamCatchupSubscriptionModel}, {@code DcbCatchupSubscriptionModel}
+     * and {@code CatchupSubscriptionModel} do, and without them every event is live.
      * <p>
      * A rebuild under it needs every writer of the events the saga handles stopped from when the old id stops until
      * the new id is live. An event written in between is read by the new id's replay, so it updates the state and gets

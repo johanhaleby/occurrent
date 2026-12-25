@@ -220,7 +220,7 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
         // Outside the try, since a failure to record the saga live is no failure of the event, and the subscription
         // offers the event again. The event of a held or skipped record keeps the mark, so it's applied as history
         // later too. The converter and the saga's metadata see the event as delivered
-        CloudEvent delivered = startPoint.isHistory() ? SagaStartPoint.markedAsHistory(cloudEvent) : cloudEvent;
+        CloudEvent delivered = startPoint.classify(cloudEvent);
         // The try opens on the first statement of the delivery's processing and catches Throwable, so no step can fail
         // outside it and no kind of failure goes unseen. What a failure costs is then decided in one place, by the
         // conditions in letTheSubscriptionPast, rather than by where it was thrown or what type it was, bar the one
@@ -1571,10 +1571,10 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
         }
     }
 
-    // The saga cloudEvent is applied with, the one without effects for an event before the start point. A timer, which
-    // has no event, fires only past it, since nothing before it arms one
+    // The saga cloudEvent is applied with, the one without effects for an event the start point classified as before
+    // it. A timer, which has no event, fires only past it, since nothing before it arms one
     private Saga<E, S, C> applying(@Nullable CloudEvent cloudEvent) {
-        return cloudEvent != null && SagaStartPoint.isHistory(cloudEvent) ? withoutEffects : saga;
+        return startPoint.appliesWithoutEffects(cloudEvent) ? withoutEffects : saga;
     }
 
     // Returns the instance as the attempt that decided read it, before the input, or null when the store held none

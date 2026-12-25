@@ -47,6 +47,8 @@ import java.net.URI;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockingDetails;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
 /**
@@ -72,11 +74,56 @@ class SagaAnnotationRegistrarTest {
 
     @Test
     void registers_the_saga_and_populates_the_registry_but_skips_the_named_singleton() throws Exception {
+        SagaInstancesRegistryImpl registry = new SagaInstancesRegistryImpl();
+        ApplicationContext applicationContext = plainContext(SagaStateStore.inMemory(), registry);
+        SagaAnnotationRegistrar registrar = registrarOver(applicationContext);
+
+        try {
+            register(registrar, "saga");
+
+            assertThat(registry.sagaIds()).containsExactly("saga-on-plain-context");
+            assertThat(registry.get("saga-on-plain-context")).isNotNull();
+            assertThat(applicationContext).isNotInstanceOf(ConfigurableApplicationContext.class);
+        } finally {
+            registrar.close();
+        }
+    }
+
+    @Test
+    void history_without_effects_on_the_annotation_reaches_the_runner() throws Exception {
+        // Given a store whose use can be observed, and only a runner that applies its history without effects asks it
+        // where the saga's history ends
+        SagaStateStore<TestState> stateStore = spy(SagaStateStore.<TestState>inMemory());
+        SagaAnnotationRegistrar registrar = registrarOver(plainContext(stateStore, new SagaInstancesRegistryImpl()));
+
+        try {
+            // When
+            register(registrar, "sagaWithoutEffectsForHistory");
+
+            // Then
+            assertThat(mockingDetails(stateStore).getInvocations())
+                    .extracting(invocation -> invocation.getMethod().getName())
+                    .as("the runner was configured to apply history without effects, so it records its start point")
+                    .contains("activate");
+        } finally {
+            registrar.close();
+        }
+    }
+
+    private static SagaAnnotationRegistrar registrarOver(ApplicationContext applicationContext) {
+        return new SagaAnnotationRegistrar(applicationContext, new StartPositionSupport(applicationContext), startedSubscribes());
+    }
+
+    private static void register(SagaAnnotationRegistrar registrar, String factoryMethodName) throws Exception {
+        Method factoryMethod = SagaHolder.class.getDeclaredMethod(factoryMethodName);
+        registrar.processSagaAnnotation(new SagaHolder(), factoryMethod, factoryMethod.getAnnotation(org.occurrent.annotation.Saga.class));
+    }
+
+    private static ApplicationContext plainContext(SagaStateStore<TestState> stateStore, SagaInstancesRegistryImpl registry) {
         Subscription subscription = mock(Subscription.class);
         Subscribable subscribable = mock(Subscribable.class);
         when(subscribable.subscribe(any(), any(), any(), any())).thenReturn(subscription);
 
-        SagaStateStore<TestState> stateStore = SagaStateStore.inMemory();
         CommandDispatcher<TestCommand> dispatcher = command -> {
         };
 
@@ -84,7 +131,6 @@ class SagaAnnotationRegistrarTest {
         // Sidesteps needing a CompetingConsumerStrategy bean, which is irrelevant to what this test characterizes.
         properties.getSaga().getCompetingConsumer().setEnabled(false);
 
-        SagaInstancesRegistryImpl registry = new SagaInstancesRegistryImpl();
         @SuppressWarnings("unchecked")
         ObjectProvider<SagaInstancesRegistryImpl> registryProvider = mock(ObjectProvider.class);
         when(registryProvider.getIfAvailable()).thenReturn(registry);
@@ -126,21 +172,7 @@ class SagaAnnotationRegistrarTest {
         // Empty, so the quarantine budget is the default
         when(applicationContext.getEnvironment()).thenReturn(new StandardEnvironment());
 
-        StartPositionSupport startPositionSupport = new StartPositionSupport(applicationContext);
-        SagaAnnotationRegistrar registrar = new SagaAnnotationRegistrar(applicationContext, startPositionSupport, startedSubscribes());
-
-        Method factoryMethod = SagaHolder.class.getDeclaredMethod("saga");
-        org.occurrent.annotation.Saga annotation = factoryMethod.getAnnotation(org.occurrent.annotation.Saga.class);
-
-        try {
-            registrar.processSagaAnnotation(new SagaHolder(), factoryMethod, annotation);
-
-            assertThat(registry.sagaIds()).containsExactly("saga-on-plain-context");
-            assertThat(registry.get("saga-on-plain-context")).isNotNull();
-            assertThat(applicationContext).isNotInstanceOf(ConfigurableApplicationContext.class);
-        } finally {
-            registrar.close();
-        }
+        return applicationContext;
     }
 
     private static CloudEventConverter<TestEvent> converter() {
@@ -169,6 +201,11 @@ class SagaAnnotationRegistrarTest {
                     .correlateAll(event -> "k")
                     .startsOn(TestEvent.class)
                     .build();
+        }
+
+        @org.occurrent.annotation.Saga(id = "saga-without-effects-for-history", historyWithoutEffects = true)
+        org.occurrent.dsl.saga.Saga<TestEvent, TestState, TestCommand> sagaWithoutEffectsForHistory() {
+            return saga();
         }
     }
 

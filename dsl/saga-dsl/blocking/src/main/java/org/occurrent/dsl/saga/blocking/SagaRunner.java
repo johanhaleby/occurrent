@@ -334,6 +334,8 @@ public final class SagaRunner<E, C> {
             String holder = UUID.randomUUID().toString();
             strategy.registerCompetingConsumer(key, holder);
             pollTask = () -> {
+                // Ungated, since the start point is this node's subscription and costs no store query once live
+                startPoint.retryGoingLive();
                 if (timersEnabled.getAsBoolean() && strategy.hasLock(key, holder)) {
                     execution.pollTimers(poller::isShutdown);
                 }
@@ -344,6 +346,7 @@ public final class SagaRunner<E, C> {
             leaseKey = null;
             holderId = null;
             pollTask = () -> {
+                startPoint.retryGoingLive();
                 if (timersEnabled.getAsBoolean()) {
                     execution.pollTimers(poller::isShutdown);
                 }

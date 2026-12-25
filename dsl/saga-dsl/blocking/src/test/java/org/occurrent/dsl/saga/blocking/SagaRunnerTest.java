@@ -764,19 +764,15 @@ class SagaRunnerTest {
         }
 
         @Test
-        void a_restart_before_the_handover_applies_the_replayed_history_without_effects_again() {
-            // Given a run that gets past its history read, but is closed before the model hands over to live delivery
+        void a_restart_in_the_middle_of_the_history_read_applies_the_replayed_history_without_effects_again() {
+            // Given a run that is closed while its history is still being read
             writeHistory("old", new OrderPlaced("e1", "old"));
-            writeHistory("tail", new OrderPlaced("e2", "tail"));
-            writeHistory("live", new OrderPlaced("e3", "live"));
+            writeHistory("live", new OrderPlaced("e2", "live"));
             ManualCatchUpModel beforeCrash = new ManualCatchUpModel();
             SagaSubscription first = startOverManualCatchUp(beforeCrash);
-            beforeCrash.replayHistory(storedEvent("old"));
-            beforeCrash.deliver(storedEvent("tail"));
-            assertThat(issued).as("control: only the event after the history read dispatches")
-                    .containsExactlyInAnyOrder("onStart tail", "placed tail");
+            beforeCrash.readHistory(storedEvent("old"));
+            assertThat(issued).as("control: history dispatches nothing").isEmpty();
             first.close();
-            issued.clear();
             // and retention deletes the instance the history started
             store.delete("old");
 
@@ -795,6 +791,72 @@ class SagaRunnerTest {
             assertThat(instance("old").timers()).as("no timer is armed for old").isEmpty();
             assertThat(((SagaStateStoreActivations) store).activate(SAGA_ID)).as("the saga is recorded live after the handover")
                     .isEqualTo(SagaStateStoreActivations.SagaActivation.LIVE);
+        }
+
+        @Test
+        void a_restart_after_the_history_read_dispatches_for_an_event_not_yet_applied_even_without_a_handover() {
+            // Given a run that gets past its history read, but is closed before the model hands over to live delivery
+            writeHistory("old", new OrderPlaced("e1", "old"));
+            ManualCatchUpModel beforeCrash = new ManualCatchUpModel();
+            SagaSubscription first = startOverManualCatchUp(beforeCrash);
+            beforeCrash.replayHistory(storedEvent("old"));
+            first.close();
+            writeHistory("missed", new OrderPlaced("e2", "missed"));
+
+            // When the restarted catch-up reads both events
+            ManualCatchUpModel afterCrash = new ManualCatchUpModel();
+            startOverManualCatchUp(afterCrash);
+            afterCrash.replayHistory(storedEvent("old"), storedEvent("missed"));
+
+            // Then
+            assertThat(issued).as("the saga was recorded live at the end of the history read, so only the unapplied event dispatches")
+                    .containsExactlyInAnyOrder("onStart missed", "placed missed");
+        }
+
+        @Test
+        void a_restart_after_the_handover_with_no_live_event_dispatches_for_an_event_written_while_it_was_down() {
+            // Given a run that reads its history and hands over, but is stopped before any live delivery
+            writeHistory("old", new OrderPlaced("e1", "old"));
+            SagaSubscription first = startOverCatchUp(history);
+            assertThat(issued).as("control: nothing was delivered live").isEmpty();
+            stop(first);
+            writeHistory("offline", new OrderPlaced("e2", "offline"));
+
+            // When
+            startOverCatchUp(history);
+
+            // Then
+            awaitIssued("an event written while the saga was down is not history", "onStart offline", "placed offline");
+        }
+
+        @Test
+        void a_live_event_carrying_the_history_extension_dispatches_with_the_option_on() {
+            // Given
+            startOverCatchUp(history);
+
+            // When
+            writeCarryingTheHistoryExtension("marked", new OrderPlaced("e1", "marked"));
+
+            // Then
+            awaitIssued("an extension on an incoming event does not make it history", "onStart marked", "placed marked");
+        }
+
+        @Test
+        void a_live_event_carrying_the_history_extension_dispatches_with_the_option_off() {
+            // Given
+            startOverCatchUp(SAGA_ID, history, FAST_POLL_CONFIG);
+
+            // When
+            writeCarryingTheHistoryExtension("marked", new OrderPlaced("e1", "marked"));
+
+            // Then
+            awaitIssued("a saga without the option ignores the extension", "onStart marked", "placed marked");
+        }
+
+        private void writeCarryingTheHistoryExtension(String orderId, OrderEvent event) {
+            history.write(orderId, converter.toCloudEvents(List.of(event)).stream()
+                    .map(cloudEvent -> CloudEventBuilder.from(cloudEvent).withExtension("occurrentsagahistory", "true").build())
+                    .toList());
         }
 
         private SagaSubscription startOverManualCatchUp(ManualCatchUpModel model) {
@@ -903,11 +965,16 @@ class SagaRunnerTest {
             return true;
         }
 
-        void replayHistory(CloudEvent... events) {
+        // Delivers history without ever saying the read ended
+        void readHistory(CloudEvent... events) {
             if (listener != null) {
                 listener.catchupStarted(episode);
             }
             Stream.of(events).forEach(this::deliver);
+        }
+
+        void replayHistory(CloudEvent... events) {
+            readHistory(events);
             if (listener != null) {
                 listener.historyRead(episode);
             }

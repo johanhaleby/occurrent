@@ -245,11 +245,14 @@ public @interface Saga {
      * dispatching a command or arming a timer. {@code false} (the default) dispatches the commands of every event a
      * replay delivers, as in 0.34.0.
      * <p>
-     * It's for a rebuild under a new {@link #id()}. The saga goes live once its subscription has handed it over from
-     * that first catch-up to live delivery, and every event after that runs {@code onStart} and the reactions as
-     * before. The saga's state store records when that happened, so a restart before it goes on applying the history
-     * without effects, and a restart after it reacts to the events it hasn't applied. The in-memory and MongoDB stores
-     * record it, and with a store that doesn't, every event is live.
+     * It's for a rebuild under a new {@link #id()}. The saga goes live as soon as that first catch-up has read the
+     * history, and every event after that runs {@code onStart} and the reactions as before, whatever extensions it
+     * has. The saga's state store records when that happened, so a restart before it goes on applying the history
+     * without effects, and a restart after it reacts to the events it hasn't applied, even when no live event arrived
+     * before the restart. The in-memory and MongoDB stores record it, and with a store that doesn't, every event is
+     * live. So is every event behind a subscription model that doesn't say when its catch-ups begin and end. The
+     * catch-up models that say so are {@code CatchupThenPushSubscriptionModel}, {@code StreamCatchupSubscriptionModel},
+     * {@code DcbCatchupSubscriptionModel} and {@code CatchupSubscriptionModel}.
      * <p>
      * A rebuild under it needs every writer of the events the saga handles stopped from when the old id stops until
      * the new id is live. An event written in between is read by the new id's replay, so it updates the state and gets

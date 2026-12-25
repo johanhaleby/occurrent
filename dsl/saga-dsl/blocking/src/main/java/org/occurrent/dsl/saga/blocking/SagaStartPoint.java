@@ -31,6 +31,8 @@ import org.occurrent.filter.Filter;
 import org.occurrent.subscription.CatchupListener;
 import org.occurrent.subscription.api.blocking.ReplayAwareSubscriptions;
 import org.occurrent.subscription.api.blocking.SubscriptionModelCapability;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.util.List;
 import java.util.Set;
@@ -38,12 +40,14 @@ import java.util.Set;
 /**
  * Tells the events a saga's subscription delivers before the saga's start point from the live ones, as
  * {@link SagaStateStoreActivations} describes. A delivery between a catch-up's start and the end of its history read is
- * history while the store records {@link SagaActivation#HISTORY}. Every other delivery is live. The first one after
- * the subscription model has handed the subscription over to live delivery records {@link SagaActivation#LIVE} before
- * it applies, and every catch-up after that delivers live events only.
+ * history while the store records {@link SagaActivation#HISTORY}. Every other delivery is live. The end of the history
+ * read records {@link SagaActivation#LIVE}, and a delivery outside a history read records it too if nothing has yet, so
+ * every catch-up after that delivers live events only, whether or not a live event arrived before a restart.
  * <p>
  * A held or skipped record keeps an event of the history with {@link #HISTORY_EXTENSION} on it, so the runner still
- * applies it as history when it applies the record long after the start point.
+ * applies it as history when it applies the record long after the start point. {@link #classify} takes the extension
+ * off every delivered event before it decides, so only this class puts it on, and a saga that doesn't apply its history
+ * without effects ignores it.
  */
 @NullMarked
 final class SagaStartPoint implements CatchupListener {
@@ -53,18 +57,21 @@ final class SagaStartPoint implements CatchupListener {
      */
     static final String HISTORY_EXTENSION = "occurrentsagahistory";
 
+    private static final Logger log = LoggerFactory.getLogger(SagaStartPoint.class);
+
     private final String subscriptionId;
     private final @Nullable SagaStateStoreActivations activations;
-    // Null for a model that can't say whether it's replaying
-    private final @Nullable ReplayAwareSubscriptions model;
+    // False for a saga that doesn't apply its history without effects, which then ignores the mark on any event
+    private final boolean appliesHistory;
     private volatile boolean live;
     // The catch-up whose history read is still delivering, null outside one
     private volatile @Nullable Object replayingHistory;
+    private volatile boolean historyWasRead;
 
-    private SagaStartPoint(String subscriptionId, @Nullable SagaStateStoreActivations activations, @Nullable ReplayAwareSubscriptions model, boolean live) {
+    private SagaStartPoint(String subscriptionId, @Nullable SagaStateStoreActivations activations, boolean appliesHistory, boolean live) {
         this.subscriptionId = subscriptionId;
         this.activations = activations;
-        this.model = model;
+        this.appliesHistory = appliesHistory;
         this.live = live;
     }
 
@@ -72,7 +79,7 @@ final class SagaStartPoint implements CatchupListener {
      * A start point every delivery is past, for a saga that doesn't apply its history without effects.
      */
     static SagaStartPoint alwaysLive(String subscriptionId) {
-        return new SagaStartPoint(subscriptionId, null, null, true);
+        return new SagaStartPoint(subscriptionId, null, false, true);
     }
 
     /**
@@ -84,16 +91,14 @@ final class SagaStartPoint implements CatchupListener {
         if (!(stateStore instanceof SagaStateStoreActivations activations)) {
             return alwaysLive(subscriptionId);
         }
+        // Live still applies a held or skipped record of the history without effects
         if (activations.activate(subscriptionId) == SagaActivation.LIVE) {
-            return new SagaStartPoint(subscriptionId, activations, null, true);
+            return new SagaStartPoint(subscriptionId, activations, true, true);
         }
-        ReplayAwareSubscriptions model = ReplayAwareSubscriptions.findIn(subscriptionModel).orElse(null);
-        SagaStartPoint startPoint = new SagaStartPoint(subscriptionId, activations, model, false);
+        SagaStartPoint startPoint = new SagaStartPoint(subscriptionId, activations, true, false);
         // A model that doesn't say when its catch-ups begin and end never marks a delivery as history, so the first
         // delivery records the saga live, as in 0.34.0
-        if (model != null) {
-            model.listenForCatchup(subscriptionId, startPoint);
-        }
+        ReplayAwareSubscriptions.findIn(subscriptionModel).ifPresent(model -> model.listenForCatchup(subscriptionId, startPoint));
         return startPoint;
     }
 
@@ -104,16 +109,40 @@ final class SagaStartPoint implements CatchupListener {
         }
     }
 
+    /**
+     * Records the saga live as soon as the history is read, so a saga stopped before its first live delivery doesn't
+     * read an event written while it was down as history on restart. A failed write is retried by the next delivery,
+     * which fails with it, and by every poll of the saga's timers.
+     */
     @Override
     public void historyRead(Object episode) {
         if (replayingHistory == episode) {
+            historyWasRead = true;
             replayingHistory = null;
+            retryGoingLive();
         }
     }
 
     /**
-     * Whether the delivery about to be applied is before the start point. The first delivery after the handover records
-     * the saga live before this returns, and a failure to record it propagates, so the delivery is offered again.
+     * Records the saga live when the history is read and the record is still missing. Never throws, so the timer poller
+     * can call it on every tick.
+     */
+    void retryGoingLive() {
+        // Not before a history read ends, since a catch-up can tell this it started after the first tick
+        if (live || !historyWasRead || replayingHistory != null) {
+            return;
+        }
+        try {
+            goLive();
+        } catch (RuntimeException e) {
+            log.warn("Saga '{}' could not record that it went live, so it tries again on its next delivery and its next timer poll.", subscriptionId, e);
+        }
+    }
+
+    /**
+     * Whether the delivery about to be applied is before the start point. A delivery outside a history read records the
+     * saga live before this returns if nothing has yet, and a failure to record it propagates, so the delivery is
+     * offered again.
      */
     boolean isHistory() {
         if (live) {
@@ -122,30 +151,45 @@ final class SagaStartPoint implements CatchupListener {
         if (replayingHistory != null) {
             return true;
         }
-        // Not recorded when the history read ends, since a catch-up stores a checkpoint only every so many events, and
-        // a restart from one before the end would apply the rest of the history as live. The catch-up models with
-        // checkpoint storage store where they go live, or the push catch-up marker, before they stop reporting the
-        // catch-up, so a restart after the saga is recorded live reads no history again. A delivery in between is
-        // live and records nothing
-        if (model != null && model.isCatchingUp(subscriptionId)) {
-            return false;
-        }
-        synchronized (this) {
-            if (!live) {
-                if (activations != null) {
-                    activations.goLive(subscriptionId);
-                }
-                live = true;
-            }
-        }
+        goLive();
         return false;
     }
 
-    static CloudEvent markedAsHistory(CloudEvent cloudEvent) {
+    private synchronized void goLive() {
+        if (!live) {
+            if (activations != null) {
+                activations.goLive(subscriptionId);
+            }
+            live = true;
+        }
+    }
+
+    /**
+     * {@code cloudEvent} as this start point classifies it. A saga that applies its history without effects gets it
+     * marked with {@link #HISTORY_EXTENSION} when it's before the start point and without that extension otherwise, so
+     * only this runner decides the mark, and every other saga gets it as delivered.
+     */
+    CloudEvent classify(CloudEvent cloudEvent) {
+        if (!appliesHistory) {
+            return cloudEvent;
+        }
+        CloudEvent delivered = unmarked(cloudEvent);
+        return isHistory() ? markedAsHistory(delivered) : delivered;
+    }
+
+    /**
+     * Whether {@code cloudEvent}, as {@link #classify} returned it, applies without effects. Always {@code false} for a
+     * saga that doesn't apply its history without effects, whatever extensions the event has.
+     */
+    boolean appliesWithoutEffects(@Nullable CloudEvent cloudEvent) {
+        return appliesHistory && cloudEvent != null && isHistory(cloudEvent);
+    }
+
+    private static CloudEvent markedAsHistory(CloudEvent cloudEvent) {
         return CloudEventBuilder.from(cloudEvent).withExtension(HISTORY_EXTENSION, "true").build();
     }
 
-    static boolean isHistory(CloudEvent cloudEvent) {
+    private static boolean isHistory(CloudEvent cloudEvent) {
         return cloudEvent.getExtension(HISTORY_EXTENSION) != null;
     }
 
