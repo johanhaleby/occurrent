@@ -53,6 +53,7 @@ class DomainEventFeedBackgroundCatchupCloseRaceTest {
     // The shutdown timeout is 5 seconds and a catch-up that sees closing ends at once. 2 seconds is far from both, so a
     // slow machine doesn't fail this and a close that gave up on the thread does.
     private static final Duration MUST_CLOSE_WITHIN = Duration.ofSeconds(2);
+    private static final Duration MUST_END_WITHIN = Duration.ofSeconds(10);
 
     @Test
     void a_close_that_lands_before_a_background_catch_up_waits_for_live_feed_ready_ends_it_and_returns_well_before_the_shutdown_timeout() throws InterruptedException {
@@ -95,7 +96,9 @@ class DomainEventFeedBackgroundCatchupCloseRaceTest {
             assertThat(closer.isAlive()).as("close() still running").isFalse();
             Duration closedAfterRelease = Duration.ofNanos(System.nanoTime() - releasedAt);
             assertThat(closedAfterRelease).as("time close() took to return once the catch-up was released into its wait").isLessThan(MUST_CLOSE_WITHIN);
-            assertThat(thread.isAlive()).as("background catch-up thread alive after close() returned").isFalse();
+            // close() waits on the task's future, which completes before the thread running it exits
+            thread.join(MUST_END_WITHIN);
+            assertThat(thread.isAlive()).as("background catch-up thread still alive %s after close() returned", MUST_END_WITHIN).isFalse();
         } finally {
             release.countDown();
             context.close();
