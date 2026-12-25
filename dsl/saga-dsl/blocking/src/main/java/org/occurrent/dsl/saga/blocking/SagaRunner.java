@@ -37,6 +37,7 @@ import org.occurrent.subscription.api.blocking.Subscription;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.time.Instant;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -306,7 +307,9 @@ public final class SagaRunner<E, C> {
         if ((config.quarantineAfter().isPresent() || config.keepEventsBeforeTheStart()) && stateStore instanceof SagaStateStoreSkippedInputs skippedInputs) {
             skippedInputs.requireAtomicTransitions();
         }
-        SagaExecution<E, S, C> execution = new SagaExecution<>(subscriptionId, saga, stateStore, commandDispatcher, cloudEventConverter, config);
+        // Before the subscribe, since a catch-up tells the start point it began before it delivers anything
+        SagaStartPoint startPoint = config.historyWithoutEffects() ? SagaStartPoint.open(subscriptionId, stateStore, subscriptionModel) : SagaStartPoint.alwaysLive(subscriptionId);
+        SagaExecution<E, S, C> execution = new SagaExecution<>(subscriptionId, saga, stateStore, commandDispatcher, cloudEventConverter, config, Instant::now, startPoint);
         SubscriptionFilter filter = toSubscriptionFilter.apply(SagaFilters.filterFor(cloudEventConverter, saga));
         Consumer<CloudEvent> action = execution::onCloudEvent;
         StartAt effectiveStartAt = startAt != null ? startAt : StartAt.subscriptionModelDefault();

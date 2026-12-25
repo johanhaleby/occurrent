@@ -221,6 +221,7 @@ public @interface Saga {
      * it dispatches. The default MongoDB store keeps the instances of each saga id in a {@code saga-<id>} collection,
      * so under a new id every instance is recreated from its start event and dispatches its commands again. Stop every
      * instance on the old id before the first one on the new id starts. Stopping them doesn't prevent the repeats.
+     * {@link #historyWithoutEffects()} prevents them, at a cost it describes.
      * With more than one instance, what else a new id needs depends on where each instance keeps what it builds and
      * which broker queue or consumer group it consumes, as
      * <a href="https://github.com/johanhaleby/occurrent/blob/main/doc/migration/upgrading-to-0.35.0.md#changing-a-checkpoint-or-marker-that-several-instances-share">the
@@ -238,6 +239,23 @@ public @interface Saga {
      * there would be nothing for it to change.
      */
     RedeliveryDetection redeliveryDetection() default RedeliveryDetection.REQUIRED;
+
+    /**
+     * Whether the history the saga replays before it first goes live updates the state of each instance without
+     * dispatching a command or arming a timer. {@code false} (the default) dispatches the commands of every event a
+     * replay delivers, as in 0.34.0.
+     * <p>
+     * It's for a rebuild under a new {@link #id()}. The saga goes live once its subscription has handed it over from
+     * that first catch-up to live delivery, and every event after that runs {@code onStart} and the reactions as
+     * before. The saga's state store records when that happened, so a restart before it goes on applying the history
+     * without effects, and a restart after it reacts to the events it hasn't applied. The in-memory and MongoDB stores
+     * record it, and with a store that doesn't, every event is live.
+     * <p>
+     * A rebuild under it needs every writer of the events the saga handles stopped from when the old id stops until
+     * the new id is live. An event written in between is read by the new id's replay, so it updates the state and gets
+     * no reaction from either id, and the commands it should have caused are never dispatched.
+     */
+    boolean historyWithoutEffects() default false;
 
     /**
      * The {@code PushSubscriptionModel} bean to feed this saga when {@link #source()} is {@link Source#PUSH}, given as

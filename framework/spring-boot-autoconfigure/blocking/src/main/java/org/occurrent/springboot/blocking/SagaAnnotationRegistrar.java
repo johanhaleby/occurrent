@@ -149,10 +149,11 @@ class SagaAnnotationRegistrar {
         // A push model ignores StartAt, and a replay in front of it always starts at the beginning, so there is no
         // start position to compute. rejectStartPositionAttributes has already refused the four that would imply one.
         StartAt startAt = push ? null : startPositionSupport.generateAgnosticStartAt(id, annotation.startAt(), annotation.startAtGlobalPosition(), annotation.resumeBehavior());
-        SagaRunnerConfig config = withEventsBeforeTheStart(withQuarantine(SagaRunnerConfig.defaults(), occurrentProperties().getSaga(),
+        SagaRunnerConfig fromProperties = withEventsBeforeTheStart(withQuarantine(SagaRunnerConfig.defaults(), occurrentProperties().getSaga(),
                         applicationContext.getEnvironment().getProperty(QUARANTINE_AFTER_PROPERTY)), occurrentProperties().getSaga())
                 .withTimerPollInterval(sagaTimerPollInterval())
                 .withRedeliveryDetection(redeliveryDetectionOf(annotation));
+        SagaRunnerConfig config = annotation.historyWithoutEffects() ? fromProperties.applyHistoryWithoutEffects() : fromProperties;
         boolean stream = annotation.capability() == org.occurrent.annotation.Capability.STREAM;
         SagaRunner<E, C> configured = stream ? SagaRunner.stream(subscribable, converter) : SagaRunner.agnostic(subscribable, converter);
         CompetingConsumerStrategy competingConsumerStrategy = resolveSagaCompetingConsumerStrategy();
@@ -682,7 +683,7 @@ class SagaAnnotationRegistrar {
     static SagaRunnerConfig withQuarantineBudget(SagaRunnerConfig config, @Nullable Duration configured) {
         if (configured == null) {
             return new SagaRunnerConfig(config.timerPollInterval(), config.timerBatchLimit(), config.maxCasAttempts(), config.redeliveryDetection(),
-                    Optional.of(SagaRunnerConfig.DEFAULT_QUARANTINE_AFTER), config.reorderWindow(), config.keepEventsBeforeTheStart());
+                    Optional.of(SagaRunnerConfig.DEFAULT_QUARANTINE_AFTER), config.reorderWindow(), config.keepEventsBeforeTheStart(), config.historyWithoutEffects());
         }
         if (configured.isZero() || configured.isNegative()) {
             throw new IllegalArgumentException("occurrent.saga.quarantine-after must be a positive duration, such as 5m, but was " + configured + ". Leave the property out for the default of 5m, or set occurrent.saga.quarantine-enabled=false to turn quarantine off.");

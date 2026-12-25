@@ -22,6 +22,7 @@ import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.occurrent.dsl.saga.SagaEnvelope.TimerEntry;
+import org.occurrent.dsl.saga.SagaStateStoreActivations.SagaActivation;
 import org.occurrent.dsl.saga.codec.EncodedSaga;
 import org.occurrent.dsl.saga.codec.SagaCodec;
 import org.occurrent.dsl.saga.codec.StoredSaga;
@@ -126,6 +127,68 @@ class InMemorySagaStateStoreTest {
     private boolean quarantineEndedByCompletion(String sagaId, String quarantineId) {
         long version = store.find(sagaId).orElseThrow().version();
         return store.compareAndSaveQuarantineEnded(codec.encode(completedEnvelope(sagaId, "a", version + 1, List.of())), version, quarantineId);
+    }
+
+    @Nested
+    class Activations {
+
+        @Test
+        void an_empty_store_activates_as_history() {
+            // When
+            SagaActivation activation = store.activate("sub");
+
+            // Then
+            assertThat(activation).as("a saga that has applied nothing starts from history").isEqualTo(SagaActivation.HISTORY);
+        }
+
+        @Test
+        void a_store_holding_an_instance_activates_as_live() {
+            // Given
+            compareAndSave("s1", envelope("s1", "a", 1, List.of()), 0);
+
+            // When
+            SagaActivation activation = store.activate("sub");
+
+            // Then
+            assertThat(activation).as("a saga that ran before activations were recorded stays live").isEqualTo(SagaActivation.LIVE);
+        }
+
+        @Test
+        void the_first_answer_is_kept_after_an_instance_is_saved() {
+            // Given
+            store.activate("sub");
+            compareAndSave("s1", envelope("s1", "a", 1, List.of()), 0);
+
+            // When
+            SagaActivation activation = store.activate("sub");
+
+            // Then
+            assertThat(activation).as("an instance saved during the first replay does not turn the saga live").isEqualTo(SagaActivation.HISTORY);
+        }
+
+        @Test
+        void going_live_makes_a_later_activation_answer_live() {
+            // Given
+            store.activate("sub");
+
+            // When
+            store.goLive("sub");
+
+            // Then
+            assertThat(store.activate("sub")).as("a saga that has handed over to live delivery never folds history again").isEqualTo(SagaActivation.LIVE);
+        }
+
+        @Test
+        void activations_of_two_subscription_ids_are_independent() {
+            // Given
+            store.goLive("first");
+
+            // When
+            SagaActivation activation = store.activate("second");
+
+            // Then
+            assertThat(activation).as("one subscription id going live does not make another live").isEqualTo(SagaActivation.HISTORY);
+        }
     }
 
     @Nested
