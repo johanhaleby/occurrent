@@ -18,6 +18,7 @@ package org.occurrent.subscription.mongodb.blocking.ccs.internal;
 
 import com.mongodb.ConnectionString;
 import com.mongodb.MongoClientSettings;
+import com.mongodb.MongoException;
 import com.mongodb.event.CommandListener;
 import com.mongodb.event.CommandSucceededEvent;
 import com.mongodb.client.MongoClient;
@@ -34,6 +35,8 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.mongodb.MongoDBContainer;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.time.*;
 import java.util.ArrayList;
 import java.util.List;
@@ -43,6 +46,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
 
@@ -415,6 +419,69 @@ class MongoLeaseTimingTest {
                 .isTrue();
     }
 
+    @Test
+    void is_not_taken_by_a_retry_that_runs_after_acquiring_it_was_stopped() {
+        Consumer rival = new Consumer("the-rival");
+        assertThat(rival.register()).isTrue();
+        Consumer candidate = new Consumer("the-candidate", RetryStrategy.fixed(10).maxAttempts(2));
+        assertThat(candidate.register()).isFalse();
+        AtomicInteger requests = new AtomicInteger();
+        candidate.collectionToRefresh = runningAfterEachFindOneAndUpdate(locks, requests::incrementAndGet);
+        candidate.duringNextRequest.set(() -> {
+            candidate.stopAcquiring();
+            rival.release();
+            throw new MongoException("The first attempt fails before MongoDB receives it");
+        });
+
+        candidate.refresh();
+
+        assertThat(requests).as("only the retry reached MongoDB").hasValue(1);
+        assertThat(candidate.hasLock()).as("the candidate holds the lease").isFalse();
+        assertThat(locks.find(eq("_id", SUBSCRIPTION)).first())
+                .as("the lock document that the rival released")
+                .doesNotContainKey("subscriberId");
+        assertThat(new Consumer("another-subscriber").register())
+                .as("another subscriber can take the released lease")
+                .isTrue();
+    }
+
+    @Test
+    void is_kept_by_a_retry_after_a_stop_when_the_reply_to_the_attempt_that_took_it_was_lost() {
+        Consumer rival = new Consumer("the-rival");
+        assertThat(rival.register()).isTrue();
+        Consumer candidate = new Consumer("the-candidate", RetryStrategy.fixed(10).maxAttempts(2));
+        assertThat(candidate.register()).isFalse();
+        rival.release();
+        AtomicReference<String> holderInMongoDBWhenTheReplyWasLost = new AtomicReference<>();
+        AtomicInteger requests = new AtomicInteger();
+        // A CommandListener cannot lose a reply, since the driver logs and ignores what a listener throws
+        candidate.collectionToRefresh = runningAfterEachFindOneAndUpdate(locks, () -> {
+            if (requests.incrementAndGet() == 1) {
+                holderInMongoDBWhenTheReplyWasLost.set(readHolder());
+                candidate.stopAcquiring();
+                throw new MongoException("The reply to the first attempt is lost");
+            }
+        });
+
+        candidate.refresh();
+
+        assertThat(holderInMongoDBWhenTheReplyWasLost.get())
+                .as("MongoDB had granted the lease when the reply was lost")
+                .isEqualTo("the-candidate");
+        assertThat(candidate.hasLock()).as("the candidate holds the lease").isTrue();
+        assertThat(requests).as("requests sent, the lost one and its retry").hasValue(2);
+        assertThat(readHolder()).isEqualTo("the-candidate");
+        assertThat(new Consumer("another-subscriber").register())
+                .as("the lease is kept while the consumer is still registered")
+                .isFalse();
+
+        candidate.unregister();
+
+        assertThat(new Consumer("a-third-subscriber").register())
+                .as("unregistering leaves the lease for another subscriber to take")
+                .isTrue();
+    }
+
     private static void awaitUninterruptibly(CountDownLatch latch) {
         boolean interrupted = false;
         while (true) {
@@ -437,11 +504,32 @@ class MongoLeaseTimingTest {
         rival.release();
     }
 
+    // Runs the action once each findOneAndUpdate has returned, so a throw from it loses a reply MongoDB already sent
+    @SuppressWarnings("unchecked")
+    private static MongoCollection<BsonDocument> runningAfterEachFindOneAndUpdate(MongoCollection<BsonDocument> collection, Runnable action) {
+        return (MongoCollection<BsonDocument>) Proxy.newProxyInstance(MongoCollection.class.getClassLoader(), new Class<?>[]{MongoCollection.class},
+                (proxy, method, args) -> {
+                    Object result;
+                    try {
+                        result = method.invoke(collection, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                    if (method.getName().equals("findOneAndUpdate")) {
+                        action.run();
+                    }
+                    return method.getName().equals("withWriteConcern")
+                            ? runningAfterEachFindOneAndUpdate((MongoCollection<BsonDocument>) result, action)
+                            : result;
+                });
+    }
+
     /**
      * One competing consumer with a support of its own, standing in for one application instance. Its refresh is held
      * rather than scheduled, so {@link #refresh()} is the only thing that runs it.
      */
     private class Consumer {
+        private MongoCollection<BsonDocument> collectionToRefresh = locks;
         private final String subscriberId;
         private final MongoLeaseCompetingConsumerStrategySupport support;
         private final AtomicReference<Runnable> scheduledRefresh = new AtomicReference<>();
@@ -450,6 +538,10 @@ class MongoLeaseTimingTest {
         private final AtomicReference<Runnable> duringNextRequest = new AtomicReference<>();
 
         private Consumer(String subscriberId) {
+            this(subscriberId, RetryStrategy.none());
+        }
+
+        private Consumer(String subscriberId, RetryStrategy retryStrategy) {
             this.subscriberId = subscriberId;
             ScheduledRefresh held = new ScheduledRefresh((lease, scheduler) -> scheduledRefresh.set(scheduler.refresh()));
             LongSupplier clock = () -> {
@@ -459,8 +551,8 @@ class MongoLeaseTimingTest {
                 }
                 return System.nanoTime();
             };
-            this.support = new MongoLeaseCompetingConsumerStrategySupport(LEASE, RetryStrategy.none(), held, clock)
-                    .scheduleRefresh(refreshOrAcquire -> () -> refreshOrAcquire.accept(locks));
+            this.support = new MongoLeaseCompetingConsumerStrategySupport(LEASE, retryStrategy, held, clock)
+                    .scheduleRefresh(refreshOrAcquire -> () -> refreshOrAcquire.accept(collectionToRefresh));
             this.support.addListener(new CompetingConsumerListener() {
                 @Override
                 public void onConsumeGranted(String subscriptionId, String subscriberId) {

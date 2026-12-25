@@ -36,6 +36,7 @@ import java.time.Duration;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 
@@ -67,12 +68,18 @@ class MongoListenerLockService {
      * @param subscriptionId The subscriptionId to lock.
      * @param clock          Read before each attempt, so the lock returned has the reading taken before the attempt
      *                       that set its lease, see {@link ListenerLock#sentAt()}.
+     * @param stopped        Read before each attempt. Once it answers {@code true} an attempt takes no lease and only
+     *                       extends a lease that already names this subscriber and has not expired, which an earlier
+     *                       attempt may have taken without its reply arriving, see {@link #refreshHeld}.
      * @return {@code Optional} with a {@link ListenerLock} if the lock is held by this subscriber,
      * otherwise an empty optional if the lock is held by a different subscriber.
      */
-    static Optional<ListenerLock> acquireOrRefreshFor(MongoCollection<BsonDocument> collection, RetryStrategy retryStrategy, Predicate<Throwable> shutdownPredicate, Duration leaseTime, String subscriptionId, String subscriberId, LongSupplier clock) {
+    static Optional<ListenerLock> acquireOrRefreshFor(MongoCollection<BsonDocument> collection, RetryStrategy retryStrategy, Predicate<Throwable> shutdownPredicate, Duration leaseTime, String subscriptionId, String subscriberId, LongSupplier clock, BooleanSupplier stopped) {
         return retryStrategy.execute(() -> {
             long sentAt = clock.getAsLong();
+            if (stopped.getAsBoolean()) {
+                return refreshHeld(collection, leaseTime, subscriptionId, subscriberId, sentAt);
+            }
             try {
                 logDebug("acquireOrRefreshFor (subscriberId={}, subscriptionId={})", subscriberId, subscriptionId);
                 // Matches on _id alone, upsert-safe, since MongoDB refuses $expr (needed to judge expiry against
@@ -123,6 +130,26 @@ class MongoListenerLockService {
                 throw e;
             }
         }, shutdownPredicate);
+    }
+
+    /**
+     * Extends a lease that names {@code subscriberId} and has not expired, and takes none. No upsert, so a missing lock
+     * document stays missing, and the version stays the one the lease was taken with.
+     */
+    private static Optional<ListenerLock> refreshHeld(MongoCollection<BsonDocument> collection, Duration leaseTime, String subscriptionId, String subscriberId, long sentAt) {
+        logDebug("Refreshing a lease this subscriber may hold, taking none (subscriberId={}, subscriptionId={})", subscriberId, subscriptionId);
+        BsonDocument found = collection
+                .withWriteConcern(WriteConcern.MAJORITY)
+                .findOneAndUpdate(
+                        and(
+                                eq("_id", subscriptionId),
+                                eq("subscriberId", subscriberId),
+                                expr(new Document("$gt", asList("$expiresAt", "$$NOW")))),
+                        singletonList(set("expiresAt", expiresAtFromNow(leaseTime))),
+                        new FindOneAndUpdateOptions()
+                                .projection(include("version"))
+                                .returnDocument(ReturnDocument.AFTER));
+        return found == null ? Optional.empty() : Optional.of(new ListenerLock(found.getNumber("version"), sentAt));
     }
 
     /**

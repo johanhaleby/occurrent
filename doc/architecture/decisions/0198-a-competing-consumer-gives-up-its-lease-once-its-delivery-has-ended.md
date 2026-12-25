@@ -69,9 +69,10 @@ and renew it while its action is blocked. A lease strategy that implements the i
 consumer when the give-up is recorded. It goes on renewing a lease this node holds and takes none it doesn't hold. The
 unregister once the drain has ended ends the stop, and so does a resume or a `start(false)` that makes the consumer
 compete again. Recording the stop waits for no MongoDB call. A refresh round that is taking the lease when the stop is
-recorded keeps the lease it gets, and the unregister gives it up once the drain has ended. MongoDB may have granted that
-lease before the stop was recorded, while the delivery still ran, so giving it up at once would let another node deliver
-the same events.
+recorded looks for the stop before each attempt, and an attempt after the stop only extends a lease that already names
+the consumer. The round keeps a lease an earlier attempt got, and the unregister gives it up once the drain has ended.
+MongoDB may have granted that lease before the stop was recorded, while the delivery still ran, so giving it up at once
+would let another node deliver the same events.
 
 With such a strategy the model keeps the registration until the drain has ended, whatever `hasLock` answers. Both
 MongoDB lease strategies answer `false` while their listeners haven't all been told of a lost lease, also when they
