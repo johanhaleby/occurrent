@@ -845,9 +845,60 @@ class SagaRunnerTest {
         }
 
         // Wraps an in-memory store and counts the due-timer queries, the DB load this feature is meant to remove.
-        private final class CountingStateStore implements SagaStateStore<OrderState> {
+        private final class CountingStateStore implements SagaStateStore<OrderState>, SagaStateStoreSkippedInputs {
             private final SagaStateStore<OrderState> delegate = SagaStateStore.inMemory();
+            private final SagaStateStoreSkippedInputs skippedInputs = (SagaStateStoreSkippedInputs) delegate;
             private final AtomicInteger dueTimerQueries = new AtomicInteger();
+
+            @Override
+            public void requireAtomicTransitions() {
+                skippedInputs.requireAtomicTransitions();
+            }
+
+            @Override
+            public List<String> findReleasingSagaIds(String after, int limit) {
+                return skippedInputs.findReleasingSagaIds(after, limit);
+            }
+
+            @Override
+            public List<SkippedInput> findSkippedInputs(@NonNull String sagaId, @NonNull String quarantineId, int limit) {
+                return skippedInputs.findSkippedInputs(sagaId, quarantineId, limit);
+            }
+
+            @Override
+            public Optional<StoredSagaWithFirstSkippedInput> findWithFirstSkippedInput(@NonNull String sagaId) {
+                return skippedInputs.findWithFirstSkippedInput(sagaId);
+            }
+
+            @Override
+            public Optional<StoredSagaWithFirstSkippedInputKey> findWithFirstSkippedInputKey(@NonNull String sagaId) {
+                return skippedInputs.findWithFirstSkippedInputKey(sagaId);
+            }
+
+            @Override
+            public boolean compareAndSaveSkipped(@NonNull StoredSaga saga, long expectedVersion, @NonNull String quarantineId, @NonNull SkippedInput input) {
+                return skippedInputs.compareAndSaveSkipped(saga, expectedVersion, quarantineId, input);
+            }
+
+            @Override
+            public boolean compareAndSaveReplayed(@NonNull StoredSaga saga, long expectedVersion, @NonNull String quarantineId, @NonNull SkippedInput replayed) {
+                return skippedInputs.compareAndSaveReplayed(saga, expectedVersion, quarantineId, replayed);
+            }
+
+            @Override
+            public boolean compareAndSaveQuarantineEnded(@NonNull StoredSaga saga, long expectedVersion, @NonNull String quarantineId) {
+                return skippedInputs.compareAndSaveQuarantineEnded(saga, expectedVersion, quarantineId);
+            }
+
+            @Override
+            public boolean fits(@NonNull StoredSaga candidate) {
+                return skippedInputs.fits(candidate);
+            }
+
+            @Override
+            public boolean fitsWithoutState(@NonNull StoredSaga saga, long expectedVersion) {
+                return skippedInputs.fitsWithoutState(saga, expectedVersion);
+            }
 
             @Override
             public SagaStateCodec<OrderState> stateCodec() {

@@ -23,11 +23,11 @@ import java.util.List;
 import java.util.Optional;
 
 /**
- * The capability a {@link SagaStateStore} needs for quarantine. A quarantined instance records here every input it
- * skips, together with the skipped event, and a release replays those events and deletes the records. The runner checks
- * for this with {@code instanceof} on the saga's store, the way {@link SagaInstances} checks for
- * {@link SagaStateStoreQueries}. It refuses to start a saga with quarantine on when its store does not implement it.
- * Call {@code SagaRunnerConfig.disableQuarantine()} to run a saga on such a store.
+ * The capability a {@link SagaStateStore} needs for quarantine and for an event that arrives before its instance
+ * starts. A quarantined instance records here every input it skips, together with the skipped event, and a release
+ * replays those events and deletes the records. The runner checks for this with {@code instanceof} on the saga's store,
+ * the way {@link SagaInstances} checks for {@link SagaStateStoreQueries}, and refuses to start a saga when its store does
+ * not implement it, with quarantine on or off.
  * <p>
  * A store persists the {@link SkippedInput#event() event} of a record with it and returns it from
  * {@link #findSkippedInputs(String, String, int)}, for a release to replay. A release converts the event again, so a
@@ -82,23 +82,34 @@ import java.util.Optional;
  * without either of them.
  * <p>
  * The runner sees only the store it is given, so a decorator around a store that implements this has to implement it
- * too and pass each call on. A saga with quarantine on and a decorator that does not refuses to start, as above. With
- * quarantine off it starts, and {@code SagaSubscription.release(sagaId)} then throws an {@link IllegalStateException}
- * that names this interface, even for an instance the store does not hold, instead of returning {@code NOT_FOUND}. The
- * delivery of an input that an instance quarantined before the decorator was put in place has to record as skipped
- * throws the same exception.
+ * too and pass each call on. A saga with a decorator that does not refuses to start, as above.
  * <p>
  * The interface takes no state type parameter, since its members take an instance as a {@link StoredSaga}, which holds
  * the state encoded already.
+ * <p>
+ * An instance that has not started keeps here every other event it receives before its start event, under
+ * {@link #HOLD_ID} in place of a quarantine id, with the same methods and under the same rules. The source acknowledges
+ * such an event only once its record is written. Once the start event is applied, the runner applies the records of
+ * each stream in stream version order and deletes each with {@link #compareAndSaveReplayed}. So the runner needs this interface for every saga,
+ * whether quarantine is on or off, and refuses to start a saga on a store that does not implement it.
+ * {@link SagaStateStore#delete(String)} removes the records under {@link #HOLD_ID} of the instance it deletes too, in the
+ * same atomic write as the instance.
  */
 public interface SagaStateStoreSkippedInputs {
+
+    /**
+     * The id the records of an instance that has not started are written under, in place of a quarantine id. A
+     * quarantine id is a UUID, so the two never meet.
+     */
+    String HOLD_ID = "held";
 
     /**
      * Throws when the store cannot write the three {@code compareAndSave} methods below atomically in the database it is
      * connected to. The runner calls it when it starts a saga, before the saga receives its first input. With quarantine
      * on a throw refuses the saga, so a store that cannot write them fails at startup rather than when an instance is
      * first quarantined. With quarantine off the saga starts anyway, and the delivery of an input that an instance
-     * quarantined earlier has to record as skipped fails, so the input is delivered again. An input it needs no record
+     * quarantined earlier has to record as skipped fails, so the input is delivered again. So does the delivery of an
+     * event an instance that has not started has to hold, see {@link #HOLD_ID}. An input it needs no record
      * for, such as a redelivery of one it applied before it was quarantined, is skipped and acknowledged.
      * {@code SagaSubscription.release(sagaId)}
      * then throws before it reads or writes anything, and the timer poller replays nothing, so an instance marked
@@ -142,6 +153,34 @@ public interface SagaStateStoreSkippedInputs {
      * @param limit how many records to return at most, at least 1
      */
     List<SkippedInput> findSkippedInputs(String sagaId, String quarantineId, int limit);
+
+    /**
+     * As {@link #findSkippedInputs(String, String, int)}, but with only the {@code seq} and {@code key} of each record,
+     * and without reading its event. The runner picks the record an instance folds next from what it held before it
+     * started this way, and reads that record alone with {@link #findSkippedInput(String, String, String)}. So a record
+     * whose event no longer decodes, such as one whose chunks are missing, is charged with its own failure, and the
+     * records ahead of it still fold.
+     * <p>
+     * The default reads the records with their events, which suits a store whose records always decode. A store whose
+     * records can fail to decode reads only the two, and a decorator passes the call on.
+     *
+     * @param limit how many records to return at most, at least 1
+     */
+    default List<StoredSagaWithFirstSkippedInputKey.RecordKey> findSkippedInputKeys(String sagaId, String quarantineId, int limit) {
+        return findSkippedInputs(sagaId, quarantineId, limit).stream().map(StoredSagaWithFirstSkippedInputKey.RecordKey::of).toList();
+    }
+
+    /**
+     * The record of {@code key} under the quarantine {@code quarantineId} of {@code sagaId}, with its event, or empty
+     * when there is none. Records under any other quarantine id are left out. Reading it reads no other record, so an
+     * event of another record that no longer decodes doesn't fail it.
+     * <p>
+     * The default reads every record under {@code quarantineId} with its event, which suits a store whose records
+     * always decode. A store whose records can fail to decode reads the one record, and a decorator passes the call on.
+     */
+    default Optional<SkippedInput> findSkippedInput(String sagaId, String quarantineId, String key) {
+        return findSkippedInputs(sagaId, quarantineId, Integer.MAX_VALUE).stream().filter(record -> record.key().equals(key)).findFirst();
+    }
 
     /**
      * The whole instance {@code sagaId} and the first record under its quarantine id, in {@link SkippedInput#ORDER},
