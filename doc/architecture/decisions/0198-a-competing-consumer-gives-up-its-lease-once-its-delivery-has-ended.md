@@ -36,8 +36,9 @@ completes once no delivery of that subscription admitted before the call is stil
 delivery is the action, its retries, the checkpoint save of a wrapping `DurableSubscriptionModel` and the quiet position
 write, which all run on the delivering thread. Empty means the model can't tell. The call never blocks, and on the
 delivering thread the future completes once that delivery has ended. `DurableSubscriptionModel` and the blocking
-catch-up models answer for the model they wrap, and a catch-up answers empty while it replays, hands over, repositions
-or holds a parked replay, since its replay saves the checkpoint after the action returned. The competing consumer only asks the model it wraps directly,
+catch-up models answer for the model they wrap. The drain of a catch-up also covers each event its replay let through
+to the action, from any replay of the subscription, a parked one and one another replay took over included. Such an
+event counts until its action and the catch-up checkpoint save after it have ended. The competing consumer only asks the model it wraps directly,
 so every wrapper keeps its own bookkeeping.
 
 After a user pause, a stop, or a try that gives up the lease of a consumer that no longer competes, the competing
@@ -70,6 +71,6 @@ ended. An action that never returns keeps its lease for as long as the node runs
 
 A node only gives up its lease this way once it runs 0.35.0, since it is the node giving the lease up that waits.
 
-While a catch-up replays, hands over, repositions or holds a parked replay, and over a wrapped model that doesn't
-implement `DrainingSubscriptions`, a pause, a stop or a shutdown gives the lease up once the wrapped model's pause,
-stop or shutdown has returned, as in 0.34.0, so a slow action there can still run on two nodes at once. Waiting for the replay's actions and the checkpoint save after them is left to a later change.
+Over a wrapped model that doesn't implement `DrainingSubscriptions`, a pause, a stop or a shutdown gives the lease up
+once the wrapped model's pause, stop or shutdown has returned, as in 0.34.0, so a slow action there can still run on two
+nodes at once.
