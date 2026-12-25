@@ -40,8 +40,9 @@ import java.util.Map;
  *     factory whose products aren't cached, it's also every event written between the factory's creation and the
  *     product's.</li>
  *     <li>A prototype factory is created in the same call as its product. The product takes the boundary of the oldest
- *     factory under its bean name that was created on its thread, hasn't been claimed by a product and hasn't been
- *     garbage collected. Its own factory is one of them, so that boundary is never later than its own. It's earlier
+ *     factory under its bean name that was created on its thread and hasn't been claimed by a product. An older one
+ *     that was garbage collected is left out, but its own factory counts even then, since nothing holds a prototype
+ *     factory once its {@code getObject} has returned. So that boundary is never later than its own. It's earlier
  *     when an older one is still there, which is the factory whose {@code getObject} asked for this product under its
  *     own name, one asked for with {@code getBean} of the factory itself, or one whose creation failed and that isn't
  *     collected yet. The product then also gets every event written since that older factory was created.</li>
@@ -54,13 +55,14 @@ import java.util.Map;
  * a product that takes the boundary of the oldest one starts there too.
  * <p>
  * Keyed by the factory instance and held weakly, so a factory whose creation failed, or a prototype factory whose
- * product is built, takes its boundary with it once it's collected. The boundary itself goes at the next access after
- * that.
+ * product is built, isn't kept alive by this class. A boundary looked up by its factory goes at the next access after
+ * the factory is collected. A prototype factory's boundary is also kept with the factory on its thread, until its
+ * product claims it or the next factory created under its name on that thread finds the factory collected.
  */
 public final class LateFactoryLiveStarts {
     private final LateLiveStarts liveStartByFactory = new LateLiveStarts();
     // Oldest first, and dropped with the thread
-    private final ThreadLocal<Map<String, List<WeakReference<Object>>>> unclaimedPrototypeFactoriesOfThisThread =
+    private final ThreadLocal<Map<String, List<UnclaimedFactory>>> unclaimedPrototypeFactoriesOfThisThread =
             new ThreadLocal<>();
 
     /**
@@ -73,15 +75,14 @@ public final class LateFactoryLiveStarts {
             liveStartByFactory.put(factory, liveStart);
         }
         if (prototype) {
-            Map<String, List<WeakReference<Object>>> unclaimedByName = unclaimedPrototypeFactoriesOfThisThread.get();
+            Map<String, List<UnclaimedFactory>> unclaimedByName = unclaimedPrototypeFactoriesOfThisThread.get();
             if (unclaimedByName == null) {
                 unclaimedByName = new HashMap<>();
                 unclaimedPrototypeFactoriesOfThisThread.set(unclaimedByName);
             }
-            List<WeakReference<Object>> unclaimed =
-                    unclaimedByName.computeIfAbsent(beanName, ignored -> new ArrayList<>());
-            unclaimed.removeIf(reference -> reference.get() == null);
-            unclaimed.add(new WeakReference<>(factory));
+            List<UnclaimedFactory> unclaimed = unclaimedByName.computeIfAbsent(beanName, ignored -> new ArrayList<>());
+            unclaimed.removeIf(UnclaimedFactory::collected);
+            unclaimed.add(new UnclaimedFactory(new WeakReference<>(factory), liveStart));
         }
     }
 
@@ -98,16 +99,14 @@ public final class LateFactoryLiveStarts {
      * one, for the next factory under that name to read its own from, or null when there is none
      */
     public @Nullable String newestUnclaimedLiveStart(String beanName) {
-        Map<String, List<WeakReference<Object>>> unclaimedByName = unclaimedPrototypeFactoriesOfThisThread.get();
-        List<WeakReference<Object>> unclaimed = unclaimedByName == null ? null : unclaimedByName.get(beanName);
+        List<UnclaimedFactory> unclaimed = unclaimedOfThisThread(beanName);
         if (unclaimed == null) {
             return null;
         }
         for (int i = unclaimed.size() - 1; i >= 0; i--) {
-            @Nullable Object factory = unclaimed.get(i).get();
-            @Nullable String liveStart = factory == null ? null : liveStartByFactory.get(factory);
-            if (liveStart != null) {
-                return liveStart;
+            UnclaimedFactory factory = unclaimed.get(i);
+            if (!factory.collected() && factory.liveStart() != null) {
+                return factory.liveStart();
             }
         }
         return null;
@@ -120,25 +119,31 @@ public final class LateFactoryLiveStarts {
      * @return The boundary of the oldest unclaimed factory under that name on this thread, or null when there is none
      */
     public @Nullable String claimPrototypeFactory(String beanName) {
-        Map<String, List<WeakReference<Object>>> unclaimedByName = unclaimedPrototypeFactoriesOfThisThread.get();
-        List<WeakReference<Object>> unclaimed = unclaimedByName == null ? null : unclaimedByName.get(beanName);
+        Map<String, List<UnclaimedFactory>> unclaimedByName = unclaimedPrototypeFactoriesOfThisThread.get();
+        List<UnclaimedFactory> unclaimed = unclaimedByName == null ? null : unclaimedByName.get(beanName);
         if (unclaimed == null) {
             return null;
         }
-        @Nullable Object oldest = null;
-        for (WeakReference<Object> reference : unclaimed) {
-            oldest = reference.get();
-            if (oldest != null) {
-                break;
-            }
-        }
-        unclaimed.removeIf(reference -> reference.get() == null);
-        if (!unclaimed.isEmpty()) {
-            unclaimed.remove(unclaimed.size() - 1);
-        }
+        // The product's own factory, which counts even once it's collected
+        UnclaimedFactory ownFactory = unclaimed.removeLast();
+        unclaimed.removeIf(UnclaimedFactory::collected);
         if (unclaimed.isEmpty()) {
             unclaimedByName.remove(beanName);
+            return ownFactory.liveStart();
         }
-        return oldest == null ? null : liveStartByFactory.get(oldest);
+        return unclaimed.getFirst().liveStart();
+    }
+
+    private @Nullable List<UnclaimedFactory> unclaimedOfThisThread(String beanName) {
+        Map<String, List<UnclaimedFactory>> unclaimedByName = unclaimedPrototypeFactoriesOfThisThread.get();
+        return unclaimedByName == null ? null : unclaimedByName.get(beanName);
+    }
+
+    // The boundary is kept next to the factory, since nothing holds a prototype factory once its getObject has
+    // returned and it can be collected before its product claims it
+    private record UnclaimedFactory(WeakReference<Object> factory, @Nullable String liveStart) {
+        boolean collected() {
+            return factory.refersTo(null);
+        }
     }
 }

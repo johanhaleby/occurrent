@@ -165,6 +165,13 @@ class LateFactoryLiveStartsTest {
     }
 
     @Test
+    void a_prototype_claim_returns_the_boundary_of_its_own_factory_after_the_factory_was_collected() {
+        collectPrototypeFactoryHoldingABoundary("factory");
+
+        assertThat(liveStarts.claimPrototypeFactory("factory")).isEqualTo("boundary");
+    }
+
+    @Test
     void the_boundary_of_a_factory_that_was_collected_is_dropped_by_the_next_factory_created() {
         WeakReference<String> boundary = collectFactoryHoldingABoundary();
 
