@@ -293,7 +293,7 @@ class SagaReleaseReadFailureTest {
         }
 
         @Override
-        public boolean compareAndSaveReplayed(StoredSaga saga, long expectedVersion, String quarantineId, SkippedInput replayed) {
+        public boolean compareAndSaveReplayed(StoredSaga saga, long expectedVersion, String quarantineId, StoredSagaWithFirstSkippedInputKey.RecordKey replayed) {
             return inMemory.compareAndSaveReplayed(saga, expectedVersion, quarantineId, replayed);
         }
 
@@ -350,7 +350,7 @@ class SagaReleaseReadFailureTest {
         }
 
         @Override
-        public boolean compareAndSaveReplayed(StoredSaga saga, long expectedVersion, String quarantineId, SkippedInput replayed) {
+        public boolean compareAndSaveReplayed(StoredSaga saga, long expectedVersion, String quarantineId, StoredSagaWithFirstSkippedInputKey.RecordKey replayed) {
             boolean saved = super.compareAndSaveReplayed(saga, expectedVersion, quarantineId, replayed);
             if (saved && undecodableAfterTheFirstReplay) {
                 undecodableAfterTheFirstReplay = false;

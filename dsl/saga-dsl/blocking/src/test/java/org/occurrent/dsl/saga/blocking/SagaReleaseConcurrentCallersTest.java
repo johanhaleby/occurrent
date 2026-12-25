@@ -34,6 +34,7 @@ import org.occurrent.dsl.saga.codec.SagaStateCodec;
 import org.occurrent.dsl.saga.codec.StoredSaga;
 import org.occurrent.dsl.saga.internal.SagaEnvelopes;
 import org.occurrent.dsl.saga.internal.SagaExecutionSupport;
+import org.occurrent.dsl.saga.internal.SkippedInputKey;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 
 import java.net.URI;
@@ -471,7 +472,7 @@ class SagaReleaseConcurrentCallersTest {
         }
 
         @Override
-        public boolean compareAndSaveReplayed(StoredSaga saga, long expectedVersion, String quarantineId, SkippedInput replayed) {
+        public boolean compareAndSaveReplayed(StoredSaga saga, long expectedVersion, String quarantineId, StoredSagaWithFirstSkippedInputKey.RecordKey replayed) {
             return inMemory.compareAndSaveReplayed(saga, expectedVersion, quarantineId, replayed);
         }
 
@@ -625,7 +626,7 @@ class SagaReleaseConcurrentCallersTest {
         }
 
         @Override
-        public boolean compareAndSaveReplayed(StoredSaga saga, long expectedVersion, String quarantineId, SkippedInput replayed) {
+        public boolean compareAndSaveReplayed(StoredSaga saga, long expectedVersion, String quarantineId, StoredSagaWithFirstSkippedInputKey.RecordKey replayed) {
             boolean saved = super.compareAndSaveReplayed(saga, expectedVersion, quarantineId, replayed);
             if (isR() && replayed.seq() == 0) {
                 rDeletedTheStartRecord.countDown();
@@ -670,11 +671,11 @@ class SagaReleaseConcurrentCallersTest {
 
         @Override
         public boolean compareAndSaveReplayed(StoredSaga saga, long expectedVersion, String quarantineId,
-                                              SkippedInput replayed) {
+                                              StoredSagaWithFirstSkippedInputKey.RecordKey replayed) {
             boolean saved = super.compareAndSaveReplayed(saga, expectedVersion, quarantineId, replayed);
             if (isA()) {
                 noteCompletingWrite(saga, saved);
-                if (replayed.event().getId().equals(staleEventId) && saved) {
+                if (SkippedInputKey.parse(replayed.key()) instanceof SkippedInputKey.CloudEventKey cloudEvent && cloudEvent.id().equals(staleEventId) && saved) {
                     staleReplayWon.set(true);
                 }
             } else if (bReplays.incrementAndGet() == 1) {

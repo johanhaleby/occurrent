@@ -881,7 +881,7 @@ class SagaRunnerTest {
             }
 
             @Override
-            public boolean compareAndSaveReplayed(@NonNull StoredSaga saga, long expectedVersion, @NonNull String quarantineId, @NonNull SkippedInput replayed) {
+            public boolean compareAndSaveReplayed(@NonNull StoredSaga saga, long expectedVersion, @NonNull String quarantineId, StoredSagaWithFirstSkippedInputKey.@NonNull RecordKey replayed) {
                 return skippedInputs.compareAndSaveReplayed(saga, expectedVersion, quarantineId, replayed);
             }
 
