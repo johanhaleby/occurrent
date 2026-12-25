@@ -182,19 +182,33 @@ class SagaQuarantineWarningTest {
     }
 
     @Test
-    void does_not_ask_the_store_for_atomic_transitions_when_quarantine_is_switched_off() {
+    void does_not_ask_the_store_for_atomic_transitions_when_quarantine_and_keeping_events_before_the_start_are_both_off() {
         RecordingModel model = new RecordingModel();
 
         SagaRunner.<OrderEvent, ShipOrder>agnostic(model, converter)
                 .run("orders", saga(), new StoreWithoutAtomicTransitions<>(), c -> {
-                }, null, SagaRunnerConfig.defaults().disableQuarantine())
+                }, null, SagaRunnerConfig.defaults().disableQuarantine().dropEventsBeforeTheStart())
                 .close();
 
         assertThat(model.subscribed).isEqualTo(1);
     }
 
-    // Cannot write atomically, and has no use for the rest of the skipped input methods, since with quarantine on the
-    // runner refuses it at start
+    @Test
+    void throws_IllegalStateException_when_only_events_before_the_start_are_kept_and_the_store_cannot_write_atomically() {
+        RecordingModel model = new RecordingModel();
+
+        Throwable thrown = catchThrowable(() -> SagaRunner.<OrderEvent, ShipOrder>agnostic(model, converter)
+                .run("orders", saga(), new StoreWithoutAtomicTransitions<>(), c -> {
+                }, null, SagaRunnerConfig.defaults().disableQuarantine()));
+
+        assertAll(
+                () -> assertThat(thrown).isInstanceOf(IllegalStateException.class).hasMessage("no atomic transitions here"),
+                () -> assertThat(model.subscribed).isZero()
+        );
+    }
+
+    // Cannot write atomically, and has no use for the rest of the skipped input methods, since the runner refuses it
+    // at start when quarantine or keeping events before the start is on, and records nothing when both are off
     private static final class StoreWithoutAtomicTransitions<S> extends StoreWithoutSkippedInputs<S> implements SagaStateStoreSkippedInputs {
         @Override
         public boolean fits(StoredSaga candidate) {

@@ -563,14 +563,15 @@ every event that reaches it before its start event, so the runner needs the inte
 Spring Boot starter refuses a `@Saga` on such a store at startup, with quarantine on or off, on every subscription model.
 
 Right after that check, `SagaRunner.run` calls `requireAtomicTransitions()` on the store, which throws when the store
-can't write a transition atomically in the database it is connected to. `SpringMongoSagaStateStore` throws on a
-standalone MongoDB server, which refuses transactions, and the message names
-`occurrent.saga.quarantine-enabled=false` and `SagaRunnerConfig.disableQuarantine()`. A saga on a standalone server
-runs with quarantine off, though every delivery of an event that reaches an instance before its start event fails
-there, since keeping it takes a transaction, and
+can't write a transition atomically in the database it is connected to, unless the saga turns off both quarantine and
+keeping the events that reach an instance before its start event. `SpringMongoSagaStateStore` throws on a standalone
+MongoDB server, which refuses transactions, and the message names `occurrent.saga.quarantine-enabled=false`,
+`occurrent.saga.keep-events-before-the-start=false`, `SagaRunnerConfig.disableQuarantine()` and
+`SagaRunnerConfig.dropEventsBeforeTheStart()`. A saga on a standalone server runs with both off, and an event that
+reaches an instance before its start event is then acknowledged and never applied, as in 0.34.0.
 [ADR 182](0182-a-saga-instance-and-its-skipped-input-records-change-in-one-atomic-write.md) has the details. Both
 refusals happen at startup, so a saga fails before it receives its first input rather than when an instance is first
-quarantined.
+quarantined or first keeps an event.
 
 An instance quarantined while its data was on a replica set, and then moved to a standalone MongoDB server, isn't
 refused at startup, since quarantine is off there. It can't record the inputs it skips, so the delivery of an input it
@@ -798,11 +799,13 @@ The upgrade guide has the procedure for operators, in
   `occurrent.saga.quarantine-after` blank to keep it off fails at startup instead, with a message that names
   `occurrent.saga.quarantine-enabled=false`.
 - A saga fails at startup when its state store doesn't implement `SagaStateStoreSkippedInputs`, with quarantine on or
-  off, and with quarantine on when the store can't write a transition atomically. That includes a `SagaRunner` built in plain Java on the defaults, from
+  off, and with quarantine or keeping on when the store can't write a transition atomically. That includes a `SagaRunner` built in plain Java on the defaults, from
   `SagaRunnerConfig.defaults()` or from a `run` overload without a config, which started in 0.34.0, and a saga on a
-  standalone MongoDB server with quarantine on. The changelog and the upgrade guide name `disableQuarantine()` and
-  `occurrent.saga.quarantine-enabled=false` as the ways to turn quarantine off, which lets a saga on a standalone
-  server start but not a store without the interface.
+  standalone MongoDB server on the defaults. The changelog and the upgrade guide name
+  `disableQuarantine().dropEventsBeforeTheStart()`, and `occurrent.saga.quarantine-enabled=false` with
+  `occurrent.saga.keep-events-before-the-start=false`, as the ways to turn both off, which lets a saga on a standalone
+  server start, losing every event that reaches an instance before its start event, but not a store without the
+  interface.
 - `HistoryRetainingSubscriptions`, which 0.34.0 shipped, is removed. A subscription model of your own that implements
   it stops compiling until the `implements` clause goes, together with its `retains` and `retainsEveryEvent`
   overrides.

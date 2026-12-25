@@ -188,7 +188,8 @@ import static org.springframework.data.mongodb.core.query.Criteria.where;
  * which keeps refusing quarantine and skips the {@code linearizable} read of an instance it doesn't find, so an
  * election before a restart can let an input addressed to an instance be skipped as if the instance didn't exist.
  * Restart the application after the conversion. On a standalone server
- * {@link #requireAtomicTransitions()} throws, so a saga with quarantine on refuses to start. With quarantine off a saga
+ * {@link #requireAtomicTransitions()} throws, so a saga refuses to start unless it turns off both quarantine and
+ * keeping the events that reach an instance before its start event, which drops such an event. With both off a saga
  * runs there, as long as the server journals its writes, since every write asks for {@code j: true}. The delivery of
  * an input that an instance quarantined earlier, such as one in data restored from a replica set, has to record as
  * skipped fails there, so the input is delivered again until the instance is moved back to a replica set
@@ -277,11 +278,12 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
     // The server's refusal of a replacement that holds a string of 16 MiB or more, sent before it checks the size of the
     // resulting document
     private static final int STRING_TOO_LARGE_ERROR_CODE = 16493;
-    private static final String QUARANTINE_NEEDS_TRANSACTIONS = "SpringMongoSagaStateStore needs a MongoDB replica set or sharded cluster for quarantine, since it writes a quarantined saga instance and the inputs it skips in one transaction. ";
-    private static final String WAYS_TO_RUN_THE_SAGA = "Run MongoDB as a replica set, which can have a single member, or as a sharded cluster, or turn quarantine off for the saga with occurrent.saga.quarantine-enabled=false on Spring Boot "
-                                                       + "or SagaRunnerConfig.disableQuarantine() on a SagaRunner.";
-    static final String REPLICA_SET_REQUIRED_MESSAGE = QUARANTINE_NEEDS_TRANSACTIONS + "The server refused the transaction. " + WAYS_TO_RUN_THE_SAGA;
-    static final String STANDALONE_SERVER_MESSAGE = QUARANTINE_NEEDS_TRANSACTIONS + "The server is a standalone server, which refuses transactions. " + WAYS_TO_RUN_THE_SAGA;
+    private static final String NEEDS_TRANSACTIONS = "SpringMongoSagaStateStore needs a MongoDB replica set or sharded cluster to keep an event that reaches a saga instance before its start event, and for quarantine, "
+                                                     + "since it writes the instance and the event it keeps, or a quarantined instance and the inputs it skips, in one transaction. ";
+    private static final String WAYS_TO_RUN_THE_SAGA = "Run MongoDB as a replica set, which can have a single member, or as a sharded cluster. Or turn both off for the saga, with occurrent.saga.quarantine-enabled=false and occurrent.saga.keep-events-before-the-start=false on Spring Boot, "
+                                                       + "or SagaRunnerConfig.disableQuarantine().dropEventsBeforeTheStart() on a SagaRunner. An event that reaches an instance before its start event is then lost.";
+    static final String REPLICA_SET_REQUIRED_MESSAGE = NEEDS_TRANSACTIONS + "The server refused the transaction. " + WAYS_TO_RUN_THE_SAGA;
+    static final String STANDALONE_SERVER_MESSAGE = NEEDS_TRANSACTIONS + "The server is a standalone server, which refuses transactions. " + WAYS_TO_RUN_THE_SAGA;
     // A transaction at read concern local or majority on a sharded cluster reads each shard at its own moment, so the
     // instance and its records could come from two. Only snapshot reads every shard at one moment, and the store can't
     // see the read concern of a transaction it joins

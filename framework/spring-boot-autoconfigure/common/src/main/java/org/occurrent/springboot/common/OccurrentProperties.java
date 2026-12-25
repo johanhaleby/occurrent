@@ -826,6 +826,18 @@ public class OccurrentProperties {
         private boolean quarantineEnabled = true;
 
         /**
+         * Whether an event that reaches a saga instance before its start event is kept and applied once the instance
+         * starts. Enabled by default. Set it to {@code false} to drop such an event, as 0.34.0 did, which is
+         * {@code SagaRunnerConfig.dropEventsBeforeTheStart()}. A dropped event is acknowledged and never applied, so it
+         * is lost.
+         * <p>
+         * Keeping such an event needs a state store that writes atomically, so a saga on a standalone MongoDB server
+         * stops the application from starting unless both this and {@code occurrent.saga.quarantine-enabled} are
+         * {@code false}. A replica set of one member writes atomically.
+         */
+        private boolean keepEventsBeforeTheStart = true;
+
+        /**
          * Competing-consumer (leader-election) configuration for the saga timer poller.
          */
         private CompetingConsumerProperties competingConsumer = new CompetingConsumerProperties();
@@ -856,6 +868,14 @@ public class OccurrentProperties {
 
         public void setQuarantineEnabled(boolean quarantineEnabled) {
             this.quarantineEnabled = quarantineEnabled;
+        }
+
+        public boolean isKeepEventsBeforeTheStart() {
+            return keepEventsBeforeTheStart;
+        }
+
+        public void setKeepEventsBeforeTheStart(boolean keepEventsBeforeTheStart) {
+            this.keepEventsBeforeTheStart = keepEventsBeforeTheStart;
         }
 
         public CompetingConsumerProperties getCompetingConsumer() {

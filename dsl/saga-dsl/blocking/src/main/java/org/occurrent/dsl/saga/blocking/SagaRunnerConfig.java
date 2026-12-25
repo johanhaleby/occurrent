@@ -69,10 +69,13 @@ import static java.util.Objects.requireNonNull;
  *                             refused on every redelivery regardless of this setting, and the repeated ERROR that
  *                             refusal logs is paced on this budget when it is set and on a fixed five-minute interval
  *                             when it is not
+ * @param keepEventsBeforeTheStart whether an event that reaches an instance that has not started is kept and applied
+ *                             once the instance starts, true by default. {@link #dropEventsBeforeTheStart()} turns it
+ *                             off, and says what that loses
  */
 public record SagaRunnerConfig(Duration timerPollInterval, int timerBatchLimit, int maxCasAttempts,
                                RedeliveryDetection redeliveryDetection, Optional<Duration> quarantineAfter,
-                               int reorderWindow) {
+                               int reorderWindow, boolean keepEventsBeforeTheStart) {
 
     /** How long one event keeps failing before {@link #defaults()} quarantines its instance. */
     public static final Duration DEFAULT_QUARANTINE_AFTER = Duration.ofMinutes(5);
@@ -98,6 +101,12 @@ public record SagaRunnerConfig(Duration timerPollInterval, int timerBatchLimit, 
         if (reorderWindow < 1) {
             throw new IllegalArgumentException("reorderWindow must be at least 1");
         }
+    }
+
+    /** A configuration that keeps the events that reach an instance before its start. */
+    public SagaRunnerConfig(Duration timerPollInterval, int timerBatchLimit, int maxCasAttempts,
+                            RedeliveryDetection redeliveryDetection, Optional<Duration> quarantineAfter, int reorderWindow) {
+        this(timerPollInterval, timerBatchLimit, maxCasAttempts, redeliveryDetection, quarantineAfter, reorderWindow, true);
     }
 
     /** A configuration with the default reorder window. */
@@ -130,17 +139,17 @@ public record SagaRunnerConfig(Duration timerPollInterval, int timerBatchLimit, 
      */
     public static SagaRunnerConfig defaults() {
         return new SagaRunnerConfig(Duration.ofSeconds(15), 100, 50, RedeliveryDetection.REQUIRED, Optional.of(DEFAULT_QUARANTINE_AFTER),
-                SagaExecutionSupport.DEFAULT_REORDER_WINDOW);
+                SagaExecutionSupport.DEFAULT_REORDER_WINDOW, true);
     }
 
     /** A copy of this configuration with a different poll interval. */
     public SagaRunnerConfig withTimerPollInterval(Duration interval) {
-        return new SagaRunnerConfig(interval, timerBatchLimit, maxCasAttempts, redeliveryDetection, quarantineAfter, reorderWindow);
+        return new SagaRunnerConfig(interval, timerBatchLimit, maxCasAttempts, redeliveryDetection, quarantineAfter, reorderWindow, keepEventsBeforeTheStart);
     }
 
     /** A copy of this configuration with a different redelivery-detection posture. */
     public SagaRunnerConfig withRedeliveryDetection(RedeliveryDetection detection) {
-        return new SagaRunnerConfig(timerPollInterval, timerBatchLimit, maxCasAttempts, detection, quarantineAfter, reorderWindow);
+        return new SagaRunnerConfig(timerPollInterval, timerBatchLimit, maxCasAttempts, detection, quarantineAfter, reorderWindow, keepEventsBeforeTheStart);
     }
 
     /**
@@ -172,7 +181,7 @@ public record SagaRunnerConfig(Duration timerPollInterval, int timerBatchLimit, 
      */
     public SagaRunnerConfig withQuarantineAfter(Duration quarantineAfter) {
         requireNonNull(quarantineAfter, "quarantineAfter cannot be null, use disableQuarantine() to never quarantine");
-        return new SagaRunnerConfig(timerPollInterval, timerBatchLimit, maxCasAttempts, redeliveryDetection, Optional.of(quarantineAfter), reorderWindow);
+        return new SagaRunnerConfig(timerPollInterval, timerBatchLimit, maxCasAttempts, redeliveryDetection, Optional.of(quarantineAfter), reorderWindow, keepEventsBeforeTheStart);
     }
 
     /**
@@ -184,7 +193,22 @@ public record SagaRunnerConfig(Duration timerPollInterval, int timerBatchLimit, 
      * {@link org.occurrent.dsl.saga.SagaStatus#QUARANTINED} says what that can be.
      */
     public SagaRunnerConfig disableQuarantine() {
-        return new SagaRunnerConfig(timerPollInterval, timerBatchLimit, maxCasAttempts, redeliveryDetection, Optional.empty(), reorderWindow);
+        return new SagaRunnerConfig(timerPollInterval, timerBatchLimit, maxCasAttempts, redeliveryDetection, Optional.empty(), reorderWindow, keepEventsBeforeTheStart);
+    }
+
+    /**
+     * A copy of this configuration that drops an event that reaches an instance before its start event, as every
+     * version up to 0.34.0 did. Such an event is acknowledged and never applied, so it is lost, on every state store.
+     * A saga works out the instance from each event, so a payment for order 42 can arrive before the order that starts
+     * instance 42, and with this the instance starts without it.
+     * <p>
+     * Keeping such an event writes it and the instance in one atomic write. A store that cannot write atomically, such
+     * as MongoDB on a standalone server, makes a runner that keeps them refuse to start. Turning quarantine off with
+     * {@link #disableQuarantine()} and calling this lets the saga run there, or run MongoDB as a replica set, which can
+     * have a single member.
+     */
+    public SagaRunnerConfig dropEventsBeforeTheStart() {
+        return new SagaRunnerConfig(timerPollInterval, timerBatchLimit, maxCasAttempts, redeliveryDetection, quarantineAfter, reorderWindow, false);
     }
 
     /**
@@ -193,6 +217,6 @@ public record SagaRunnerConfig(Duration timerPollInterval, int timerBatchLimit, 
      * @throws IllegalArgumentException if {@code reorderWindow} is less than 1
      */
     public SagaRunnerConfig withReorderWindow(int reorderWindow) {
-        return new SagaRunnerConfig(timerPollInterval, timerBatchLimit, maxCasAttempts, redeliveryDetection, quarantineAfter, reorderWindow);
+        return new SagaRunnerConfig(timerPollInterval, timerBatchLimit, maxCasAttempts, redeliveryDetection, quarantineAfter, reorderWindow, keepEventsBeforeTheStart);
     }
 }
