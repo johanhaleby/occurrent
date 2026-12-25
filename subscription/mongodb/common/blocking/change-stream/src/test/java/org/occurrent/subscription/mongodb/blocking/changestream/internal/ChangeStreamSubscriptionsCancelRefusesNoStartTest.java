@@ -151,6 +151,48 @@ class ChangeStreamSubscriptionsCancelRefusesNoStartTest {
                 () -> assertThat(heldForIt).as("isHeldPausedFor the refusal the woken resume got").isTrue());
     }
 
+    // The run of the resume is interrupted while the subscribe still asks for the present, which holds it paused. The
+    // map keeps that run right after it replaces its registration, until the handle has been asked, or for a second
+    @Test
+    void a_handle_that_finds_the_run_no_longer_running_reads_the_refusal_of_the_hold() throws Exception {
+        // Given
+        CountDownLatch subscribeAsking = new CountDownLatch(1);
+        CountDownLatch subscribeAnswered = new CountDownLatch(1);
+        CountDownLatch runHasLeft = new CountDownLatch(1);
+        CountDownLatch handleHasBeenAsked = new CountDownLatch(1);
+        UnreachableModel model = new UnreachableModel(() -> {
+            subscribeAsking.countDown();
+            awaitOrFail(subscribeAnswered);
+        });
+        ChangeStreamSubscriptions subscriptions = new ChangeStreamSubscriptions(new Object(), model, ChangeStreamSubscriptionsCancelRefusesNoStartTest.class,
+                LoggerFactory.getLogger(ChangeStreamSubscriptionsCancelRefusesNoStartTest.class), TimeRepresentation.RFC_3339_STRING, RetryStrategy.none(), false, null, null, true);
+        RegistrationsKeepingARunThatLeft registrations = new RegistrationsKeepingARunThatLeft(model.run, runHasLeft, handleHasBeenAsked);
+        heldIn(subscriptions, registrations);
+        // The subscribe throws once MongoDB answers it, which is after the asserted values are read
+        Thread subscribing = new Thread(() -> catchThrowable(() -> subscriptions.subscribe("id", List::of, StartAt.now(), __ -> {
+        }, true)), "subscribe of the subscription");
+        subscribing.start();
+        assertThat(subscribeAsking.await(WAIT_SECONDS, SECONDS)).isTrue();
+        Subscription resumed = subscriptions.resumeSubscription("id", null);
+
+        // When
+        model.run.get().interrupt();
+        assertThat(runHasLeft.await(WAIT_SECONDS, SECONDS)).isTrue();
+        boolean running = subscriptions.isRunning("id");
+        Throwable thrown = catchThrowable(() -> resumed.waitUntilStarted(Duration.ZERO));
+        handleHasBeenAsked.countDown();
+        subscribeAnswered.countDown();
+        awaitTheEndOf(model.run.get());
+        awaitTheEndOf(subscribing);
+
+        // Then
+        assertAll(
+                () -> assertThat(registrations.askedWhileKept).as("both were asked while the run was kept").isTrue(),
+                () -> assertThat(running).as("isRunning once the run replaced its registration").isFalse(),
+                () -> assertThat(thrown).as("what waitUntilStarted threw once the run was no longer running")
+                        .isInstanceOf(UnsupportedStartAtException.class));
+    }
+
     private static final class UnreachableModel implements Model {
         private final AtomicReference<Thread> run = new AtomicReference<>();
         private final AtomicReference<Supplier<RuntimeException>> startFailure = new AtomicReference<>();
@@ -248,6 +290,32 @@ class ChangeStreamSubscriptionsCancelRefusesNoStartTest {
                     Thread.currentThread().interrupt();
                 }
             }
+        }
+    }
+
+    // Keeps the run thread right after it replaces its registration, counting left down, until asked opens or a second
+    // has passed
+    private static final class RegistrationsKeepingARunThatLeft extends ConcurrentHashMap<String, Object> {
+        private final AtomicReference<Thread> run;
+        private final CountDownLatch left;
+        private final CountDownLatch asked;
+        private final AtomicBoolean askedWhileKept = new AtomicBoolean();
+
+        private RegistrationsKeepingARunThatLeft(AtomicReference<Thread> run, CountDownLatch left, CountDownLatch asked) {
+            this.run = run;
+            this.left = left;
+            this.asked = asked;
+        }
+
+        @Override
+        public boolean replace(String key, Object oldValue, Object newValue) {
+            boolean replaced = super.replace(key, oldValue, newValue);
+            if (Thread.currentThread() == run.get()) {
+                left.countDown();
+                RegistrationsKeepingARunUntilAsked.awaitForASecondKeepingTheInterrupt(asked);
+                askedWhileKept.set(asked.getCount() == 0);
+            }
+            return replaced;
         }
     }
 

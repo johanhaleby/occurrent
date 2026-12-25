@@ -927,7 +927,7 @@ public final class ChangeStreamSubscriptions {
     private void heldPausedAfterAnInterrupt(String subscriptionId, InternalSubscription internalSubscription) {
         UnsupportedStartAtException failure = new UnsupportedStartAtException(internalSubscription.currentStartAt.get(), "The thread opening the change stream of subscription \""
                 + subscriptionId + "\" was interrupted while it waited for the subscribe's attempt at the present. It is paused, and resuming it opens the change stream again.");
-        if (pausedOnThisRun(subscriptionId, internalSubscription, () -> internalSubscription.recordHeld(failure))) {
+        if (pausedOnThisRun(subscriptionId, internalSubscription, failure)) {
             internalSubscription.releaseWaitersOfAFailedStart();
             log.error("Subscription {} was interrupted before its change stream opened. It is paused, and resuming it opens the change stream again.", subscriptionId, failure);
             heldPaused(subscriptionId, failure);
@@ -940,11 +940,12 @@ public final class ChangeStreamSubscriptions {
     // run keeps it. The history loss listeners were asked about a loss before the restart, and there is no position to
     // tell them it restarts from. The handle a resume returned for this run throws the refusal from its next wait on,
     // also when an earlier wait counted this run as started, and so does the handle subscribe returned, until a later
-    // run starts. The refusal is recorded under the model's monitor once the run is changed to paused, so a start(true)
-    // that finds the run paused reads the refusal, and a waiter the refusal releases finds the run paused
+    // run starts. The refusal is recorded under the model's monitor before the run is changed to paused, so a
+    // start(true) that finds the run no longer running reads the refusal, and it releases its waiters once the run is
+    // paused, so a waiter the refusal releases finds the run paused
     private void heldPausedWithoutAPosition(String subscriptionId, InternalSubscription internalSubscription, NoPositionAtThePresent noPosition) {
         UnsupportedStartAtException refusal = noPosition.heldRefusalOf(subscriptionId, internalSubscription.currentStartAt.get());
-        if (pausedOnThisRun(subscriptionId, internalSubscription, () -> internalSubscription.recordHeld(refusal))) {
+        if (pausedOnThisRun(subscriptionId, internalSubscription, refusal)) {
             internalSubscription.releaseWaitersOfAFailedStart();
             log.error("Cannot open the change stream of subscription {} at the present: {} It is paused, and resuming it asks MongoDB again.", subscriptionId, noPosition.getMessage(), noPosition);
             heldPaused(subscriptionId, refusal);
@@ -1069,22 +1070,27 @@ public final class ChangeStreamSubscriptions {
     // refuseStart(..). Changes it to paused before it closes the cursor, as a pause does, waits for no action while the
     // monitor is held, and closes the cursor once it has let go of it
     private boolean pausedOnThisRun(String subscriptionId, InternalSubscription internalSubscription) {
-        return pausedOnThisRun(subscriptionId, internalSubscription, () -> {
-        });
+        return pausedOnThisRun(subscriptionId, internalSubscription, null);
     }
 
-    // oncePaused runs only when the run is paused, once the map holds it paused, so a waiter it releases finds the run
-    // paused
-    private boolean pausedOnThisRun(String subscriptionId, InternalSubscription internalSubscription, Runnable oncePaused) {
+    // A run held for a refusal records it before the run leaves the running subscriptions, so a start(true) that finds
+    // the run gone reads it, and releases its waiters only once the map holds the run paused, so a waiter it releases
+    // finds the run paused. Both under the monitor, which a cancel takes too, so no cancel comes between them
+    private boolean pausedOnThisRun(String subscriptionId, InternalSubscription internalSubscription, @Nullable UnsupportedStartAtException heldFor) {
         Runnable close;
         synchronized (monitor) {
             if (shutdown || runningRun(subscriptionId) != internalSubscription) {
                 return false;
             }
+            if (heldFor != null) {
+                internalSubscription.recordHeld(heldFor);
+            }
             // The executor thread only removes a running run, so under the monitor this is still the run's entry
             pauseRunning(subscriptionId, internalSubscription);
             internalSubscription.markClosed();
-            oncePaused.run();
+            if (heldFor != null) {
+                internalSubscription.releaseHeld();
+            }
             close = pendingClose(internalSubscription::closeCursors);
         }
         close.run();
@@ -2356,11 +2362,11 @@ public final class ChangeStreamSubscriptions {
             refusal.compareAndSet(null, failure);
         }
 
-        // Answers the run in the same locked step, so no cancel comes between a wait that reads the hold and the run
-        // being answered, and no cancel counts a run whose waiter saw the hold as unanswered
+        // Records the hold only. The run is answered by failed(run) once it is paused, both under the monitor of
+        // ChangeStreamSubscriptions, which a cancel takes too, so no cancel comes between a wait that reads the hold and
+        // the run being answered, and no cancel counts a run whose waiter saw the hold as unanswered
         synchronized void recordHeld(UnsupportedStartAtException refusal, int run) {
             hold = new Hold(refusal, run);
-            failed(run);
         }
 
         // A cancel or a shutdown ends a hold, since no resume can start the subscription any more. One that had
@@ -2853,11 +2859,16 @@ public final class ChangeStreamSubscriptions {
         }
 
         // As recordFailureToStart, for a run held paused, whose refusal a later run of the subscription can override by
-        // starting
+        // starting. Recorded before the run is paused, so a start(true) that finds the run gone reads the refusal, and
+        // released by releaseHeld once it is paused, so a waiter it releases finds the run paused
         void recordHeld(UnsupportedStartAtException refusal) {
             heldFor = refusal;
             startFailure = refusal;
             firstStart.recordHeld(refusal, number);
+        }
+
+        void releaseHeld() {
+            firstStart.failed(number);
         }
 
         // The refusal itself, or a copy made of it
