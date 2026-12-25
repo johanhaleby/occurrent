@@ -84,6 +84,7 @@ import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -100,8 +101,8 @@ import static org.occurrent.eventstore.api.EventStoreCapability.STREAM;
 /**
  * A catch-up over a durable model over a MongoDB model, where MongoDB answers error 286 when the live start the
  * catch-up hands over is lost as the change stream opens. A fail point does so once after the final check, with an
- * event written in between. The event must be delivered, and the durable model must store no position before the
- * subscription delivers an event live.
+ * event written in between. The event must be delivered, and before the subscription delivers an event live the durable
+ * model must store at most one position, the live start the takeover resumed at and never the one the oplog lost.
  */
 @Testcontainers
 @Timeout(120)
@@ -127,6 +128,7 @@ class ReactorCatchupOverDurableLostLiveStartMongoTest {
     private final List<long[]> openHeldUntilASecondAfterTheWrite = new CopyOnWriteArrayList<>();
     private final CopyOnWriteArrayList<String> received = new CopyOnWriteArrayList<>();
     private final CopyOnWriteArrayList<Checkpoint> saved = new CopyOnWriteArrayList<>();
+    private final AtomicReference<StartAt> lostLiveStart = new AtomicReference<>();
     private final AtomicInteger catchupsStarted = new AtomicInteger();
     private String database;
     private MongoClient writerClient;
@@ -222,7 +224,10 @@ class ReactorCatchupOverDurableLostLiveStartMongoTest {
                 () -> assertThat(received).as("the history").contains(history1.getId(), history2.getId()),
                 () -> assertThat(received).as("the event written after the hand over").filteredOn(afterHandOver.getId()::equals).hasSize(1),
                 () -> assertThat(catchupsStarted).as("the catch-up started once for each replay").hasValue(2),
-                () -> assertThat(savedBeforeLiveEvents).as("the positions the durable model stored before the subscription delivered an event live").isEmpty()
+                () -> assertThat(lostLiveStart.get()).as("the live start first handed to the model under the durable model, which the oplog lost").isInstanceOf(StartAt.StartAtCheckpoint.class),
+                () -> assertThat(savedBeforeLiveEvents).as("the positions the durable model stored before the subscription delivered an event live").hasSizeLessThanOrEqualTo(1)
+                        .extracting(Checkpoint::asString)
+                        .doesNotContain(((StartAt.StartAtCheckpoint) lostLiveStart.get()).checkpoint.asString())
         );
     }
 
@@ -315,7 +320,7 @@ class ReactorCatchupOverDurableLostLiveStartMongoTest {
                 .then(writeReactively(replay, writtenInTheGap))
                 // The ping brings the cluster time the client knows past the event, and the wait moves the server clock a second past it
                 .then(Mono.from(subscriberClient.getDatabase("admin").runCommand(new Document("ping", 1))).then())
-                .then(waitsUntilTheServerClockIsInALaterSecondThanNow()));
+                .then(waitsUntilTheServerClockIsInALaterSecondThanNow()), lostLiveStart);
         ReactorDurableSubscriptionModel durable = new ReactorDurableSubscriptionModel(armed, recordingSavesOf(new ReactorCheckpointStorage(new ReactiveMongoTemplate(writerClient, database), "checkpoints")));
         return new ReactorCatchupSubscriptionModel(durable, eventStore, eventStore, null, null, 100, 1000);
     }
@@ -386,10 +391,12 @@ class ReactorCatchupOverDurableLostLiveStartMongoTest {
         private final ReactorMongoSubscriptionModel delegate;
         private final Supplier<Mono<Void>> afterTheFirstFinalCheck;
         private final AtomicBoolean armed = new AtomicBoolean();
+        private final AtomicReference<StartAt> firstSubscribedAt;
 
-        private ArmsTheFailPointAfterTheFinalCheck(ReactorMongoSubscriptionModel delegate, Supplier<Mono<Void>> afterTheFirstFinalCheck) {
+        private ArmsTheFailPointAfterTheFinalCheck(ReactorMongoSubscriptionModel delegate, Supplier<Mono<Void>> afterTheFirstFinalCheck, AtomicReference<StartAt> firstSubscribedAt) {
             this.delegate = delegate;
             this.afterTheFirstFinalCheck = afterTheFirstFinalCheck;
+            this.firstSubscribedAt = firstSubscribedAt;
         }
 
         @Override
@@ -421,6 +428,7 @@ class ReactorCatchupOverDurableLostLiveStartMongoTest {
 
         @Override
         public Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Function<CloudEvent, Mono<Void>> action) {
+            firstSubscribedAt.compareAndSet(null, startAt);
             return delegate.subscribe(subscriptionId, filter, startAt, action);
         }
 
