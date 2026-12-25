@@ -17,6 +17,9 @@
 package org.occurrent.subscription.mongodb.blocking.ccs.internal;
 
 import com.mongodb.ConnectionString;
+import com.mongodb.MongoClientSettings;
+import com.mongodb.event.CommandListener;
+import com.mongodb.event.CommandSucceededEvent;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoCollection;
@@ -88,13 +91,28 @@ class MongoLeaseTimingTest {
 
     private static MongoClient mongoClient;
     private static MongoDatabase database;
+    // Runs once, on the calling thread, after MongoDB has replied and before the driver returns that reply
+    private static final AtomicReference<Runnable> afterNextFindAndModifyReply = new AtomicReference<>();
 
     private MongoCollection<BsonDocument> locks;
 
     @BeforeAll
     static void connect() {
         ConnectionString connectionString = new ConnectionString(mongoDBContainer.getReplicaSetUrl(DATABASE));
-        mongoClient = MongoClients.create(connectionString);
+        mongoClient = MongoClients.create(MongoClientSettings.builder()
+                .applyConnectionString(connectionString)
+                .addCommandListener(new CommandListener() {
+                    @Override
+                    public void commandSucceeded(CommandSucceededEvent event) {
+                        if (event.getCommandName().equals("findAndModify")) {
+                            Runnable action = afterNextFindAndModifyReply.getAndSet(null);
+                            if (action != null) {
+                                action.run();
+                            }
+                        }
+                    }
+                })
+                .build());
         database = mongoClient.getDatabase(requireNonNull(connectionString.getDatabase()));
     }
 
@@ -105,6 +123,7 @@ class MongoLeaseTimingTest {
 
     @BeforeEach
     void startWithNoLocks() {
+        afterNextFindAndModifyReply.set(null);
         locks = database.getCollection("competing-consumer-locks-" + UUID.randomUUID(), BsonDocument.class);
     }
 
@@ -126,6 +145,11 @@ class MongoLeaseTimingTest {
     private Instant readExpiresAt() {
         BsonDocument document = locks.find(eq("_id", SUBSCRIPTION)).first();
         return Instant.ofEpochMilli(document.getDateTime("expiresAt").getValue());
+    }
+
+    private String readHolder() {
+        BsonDocument document = locks.find(eq("_id", SUBSCRIPTION)).first();
+        return document.getString("subscriberId").getValue();
     }
 
     @Test
@@ -363,21 +387,31 @@ class MongoLeaseTimingTest {
     }
 
     @Test
-    void is_given_up_when_acquiring_it_is_stopped_while_a_round_is_taking_it() {
+    void is_kept_when_acquiring_it_is_stopped_after_mongodb_granted_it_until_the_consumer_unregisters() {
         Consumer rival = new Consumer("the-rival");
         assertThat(rival.register()).isTrue();
         Consumer candidate = new Consumer("the-candidate");
         assertThat(candidate.register()).isFalse();
         rival.release();
-        candidate.duringNextRequest.set(candidate::stopAcquiring);
+        AtomicReference<String> holderInMongoDBWhenStopped = new AtomicReference<>();
+        afterNextFindAndModifyReply.set(() -> {
+            holderInMongoDBWhenStopped.set(readHolder());
+            candidate.stopAcquiring();
+        });
 
         candidate.refresh();
 
-        assertThat(candidate.duringNextRequest.get()).as("the round tried to acquire").isNull();
-        assertThat(candidate.hasLock()).as("acquiring was stopped before the lease came back").isFalse();
-        assertThat(candidate.changes).isEmpty();
+        assertThat(holderInMongoDBWhenStopped.get())
+                .as("acquiring was stopped after MongoDB had granted the lease and before the reply was handled")
+                .isEqualTo("the-candidate");
         assertThat(new Consumer("another-subscriber").register())
-                .as("the lease is left for another subscriber to take")
+                .as("the lease is kept while the consumer is still registered")
+                .isFalse();
+
+        candidate.unregister();
+
+        assertThat(new Consumer("a-third-subscriber").register())
+                .as("unregistering leaves the lease for another subscriber to take")
                 .isTrue();
     }
 
@@ -446,6 +480,10 @@ class MongoLeaseTimingTest {
 
         private void release() {
             support.releaseCompetingConsumer(locks, SUBSCRIPTION, subscriberId);
+        }
+
+        private void unregister() {
+            support.unregisterCompetingConsumer(locks, SUBSCRIPTION, subscriberId);
         }
 
         private boolean hasLock() {
