@@ -2355,15 +2355,28 @@ public final class ChangeStreamSubscriptions {
             refusal.compareAndSet(null, failure);
         }
 
-        void recordHeld(UnsupportedStartAtException refusal, int run) {
+        // Answers the run in the same locked step, so no cancel comes between a wait that reads the hold and the run
+        // being answered, and no cancel counts a run whose waiter saw the hold as unanswered
+        synchronized void recordHeld(UnsupportedStartAtException refusal, int run) {
             hold = new Hold(refusal, run);
+            failed(run);
         }
 
         // A cancel or a shutdown ends a hold, since no resume can start the subscription any more. One that had
         // started answers true again, as after a stop. One that never started goes on throwing, since its waiters were
         // given the hold already, now with what a caller can still do
+        //
+        // Nothing can start the subscription once it is cancelled, so every waiter that no run answered is released
+        // here, without waiting for the reader to reach failed(..). Released last, once the hold and the cancel are
+        // final, so a released waiter reads its answer only once
         synchronized void cancelled(String subscriptionId) {
             recordCancel(subscriptionId);
+            endHold(subscriptionId);
+            latch.countDown();
+            answerRunsUpTo(Integer.MAX_VALUE);
+        }
+
+        private void endHold(String subscriptionId) {
             Hold heldFor = hold;
             if (heldFor == null || cancelledWhileHeld) {
                 return;
@@ -2379,8 +2392,9 @@ public final class ChangeStreamSubscriptions {
             cancelledWhileHeld = true;
         }
 
-        // Nothing can start the subscription once it is cancelled, so every waiter that no run answered is released,
-        // and told it was cancelled rather than started. A waiter of a run that started keeps its answer
+        // Every waiter that no run answered is told it was cancelled rather than started, the held run's too when the
+        // cancel comes before failed(..). A waiter of a run that started keeps its answer, and so does one whose run
+        // failed(..) answered with the hold before the cancel
         private void recordCancel(String subscriptionId) {
             if (cancelledFromRun == null) {
                 // The id first, since a timed wait can read the run before the latch is released
@@ -2390,10 +2404,6 @@ public final class ChangeStreamSubscriptions {
                 } else if (!runsNotYetAnswered.isEmpty()) {
                     cancelledFromRun = runsNotYetAnswered.firstKey();
                 }
-            }
-            if (cancelledFromRun != null) {
-                latch.countDown();
-                answerRunsUpTo(Integer.MAX_VALUE);
             }
         }
 
@@ -2856,11 +2866,12 @@ public final class ChangeStreamSubscriptions {
         }
 
         // Does nothing for a run that recorded no failure, because it had started or something else took it out of the map
-        // first
+        // first. The run is answered before its latch is released, so a handle released by the latch never reads the
+        // hold while a cancel can still count the run as unanswered
         void releaseWaitersOfAFailedStart() {
             if (startFailure != null) {
-                startedLatch.countDown();
                 firstStart.failed(number);
+                startedLatch.countDown();
             }
         }
 
