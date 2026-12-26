@@ -480,6 +480,11 @@ class SagaReleaseTooLargeTest {
         }
 
         @Override
+        public boolean holdsEventsBeforeTheStart() {
+            return delegate.holdsEventsBeforeTheStart();
+        }
+
+        @Override
         public SagaStateCodec<Order> stateCodec() {
             return delegate.stateCodec();
         }

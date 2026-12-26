@@ -384,6 +384,11 @@ class SpringMongoSagaReleaseUndecodableDataTest {
         }
 
         @Override
+        public boolean holdsEventsBeforeTheStart() {
+            return mongo.holdsEventsBeforeTheStart();
+        }
+
+        @Override
         public SagaStateCodec<String> stateCodec() {
             SagaStateCodec<String> codec = mongo.stateCodec();
             return new SagaStateCodec<>() {

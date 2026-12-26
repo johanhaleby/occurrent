@@ -599,19 +599,33 @@ If you let the Spring Boot starter default the store, there is nothing to inject
 `SagaInstances` is the only handle you were given and it is deliberately read-only. Delete the document instead:
 
 ```javascript
-const removed = db.getCollection("saga-order-fulfilment").findOneAndDelete({ _id: "order-4711" }, { projection: { failureQuarantineId: 1 } })
-```
-
-That removes the same document, since the instance is one document keyed by its saga id. From 0.35.0 the Java call
-also deletes the records of the inputs the instance skipped, under the quarantine id the instance had, and their
-chunks. When `removed` has a `failureQuarantineId`, delete those records and chunks too:
-
-```javascript
-if (removed && removed.failureQuarantineId) {
-  db.getCollection("saga-order-fulfilment_skipped_inputs").deleteMany({ sagaId: "order-4711", quarantineId: removed.failureQuarantineId })
-  db.getCollection("saga-order-fulfilment_skipped_input_chunks").deleteMany({ sagaId: "order-4711", quarantineId: removed.failureQuarantineId })
+const sagaId = "order-4711"
+const removeInstance = (database) => {
+  const removed = database.getCollection("saga-order-fulfilment").findOneAndDelete({ _id: sagaId }, { projection: { failureQuarantineId: 1 } })
+  if (removed) {
+    const quarantineIds = removed.failureQuarantineId ? ["held", removed.failureQuarantineId] : ["held"]
+    const records = { sagaId: sagaId, quarantineId: { $in: quarantineIds } }
+    database.getCollection("saga-order-fulfilment_skipped_inputs").deleteMany(records)
+    database.getCollection("saga-order-fulfilment_skipped_input_chunks").deleteMany(records)
+  }
 }
 ```
+
+On a replica set run it in a transaction, so that an instance that starts over under this saga id can't write a record
+between the deletes:
+
+```javascript
+const session = db.getMongo().startSession()
+session.withTransaction(() => removeInstance(session.getDatabase(db.getName())))
+session.endSession()
+```
+
+A standalone server has no transactions, and it writes no record under either id, so call `removeInstance(db)` there.
+
+The commands remove the same document as the Java call, since the instance is one document keyed by its saga id. From
+0.35.0 both also delete the records of the inputs the instance skipped, under the quarantine id the instance had, the
+records of the events it held before its start event, under `quarantineId: "held"`, and their chunks. On a standalone
+server the Java call throws for an instance that has a quarantine id, so use the commands there for such an instance.
 
 Don't delete the records by saga id alone. An event can start a new instance with the same saga id after the delete,
 and when that instance is quarantined, its records are kept under a quarantine id of its own. A delete by saga id
@@ -712,7 +726,27 @@ An instance that has not started applies the events it holds once its start even
 applies what is left at its next event. Deleting the instance by hand instead loses the events it holds.
 
 A saga with quarantine and keeping both off refuses to start on the standalone server while this query finds a record,
-with an `IllegalStateException` that says to apply the events on the replica set first.
+with an `IllegalStateException`. To recover, list the affected saga ids there:
+
+```javascript
+db.getCollection("saga-order-fulfilment_skipped_inputs").distinct("sagaId", { quarantineId: "held" })
+```
+
+The way to keep the events is to move the data back to a replica set and apply them there, as above. If you can't,
+delete each of those instances, which loses the events it holds. The Java `delete(sagaId)` removes an instance that has
+no quarantine id, together with its held records and their chunks. It also removes the records and chunks of an id whose
+instance is already gone. For an instance that has a quarantine id it throws on a standalone server, so run
+`removeInstance(db)` from step 6 with `sagaId` set to that id.
+
+If you have no store bean to call `delete(sagaId)` on, run `removeInstance(db)` for each id. It removes nothing for an
+id whose instance is already gone, so delete those records and chunks by themselves:
+
+```javascript
+db.getCollection("saga-order-fulfilment_skipped_inputs").deleteMany({ sagaId: "order-4711", quarantineId: "held" })
+db.getCollection("saga-order-fulfilment_skipped_input_chunks").deleteMany({ sagaId: "order-4711", quarantineId: "held" })
+```
+
+Restart the application only once the `find` query above returns nothing.
 
 Lower it when you would rather find out sooner and are willing to quarantine an instance whose downstream service was
 only briefly unavailable. Raise it when your dispatcher talks to something that is routinely down for longer than five

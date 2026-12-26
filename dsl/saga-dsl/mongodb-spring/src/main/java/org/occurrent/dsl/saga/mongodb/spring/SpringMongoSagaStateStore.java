@@ -1398,6 +1398,18 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
         return deleteRecords(database, filter, filter);
     }
 
+    // A standalone server writes no record under HOLD_ID, so any it has was restored from a replica set, and one left
+    // behind stops a saga with quarantine and keeping both off from starting. Without a transaction, so the records go
+    // after the instance. A replica set deletes them in the instance's transaction instead, so this does nothing there
+    private void deleteRestoredHeldRecords(String sagaId) {
+        if (deployment != MongoDeployment.OTHER) {
+            return;
+        }
+        Document filter = quarantineFilter(sagaId, HOLD_ID);
+        retried(() -> writeDurably(skippedInputsCollectionName, collection -> collection.deleteMany(filter)));
+        retried(() -> writeDurably(skippedInputChunksCollectionName, collection -> collection.deleteMany(filter)));
+    }
+
     // The records before the chunks they point at, so no record is left without its chunks. Chunks that no record points
     // at any more, such as those of a record a transaction of the caller's committed without after a failed write, go
     // with the records of their key or their quarantine id. Returns how many records it deleted
@@ -1947,7 +1959,9 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
      * On a replica set the store deletes every instance in a transaction with its records under
      * {@link SagaStateStoreSkippedInputs#HOLD_ID}, whether it has started or not, so an election that rolls back a fold
      * of those records cannot bring them back for an instance that is gone. On a standalone server, which writes no
-     * record under {@code HOLD_ID}, an instance without a quarantine id goes in a write of its own.
+     * record under {@code HOLD_ID}, an instance without a quarantine id goes in a write of its own, and the store then
+     * deletes the records under {@code HOLD_ID} of that saga id and their chunks, which only a restore from a replica
+     * set can have put there.
      * <p>
      * For an instance with a quarantine id, the store logs a warning that names the instance, the quarantine id and the
      * number of records it deletes with it. Inside a MongoDB transaction of the caller's, it logs it before the caller
@@ -1978,6 +1992,7 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
             if (deployment == MongoDeployment.OTHER || selected == null) {
                 Bson withoutQuarantineId = Filters.and(selectedInstance, Filters.eq(FAILURE_QUARANTINE_ID, null));
                 if (retried(() -> writeDurably(collectionName, collection -> collection.deleteOne(withoutQuarantineId)).getDeletedCount()) > 0) {
+                    deleteRestoredHeldRecords(sagaId);
                     return null;
                 }
             }
@@ -1985,6 +2000,8 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
             // primary has, and return before a majority has it. The transaction's commit waits for a majority to have
             // what its snapshot read, so it runs even when the instance is gone by then
             if (selected == null || (deployment == MongoDeployment.OTHER && findOnPrimary(selectedInstance) == null)) {
+                // Also after an earlier call that deleted the instance and failed before it deleted the held records
+                deleteRestoredHeldRecords(sagaId);
                 return null;
             }
             FindOneAndDeleteOptions quarantineIdOnly = new FindOneAndDeleteOptions().projection(Projections.include(FAILURE_QUARANTINE_ID));

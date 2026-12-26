@@ -226,6 +226,11 @@ class SagaQuarantineWarningTest {
         }
 
         @Override
+        public boolean holdsEventsBeforeTheStart() {
+            return false;
+        }
+
+        @Override
         public List<String> findReleasingSagaIds(@Nullable String after, int limit) {
             throw new UnsupportedOperationException();
         }

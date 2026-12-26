@@ -1032,6 +1032,11 @@ class SagaPendingStreamVersionTest {
         }
 
         @Override
+        public boolean holdsEventsBeforeTheStart() {
+            return delegateRecords.holdsEventsBeforeTheStart();
+        }
+
+        @Override
         public List<String> findReleasingSagaIds(@Nullable String after, int limit) {
             return delegateRecords.findReleasingSagaIds(after, limit);
         }

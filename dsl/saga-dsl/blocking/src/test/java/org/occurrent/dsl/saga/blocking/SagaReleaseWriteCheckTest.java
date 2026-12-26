@@ -454,6 +454,11 @@ class SagaReleaseWriteCheckTest {
         }
 
         @Override
+        public boolean holdsEventsBeforeTheStart() {
+            return inMemory.holdsEventsBeforeTheStart();
+        }
+
+        @Override
         public List<String> findReleasingSagaIds(@Nullable String after, int limit) {
             return inMemory.findReleasingSagaIds(after, limit);
         }

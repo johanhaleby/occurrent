@@ -398,9 +398,10 @@ public final class SagaRunner<E, C> {
         throw new IllegalStateException("Saga subscription '" + subscriptionId + "' has a state store " + skippedInputs.getClass().getName()
                                         + " that cannot write atomically and holds events that instances held before their start event, which the store never applies. "
                                         + "The events came from a store that writes atomically, such as a MongoDB replica set, which acknowledged them already, so the instances would go on without them. "
-                                        + "On MongoDB each one is a record with quarantineId \"held\" in <sagaCollection>_skipped_inputs. "
-                                        + "Move the data back to the replica set and let the instances that hold events apply them there, until no such record is left, "
-                                        + "or delete those instances by hand, which loses the events they hold. "
+                                        + "On MongoDB each one is a record with quarantineId \"held\" in <sagaCollection>_skipped_inputs, and its sagaId names the affected instance. "
+                                        + "Move the data back to the replica set and let the affected instances apply their events there. "
+                                        + "Or delete each affected instance by hand, together with its records with quarantineId \"held\" and their chunks in <sagaCollection>_skipped_input_chunks, which loses those events. "
+                                        + "Restart only once no record with quarantineId \"held\" is left. "
                                         + "See https://github.com/johanhaleby/occurrent/blob/main/doc/runbooks/quarantined-saga-instance.md#preventing-the-next-one");
     }
 

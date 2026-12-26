@@ -41,7 +41,14 @@ import org.occurrent.dsl.saga.Saga;
 import org.occurrent.dsl.saga.SagaEffect;
 import org.occurrent.dsl.saga.SagaEnvelope;
 import org.occurrent.dsl.saga.SagaFailure;
+import org.occurrent.dsl.saga.SagaStateStore;
+import org.occurrent.dsl.saga.SagaStateStoreSkippedInputs;
 import org.occurrent.dsl.saga.SagaStatus;
+import org.occurrent.dsl.saga.SkippedInput;
+import org.occurrent.dsl.saga.StoredSagaWithFirstSkippedInput;
+import org.occurrent.dsl.saga.StoredSagaWithFirstSkippedInputKey;
+import org.occurrent.dsl.saga.codec.SagaStateCodec;
+import org.occurrent.dsl.saga.codec.StoredSaga;
 import org.occurrent.dsl.saga.blocking.SagaRunner;
 import org.occurrent.dsl.saga.blocking.SagaRunnerConfig;
 import org.occurrent.dsl.saga.blocking.SagaSubscription;
@@ -65,6 +72,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -72,6 +80,7 @@ import java.util.function.Consumer;
 
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.awaitility.Awaitility.await;
@@ -176,8 +185,12 @@ class SpringMongoSagaStateStoreStandaloneRunnerTest {
     }
 
     private SagaSubscription runWithQuarantineAndKeepingOff() {
+        return runWithQuarantineAndKeepingOff(stateStore);
+    }
+
+    private SagaSubscription runWithQuarantineAndKeepingOff(SagaStateStore<String> store) {
         subscription = SagaRunner.<OrderEvent, OrderCommand>agnostic(subscriptionModel, converter)
-                .run(STREAM, saga(), stateStore, dispatched::add, null, SagaRunnerConfig.defaults().disableQuarantine().dropEventsBeforeTheStart().withTimerPollInterval(Duration.ofMillis(50)));
+                .run(STREAM, saga(), store, dispatched::add, null, SagaRunnerConfig.defaults().disableQuarantine().dropEventsBeforeTheStart().withTimerPollInterval(Duration.ofMillis(50)));
         return subscription;
     }
 
@@ -385,9 +398,8 @@ class SpringMongoSagaStateStoreStandaloneRunnerTest {
         return mongoTemplate.getCollection(COLLECTION + "_skipped_inputs").find().into(new ArrayList<>());
     }
 
-    @Test
-    void a_saga_with_quarantine_and_keeping_off_refuses_to_start_on_a_standalone_server_holding_events_from_before_the_start() {
-        // Data restored from a replica set, an instance that has not started and holds one event from before its start
+    // Data restored from a replica set, an instance that has not started and holds one event from before its start
+    private void restoreAnInstanceHoldingAnEventFromBeforeItsStart() {
         write(new ItemAdded(ORDER, "book"));
         CloudEvent held = eventStore.read(ORDER).eventList().getLast();
         Instant now = Instant.parse("2026-03-04T05:06:07Z");
@@ -396,18 +408,74 @@ class SpringMongoSagaStateStoreStandaloneRunnerTest {
         EventFormat json = requireNonNull(EventFormatProvider.getInstance().resolveFormat(JsonFormat.CONTENT_TYPE));
         mongoTemplate.getCollection(COLLECTION + "_skipped_inputs").insertOne(new Document("sagaId", ORDER).append("quarantineId", "held").append("seq", 0L)
                 .append("key", ORDER + "@" + held.getExtension("streamversion")).append("event", new String(json.serialize(held), StandardCharsets.UTF_8)));
+    }
+
+    @Test
+    void a_saga_with_quarantine_and_keeping_off_refuses_to_start_on_a_standalone_server_holding_events_from_before_the_start() {
+        restoreAnInstanceHoldingAnEventFromBeforeItsStart();
         List<Document> recordsBefore = heldRecords();
 
         assertThatThrownBy(this::runWithQuarantineAndKeepingOff)
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("'" + STREAM + "'")
-                .hasMessageContaining("quarantineId \"held\"")
+                .hasMessageContaining("record with quarantineId \"held\" in <sagaCollection>_skipped_inputs, and its sagaId names the affected instance")
+                .hasMessageContaining("delete each affected instance by hand, together with its records with quarantineId \"held\" and their chunks in <sagaCollection>_skipped_input_chunks")
+                .hasMessageContaining("Restart only once no record with quarantineId \"held\" is left")
                 .hasMessageContaining("https://github.com/johanhaleby/occurrent/blob/main/doc/runbooks/quarantined-saga-instance.md#preventing-the-next-one");
 
         assertAll(
                 () -> assertThat(dispatched).as("nothing is dispatched").isEmpty(),
                 () -> assertThat(heldRecords()).as("the held record is left as it was").isEqualTo(recordsBefore).hasSize(1)
         );
+    }
+
+    @Test
+    void a_decorated_store_holding_events_from_before_the_start_refuses_to_start_on_a_standalone_server() {
+        restoreAnInstanceHoldingAnEventFromBeforeItsStart();
+        SagaStateStore<String> decorated = new ForwardingSagaStateStore(stateStore);
+
+        assertThatThrownBy(() -> runWithQuarantineAndKeepingOff(decorated))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining(ForwardingSagaStateStore.class.getName())
+                .hasMessageContaining("holds events that instances held before their start event");
+    }
+
+    @Test
+    void deleting_an_instance_on_a_standalone_server_removes_its_held_records_and_their_chunks_so_the_saga_starts() {
+        restoreAnInstanceHoldingAnEventFromBeforeItsStart();
+        restoreAChunkOfTheHeldRecord();
+
+        stateStore.delete(ORDER);
+
+        assertAll(
+                () -> assertThat(mongoTemplate.getCollection(COLLECTION).countDocuments()).as("the instance is gone").isZero(),
+                () -> assertThat(heldRecords()).as("the held record is gone").isEmpty(),
+                () -> assertThat(heldChunks()).as("its chunk is gone").isZero()
+        );
+        assertThatCode(this::runWithQuarantineAndKeepingOff).doesNotThrowAnyException();
+    }
+
+    @Test
+    void deleting_an_already_removed_instance_on_a_standalone_server_still_removes_its_held_records_and_their_chunks() {
+        restoreAnInstanceHoldingAnEventFromBeforeItsStart();
+        restoreAChunkOfTheHeldRecord();
+        assertThat(mongoTemplate.getCollection(COLLECTION).deleteMany(new Document()).getDeletedCount()).as("control: only the instance document is removed").isEqualTo(1);
+
+        stateStore.delete(ORDER);
+
+        assertAll(
+                () -> assertThat(heldRecords()).as("the held record is gone").isEmpty(),
+                () -> assertThat(heldChunks()).as("its chunk is gone").isZero()
+        );
+        assertThatCode(this::runWithQuarantineAndKeepingOff).doesNotThrowAnyException();
+    }
+
+    private void restoreAChunkOfTheHeldRecord() {
+        mongoTemplate.getCollection(COLLECTION + "_skipped_input_chunks").insertOne(new Document("sagaId", ORDER).append("quarantineId", "held").append("seq", 0L));
+    }
+
+    private long heldChunks() {
+        return mongoTemplate.getCollection(COLLECTION + "_skipped_input_chunks").countDocuments();
     }
 
     @Test
@@ -448,6 +516,115 @@ class SpringMongoSagaStateStoreStandaloneRunnerTest {
         ));
         await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertThat(errors()).as("one ERROR is logged")
                 .singleElement().asString().contains("does not go on with the release of instances").contains(ORDER));
+    }
+
+    // A decorator of the kind SagaStateStoreSkippedInputs describes, which implements it and passes each call on
+    private static final class ForwardingSagaStateStore implements SagaStateStore<String>, SagaStateStoreSkippedInputs {
+        private final SpringMongoSagaStateStore<String> delegate;
+
+        private ForwardingSagaStateStore(SpringMongoSagaStateStore<String> delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public SagaStateCodec<String> stateCodec() {
+            return delegate.stateCodec();
+        }
+
+        @Override
+        public Optional<StoredSaga> find(String sagaId) {
+            return delegate.find(sagaId);
+        }
+
+        @Override
+        public Optional<StoredSaga> findWithoutState(String sagaId) {
+            return delegate.findWithoutState(sagaId);
+        }
+
+        @Override
+        public boolean compareAndSave(StoredSaga saga, long expectedVersion) {
+            return delegate.compareAndSave(saga, expectedVersion);
+        }
+
+        @Override
+        public boolean compareAndSaveWithoutState(StoredSaga saga, long expectedVersion) {
+            return delegate.compareAndSaveWithoutState(saga, expectedVersion);
+        }
+
+        @Override
+        public List<StoredSaga> findWithDueTimers(Instant now, int limit) {
+            return delegate.findWithDueTimers(now, limit);
+        }
+
+        @Override
+        public void delete(String sagaId) {
+            delegate.delete(sagaId);
+        }
+
+        @Override
+        public void requireAtomicTransitions() {
+            delegate.requireAtomicTransitions();
+        }
+
+        @Override
+        public boolean holdsEventsBeforeTheStart() {
+            return delegate.holdsEventsBeforeTheStart();
+        }
+
+        @Override
+        public List<String> findReleasingSagaIds(@Nullable String after, int limit) {
+            return delegate.findReleasingSagaIds(after, limit);
+        }
+
+        @Override
+        public List<SkippedInput> findSkippedInputs(String sagaId, String quarantineId, int limit) {
+            return delegate.findSkippedInputs(sagaId, quarantineId, limit);
+        }
+
+        @Override
+        public List<StoredSagaWithFirstSkippedInputKey.RecordKey> findSkippedInputKeys(String sagaId, String quarantineId, int limit) {
+            return delegate.findSkippedInputKeys(sagaId, quarantineId, limit);
+        }
+
+        @Override
+        public Optional<SkippedInput> findSkippedInput(String sagaId, String quarantineId, String key) {
+            return delegate.findSkippedInput(sagaId, quarantineId, key);
+        }
+
+        @Override
+        public Optional<StoredSagaWithFirstSkippedInput> findWithFirstSkippedInput(String sagaId) {
+            return delegate.findWithFirstSkippedInput(sagaId);
+        }
+
+        @Override
+        public Optional<StoredSagaWithFirstSkippedInputKey> findWithFirstSkippedInputKey(String sagaId) {
+            return delegate.findWithFirstSkippedInputKey(sagaId);
+        }
+
+        @Override
+        public boolean compareAndSaveSkipped(StoredSaga saga, long expectedVersion, String quarantineId, SkippedInput input) {
+            return delegate.compareAndSaveSkipped(saga, expectedVersion, quarantineId, input);
+        }
+
+        @Override
+        public boolean compareAndSaveReplayed(StoredSaga saga, long expectedVersion, String quarantineId, StoredSagaWithFirstSkippedInputKey.RecordKey replayed) {
+            return delegate.compareAndSaveReplayed(saga, expectedVersion, quarantineId, replayed);
+        }
+
+        @Override
+        public boolean compareAndSaveQuarantineEnded(StoredSaga saga, long expectedVersion, String quarantineId) {
+            return delegate.compareAndSaveQuarantineEnded(saga, expectedVersion, quarantineId);
+        }
+
+        @Override
+        public boolean fits(StoredSaga candidate) {
+            return delegate.fits(candidate);
+        }
+
+        @Override
+        public boolean fitsWithoutState(StoredSaga saga, long expectedVersion) {
+            return delegate.fitsWithoutState(saga, expectedVersion);
+        }
     }
 
     // Counts a conversion of an ItemAdded to a domain event, which each delivery attempt of the input does before it is handled

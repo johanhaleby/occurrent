@@ -129,12 +129,12 @@ public interface SagaStateStoreSkippedInputs {
      * it. A store that cannot write atomically writes no such record, so one it holds came from a store that can, such
      * as data restored from a MongoDB replica set onto a standalone server.
      * <p>
-     * The default answers {@code false}, which suits a store that writes atomically, since the runner never asks it.
-     * A store that cannot write atomically answers from what it holds, and a decorator passes the call on.
+     * A store that always writes atomically can answer {@code false}, since the runner never asks it, and so can a
+     * store that keeps no record. A store that may be unable to write atomically answers from what it holds. A
+     * decorator passes the call on to the store it wraps, as it does {@link #requireAtomicTransitions()}. There is no
+     * default, so that a decorator cannot answer {@code false} for a store that holds such records.
      */
-    default boolean holdsEventsBeforeTheStart() {
-        return false;
-    }
+    boolean holdsEventsBeforeTheStart();
 
     /**
      * The ids of instances that are releasing, in ascending id order, strictly after {@code after} and at most

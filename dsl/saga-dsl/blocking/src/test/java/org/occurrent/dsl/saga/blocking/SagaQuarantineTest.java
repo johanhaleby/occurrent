@@ -1663,6 +1663,11 @@ class SagaQuarantineTest {
         }
 
         @Override
+        public boolean holdsEventsBeforeTheStart() {
+            return delegate.holdsEventsBeforeTheStart();
+        }
+
+        @Override
         public List<String> findReleasingSagaIds(@Nullable String after, int limit) {
             return delegate.findReleasingSagaIds(after, limit);
         }
@@ -1743,6 +1748,11 @@ class SagaQuarantineTest {
         @Override
         public void requireAtomicTransitions() {
             delegate.requireAtomicTransitions();
+        }
+
+        @Override
+        public boolean holdsEventsBeforeTheStart() {
+            return delegate.holdsEventsBeforeTheStart();
         }
 
         @Override
