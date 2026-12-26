@@ -23,21 +23,22 @@ import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.occurrent.filtermatching.DataFieldReader;
 import org.occurrent.retry.RetryStrategy;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CompetingConsumerStrategy;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
+import org.occurrent.subscription.inmemory.internal.WorkerThreads;
 
 import java.net.URI;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -109,10 +110,15 @@ class CompetingConsumerShutdownFromAnActionTest {
 
     @Test
     void a_shutdown_from_an_action_lets_another_whose_wrapped_model_waits_for_that_action_without_a_time_limit_return_and_give_the_lease_up() throws Exception {
-        ExecutorService deliveryThreads = Executors.newCachedThreadPool();
+        List<Thread> deliveryThreads = new CopyOnWriteArrayList<>();
+        WorkerThreads recordingThreads = (subscriptionId, worker) -> {
+            Thread thread = WorkerThreads.platform().newWorker(subscriptionId, worker);
+            deliveryThreads.add(thread);
+            return thread;
+        };
         AtomicBoolean shutDownOnce = new AtomicBoolean();
         // Waits for its delivery threads to end, with no time limit, the first time it is shut down
-        InMemorySubscriptionModel wrapped = new InMemorySubscriptionModel(deliveryThreads, RetryStrategy.none()) {
+        InMemorySubscriptionModel wrapped = new InMemorySubscriptionModel(RetryStrategy.none(), DataFieldReader.refusing(), recordingThreads) {
             @Override
             public void shutdown() {
                 inWrappedShutdown.countDown();
@@ -121,7 +127,9 @@ class CompetingConsumerShutdownFromAnActionTest {
                 }
                 super.shutdown();
                 try {
-                    deliveryThreads.awaitTermination(1, TimeUnit.DAYS);
+                    for (Thread deliveryThread : deliveryThreads) {
+                        deliveryThread.join();
+                    }
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                 }

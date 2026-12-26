@@ -16,44 +16,53 @@
 
 package org.occurrent.subscription.inmemory;
 
+import io.cloudevents.CloudEvent;
+import io.cloudevents.core.builder.CloudEventBuilder;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.occurrent.filtermatching.DataFieldReader;
 import org.occurrent.retry.RetryStrategy;
 import org.occurrent.subscription.api.blocking.Subscription;
+import org.occurrent.subscription.inmemory.internal.WorkerThreads;
 
+import java.net.URI;
 import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
-import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.TimeUnit;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
 
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.junit.jupiter.api.Assertions.assertAll;
 
 public class InMemorySubscriptionCancelledBeforeStartTest {
 
+    private final HoldingWorkerThreads holdingWorkerThreads = new HoldingWorkerThreads();
     private InMemorySubscriptionModel model;
 
     @AfterEach
     void shutdown() {
+        holdingWorkerThreads.release();
         if (model != null) {
             model.shutdown();
         }
     }
 
     @Test
-    void a_subscription_cancelled_before_its_task_ran_does_not_report_started_once_the_task_runs() {
+    void a_subscription_cancelled_before_its_task_ran_does_not_report_started_once_the_task_runs() throws InterruptedException {
         // Given
-        HoldingDispatcher dispatcher = new HoldingDispatcher();
-        model = new InMemorySubscriptionModel(dispatcher, RetryStrategy.none());
+        model = new InMemorySubscriptionModel(RetryStrategy.none(), DataFieldReader.refusing(), holdingWorkerThreads);
         String subscriptionId = UUID.randomUUID().toString();
         Subscription subscription = model.subscribe(subscriptionId, __ -> {
         });
-        assertThat(dispatcher.held).hasSize(1);
+        assertThat(holdingWorkerThreads.held).hasSize(1);
 
         // When
         model.cancelSubscription(subscriptionId);
-        dispatcher.held.get(0).run();
+        holdingWorkerThreads.runHeldWorkersToTheirEnd();
 
         // Then
         assertThat(subscription.waitUntilStarted(Duration.ofMillis(200))).isFalse();
@@ -78,7 +87,7 @@ public class InMemorySubscriptionCancelledBeforeStartTest {
     @Test
     void waiting_for_a_subscription_cancelled_before_its_task_ran_returns_false_without_waiting_out_the_timeout() {
         // Given
-        model = new InMemorySubscriptionModel(new HoldingDispatcher(), RetryStrategy.none());
+        model = new InMemorySubscriptionModel(RetryStrategy.none(), DataFieldReader.refusing(), holdingWorkerThreads);
         String subscriptionId = UUID.randomUUID().toString();
         Subscription subscription = model.subscribe(subscriptionId, __ -> {
         });
@@ -94,37 +103,95 @@ public class InMemorySubscriptionCancelledBeforeStartTest {
         assertThat(waited).isLessThan(Duration.ofSeconds(5));
     }
 
-    /** Keeps the submitted task instead of running it, so a test decides when, and whether, it runs. */
-    private static class HoldingDispatcher extends AbstractExecutorService {
-        final List<Runnable> held = new CopyOnWriteArrayList<>();
+    @Test
+    void a_subscription_whose_worker_thread_cannot_be_created_leaves_no_subscription_behind() {
+        IllegalStateException failure = new IllegalStateException("no worker thread");
+
+        assertThatAFailedLaunchLeavesNoSubscription(failure, (subscriptionId, worker) -> {
+            throw failure;
+        });
+    }
+
+    @Test
+    void a_subscription_whose_worker_thread_cannot_be_started_leaves_no_subscription_behind() {
+        IllegalStateException failure = new IllegalStateException("thread did not start");
+
+        assertThatAFailedLaunchLeavesNoSubscription(failure, (subscriptionId, worker) -> new Thread(worker) {
+            @Override
+            public void start() {
+                throw failure;
+            }
+        });
+    }
+
+    private void assertThatAFailedLaunchLeavesNoSubscription(RuntimeException failure, WorkerThreads failingLaunch) {
+        // Given a model whose first worker launch fails and whose later ones succeed
+        AtomicBoolean firstLaunch = new AtomicBoolean(true);
+        WorkerThreads platform = WorkerThreads.platform();
+        model = new InMemorySubscriptionModel(RetryStrategy.none(), DataFieldReader.refusing(),
+                (id, worker) -> (firstLaunch.getAndSet(false) ? failingLaunch : platform).newWorker(id, worker));
+        String subscriptionId = UUID.randomUUID().toString();
+        List<String> handledByFailed = new CopyOnWriteArrayList<>();
+        List<String> handledBySecond = new CopyOnWriteArrayList<>();
+
+        // When
+        Throwable thrown = catchThrowable(() -> model.subscribe(subscriptionId, cloudEvent -> handledByFailed.add(cloudEvent.getId())));
+        boolean knownAfterFailure = model.subscriptionIds().contains(subscriptionId);
+        boolean runningAfterFailure = model.isRunning(subscriptionId);
+        model.accept(List.of(cloudEvent("before")));
+        model.subscribe(subscriptionId, cloudEvent -> handledBySecond.add(cloudEvent.getId()));
+        model.accept(List.of(cloudEvent("after")));
+        model.waitUntilAllEventsProcessed(Duration.ofSeconds(5));
+
+        // Then
+        assertAll(
+                () -> assertThat(thrown).isSameAs(failure),
+                () -> assertThat(knownAfterFailure).as("the id is known after the failed subscribe").isFalse(),
+                () -> assertThat(runningAfterFailure).as("running after the failed subscribe").isFalse(),
+                () -> assertThat(handledByFailed).as("handled by the action of the failed subscribe").isEmpty(),
+                () -> assertThat(handledBySecond).containsExactly("after")
+        );
+    }
+
+    private static CloudEvent cloudEvent(String id) {
+        return CloudEventBuilder.v1()
+                .withId(id)
+                .withSource(URI.create("urn:occurrent:test"))
+                .withType("Test")
+                .build();
+    }
+
+    /** Keeps each worker thread from running its subscription until the test releases it. */
+    private static final class HoldingWorkerThreads implements WorkerThreads {
+        final List<Thread> held = new CopyOnWriteArrayList<>();
+        private final CountDownLatch release = new CountDownLatch(1);
 
         @Override
-        public void execute(Runnable command) {
-            held.add(command);
+        public Thread newWorker(String subscriptionId, Runnable worker) {
+            Thread thread = new Thread(() -> {
+                try {
+                    if (release.await(10, SECONDS)) {
+                        worker.run();
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            thread.setDaemon(true);
+            held.add(thread);
+            return thread;
         }
 
-        @Override
-        public void shutdown() {
+        void release() {
+            release.countDown();
         }
 
-        @Override
-        public List<Runnable> shutdownNow() {
-            return List.of();
-        }
-
-        @Override
-        public boolean isShutdown() {
-            return false;
-        }
-
-        @Override
-        public boolean isTerminated() {
-            return false;
-        }
-
-        @Override
-        public boolean awaitTermination(long timeout, TimeUnit unit) {
-            return true;
+        void runHeldWorkersToTheirEnd() throws InterruptedException {
+            release();
+            for (Thread thread : held) {
+                thread.join(SECONDS.toMillis(5));
+                assertThat(thread.isAlive()).as("the worker is still running").isFalse();
+            }
         }
     }
 }

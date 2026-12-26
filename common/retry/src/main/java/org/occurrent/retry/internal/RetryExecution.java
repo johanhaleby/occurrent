@@ -29,6 +29,7 @@ import org.occurrent.retry.RetryStrategy.DontRetry;
 import java.time.Duration;
 import java.util.Iterator;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -126,6 +127,140 @@ public class RetryExecution {
         }
         RetryImpl retry = applyShutdownPredicate(shutdownPredicate, retryStrategy);
         return executeWithRetry(fn, retry, convertToDelayStream(retry.backoff), shutdownPredicate, DEFAULT_SLEEPER);
+    }
+
+    /**
+     * What one run of {@link #executeReportingOutcome(Function, BooleanSupplier, RetryStrategy)} came to.
+     */
+    public sealed interface Outcome<T extends @Nullable Object> {
+        /**
+         * The action returned {@code value}. {@code afterRetryHookFailure} is what the after-retry listener threw when
+         * it was told of that success, or {@code null}. The action is not called again in either case.
+         */
+        record Returned<T extends @Nullable Object>(T value, @Nullable Throwable afterRetryHookFailure) implements Outcome<T> {
+        }
+
+        /**
+         * The action itself threw {@link AttemptNotMade}.
+         */
+        record Withdrawn<T extends @Nullable Object>(AttemptNotMade withdrawal) implements Outcome<T> {
+        }
+
+        /**
+         * The action failed and is not retried again, or a callback of the retry strategy threw. {@code cause} is the
+         * action's failure after the error mapper, or what the callback threw, an {@link AttemptNotMade} included.
+         */
+        record GaveUp<T extends @Nullable Object>(Throwable cause) implements Outcome<T> {
+        }
+
+        /**
+         * {@code stillWanted} answered {@code false}, so the action was not called again.
+         */
+        record Stopped<T extends @Nullable Object>() implements Outcome<T> {
+        }
+    }
+
+    /**
+     * Runs {@code action} with the retry behaviour configured by {@code retryStrategy} and returns what it came to
+     * instead of throwing. It differs from {@link #executeWithRetry(Function, Predicate, RetryStrategy)} in three ways:
+     * <ul>
+     *     <li>{@code stillWanted} is tested immediately before every call of {@code action}, the first one included and
+     *     under {@link DontRetry} too. While a backoff is waited out it is polled like a shutdown predicate.</li>
+     *     <li>Only an {@link AttemptNotMade} that {@code action} throws is {@link Outcome.Withdrawn}. One thrown by the
+     *     retry predicate, a listener or the error mapper is {@link Outcome.GaveUp}.</li>
+     *     <li>A success is final. An after-retry listener that throws when it is told of the success is reported in
+     *     {@link Outcome.Returned}, and {@code action} is not called again.</li>
+     * </ul>
+     *
+     * @param stillWanted Must be free of side effects, since it can be tested several times for one attempt.
+     */
+    public static <T extends @Nullable Object> Outcome<T> executeReportingOutcome(@NonNull Function<RetryInfo, T> action, @NonNull BooleanSupplier stillWanted, @NonNull RetryStrategy retryStrategy) {
+        return executeReportingOutcome(action, stillWanted, retryStrategy, DEFAULT_SLEEPER);
+    }
+
+    static <T extends @Nullable Object> Outcome<T> executeReportingOutcome(Function<RetryInfo, T> action, BooleanSupplier stillWanted, RetryStrategy retryStrategy, Sleeper sleeper) {
+        if (retryStrategy instanceof DontRetry) {
+            if (!stillWanted.getAsBoolean()) {
+                return new Outcome.Stopped<>();
+            }
+            try {
+                return new Outcome.Returned<>(action.apply(firstAttemptRetryInfo()), null);
+            } catch (AttemptNotMade withdrawal) {
+                return new Outcome.Withdrawn<>(withdrawal);
+            } catch (Throwable e) {
+                return new Outcome.GaveUp<>(e);
+            }
+        }
+        RetryImpl retry = (RetryImpl) retryStrategy;
+        Predicate<Throwable> shutdownPredicate = __ -> stillWanted.getAsBoolean();
+        Iterator<Long> delay = convertToDelayStream(retry.backoff);
+        int currentAttempt = 1;
+        Throwable lastErr = null;
+        Duration prevBackoff = Duration.ZERO;
+
+        for (; ; ) {
+            var nextRetryInfo = evolveRetryInfo(retry, delay, currentAttempt);
+            var retryInfo = nextRetryInfo.withBackoff(prevBackoff);
+            boolean isRetryAttempt = lastErr != null;
+
+            try {
+                if (isRetryAttempt) {
+                    retry.onBeforeRetryListener.accept(new BeforeRetryInfoImpl(retryInfo), lastErr);
+                }
+                if (!stillWanted.getAsBoolean()) {
+                    if (isRetryAttempt) {
+                        retry.onAfterRetryListener.accept(new AfterRetryInfoImpl(retryInfo, new ResultOfRetryAttempt.Failed(lastErr), null), lastErr);
+                    }
+                    return new Outcome.Stopped<>();
+                }
+            } catch (Throwable policyFailure) {
+                return new Outcome.GaveUp<>(policyFailure);
+            }
+
+            T result;
+            try {
+                result = action.apply(retryInfo);
+            } catch (AttemptNotMade withdrawal) {
+                return new Outcome.Withdrawn<>(withdrawal);
+            } catch (Throwable e) {
+                var currentBackoff = nextRetryInfo.getBackoff();
+                try {
+                    boolean exhausted = isExhausted(currentAttempt, retry.maxAttempts);
+                    boolean stopped = !exhausted && !stillWanted.getAsBoolean();
+                    boolean shouldRetryAgain = !exhausted && !stopped && retry.retryPredicate.test(e);
+                    retry.errorListener.accept(new ErrorInfoImpl(retryInfo, shouldRetryAgain ? currentBackoff : null, shouldRetryAgain), e);
+                    if (!shouldRetryAgain) {
+                        if (isRetryAttempt) {
+                            retry.onAfterRetryListener.accept(new AfterRetryInfoImpl(retryInfo, new ResultOfRetryAttempt.Failed(e), null), lastErr);
+                        }
+                        return stopped ? new Outcome.Stopped<>() : new Outcome.GaveUp<>(retry.errorMapper.apply(e));
+                    }
+                    retry.onRetryableErrorListener.accept(new RetryableErrorInfoImpl(retryInfo, currentBackoff), e);
+                    if (isRetryAttempt) {
+                        retry.onAfterRetryListener.accept(new AfterRetryInfoImpl(retryInfo, new ResultOfRetryAttempt.Failed(e), currentBackoff), lastErr);
+                    }
+                    long backoffMillis = currentBackoff.toMillis();
+                    if (backoffMillis > 0 && !sleepObservingShutdown(sleeper, backoffMillis, shutdownPredicate, e)) {
+                        return new Outcome.Stopped<>();
+                    }
+                } catch (Throwable policyFailure) {
+                    return new Outcome.GaveUp<>(policyFailure);
+                }
+                currentAttempt++;
+                lastErr = e;
+                prevBackoff = currentBackoff;
+                continue;
+            }
+
+            if (isRetryAttempt) {
+                try {
+                    retry.onAfterRetryListener.accept(new AfterRetryInfoImpl(retryInfo, new ResultOfRetryAttempt.Success(), null), lastErr);
+                } catch (Throwable hookFailure) {
+                    return new Outcome.Returned<>(result, hookFailure);
+                }
+            }
+            return new Outcome.Returned<>(result, null);
+        }
     }
 
     /**

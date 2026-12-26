@@ -451,4 +451,133 @@ class RetryExecutionTest {
         return millis -> {
         };
     }
+
+    @Test
+    void a_success_is_returned_once_even_when_the_after_retry_listener_throws_when_told_of_it() {
+        AtomicInteger calls = new AtomicInteger();
+        IllegalStateException hookFailure = new IllegalStateException("after-retry listener failed");
+        RetryStrategy retryStrategy = RetryStrategy.retry().maxAttempts(5)
+                .onAfterRetry((info, e) -> {
+                    throw hookFailure;
+                });
+
+        RetryExecution.Outcome<String> outcome = RetryExecution.executeReportingOutcome(__ -> {
+            if (calls.incrementAndGet() == 1) {
+                throw new IllegalStateException("failed");
+            }
+            return "value";
+        }, () -> true, retryStrategy, noSleep());
+
+        assertThat(calls).as("calls of the action").hasValue(2);
+        assertThat(outcome).isEqualTo(new RetryExecution.Outcome.Returned<>("value", hookFailure));
+    }
+
+    @Test
+    void an_attempt_not_made_thrown_by_the_retry_predicate_gives_up_instead_of_withdrawing() {
+        AtomicInteger calls = new AtomicInteger();
+        AttemptNotMade fromPredicate = new AttemptNotMade("thrown by the retry predicate");
+        RetryStrategy retryStrategy = RetryStrategy.retry().maxAttempts(5)
+                .retryIf(e -> {
+                    throw fromPredicate;
+                });
+
+        RetryExecution.Outcome<String> outcome = RetryExecution.executeReportingOutcome(__ -> {
+            calls.incrementAndGet();
+            throw new IllegalStateException("failed");
+        }, () -> true, retryStrategy, noSleep());
+
+        assertThat(outcome).isEqualTo(new RetryExecution.Outcome.GaveUp<>(fromPredicate));
+        assertThat(calls).as("calls of the action").hasValue(1);
+    }
+
+    @Test
+    void an_attempt_not_made_thrown_by_the_before_retry_listener_gives_up_instead_of_withdrawing() {
+        AtomicInteger calls = new AtomicInteger();
+        AttemptNotMade fromListener = new AttemptNotMade("thrown by the before-retry listener");
+        RetryStrategy retryStrategy = RetryStrategy.retry().maxAttempts(5)
+                .onBeforeRetry((info, e) -> {
+                    throw fromListener;
+                });
+
+        RetryExecution.Outcome<String> outcome = RetryExecution.executeReportingOutcome(__ -> {
+            calls.incrementAndGet();
+            throw new IllegalStateException("failed");
+        }, () -> true, retryStrategy, noSleep());
+
+        assertThat(outcome).isEqualTo(new RetryExecution.Outcome.GaveUp<>(fromListener));
+        assertThat(calls).as("calls of the action").hasValue(1);
+    }
+
+    @Test
+    void an_attempt_not_made_thrown_by_the_action_withdraws_although_attempts_remain() {
+        AtomicInteger calls = new AtomicInteger();
+        AttemptNotMade fromAction = new AttemptNotMade("not made");
+        RetryStrategy retryStrategy = RetryStrategy.retry().maxAttempts(5);
+
+        RetryExecution.Outcome<String> outcome = RetryExecution.executeReportingOutcome(__ -> {
+            calls.incrementAndGet();
+            throw fromAction;
+        }, () -> true, retryStrategy, noSleep());
+
+        assertThat(outcome).isEqualTo(new RetryExecution.Outcome.Withdrawn<>(fromAction));
+        assertThat(calls).as("calls of the action").hasValue(1);
+    }
+
+    @Test
+    void an_action_that_is_not_wanted_is_never_called_when_retries_are_disabled() {
+        AtomicInteger calls = new AtomicInteger();
+
+        RetryExecution.Outcome<Integer> outcome = RetryExecution.executeReportingOutcome(__ -> calls.incrementAndGet(), () -> false, RetryStrategy.none(), noSleep());
+
+        assertThat(outcome).isEqualTo(new RetryExecution.Outcome.Stopped<>());
+        assertThat(calls).as("calls of the action").hasValue(0);
+    }
+
+    @Test
+    void an_action_that_is_not_wanted_is_never_called_by_a_retrying_strategy() {
+        AtomicInteger calls = new AtomicInteger();
+
+        RetryExecution.Outcome<Integer> outcome = RetryExecution.executeReportingOutcome(__ -> calls.incrementAndGet(), () -> false, RetryStrategy.retry().maxAttempts(5), noSleep());
+
+        assertThat(outcome).isEqualTo(new RetryExecution.Outcome.Stopped<>());
+        assertThat(calls).as("calls of the action").hasValue(0);
+    }
+
+    @Test
+    void an_action_no_longer_wanted_after_the_before_retry_listener_is_not_called_again() {
+        AtomicInteger calls = new AtomicInteger();
+        AtomicBoolean wanted = new AtomicBoolean(true);
+        RetryStrategy retryStrategy = RetryStrategy.retry().maxAttempts(5)
+                .onBeforeRetry((info, e) -> wanted.set(false));
+
+        RetryExecution.Outcome<String> outcome = RetryExecution.executeReportingOutcome(__ -> {
+            calls.incrementAndGet();
+            throw new IllegalStateException("failed");
+        }, wanted::get, retryStrategy, noSleep());
+
+        assertThat(outcome).isEqualTo(new RetryExecution.Outcome.Stopped<>());
+        assertThat(calls).as("calls of the action").hasValue(1);
+    }
+
+    @Test
+    void an_exhausted_run_gives_up_with_what_the_error_mapper_made_of_the_last_failure() {
+        List<IllegalStateException> failures = new ArrayList<>();
+        IllegalArgumentException mapped = new IllegalArgumentException("mapped");
+        List<Throwable> handedToMapper = new ArrayList<>();
+        RetryStrategy retryStrategy = RetryStrategy.retry().maxAttempts(3)
+                .mapError(e -> {
+                    handedToMapper.add(e);
+                    return mapped;
+                });
+
+        RetryExecution.Outcome<String> outcome = RetryExecution.executeReportingOutcome(__ -> {
+            IllegalStateException failure = new IllegalStateException("failure " + (failures.size() + 1));
+            failures.add(failure);
+            throw failure;
+        }, () -> true, retryStrategy, noSleep());
+
+        assertThat(outcome).isEqualTo(new RetryExecution.Outcome.GaveUp<>(mapped));
+        assertThat(failures).as("failures raised").hasSize(3);
+        assertThat(handedToMapper).as("what the error mapper was handed").containsExactly(failures.get(2));
+    }
 }

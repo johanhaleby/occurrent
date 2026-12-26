@@ -1,0 +1,27 @@
+#
+# Copyright 2026 Johan Haleby
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#        http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+---
+type: specs.openrewrite.org/v1beta/recipe
+name: org.occurrent.MigrateInMemorySubscriptionModelConstructor_0_35
+displayName: Drop the default executor and queue from an InMemorySubscriptionModel constructor
+description: >-
+  The InMemorySubscriptionModel constructors that take an ExecutorService and a queue supplier are gone, since each
+  subscription runs on its own thread now. Rewrites a call that passes Executors.newCachedThreadPool(), and
+  LinkedBlockingQueue::new if it passes a queue, into the constructor that takes the remaining RetryStrategy and
+  DataFieldReader. A call with any other executor or queue is left alone. Java only. See
+  doc/migration/upgrading-to-0.35.0.md.
+recipeList:
+  - org.occurrent.rewrite.MigrateInMemorySubscriptionModelConstructor

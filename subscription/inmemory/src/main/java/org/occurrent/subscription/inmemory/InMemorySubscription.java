@@ -21,6 +21,7 @@ import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import org.occurrent.retry.AttemptNotMade;
 import org.occurrent.retry.RetryStrategy;
+import org.occurrent.retry.internal.RetryExecution.Outcome;
 import org.occurrent.subscription.DurationToTimeoutConverter;
 import org.occurrent.subscription.DurationToTimeoutConverter.Timeout;
 import org.occurrent.subscription.api.blocking.Subscription;
@@ -28,54 +29,67 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
-import java.util.Objects;
+import java.util.ArrayDeque;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Optional;
 import java.util.StringJoiner;
-import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
-import static java.util.concurrent.TimeUnit.MILLISECONDS;
-import static org.occurrent.retry.internal.RetryExecution.executeWithRetry;
+import static org.occurrent.retry.internal.RetryExecution.executeReportingOutcome;
 
 /**
- * An in-memory subscription
+ * An in-memory subscription, run by its own worker thread.
+ * <p>
+ * The subscription is admitted the events its matcher accepts on the publishing thread, and those whose matcher threw
+ * there. It keeps them in order, and an event stays first in line until its matcher answers {@code false}, its action
+ * returns, or its action throws {@link AttemptNotMade}. The subscription's thread matches an event whose matcher threw
+ * again, and both that matcher and the action are retried by the subscription's {@link RetryStrategy}.
+ * <p>
+ * When those retries give up, the subscription holds the event. It calls nothing more and keeps the events admitted
+ * after it, in order, until {@link Hold#recover()} is called. {@link #hold()} returns the held event and the failure.
  * <p>
  * An event whose action throws {@link AttemptNotMade} is dropped, logged at debug, and the subscription goes on to the
  * next one, since this model keeps no position and delivers no event again. A catch-up model wrapping this one withdraws
- * an event only once a cancel, a failed subscribe or a shutdown has forgotten the subscription it belongs to.
+ * an event only once a cancel, a failed subscribe or a shutdown has forgotten the subscription it belongs to. An
+ * {@link AttemptNotMade} thrown by the matcher, or by a callback of the retry strategy, is a failure like any other.
  */
 @NullMarked
 public class InMemorySubscription implements Subscription, Runnable {
     private static final Logger log = LoggerFactory.getLogger(InMemorySubscription.class);
 
     private final String id;
-    private final BlockingQueue<CloudEvent> queue;
     private final Consumer<CloudEvent> consumer;
     private final Predicate<CloudEvent> matcher;
     private final RetryStrategy retryStrategy;
 
-    private volatile boolean shutdown;
-
-    private final Object startLock = new Object();
+    /** Lock for the fields below it. The worker never holds it while it calls the matcher, the action or a retry callback. */
+    private final Object lock = new Object();
+    private final ArrayDeque<Admitted> admitted = new ArrayDeque<>();
+    private long admittedCount;
+    private long settledCount;
+    /** Whether the matcher accepted the first event in line, so a retry or a recovery goes straight to the action. */
+    private boolean headMatched;
+    private @Nullable Hold hold;
+    /** Each wait for this subscription, with the settled count that ends it. */
+    private final Map<DrainWait, Long> drains = new HashMap<>();
+    private volatile boolean cancelled;
+    private volatile @Nullable Throwable retryCause;
 
     /** Counted down once, by whichever of {@link #run()} and {@link #shutdown()} comes first. */
     private final CountDownLatch startSettled = new CountDownLatch(1);
 
-    /** Whether {@link #run()} began before {@link #shutdown()}. Written under {@link #startLock} before {@link #startSettled} is counted down. */
+    /** Whether {@link #run()} began before {@link #shutdown()}. Written under {@link #lock} before {@link #startSettled} is counted down. */
     private volatile boolean started;
 
-    /** Events queued but not yet handled, including the one currently in the handler. */
-    private final AtomicInteger outstanding = new AtomicInteger();
-
-    InMemorySubscription(String id, BlockingQueue<CloudEvent> queue, Consumer<CloudEvent> consumer, Predicate<CloudEvent> matcher, RetryStrategy retryStrategy) {
+    InMemorySubscription(String id, Consumer<CloudEvent> consumer, Predicate<CloudEvent> matcher, RetryStrategy retryStrategy) {
         this.id = id;
-        this.queue = queue;
         this.consumer = consumer;
         this.matcher = matcher;
         this.retryStrategy = retryStrategy;
-        this.shutdown = false;
     }
 
     @Override
@@ -93,93 +107,373 @@ public class InMemorySubscription implements Subscription, Runnable {
         }
     }
 
-    @Override
-    public boolean equals(@Nullable Object o) {
-        if (this == o) return true;
-        if (!(o instanceof InMemorySubscription that)) return false;
-        return shutdown == that.shutdown && Objects.equals(id, that.id) && Objects.equals(queue, that.queue) && Objects.equals(consumer, that.consumer) && Objects.equals(matcher, that.matcher) && Objects.equals(retryStrategy, that.retryStrategy);
+    /**
+     * The event this subscription holds because its retries gave up, or empty when it holds none. A held subscription
+     * calls no matcher or action until {@link Hold#recover()} is called. A cancelled one holds nothing.
+     */
+    public Optional<Hold> hold() {
+        synchronized (lock) {
+            return Optional.ofNullable(hold);
+        }
     }
 
-    @Override
-    public int hashCode() {
-        return Objects.hash(id, queue, consumer, matcher, retryStrategy, shutdown);
+    /**
+     * The latest failure of the event this subscription is retrying, or empty when no retry is in progress. With the
+     * default {@code RetryStrategy} of {@link InMemorySubscriptionModel}, which retries without a limit, a failing
+     * event shows up here and never as a {@link #hold()}.
+     */
+    public Optional<Throwable> retryCause() {
+        return Optional.ofNullable(retryCause);
     }
 
     @Override
     public String toString() {
         return new StringJoiner(", ", InMemorySubscription.class.getSimpleName() + "[", "]")
                 .add("id='" + id + "'")
-                .add("queue=" + queue)
-                .add("consumer=" + consumer)
                 .add("matcher=" + matcher)
                 .add("retryStrategy=" + retryStrategy)
-                .add("shutdown=" + shutdown)
+                .add("cancelled=" + cancelled)
                 .toString();
     }
 
-    void eventAvailable(CloudEvent cloudEvent) {
-        // Counted before the event is visible to the consumer thread, otherwise it could be polled and handled before
-        // the count went up, and the count would drop below zero.
-        outstanding.incrementAndGet();
-        if (!queue.offer(cloudEvent)) {
-            outstanding.decrementAndGet();
+    /**
+     * Admits {@code event} if this subscription's matcher accepts it, or if the matcher throws, in which case its thread
+     * matches the event again under the retry strategy. Called on the publishing thread, outside every lock, so the
+     * event can reach the action before the matcher runs on the next one.
+     */
+    void offer(CloudEvent event) {
+        boolean matched;
+        try {
+            if (!matcher.test(event)) {
+                return;
+            }
+            matched = true;
+        } catch (Throwable e) {
+            matched = false;
+        }
+        synchronized (lock) {
+            if (cancelled) {
+                return;
+            }
+            admitted.add(new Admitted(event, matched));
+            admittedCount++;
+            lock.notifyAll();
         }
     }
 
     /**
-     * Whether this subscription has nothing left to do. Counting outstanding events rather than reading the queue is
-     * what makes this exact: {@link #run()} takes an event off the queue and only then calls the handler, so an event
-     * being handled right now is in neither the queue nor any flag set afterwards.
+     * The number of events admitted to this subscription and not yet settled, the held one included.
      */
-    boolean isIdle() {
-        return outstanding.get() == 0;
-    }
-
-    void shutdown() {
-        synchronized (startLock) {
-            shutdown = true;
-            // A subscription that never ran has now settled as not started. One that ran already settled, and this is a no-op.
-            startSettled.countDown();
+    int queued() {
+        synchronized (lock) {
+            return admitted.size();
         }
     }
 
-    boolean matches(CloudEvent cloudEvent) {
-        return matcher.test(cloudEvent);
+    boolean isHeld() {
+        synchronized (lock) {
+            return hold != null;
+        }
+    }
+
+    /**
+     * Makes {@code drain} wait for every event admitted so far to settle, or fails it at once when this subscription
+     * holds one of them.
+     */
+    void cover(DrainWait drain) {
+        synchronized (lock) {
+            if (cancelled || settledCount == admittedCount) {
+                return;
+            }
+            if (hold != null) {
+                drain.fail(heldMessage(hold), hold.cause);
+                return;
+            }
+            drain.expect(this);
+            drains.put(drain, admittedCount);
+        }
+    }
+
+    void uncover(DrainWait drain) {
+        synchronized (lock) {
+            drains.remove(drain);
+        }
+    }
+
+    void shutdown() {
+        synchronized (lock) {
+            if (cancelled) {
+                return;
+            }
+            cancelled = true;
+            // A subscription that never ran has now settled as not started. One that ran already settled, and this is a no-op.
+            startSettled.countDown();
+            String message = "Subscription " + id + " was cancelled with " + (admittedCount - settledCount) + " admitted event(s) not processed.";
+            drains.keySet().forEach(drain -> drain.fail(message, null));
+            drains.clear();
+            admitted.clear();
+            hold = null;
+            retryCause = null;
+            lock.notifyAll();
+        }
     }
 
     @Override
     public void run() {
         // Start and shutdown() are decided under one lock, so exactly one of them wins. A subscription cancelled before
         // it ran never reports started, and one that started keeps reporting it after a later cancel.
-        synchronized (startLock) {
-            if (shutdown) {
+        synchronized (lock) {
+            if (cancelled) {
                 return;
             }
             started = true;
             startSettled.countDown();
         }
-        while (!shutdown) {
-            CloudEvent cloudEvent;
-            try {
-                cloudEvent = queue.poll(500, MILLISECONDS);
-            } catch (InterruptedException e) {
-                continue;
-            }
-
-            if (cloudEvent != null) {
-                try {
-                    executeWithRetry(consumer, __ -> !shutdown, retryStrategy).accept(cloudEvent);
-                } catch (AttemptNotMade withdrawn) {
-                    // A wrapping model withdrew the event, as a catch-up model does once a cancel or shutdown has
-                    // forgotten the subscription. Nothing here stores a position or delivers it again, so the loop
-                    // goes on, and a cancel or shutdown ends it at the next round.
-                    log.debug("Event {} of subscription {} was withdrawn before its action was called: {}", cloudEvent.getId(), id, withdrawn.getMessage());
-                } finally {
-                    // In a finally so a handler that exhausts its retries and throws cannot leave the count stuck,
-                    // which would hang waitUntilAllEventsProcessed forever.
-                    outstanding.decrementAndGet();
+        while (true) {
+            CloudEvent head;
+            boolean matched;
+            synchronized (lock) {
+                while (!cancelled && (hold != null || admitted.isEmpty())) {
+                    try {
+                        lock.wait();
+                    } catch (InterruptedException ignored) {
+                        // Only a cancel ends the worker, and a cancel wakes it
+                    }
                 }
+                if (cancelled) {
+                    return;
+                }
+                Admitted first = admitted.getFirst();
+                head = first.event();
+                matched = headMatched || first.matched();
             }
+            if (matched || matches(head)) {
+                handle(head);
+            }
+        }
+    }
+
+    /**
+     * @return Whether the action is due next. {@code false} when the event was filtered out, is now held, or the
+     * subscription was cancelled.
+     */
+    private boolean matches(CloudEvent head) {
+        Outcome<Boolean> outcome = executeReportingOutcome(__ -> recordingFailure(() -> matcher.test(head)), this::stillWanted, retryStrategy);
+        switch (outcome) {
+            case Outcome.Returned<Boolean> returned -> {
+                warnIfHookFailed(head, returned.afterRetryHookFailure());
+                if (returned.value()) {
+                    return markMatched();
+                }
+                settle();
+            }
+            case Outcome.Withdrawn<Boolean> withdrawn -> enterHold(head, Stage.MATCHING, withdrawn.withdrawal());
+            case Outcome.GaveUp<Boolean> gaveUp -> enterHold(head, Stage.MATCHING, gaveUp.cause());
+            case Outcome.Stopped<Boolean> stopped -> {
+            }
+        }
+        return false;
+    }
+
+    private void handle(CloudEvent head) {
+        Outcome<@Nullable Object> outcome = executeReportingOutcome(__ -> recordingFailure(() -> {
+            consumer.accept(head);
+            return null;
+        }), this::stillWanted, retryStrategy);
+        switch (outcome) {
+            case Outcome.Returned<@Nullable Object> returned -> {
+                settle();
+                warnIfHookFailed(head, returned.afterRetryHookFailure());
+            }
+            case Outcome.Withdrawn<@Nullable Object> withdrawn -> {
+                // A wrapping model withdrew the event, as a catch-up model does once a cancel or shutdown has
+                // forgotten the subscription. Nothing here stores a position or delivers it again.
+                settle();
+                log.debug("Event {} of subscription {} was withdrawn before its action was called: {}", head.getId(), id, withdrawn.withdrawal().getMessage());
+            }
+            case Outcome.GaveUp<@Nullable Object> gaveUp -> enterHold(head, Stage.HANDLING, gaveUp.cause());
+            case Outcome.Stopped<@Nullable Object> stopped -> {
+            }
+        }
+    }
+
+    private <T extends @Nullable Object> T recordingFailure(Supplier<T> call) {
+        try {
+            return call.get();
+        } catch (Throwable e) {
+            retryCause = e;
+            throw e;
+        }
+    }
+
+    private boolean stillWanted() {
+        return !cancelled;
+    }
+
+    private boolean markMatched() {
+        synchronized (lock) {
+            if (cancelled) {
+                return false;
+            }
+            headMatched = true;
+            return true;
+        }
+    }
+
+    private void settle() {
+        synchronized (lock) {
+            // A cancel discards whatever the claimed call returned
+            if (cancelled) {
+                return;
+            }
+            admitted.removeFirst();
+            headMatched = false;
+            settledCount++;
+            retryCause = null;
+            drains.entrySet().removeIf(entry -> {
+                if (entry.getValue() > settledCount) {
+                    return false;
+                }
+                entry.getKey().settled(this);
+                return true;
+            });
+        }
+    }
+
+    private void enterHold(CloudEvent head, Stage stage, Throwable cause) {
+        Hold entered = new Hold(this, stage, head, cause);
+        synchronized (lock) {
+            if (cancelled) {
+                return;
+            }
+            hold = entered;
+            retryCause = null;
+            String message = heldMessage(entered);
+            drains.keySet().forEach(drain -> drain.fail(message, cause));
+            drains.clear();
+        }
+        log.error("Subscription {} holds event {} because the retries of its {} gave up. It calls nothing more until the hold is recovered.", id, head.getId(), stage.description, cause);
+    }
+
+    private void warnIfHookFailed(CloudEvent head, @Nullable Throwable hookFailure) {
+        if (hookFailure != null) {
+            log.warn("The after-retry listener of subscription {} threw once event {} succeeded. The success stands.", id, head.getId(), hookFailure);
+        }
+    }
+
+    private Recovery recover(Hold observed) {
+        synchronized (lock) {
+            if (cancelled) {
+                return Recovery.CANCELLED;
+            }
+            // A hold is only ever cleared by a recovery or a cancel, so one that is not current was recovered already
+            if (hold != observed) {
+                return Recovery.ALREADY_REQUESTED;
+            }
+            hold = null;
+            lock.notifyAll();
+            return Recovery.ACCEPTED;
+        }
+    }
+
+    private static String heldMessage(Hold hold) {
+        return "Subscription " + hold.subscription.id + " holds event " + hold.event.getId() + " because the retries of its "
+                + hold.stage.description + " gave up. Call recover() on the subscription's hold() once the cause is fixed.";
+    }
+
+    /**
+     * An event admitted to this subscription, and whether its matcher already accepted it.
+     */
+    record Admitted(CloudEvent event, boolean matched) {
+    }
+
+    /**
+     * The part of the work on an event that failed.
+     */
+    public enum Stage {
+        /** The subscription filter's matcher threw. */
+        MATCHING("matcher"),
+        /** The action threw. */
+        HANDLING("action");
+
+        private final String description;
+
+        Stage(String description) {
+            this.description = description;
+        }
+    }
+
+    /**
+     * What a call of {@link Hold#recover()} did.
+     */
+    public enum Recovery {
+        /** The subscription retries the held event with a fresh round of its retry strategy. */
+        ACCEPTED,
+        /** An earlier call already recovered this hold. */
+        ALREADY_REQUESTED,
+        /** The subscription was cancelled, so nothing is retried. */
+        CANCELLED
+    }
+
+    /**
+     * An event that one subscription holds because the retries of its matcher or its action gave up. The hold belongs
+     * to the subscription instance it came from, so recovering it never acts on a later subscription with the same id.
+     */
+    public static final class Hold {
+        private final InMemorySubscription subscription;
+        private final Stage stage;
+        private final CloudEvent event;
+        private final Throwable cause;
+
+        private Hold(InMemorySubscription subscription, Stage stage, CloudEvent event, Throwable cause) {
+            this.subscription = subscription;
+            this.stage = stage;
+            this.event = event;
+            this.cause = cause;
+        }
+
+        public String subscriptionId() {
+            return subscription.id;
+        }
+
+        public Stage stage() {
+            return stage;
+        }
+
+        /**
+         * The held event. The events admitted after it wait behind it.
+         */
+        public CloudEvent event() {
+            return event;
+        }
+
+        /**
+         * What the last attempt threw, after the retry strategy's error mapper, or what a callback of the retry
+         * strategy threw.
+         */
+        public Throwable cause() {
+            return cause;
+        }
+
+        /**
+         * Retries the held event with a fresh round of the subscription's retry strategy, at the stage that failed. An
+         * event the matcher already accepted goes straight to the action.
+         *
+         * @return {@link Recovery#ACCEPTED} for the first call, {@link Recovery#ALREADY_REQUESTED} for a later one, and
+         * {@link Recovery#CANCELLED} once the subscription is cancelled.
+         */
+        public Recovery recover() {
+            return subscription.recover(this);
+        }
+
+        @Override
+        public String toString() {
+            return new StringJoiner(", ", Hold.class.getSimpleName() + "[", "]")
+                    .add("subscriptionId='" + subscription.id + "'")
+                    .add("stage=" + stage)
+                    .add("eventId='" + event.getId() + "'")
+                    .add("cause=" + cause)
+                    .toString();
         }
     }
 }
