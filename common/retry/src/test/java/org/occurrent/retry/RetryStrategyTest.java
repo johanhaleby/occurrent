@@ -129,6 +129,34 @@ public class RetryStrategyTest {
         class MapErrorForSpecificExceptionTest {
 
             @Test
+            void applies_a_previously_defined_error_mapper_only_once_when_followed_by_mapError_for_specific_exception() {
+                // Given
+                Retry retryStrategy = RetryStrategy.retry().backoff(fixed(10));
+                AtomicInteger numberOfWrapperInvocations = new AtomicInteger();
+
+                // When
+                Throwable throwable = catchThrowable(() ->
+                        retryStrategy
+                                .mapError(t -> {
+                                    numberOfWrapperInvocations.incrementAndGet();
+                                    return new RuntimeException("wrapped", t);
+                                })
+                                .mapError(RuntimeException.class, IllegalStateException::new)
+                                .maxAttempts(1)
+                                .execute(() -> {
+                                    throw new IllegalArgumentException("expected");
+                                }));
+
+                // Then
+                assertAll(
+                        () -> assertThat(numberOfWrapperInvocations).hasValue(1),
+                        () -> assertThat(throwable).isExactlyInstanceOf(IllegalStateException.class),
+                        () -> assertThat(throwable.getCause()).isExactlyInstanceOf(RuntimeException.class).hasMessage("wrapped"),
+                        () -> assertThat(throwable.getCause().getCause()).isExactlyInstanceOf(IllegalArgumentException.class).hasMessage("expected")
+                );
+            }
+
+            @Test
             void maps_exception_to_another_exception_when_mapError_matches_the_thrown_exception() {
                 // Given
                 Retry retryStrategy = RetryStrategy.retry().backoff(fixed(10));
