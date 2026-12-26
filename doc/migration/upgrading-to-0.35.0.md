@@ -61,6 +61,9 @@ other sections compile fine and behave differently, so read them first.
 - [DcbDecider holds a DecisionBoundary](#dcbdecider-holds-a-decisionboundary). **Breaks the build** if you call
   `new DcbDecider<>(decider, criteria, tags)`, or use the second binding of a record pattern over `DcbDecider` as a
   `DcbCriteria`. `UpgradeToOccurrent_0_35` rewrites the constructor.
+- [An in-memory subscription holds a failed event](#an-in-memory-subscription-holds-a-failed-event). The
+  `InMemorySubscriptionModel` constructors that take an `ExecutorService` are removed. **Breaks the build** if you call
+  one, and `UpgradeToOccurrent_0_35` rewrites a call that passes `Executors.newCachedThreadPool()`.
 
 ### Sagas
 
@@ -212,6 +215,10 @@ other sections compile fine and behave differently, so read them first.
 - [A competing consumer keeps its lease until its delivery has ended](#a-competing-consumer-keeps-its-lease-until-its-delivery-has-ended).
   Over a MongoDB subscription model the lease moves to another node once the event the node is delivering is handled
   and its checkpoint stored, where 0.34.0 gave it up a second after a pause or stop. Compiles unchanged.
+- [An in-memory subscription holds a failed event](#an-in-memory-subscription-holds-a-failed-event). An
+  `InMemorySubscriptionModel` subscription whose retries give up keeps the event until you recover it, `isRunning(id)`
+  answers `false` meanwhile, and `waitUntilAllEventsProcessed` throws. **Breaks the build** if you pass an
+  `ExecutorService` to the constructor.
 - [The deprecated `accept(..)` on the projection feeds is removed](#the-deprecated-accept-on-the-projection-feeds-is-removed). Call `acceptAndWait(..)` instead, which
   `accept(..)` already forwarded to. `UpgradeToOccurrent_0_34` renames the calls, but only while the project still
   depends on 0.33.0 or 0.34.0. Breaks the build.
@@ -500,6 +507,9 @@ the dependency is 0.35.0 no type has that name, so they change nothing.
   `DcbAppendResult`, `DcbEventStream`, `DcbReadOptions` or `Snapshot`. See
   [DCB reads can resume from marker versions](#dcb-reads-can-resume-from-marker-versions) and
   [DCB snapshots resume from marker versions](#dcb-snapshots-resume-from-marker-versions).
+- `org.occurrent.MigrateInMemorySubscriptionModelConstructor_0_35` changes a `new InMemorySubscriptionModel(..)` that
+  passes `Executors.newCachedThreadPool()` and, if present, `LinkedBlockingQueue::new` to the constructor without them.
+  See [An in-memory subscription holds a failed event](#an-in-memory-subscription-holds-a-failed-event).
 - `org.occurrent.MigrateNativeMongoSubscriptionRecordPattern_0_35` adds the new binding to a record pattern over
   `NativeMongoSubscription`. See
   [A record pattern over `NativeMongoSubscription` stops compiling](#a-record-pattern-over-nativemongosubscription-stops-compiling).
@@ -1326,6 +1336,70 @@ was still running. [#1513](https://github.com/johanhaleby/occurrent/issues/1513)
 
 The code compiles unchanged, and there is no OpenRewrite recipe, because no signature changes. Nothing stored changes.
 See [ADR 198](../architecture/decisions/0198-a-competing-consumer-gives-up-its-lease-once-its-delivery-has-ended.md).
+
+## An in-memory subscription holds a failed event
+
+In 0.34.0, when the `RetryStrategy` of an `InMemorySubscriptionModel` subscription gave up on an event, the thread that
+ran the subscription ended and Occurrent logged nothing. `isRunning(id)` still answered `true`, `accept(..)` kept
+queueing events nobody handled, and `waitUntilAllEventsProcessed` returned normally.
+[#1098](https://github.com/johanhaleby/occurrent/issues/1098) fixes that for the in-memory model.
+
+### Who is affected
+
+* Tests and applications that use `InMemorySubscriptionModel` with a retry strategy that gives up, such as
+  `RetryStrategy.none()` or one with `maxAttempts(..)`.
+* Code that constructs an `InMemorySubscriptionModel` with an `ExecutorService` or a queue supplier.
+* A subscription whose filter can throw, for example through a `DataFieldReader` that fails on a payload.
+
+### What changes
+
+* When the retries give up, the subscription holds the event. It logs the failure once at `ERROR`, calls nothing more,
+  and the events admitted after the held one wait behind it in order. An event whose action throws `AttemptNotMade` is
+  still dropped and logged at `DEBUG`.
+* `InMemorySubscription.hold()` returns the `Hold`, with `stage()` (`MATCHING` or `HANDLING`), `event()` and `cause()`.
+  `subscribe(..)` is still declared to return `Subscription`, so cast it to `InMemorySubscription`.
+  `Hold.recover()` runs the retry strategy again from the stage that failed, and answers `ACCEPTED`. A later call on the
+  same `Hold` answers `ALREADY_REQUESTED`, and a call once the subscription is cancelled answers `CANCELLED`.
+* While a subscription holds an event, `isRunning(id)` answers `false`. `isPaused(id)` still answers whether someone
+  paused it, and `accept(..)` still admits events to it unless it's paused.
+* `waitUntilAllEventsProcessed(..)` waits for the events admitted when it's called, and an event admitted during the wait
+  no longer extends it. It throws `IllegalStateException` as soon as one of those subscriptions holds an event, with the
+  handler's or matcher's failure as the cause. It also throws when such a subscription is cancelled before its events
+  are handled. A timeout message names the busy subscriptions, followed by `(retrying after ...)` and the latest failure
+  when a retry is under way.
+* The filter's matcher runs on the subscription's thread under its retry strategy. A matcher that keeps throwing holds
+  the event at `MATCHING`, where in 0.34.0 the exception came out of `accept(..)`.
+* Each subscription runs on a platform thread of its own, which isn't a daemon thread, the same as the cached pool in
+  0.34.0. `shutdown()` waits up to 5 seconds for those threads and then interrupts the ones still running.
+* A held subscription keeps every event admitted behind it in memory until it's recovered or cancelled.
+* The constructors `InMemorySubscriptionModel(ExecutorService, RetryStrategy)`,
+  `InMemorySubscriptionModel(ExecutorService, RetryStrategy, Supplier<BlockingQueue<CloudEvent>>)` and
+  `InMemorySubscriptionModel(ExecutorService, RetryStrategy, Supplier<BlockingQueue<CloudEvent>>, DataFieldReader)` are
+  removed. `InMemorySubscriptionModel(RetryStrategy, DataFieldReader)` is new.
+
+The default retry strategy, `RetryStrategy.fixed(200)`, retries forever, so a subscription that uses it never holds an
+event. A failure then shows only in `InMemorySubscription.retryCause()` and in the timeout message of the wait.
+
+### What to do
+
+* Run `UpgradeToOccurrent_0_35`. It rewrites a `new InMemorySubscriptionModel(..)` that passes the 0.34.0 defaults,
+  `Executors.newCachedThreadPool()` and `LinkedBlockingQueue::new`, and removes the imports nothing uses any more:
+
+  | 0.34.0 | 0.35.0 |
+  | --- | --- |
+  | `new InMemorySubscriptionModel(Executors.newCachedThreadPool(), retryStrategy)` | `new InMemorySubscriptionModel(retryStrategy)` |
+  | `new InMemorySubscriptionModel(Executors.newCachedThreadPool(), retryStrategy, LinkedBlockingQueue::new)` | `new InMemorySubscriptionModel(retryStrategy)` |
+  | `new InMemorySubscriptionModel(Executors.newCachedThreadPool(), retryStrategy, LinkedBlockingQueue::new, dataFieldReader)` | `new InMemorySubscriptionModel(retryStrategy, dataFieldReader)` |
+
+* Change any other call by hand, such as one with an executor of your own, a bounded queue, a Kotlin source or a
+  subclass that calls `super(executor, retryStrategy)`. Drop the executor and the queue supplier. The model no longer
+  lets you choose its threads or its queue.
+* If a test expected `waitUntilAllEventsProcessed` to return once a failing handler's retries ran out, expect the
+  `IllegalStateException` instead, or recover the hold and wait again.
+* If you watch a subscription's health, read `hold()` or `isRunning(id)`, and `retryCause()` for a retry that never
+  gives up.
+
+See [ADR 199](../architecture/decisions/0199-an-in-memory-subscription-holds-an-event-whose-retries-gave-up.md).
 
 ## A saga applies a stream version that arrives after a higher one
 

@@ -36,18 +36,19 @@ import org.occurrent.subscription.UnsupportedStartAtException;
 import org.occurrent.subscription.api.blocking.IntrospectableSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.api.blocking.SubscriptionModel;
-import org.occurrent.subscription.internal.ExecutorShutdown;
+import org.occurrent.subscription.inmemory.internal.WorkerThreads;
 
 import java.time.Duration;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Set;
 import java.util.StringJoiner;
-import java.util.concurrent.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
-import java.util.function.Supplier;
-
-import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import java.util.stream.Collectors;
 
 /**
  * An in-memory subscription model, fed by the listener of an {@code InMemoryEventStore}.
@@ -57,15 +58,27 @@ import static java.util.concurrent.TimeUnit.MILLISECONDS;
  * the subscription, and neither {@link #start(boolean)} nor {@link #resumeSubscription(String)} brings it back. To
  * handle those events, use a {@code CatchupThenPushSubscriptionModel} built on the store, with a
  * {@code PushSubscriptionModel} as the store's listener.
+ * <p>
+ * Each subscription runs on its own platform thread and keeps the events admitted to it, however many, until each one
+ * settles. A subscription whose retries give up on an event holds it, as {@link InMemorySubscription} describes, and the
+ * other subscriptions go on.
  */
 @NullMarked
 public class InMemorySubscriptionModel implements SubscriptionModel, IntrospectableSubscriptions, Consumer<List<CloudEvent>> {
 
+    /** How long {@link #shutdown()} waits for the worker threads to end before it interrupts them. */
+    private static final long WORKER_SHUTDOWN_GRACE_NANOS = TimeUnit.SECONDS.toNanos(5);
+
+    /**
+     * Lock for admission and every change to which subscriptions exist or are paused, so a batch passed to
+     * {@link #accept(List)} reaches each subscription wholly before or wholly after such a change.
+     */
+    private final Object lifecycle = new Object();
     private final ConcurrentMap<String, InMemorySubscription> subscriptions;
     private final ConcurrentMap<String, Boolean> pausedSubscriptions;
-    private final ExecutorService cloudEventDispatcher;
+    private final Set<Thread> workers = ConcurrentHashMap.newKeySet();
     private final RetryStrategy retryStrategy;
-    private final Supplier<BlockingQueue<CloudEvent>> queueSupplier;
+    private final WorkerThreads workerThreads;
 
     private volatile boolean shutdown = false;
     private volatile boolean running = true;
@@ -73,18 +86,18 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
 
 
     /**
-     * Create a new {@link InMemorySubscriptionModel} with an unbounded cached thread pool and retry strategy with
-     * fixed delay of 200 millis.
+     * Create a new {@link InMemorySubscriptionModel} with a retry strategy with fixed delay of 200 millis and no limit
+     * on the number of attempts.
      */
     public InMemorySubscriptionModel() {
         this(RetryStrategy.fixed(200));
     }
 
     /**
-     * Create a new {@link InMemorySubscriptionModel} with an unbounded cached thread pool and the supplied {@link RetryStrategy}.
+     * Create a new {@link InMemorySubscriptionModel} with the supplied {@link RetryStrategy}.
      */
     public InMemorySubscriptionModel(RetryStrategy retryStrategy) {
-        this(Executors.newCachedThreadPool(), retryStrategy);
+        this(retryStrategy, DataFieldReader.refusing());
     }
 
     /**
@@ -94,28 +107,7 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
      * {@code occurrent-common-inmemory-filter-matching-jackson}.
      */
     public InMemorySubscriptionModel(DataFieldReader dataFieldReader) {
-        this(Executors.newCachedThreadPool(), RetryStrategy.fixed(200), LinkedBlockingQueue::new, dataFieldReader);
-    }
-
-    /**
-     * Create an instance of {@link InMemorySubscriptionModel} with the given parameters
-     *
-     * @param cloudEventDispatcher The {@link ExecutorService} that will be used when dispatching cloud events to subscribers
-     * @param retryStrategy        The retry strategy
-     */
-    public InMemorySubscriptionModel(ExecutorService cloudEventDispatcher, RetryStrategy retryStrategy) {
-        this(cloudEventDispatcher, retryStrategy, LinkedBlockingQueue::new);
-    }
-
-    /**
-     * Create an instance of {@link InMemorySubscriptionModel} with the given parameters
-     *
-     * @param cloudEventDispatcher The {@link ExecutorService} that will be used when dispatching cloud events to subscribers
-     * @param retryStrategy        The retry strategy
-     * @param queue                The blocking queue to use for this instance.
-     */
-    public InMemorySubscriptionModel(ExecutorService cloudEventDispatcher, RetryStrategy retryStrategy, Supplier<BlockingQueue<CloudEvent>> queue) {
-        this(cloudEventDispatcher, retryStrategy, queue, DataFieldReader.refusing());
+        this(RetryStrategy.fixed(200), dataFieldReader);
     }
 
     /**
@@ -123,33 +115,34 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
      * {@code data} payload field by reading it through the supplied reader. Without one, such a filter is refused
      * rather than silently matching nothing.
      *
-     * @param cloudEventDispatcher The {@link ExecutorService} that will be used when dispatching cloud events to subscribers
-     * @param retryStrategy        The retry strategy
-     * @param queue                The blocking queue to use for this instance.
-     * @param dataFieldReader      Reads a field out of an event's payload. Occurrent ships a Jackson-backed one in
-     *                             {@code occurrent-common-inmemory-filter-matching-jackson}.
+     * @param retryStrategy   The retry strategy for both the matcher and the action of each subscription
+     * @param dataFieldReader Reads a field out of an event's payload. Occurrent ships a Jackson-backed one in
+     *                        {@code occurrent-common-inmemory-filter-matching-jackson}.
      */
-    public InMemorySubscriptionModel(ExecutorService cloudEventDispatcher, RetryStrategy retryStrategy, Supplier<BlockingQueue<CloudEvent>> queue, DataFieldReader dataFieldReader) {
-        if (dataFieldReader == null) {
-            throw new IllegalArgumentException(DataFieldReader.class.getSimpleName() + " cannot be null");
-        }
-        this.dataFieldReader = dataFieldReader;
-        if (cloudEventDispatcher == null) {
-            throw new IllegalArgumentException("cloudEventDispatcher cannot be null");
-        } else if (retryStrategy == null) {
+    public InMemorySubscriptionModel(RetryStrategy retryStrategy, DataFieldReader dataFieldReader) {
+        this(retryStrategy, dataFieldReader, WorkerThreads.platform());
+    }
+
+    /**
+     * For Occurrent's own tests, which need to delay a subscription's worker thread or wait for it to end.
+     */
+    protected InMemorySubscriptionModel(RetryStrategy retryStrategy, DataFieldReader dataFieldReader, WorkerThreads workerThreads) {
+        if (retryStrategy == null) {
             throw new IllegalArgumentException(RetryStrategy.class.getSimpleName() + " cannot be null");
-        } else if (queue == null) {
-            throw new IllegalArgumentException(BlockingQueue.class.getSimpleName() + " cannot be null");
+        } else if (dataFieldReader == null) {
+            throw new IllegalArgumentException(DataFieldReader.class.getSimpleName() + " cannot be null");
+        } else if (workerThreads == null) {
+            throw new IllegalArgumentException(WorkerThreads.class.getSimpleName() + " cannot be null");
         }
-        this.queueSupplier = queue;
-        this.cloudEventDispatcher = cloudEventDispatcher;
         this.retryStrategy = retryStrategy;
+        this.dataFieldReader = dataFieldReader;
+        this.workerThreads = workerThreads;
         this.subscriptions = new ConcurrentHashMap<>();
         this.pausedSubscriptions = new ConcurrentHashMap<>();
     }
 
     @Override
-    public synchronized Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
+    public Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
         return subscribe(subscriptionId, filter, startAt, action, false);
     }
 
@@ -158,11 +151,17 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
      * this model once {@link #resumeSubscription(String)} or {@link #start(boolean) start(true)} resumes it.
      */
     @Override
-    public synchronized Subscription subscribePaused(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
+    public Subscription subscribePaused(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
         return subscribe(subscriptionId, filter, startAt, action, true);
     }
 
     private Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action, boolean holdPaused) {
+        synchronized (lifecycle) {
+            return subscribeUnderLifecycle(subscriptionId, filter, startAt, action, holdPaused);
+        }
+    }
+
+    private Subscription subscribeUnderLifecycle(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action, boolean holdPaused) {
         if (shutdown) {
             throw new IllegalStateException("Cannot subscribe when shutdown");
         } else if (subscriptionId == null) {
@@ -182,93 +181,132 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
 
         final Predicate<CloudEvent> matcher = SubscriptionFilterMatcher.matcherFor(filter, dataFieldReader);
 
-        InMemorySubscription subscription = new InMemorySubscription(subscriptionId, queueSupplier.get(), action, matcher, retryStrategy);
+        InMemorySubscription subscription = new InMemorySubscription(subscriptionId, action, matcher, retryStrategy);
+        launch(subscription);
+        // Published only once its worker runs, so a launch that throws leaves no subscription and admits nothing
         subscriptions.put(subscriptionId, subscription);
-
         if (!running || holdPaused) {
             pausedSubscriptions.put(subscriptionId, true);
         }
-        cloudEventDispatcher.execute(subscription);
         return subscription;
+    }
+
+    private void launch(InMemorySubscription subscription) {
+        try {
+            Thread worker = workerThreads.newWorker(subscription.id(), () -> {
+                try {
+                    subscription.run();
+                } finally {
+                    workers.remove(Thread.currentThread());
+                }
+            });
+            workers.add(worker);
+            try {
+                worker.start();
+            } catch (Throwable e) {
+                workers.remove(worker);
+                throw e;
+            }
+        } catch (Throwable e) {
+            // Settles the start as not started for anyone holding the instance
+            subscription.shutdown();
+            throw e;
+        }
     }
 
     @Override
     public void cancelSubscription(String subscriptionId) {
-        // Shut down too, so its thread stops handing the events it had queued to the action and the id is not served
+        // Shut down too, so its thread stops handing the events it had admitted to the action and the id is not served
         // by two threads once it is subscribed again
-        InMemorySubscription subscription = subscriptions.remove(subscriptionId);
-        if (subscription != null) {
-            subscription.shutdown();
-        }
-        pausedSubscriptions.remove(subscriptionId);
-    }
-
-    @Override
-    public void accept(List<CloudEvent> cloudEvents) {
-        if (!running) {
-            return;
-        }
-        subscriptions.values().forEach(subscription -> {
-            if (isRunning(subscription.id())) {
-                cloudEvents.stream()
-                        .filter(subscription::matches)
-                        .forEach(subscription::eventAvailable);
+        synchronized (lifecycle) {
+            InMemorySubscription subscription = subscriptions.remove(subscriptionId);
+            if (subscription != null) {
+                subscription.shutdown();
             }
-        });
+            pausedSubscriptions.remove(subscriptionId);
+        }
     }
 
     /**
-     * Block until every subscription has handled the events fed to it so far, so a test can write events and then
+     * Admits {@code cloudEvents} to every subscription that is not paused, while this model runs. A held subscription
+     * still admits them, behind the event it holds. Each subscription's worker applies the subscription's filter.
+     */
+    @Override
+    public void accept(List<CloudEvent> cloudEvents) {
+        List<CloudEvent> batch = List.copyOf(cloudEvents);
+        if (batch.isEmpty()) {
+            return;
+        }
+        synchronized (lifecycle) {
+            if (!running) {
+                return;
+            }
+            subscriptions.values().forEach(subscription -> {
+                if (!pausedSubscriptions.containsKey(subscription.id())) {
+                    subscription.admit(batch);
+                }
+            });
+        }
+    }
+
+    /**
+     * Block until every subscription has settled the events admitted to it so far, so a test can write events and then
      * assert on the read model without polling the assertion.
      * <p>
-     * A subscription is done when its queue is empty and it is not inside a handler. Pausing does not exclude a
-     * subscription from the wait: pausing only stops {@code accept(...)} from queueing anything new, and the
-     * subscription's own thread keeps draining whatever was already queued, so a backlog from before the pause still
-     * finishes and is still worth waiting for. A handler that keeps throwing is retried by the subscription's
-     * {@code RetryStrategy}, and this waits for those retries, which is why it takes a timeout.
+     * The wait covers the subscriptions that exist and the events admitted to them at the moment it is called, the one
+     * each subscription is working on included. Events admitted later do not extend it. An event settles when the
+     * subscription's filter rejects it, its action returns, or its action throws {@code AttemptNotMade}. A normal return
+     * says nothing more about what the action did with it.
      * <p>
-     * This exists because delivery here is asynchronous: {@code accept(...)} queues on the caller's thread and a pool
-     * thread runs the handler. It has no equivalent on a change-stream model, where the cursor is unbounded and there
-     * is no point at which everything written has arrived.
+     * Pausing does not exclude a subscription from the wait. A pause only stops {@code accept(...)} from admitting
+     * anything new, and the subscription's own thread keeps settling whatever was already admitted. A handler that keeps
+     * throwing is retried by the subscription's {@code RetryStrategy}, and this waits for those retries, which is why it
+     * takes a timeout.
+     * <p>
+     * This exists because delivery here is asynchronous. {@code accept(...)} admits on the caller's thread and the
+     * subscription's own thread runs the handler. It has no equivalent on a change-stream model, where the cursor is
+     * unbounded and there is no point at which everything written has arrived.
      * <p>
      * Returning normally is the only way this reports success, so the usual "wait, then assert" shape cannot fall
-     * through a timeout into the assertion. A timeout throws and names the subscriptions still busy, which is the
-     * failure a caller wants to read: "the projection never advanced", not whatever the assertion happened to say
-     * about a read model that was never updated.
+     * through a timeout into the assertion. A timeout throws and names the subscriptions still busy, with the latest
+     * failure of any that are retrying.
      *
      * @param timeout How long to wait.
-     * @throws IllegalStateException If the timeout expires before every subscription is done, or if the waiting thread
-     *                               is interrupted.
+     * @throws IllegalStateException If a covered subscription holds an event, with the hold's cause as the cause, if a
+     *                               covered subscription is cancelled before it settles its events, if the timeout
+     *                               expires first, or if the waiting thread is interrupted.
      */
     public void waitUntilAllEventsProcessed(Duration timeout) {
         Timeout safeTimeout = DurationToTimeoutConverter.convertDurationToTimeout(timeout);
         long timeoutNanos = safeTimeout.timeUnit().toNanos(safeTimeout.timeout());
-        // Compare elapsed against the budget rather than now against a precomputed deadline. A large timeout would
-        // overflow that deadline to a negative value and report an immediate timeout.
-        long start = System.nanoTime();
-        while (true) {
-            if (allSubscriptionsIdle()) {
-                return;
-            }
-            if (System.nanoTime() - start >= timeoutNanos) {
-                // One read serves as both the final re-check and the message, so a subscription that finished between
-                // the two cannot produce a timeout naming nobody.
-                List<String> stillBusy = busySubscriptionIds();
-                if (stillBusy.isEmpty()) {
-                    return;
-                }
-                throw new IllegalStateException("Timed out after " + timeout + " waiting for "
-                        + InMemorySubscriptionModel.class.getSimpleName() + " to process all events. Still processing: "
-                        + String.join(", ", stillBusy) + ".");
-            }
-            try {
-                MILLISECONDS.sleep(1);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new IllegalStateException("Interrupted while waiting for " + InMemorySubscriptionModel.class.getSimpleName()
-                        + " to process all events.", e);
-            }
+        DrainWait drain = new DrainWait();
+        List<InMemorySubscription> covered;
+        synchronized (lifecycle) {
+            covered = List.copyOf(subscriptions.values());
+            covered.forEach(subscription -> subscription.cover(drain));
         }
+        List<InMemorySubscription> stillBusy;
+        try {
+            stillBusy = drain.await(timeoutNanos);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted while waiting for " + InMemorySubscriptionModel.class.getSimpleName()
+                    + " to process all events.", e);
+        } finally {
+            covered.forEach(subscription -> subscription.uncover(drain));
+        }
+        if (!stillBusy.isEmpty()) {
+            throw new IllegalStateException("Timed out after " + timeout + " waiting for "
+                    + InMemorySubscriptionModel.class.getSimpleName() + " to process all events. Still processing: "
+                    + describe(stillBusy) + ".");
+        }
+    }
+
+    private static String describe(List<InMemorySubscription> busy) {
+        return busy.stream()
+                .sorted(Comparator.comparing(InMemorySubscription::id))
+                .map(subscription -> subscription.id() + subscription.retryCause().map(cause -> " (retrying after " + cause + ")").orElse(""))
+                .collect(Collectors.joining(", "));
     }
 
     /**
@@ -282,25 +320,41 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
         waitUntilAllEventsProcessed(Duration.ofSeconds(10));
     }
 
-    private boolean allSubscriptionsIdle() {
-        return subscriptions.values().stream().allMatch(InMemorySubscription::isIdle);
-    }
-
-    private List<String> busySubscriptionIds() {
-        return subscriptions.values().stream().filter(subscription -> !subscription.isIdle()).map(InMemorySubscription::id).sorted().toList();
-    }
-
+    /**
+     * Cancels every subscription, then waits up to five seconds for their worker threads to end and interrupts the ones
+     * still running. A worker that calls this from its own action is not waited for.
+     */
     @PreDestroy
     @Override
     public void shutdown() {
-        synchronized (subscriptions) {
+        synchronized (lifecycle) {
             shutdown = true;
             subscriptions.values().forEach(InMemorySubscription::shutdown);
             subscriptions.clear();
+            pausedSubscriptions.clear();
         }
+        awaitWorkers();
+    }
 
-        pausedSubscriptions.clear();
-        ExecutorShutdown.shutdownSafely(cloudEventDispatcher, 5, TimeUnit.SECONDS);
+    private void awaitWorkers() {
+        long start = System.nanoTime();
+        for (Thread worker : List.copyOf(workers)) {
+            if (worker == Thread.currentThread()) {
+                continue;
+            }
+            long remaining = WORKER_SHUTDOWN_GRACE_NANOS - (System.nanoTime() - start);
+            try {
+                if (remaining > 0) {
+                    TimeUnit.NANOSECONDS.timedJoin(worker, remaining);
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            if (worker.isAlive()) {
+                worker.interrupt();
+            }
+        }
     }
 
     @Override
@@ -310,15 +364,19 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
 
     @Override
     public void stop() {
-        running = false;
-        subscriptions.values().forEach(subscription -> pausedSubscriptions.put(subscription.id(), true));
+        synchronized (lifecycle) {
+            running = false;
+            subscriptions.values().forEach(subscription -> pausedSubscriptions.put(subscription.id(), true));
+        }
     }
 
     @Override
     public void start(boolean resumeSubscriptionsAutomatically) {
-        running = true;
-        if (resumeSubscriptionsAutomatically) {
-            pausedSubscriptions.clear();
+        synchronized (lifecycle) {
+            running = true;
+            if (resumeSubscriptionsAutomatically) {
+                pausedSubscriptions.clear();
+            }
         }
     }
 
@@ -327,11 +385,28 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
         return running;
     }
 
+    /**
+     * {@code false} while the subscription holds an event, as well as while it is paused, unknown or this model is
+     * stopped.
+     */
     @Override
     public boolean isRunning(String subscriptionId) {
+        if (!running || pausedSubscriptions.containsKey(subscriptionId)) {
+            return false;
+        }
+        InMemorySubscription subscription = subscriptions.get(subscriptionId);
+        return subscription != null && !subscription.isHeld();
+    }
+
+    private boolean isAdmitting(String subscriptionId) {
         return running && subscriptions.containsKey(subscriptionId) && !pausedSubscriptions.containsKey(subscriptionId);
     }
 
+    /**
+     * Whether the subscription is paused by {@link #pauseSubscription(String)}, {@link #stop()} or
+     * {@link #subscribePaused(String, SubscriptionFilter, StartAt, Consumer)}. A held event does not pause a
+     * subscription.
+     */
     @Override
     public boolean isPaused(String subscriptionId) {
         return pausedSubscriptions.containsKey(subscriptionId);
@@ -339,22 +414,27 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
 
     @Override
     public Subscription resumeSubscription(String subscriptionId) {
-        requireKnown(subscriptionId);
-        if (!isPaused(subscriptionId)) {
-            throw new SubscriptionAlreadyRunningException(subscriptionId);
+        synchronized (lifecycle) {
+            requireKnown(subscriptionId);
+            if (!isPaused(subscriptionId)) {
+                throw new SubscriptionAlreadyRunningException(subscriptionId);
+            }
+            running = true;
+            pausedSubscriptions.remove(subscriptionId);
+            return subscriptions.get(subscriptionId);
         }
-        running = true;
-        pausedSubscriptions.remove(subscriptionId);
-        return subscriptions.get(subscriptionId);
     }
 
     @Override
     public void pauseSubscription(String subscriptionId) {
-        requireKnown(subscriptionId);
-        if (!isRunning(subscriptionId)) {
-            throw new SubscriptionNotRunningException(subscriptionId);
+        synchronized (lifecycle) {
+            requireKnown(subscriptionId);
+            // A held subscription can be paused too, which stops admitting events behind the held one
+            if (!isRunning(subscriptionId) && !isAdmitting(subscriptionId)) {
+                throw new SubscriptionNotRunningException(subscriptionId);
+            }
+            pausedSubscriptions.put(subscriptionId, true);
         }
-        pausedSubscriptions.put(subscriptionId, true);
     }
 
     private boolean isKnown(String subscriptionId) {
@@ -374,9 +454,7 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
         return new StringJoiner(", ", InMemorySubscriptionModel.class.getSimpleName() + "[", "]")
                 .add("subscriptions=" + subscriptions)
                 .add("pausedSubscriptions=" + pausedSubscriptions)
-                .add("cloudEventDispatcher=" + cloudEventDispatcher)
                 .add("retryStrategy=" + retryStrategy)
-                .add("queueSupplier=" + queueSupplier)
                 .add("shutdown=" + shutdown)
                 .add("running=" + running)
                 .toString();

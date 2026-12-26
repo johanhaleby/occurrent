@@ -5,6 +5,9 @@ Date: 2026-07-29
 ## Status
 
 Accepted. Adds one method (plus a convenience overload) to the released `InMemorySubscriptionModel`. Additive, so no migration.
+Superseded in part by [ADR 199](0199-an-in-memory-subscription-holds-an-event-whose-retries-gave-up.md), which replaces
+"Done is counted, not inferred from the queue" and "A throwing handler is waited out". Since 0.35.0 the wait covers the
+events admitted when it's called, and throws once a covered subscription holds an event.
 
 ## Context
 

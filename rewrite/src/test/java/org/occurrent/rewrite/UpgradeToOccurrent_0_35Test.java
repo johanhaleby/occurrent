@@ -36,6 +36,9 @@ import static org.occurrent.rewrite.DcbDeciderStubs.DCB_CRITERIA;
 import static org.occurrent.rewrite.DcbDeciderStubs.DCB_DECIDER;
 import static org.occurrent.rewrite.DcbDeciderStubs.DECIDER;
 import static org.occurrent.rewrite.DcbDeciderStubs.TAG_GENERATOR;
+import static org.occurrent.rewrite.InMemorySubscriptionModelStubs.DATA_FIELD_READER;
+import static org.occurrent.rewrite.InMemorySubscriptionModelStubs.IN_MEMORY_SUBSCRIPTION_MODEL;
+import static org.occurrent.rewrite.InMemorySubscriptionModelStubs.RETRY_STRATEGY;
 import static org.occurrent.rewrite.NativeMongoSubscriptionStubs.NATIVE_MONGO_SUBSCRIPTION;
 import static org.openrewrite.java.Assertions.java;
 
@@ -52,7 +55,8 @@ class UpgradeToOccurrent_0_35Test implements RewriteTest {
 
     private static final String DCB_DECIDER_CONSTRUCTOR = "org.occurrent.MigrateDcbDeciderConstructor_0_35";
     private static final String DCB_MARKER_VERSIONS_RECORD_PATTERN ="org.occurrent.MigrateDcbMarkerVersionsRecordPattern_0_35";
-    private static final String NATIVE_MONGO_SUBSCRIPTION_RECORD_PATTERN = "org.occurrent.MigrateNativeMongoSubscriptionRecordPattern_0_35";
+    private static final String IN_MEMORY_SUBSCRIPTION_MODEL_CONSTRUCTOR = "org.occurrent.MigrateInMemorySubscriptionModelConstructor_0_35";
+    private static final String NATIVE_MONGO_SUBSCRIPTION_RECORD_PATTERN ="org.occurrent.MigrateNativeMongoSubscriptionRecordPattern_0_35";
     private static final String SPRING_BOOT_COMMON_TO_INTERNAL = "org.occurrent.MoveSpringBootCommonTypesToInternal_0_35";
     private static final String RABBITMQ_INTERNAL_TYPES = "org.occurrent.MoveRabbitMqInternalTypes_0_35";
 
@@ -60,7 +64,8 @@ class UpgradeToOccurrent_0_35Test implements RewriteTest {
     public void defaults(RecipeSpec spec) {
         spec.parser(JavaParser.fromJavaVersion().dependsOn(APPEND_ID, CLOUD_EVENT, POSITION_RANGE, DCB_CONSISTENCY_TOKEN,
                         DCB_MARKER_VERSIONS, DCB_APPEND_RESULT, DCB_EVENT_STREAM, DCB_READ_OPTIONS, NATIVE_MONGO_SUBSCRIPTION,
-                        DECIDER, TAG_GENERATOR, DCB_CRITERIA, DCB_DECIDER))
+                        DECIDER, TAG_GENERATOR, DCB_CRITERIA, DCB_DECIDER, RETRY_STRATEGY, DATA_FIELD_READER,
+                        IN_MEMORY_SUBSCRIPTION_MODEL))
                 .typeValidationOptions(TypeValidation.builder().identifiers(false).build());
     }
 
@@ -123,6 +128,58 @@ class UpgradeToOccurrent_0_35Test implements RewriteTest {
                         class Deciders {
                             DcbDecider<String, Integer, Object> build(Decider<String, Integer, Object> decider, Function<String, DcbCriteria> criteria, TagGenerator<Object> tags) {
                                 return DcbDecider.from(decider, criteria, tags);
+                            }
+                        }
+                        """
+                )
+        );
+    }
+
+    @Test
+    void theRecipeListsTheInMemorySubscriptionModelConstructorSubRecipe() {
+        Recipe recipe = activate("org.occurrent.UpgradeToOccurrent_0_35");
+
+        assertThat(recipe.getRecipeList()).extracting(Recipe::getName).contains(IN_MEMORY_SUBSCRIPTION_MODEL_CONSTRUCTOR);
+    }
+
+    @Test
+    void theInMemorySubscriptionModelConstructorSubRecipeLoadsAndValidates() {
+        Recipe recipe = activate(IN_MEMORY_SUBSCRIPTION_MODEL_CONSTRUCTOR);
+
+        assertThat(recipe.validate().isValid()).isTrue();
+        assertThat(recipe.getName()).isEqualTo(IN_MEMORY_SUBSCRIPTION_MODEL_CONSTRUCTOR);
+        assertThat(recipe.getRecipeList()).extracting(Recipe::getName)
+                .containsExactly("org.occurrent.rewrite.MigrateInMemorySubscriptionModelConstructor");
+    }
+
+    @Test
+    void theUmbrellaDropsTheDefaultExecutorFromAnInMemorySubscriptionModelConstructor() {
+        rewriteRun(
+                spec -> spec.recipe(activate("org.occurrent.UpgradeToOccurrent_0_35")),
+                java(
+                        """
+                        package com.example;
+
+                        import org.occurrent.retry.RetryStrategy;
+                        import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
+
+                        import java.util.concurrent.Executors;
+
+                        class Subscriptions {
+                            InMemorySubscriptionModel build(RetryStrategy retryStrategy) {
+                                return new InMemorySubscriptionModel(Executors.newCachedThreadPool(), retryStrategy);
+                            }
+                        }
+                        """,
+                        """
+                        package com.example;
+
+                        import org.occurrent.retry.RetryStrategy;
+                        import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
+
+                        class Subscriptions {
+                            InMemorySubscriptionModel build(RetryStrategy retryStrategy) {
+                                return new InMemorySubscriptionModel(retryStrategy);
                             }
                         }
                         """
