@@ -45,6 +45,7 @@ import org.occurrent.subscription.api.reactor.internal.CancellableRegistration;
 import org.occurrent.subscription.api.reactor.internal.NativeRun;
 import org.occurrent.subscription.api.reactor.internal.NativeRuns;
 import org.occurrent.subscription.api.reactor.internal.ReadGates;
+import org.occurrent.subscription.api.reactor.internal.RestartPositionStoringListener;
 import org.occurrent.subscription.api.reactor.internal.RunBoundHistoryLossListener;
 import org.occurrent.subscription.internal.AcknowledgedCheckpoint;
 import org.occurrent.subscription.internal.AcknowledgedEvents;
@@ -93,6 +94,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
 import java.util.function.BiPredicate;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -316,7 +318,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
                 opened.set(true);
                 currentStartAt.set(readPosition);
             }, () -> {
-            }, opening).retryWhen(unboundedBackoff().filter(throwable -> !opening.lostItsHistory(throwable) && shouldRestart(null, throwable, () -> {
+            }, opening, RestartStore.NONE).retryWhen(unboundedBackoff().filter(throwable -> !opening.lostItsHistory(throwable) && shouldRestart(null, throwable, () -> {
             }, opening))).onErrorMap(opening::lostItsHistory, throwable -> historyLostOrItself(throwable, currentStartAt.get(), openedAt.get()))
                     .onErrorMap(StartPositionRefused.class, refused -> refused.refusal);
         });
@@ -346,7 +348,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
                 opened.set(true);
                 currentStartAt.set(readPosition);
             }, () -> {
-            }, opening).retryWhen(unboundedBackoff().filter(throwable -> !startLost.test(throwable) && shouldRestart(null, throwable, () -> {
+            }, opening, RestartStore.NONE).retryWhen(unboundedBackoff().filter(throwable -> !startLost.test(throwable) && shouldRestart(null, throwable, () -> {
                 // Set before currentStartAt, so an opening that reads StartAt.now() also reads this moment
                 presentAt.set(presentNow());
                 currentStartAt.set(StartAt.now());
@@ -605,7 +607,9 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
                 .retryWhen(unboundedBackoff().filter(throwable -> !NewerCheckpointRefusal.isIn(throwable) && (takenOverAfterHistoryLoss(internalSubscription, run, throwable, opening) || shouldRestart(internalSubscription.subscriptionId, throwable, () -> {
                     // Set before currentStartAt, so an opening that reads StartAt.now() also reads this moment
                     internalSubscription.presentAt.set(presentNow());
-                    run.move(currentStartAt, StartAt.now());
+                    StartAt restartedAt = StartAt.now();
+                    internalSubscription.restartPendingAt.set(restartedAt);
+                    run.move(currentStartAt, restartedAt);
                     // The present is past every event acknowledged at the position left behind
                     internalSubscription.acknowledged.set(null);
                 }, opening))))
@@ -624,7 +628,8 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         AtomicReference<StartAt> currentStartAt = internalSubscription.currentStartAt;
         // concatMap can buffer several documents ahead of a slow action, so the position moves only once the action's
         // Mono has completed, and a pause, a cancel or a restart delivers again at most the event in hand
-        return changeStream(internalSubscription.subscriptionId, internalSubscription.filter, currentStartAt, internalSubscription.presentAt, internalSubscription.recordedUntilRead, internalSubscription.refusedResumeTokens, run::whileOpen, (expected, pinned) -> run.compareAndMove(currentStartAt, expected, pinned), run::openedAt, __ -> internalSubscription.changeStreamOpened(run), run::opened, opening)
+        return changeStream(internalSubscription.subscriptionId, internalSubscription.filter, currentStartAt, internalSubscription.presentAt, internalSubscription.recordedUntilRead, internalSubscription.refusedResumeTokens, run::whileOpen, (expected, pinned) -> run.compareAndMove(currentStartAt, expected, pinned), run::openedAt, __ -> internalSubscription.changeStreamOpened(run), run::opened, opening,
+                        restartPositionStore(internalSubscription, run))
                 .concatMap(cloudEvent -> run.step(() -> deliver(internalSubscription, run, cloudEvent)));
     }
 
@@ -633,7 +638,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         return openingPosition(currentStartAt, internalSubscription.presentAt, internalSubscription.refusedResumeTokens, (expected, pinned) -> run.compareAndMove(currentStartAt, expected, pinned), (openedAt, __) -> {
                     run.openedAt(openedAt);
                     opening.opened(openedAt);
-                })
+                }, restartPositionStore(internalSubscription, run))
                 .flatMapMany(position -> Flux.usingWhen(
                         cursorAt(position, internalSubscription.filter, opening).doOnNext(__ -> internalSubscription.changeStreamOpened(run)).doOnSubscribe(__ -> run.opened()),
                         cursor -> Mono.defer(() -> nextBatch(internalSubscription, run, cursor, opening)).repeat(),
@@ -692,6 +697,35 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
                     }
                     return run.step(() -> handle(internalSubscription, run, read.get()));
                 });
+    }
+
+    // Tells the listeners that store restart positions where a restart after lost history opens, inside a step, before
+    // the change stream opens there. A process that stops before the next save then resumes from it, not from the lost
+    // position. Only while the position opened from is the one the restart put in place, so a later run after a pause
+    // and a plain resume still stores it, and a resume at a position of its own or an opening at the present for another
+    // reason stores nothing. The store stays owed by the position the restart was pinned to until it succeeds, so an
+    // opening from that position after a pause during the store stores it before the stream opens
+    private RestartStore restartPositionStore(InternalSubscription internalSubscription, Run run) {
+        AtomicReference<@Nullable StartAt> pendingAt = internalSubscription.restartPendingAt;
+        return (owedBy, opensFrom, restartedFrom) -> {
+            if (!pendingAt.compareAndSet(owedBy, opensFrom)) {
+                return Mono.empty();
+            }
+            return run.step(() -> Flux.fromIterable(historyLossListeners)
+                            .ofType(RestartPositionStoringListener.class)
+                            .concatMap(listener -> listener.restartingAfterHistoryLoss(internalSubscription.subscriptionId, restartedFrom, run))
+                            .then(Mono.<Void>fromRunnable(() -> pendingAt.compareAndSet(opensFrom, null))))
+                    .doOnError(__ -> pendingAt.compareAndSet(opensFrom, owedBy));
+        };
+    }
+
+    // Stores where a restart after lost history opens when owedBy owes that store, and moves what owes it to opensFrom
+    // until the store succeeds. A failed store gives it back to owedBy
+    @FunctionalInterface
+    private interface RestartStore {
+        RestartStore NONE = (owedBy, opensFrom, restartedFrom) -> Mono.empty();
+
+        Mono<Void> store(StartAt owedBy, StartAt opensFrom, Checkpoint restartedFrom);
     }
 
     // Asked before every wait for a batch, inside a step, so a listener answers before it knows what the wait brings
@@ -819,7 +853,8 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
     // it again, so the caller's retry can tell what this change stream's own cursor raised
     private Flux<CloudEvent> changeStream(@Nullable String subscriptionId, @Nullable SubscriptionFilter filter, AtomicReference<StartAt> currentStartAt, AtomicReference<Present> presentAt,
                                           AtomicReference<@Nullable OpenedAt> recordedUntilRead, RefusedResumeTokens refusedResumeTokens, Consumer<Runnable> whileOpen, BiPredicate<StartAt, StartAt> recordOpeningPosition,
-                                          Consumer<OpenedAt> opened, Consumer<StartAt> onDocumentRead, Runnable onSubscribe, Opening opening) {
+                                          Consumer<OpenedAt> opened, Consumer<StartAt> onDocumentRead, Runnable onSubscribe, Opening opening,
+                                          RestartStore storeRestart) {
         SubscriptionModelContext subscriptionModelContext = new SubscriptionModelContext(ReactorMongoSubscriptionModel.class);
         return openingPosition(currentStartAt, presentAt, refusedResumeTokens, recordOpeningPosition, (openedAt, atThePresent) -> {
             opened.accept(openedAt);
@@ -830,7 +865,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
                     recordedUntilRead.set(openedAt);
                 }
             });
-        }).<CloudEvent>flatMapMany(openingPosition -> {
+        }, storeRestart).<CloudEvent>flatMapMany(openingPosition -> {
             // builder::resumeAt maps to the driver's startAtOperationTime here rather than to a resume token,
             // and that includes an operation stamped at exactly the given time.
             final ChangeStreamOptionsBuilder builder;
@@ -902,22 +937,29 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
     // Does what MongoCommons.resolveOpeningPosition does without blocking, and opens at presentAt rather than at the
     // time the server answers. Its javadoc says why a position that resolves to the present is recorded before the
     // change stream opens. record compares and sets the position, and opened is told where the stream opens. Emits the
-    // position to send MongoDB, which is the time inside a resume token refusedResumeTokens holds
+    // position to send MongoDB, which is the time inside a resume token refusedResumeTokens holds. storeRestart is
+    // awaited with the position opened from and the present once the present is recorded, and before the position is
+    // emitted. When it fails, the position goes back to the one it replaced, so the next opening asks for the same moment
+    // again. An opening from a checkpoint first finishes a store that checkpoint still owes
     private Mono<StartAt> openingPosition(AtomicReference<StartAt> currentStartAt, AtomicReference<Present> presentAt, RefusedResumeTokens refusedResumeTokens, BiPredicate<StartAt, StartAt> record,
-                                          BiConsumer<OpenedAt, Boolean> opened) {
+                                          BiConsumer<OpenedAt, Boolean> opened, RestartStore storeRestart) {
         return Mono.defer(() -> {
             SubscriptionModelContext subscriptionModelContext = new SubscriptionModelContext(ReactorMongoSubscriptionModel.class);
             StartAt tracked = currentStartAt.get();
+            final StartAt resolved;
             final @Nullable OpenedAt openedAt;
             try {
-                StartAt resolved = tracked.get(subscriptionModelContext);
+                resolved = tracked.get(subscriptionModelContext);
                 openedAt = MongoCommons.opensAtThePresent(resolved) ? null : OpenedAt.of(requireNonNull(resolved), tracked, refusedResumeTokens);
             } catch (UnsupportedStartAtException e) {
                 throw refusedOrItself(e);
             }
             if (openedAt != null) {
-                opened.accept(openedAt, false);
-                return Mono.just(openedAt.changeStreamPosition());
+                // A pause during the store below leaves the pinned position in place with its store still owed
+                Mono<Void> owedStore = resolved instanceof StartAt.StartAtCheckpoint position ? storeRestart.store(tracked, tracked, position.checkpoint) : Mono.empty();
+                return owedStore
+                        .then(Mono.fromRunnable(() -> opened.accept(openedAt, false)))
+                        .thenReturn(openedAt.changeStreamPosition());
             }
             return operationTimeAsOf(presentAt.get())
                     .flatMap(operationTime -> {
@@ -926,10 +968,12 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
                         StartAt pinned = MongoCommons.pinnedTo(tracked, present);
                         if (record.test(tracked, pinned)) {
                             StartAt openingPosition = StartAt.checkpoint(present);
-                            opened.accept(new OpenedAt(openingPosition, pinned), true);
-                            return Mono.just(openingPosition);
+                            return storeRestart.store(tracked, pinned, present)
+                                    .doOnError(__ -> record.test(pinned, tracked))
+                                    .then(Mono.fromRunnable(() -> opened.accept(new OpenedAt(openingPosition, pinned), true)))
+                                    .thenReturn(openingPosition);
                         }
-                        return openingPosition(currentStartAt, presentAt, refusedResumeTokens, record, opened);
+                        return openingPosition(currentStartAt, presentAt, refusedResumeTokens, record, opened, storeRestart);
                     });
         });
     }
@@ -1576,6 +1620,10 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         // The events a catch-up acknowledged that the change stream is still to deliver again from currentStartAt, see
         // ADR 192. Moves together with currentStartAt, inside a step, so the two always make one pair.
         final AtomicReference<@Nullable AcknowledgedEvents> acknowledged = new AtomicReference<>();
+        // The position a restart after lost history put in currentStartAt, and then the one it was pinned to, until the
+        // listeners have stored where it opens. Kept here and not with the run, so a pause and a plain resume before the store still store it. A
+        // resume at a position of its own starts a subscription without one
+        final AtomicReference<@Nullable StartAt> restartPendingAt = new AtomicReference<>();
         // The run that reads for the subscription while it's running. Written only while holding the model's monitor.
         // A run that ends compares itself to it without the monitor.
         volatile @Nullable Run run;

@@ -36,6 +36,7 @@ import org.occurrent.subscription.api.reactor.internal.CancellableRegistration;
 import org.occurrent.subscription.api.reactor.internal.NativeRun;
 import org.occurrent.subscription.api.reactor.internal.NativeRuns;
 import org.occurrent.subscription.api.reactor.internal.ReadGates;
+import org.occurrent.subscription.api.reactor.internal.RestartPositionStoringListener;
 import org.occurrent.subscription.internal.CheckpointCandidate;
 import org.occurrent.subscription.internal.GoverningCheckpoint;
 import org.occurrent.subscription.api.reactor.internal.CheckpointGeneration;
@@ -391,6 +392,7 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
     private volatile Runnable beforeADeliveryEndIsCounted = () -> {
     };
     private final QuietPositionReportingSubscriptions.QuietPositionListener quietPositionListener = this::quietPositionSaverFor;
+    private final RestartPositionStoringListener restartPositionListener = this::storeRestartPosition;
     private final ReadGates.ReadGate readGate = this::beforeReading;
 
     /**
@@ -419,6 +421,9 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
         this.delegate = subscription instanceof SubscriptionModel subscriptionModel ? subscriptionModel : null;
         if (delegate != null && config.quietPositionSaveInterval != null) {
             QuietPositionReportingSubscriptions.findIn(delegate).ifPresent(model -> model.addQuietPositionListener(quietPositionListener));
+        }
+        if (delegate != null) {
+            historyLossReporting().ifPresent(model -> model.addHistoryLossListener(restartPositionListener));
         }
         if (delegate instanceof ReadGates gates) {
             gates.addReadGate(readGate);
@@ -1975,6 +1980,22 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
             @Nullable NativeRun run = NativeRun.in(context);
             return goesOn.flatMap(go -> !go || !quietSaves.allowed() || (run != null && !run.isOpen()) ? Mono.<Void>empty()
                     : writePosition(subscriptionId, writer, quietPosition, () -> savePosition(subscriptionId, writer, quietPosition).doOnSuccess(__ -> quietSaves.wrote()), Mono.empty()).then());
+        });
+    }
+
+    // Asked by a wrapped model that restarts a subscription after its history was lost, before the change stream opens
+    // at restartedFrom. Stored now rather than with the next event or quiet position, since a process that stops before
+    // then would resume from the lost position and skip everything written since the restart. Through writePosition and
+    // savePosition as saveQuietPosition does, so a refusal by a newer stored version ends the run and the subscription
+    // starts again from the stored checkpoint. Nothing is stored for a run a pause, a stop or a cancel closed
+    private Mono<Void> storeRestartPosition(String subscriptionId, Checkpoint restartedFrom, NativeRun run) {
+        return Mono.defer(() -> {
+            final @Nullable PositionWriter writer;
+            synchronized (positionLock) {
+                writer = positionWriters.get(subscriptionId);
+            }
+            return writer == null || !run.isOpen() ? Mono.<Void>empty()
+                    : writePosition(subscriptionId, writer, restartedFrom, () -> savePosition(subscriptionId, writer, restartedFrom), Mono.empty()).then();
         });
     }
 
@@ -4454,6 +4475,7 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
                 delegatedSubscriptionIds.clear();
             }
             QuietPositionReportingSubscriptions.findIn(delegate).ifPresent(model -> model.removeQuietPositionListener(quietPositionListener));
+            historyLossReporting().ifPresent(model -> model.removeHistoryLossListener(restartPositionListener));
             delegate.shutdown();
             return;
         }
