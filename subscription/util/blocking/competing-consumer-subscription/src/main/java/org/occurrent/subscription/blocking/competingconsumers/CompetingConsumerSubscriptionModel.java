@@ -22,6 +22,7 @@ import org.occurrent.subscription.api.blocking.StartRefusalReportingSubscription
 import org.occurrent.subscription.blocking.competingconsumers.CompetingConsumerSubscription.StartRefusal;
 import org.occurrent.subscription.api.blocking.CompetingConsumerStrategy.CompetingConsumerListener;
 import org.occurrent.subscription.api.blocking.internal.DrainingSubscriptions;
+import org.occurrent.subscription.api.blocking.internal.ProcessLocalSubscriptions;
 import org.occurrent.subscription.api.blocking.internal.StartRefusalListeners;
 import org.occurrent.subscription.api.blocking.internal.StoppableLeaseAcquisition;
 import org.occurrent.subscription.api.blocking.internal.StoppableSubscriptionLeaseAcquisition;
@@ -685,6 +686,9 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
     // as this model is built. An event that waits for the lease is then withdrawn rather than let through, see
     // awaitTheLease.
     private final boolean wrappedModelRedelivers;
+    // Whether the wrapped model keeps no history, so a consumer that takes a lease over could not get what the previous
+    // owner had not handled. A subscription that would compete is then refused.
+    private final boolean wrappedModelIsProcessLocal;
     // Set once an event went to the action without the lease over a wrapped model that doesn't redeliver
     private final AtomicBoolean warnedOfALetThrough = new AtomicBoolean();
     // Consumers that lost the lease over a wrapped model that redelivers, with the pause that loss calls for left to a
@@ -825,6 +829,7 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
             noStartReturnedSinceBuilt = true;
         }
         this.wrappedModelRedelivers = RedeliveringSubscriptions.findIn(subscriptionModel).map(RedeliveringSubscriptions::redeliversAnAttemptNotMade).orElse(false);
+        this.wrappedModelIsProcessLocal = subscriptionModel.hasCapability(ProcessLocalSubscriptions.class);
         this.competingConsumerStrategy.addListener(this);
         // A catch-up is found here also over a model that reports no refusals, and then answers false, so a handle doesn't
         // wait for a report nothing sends
@@ -846,7 +851,11 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
      * @param action         This action will be invoked for each cloud event that is stored in the EventStore.
      * @throws DuplicateSubscriptionIdException If this subscription model instance already has a subscription with this id.
      * @throws IllegalStateException            If this model is shut down, or is shut down or has the subscription
-     *                                          cancelled while it is being made.
+     *                                          cancelled while it is being made. Also thrown, before anything is
+     *                                          registered, for a subscription that would compete over a model that
+     *                                          keeps no history, such as an {@code InMemorySubscriptionModel}. A
+     *                                          {@code startAt} that returns {@code null} for this model makes the
+     *                                          subscription not compete.
      *                                          <p>
      *                                          A failure of the wrapped model or the lease strategy before the wrapped
      *                                          model has made the subscription is thrown too. Nothing is then recorded,
@@ -877,10 +886,15 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
     public Subscription subscribe(String subscriberId, String subscriptionId, SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
         Objects.requireNonNull(subscriberId, "SubscriberId cannot be null");
         Objects.requireNonNull(subscriptionId, "SubscriptionId cannot be null");
+        boolean competes = startAt.get(new SubscriptionModelContext(CompetingConsumerSubscriptionModel.class)) != null;
+        if (competes && wrappedModelIsProcessLocal) {
+            throw new IllegalStateException("Subscription " + subscriptionId + " can't compete for its lease, since " + getWrappedSubscriptionModel().getClass().getSimpleName()
+                    + " keeps no history, so a consumer that takes the lease over gets none of the events the previous owner had not handled. Use a durable subscription model,"
+                    + " or a StartAt that returns null for " + CompetingConsumerSubscriptionModel.class.getSimpleName() + " so the subscription doesn't compete and runs on every node.");
+        }
         actOnARefusedStartNotActedOnYet(subscriptionId);
         BeingMade beingMade = reserveSubscriptionId(SubscriptionIdAndSubscriberId.from(subscriptionId, subscriberId));
         try {
-            boolean competes = startAt.get(new SubscriptionModelContext(CompetingConsumerSubscriptionModel.class)) != null;
             if (!competes) {
                 // Not allowed to start the competing consumer subscription, delegate to parent instead. One case: a
                 // non-durable in-memory subscription started on multiple nodes, where every node should receive every

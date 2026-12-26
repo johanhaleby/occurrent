@@ -67,7 +67,7 @@ class CompetingConsumerShutdownOverABlockedWrappedShutdownTest {
     private final CountDownLatch releaseWrappedShutdown = new CountDownLatch(1);
     private final BlocksInShutdown wrapped = new BlocksInShutdown(inWrappedShutdown, releaseWrappedShutdown);
     private final RenewsUntilShutDown strategy = new RenewsUntilShutDown();
-    private final CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(wrapped, strategy);
+    private final CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(new DrainingDelivery(wrapped), strategy);
 
     @AfterEach
     void releaseEveryWait() {
@@ -173,6 +173,20 @@ class CompetingConsumerShutdownOverABlockedWrappedShutdownTest {
                 Thread.currentThread().interrupt();
             }
             super.shutdown();
+        }
+    }
+
+    private static final class DrainingDelivery extends CompetingOverInMemoryDelivery implements DrainingSubscriptions {
+        private final BlocksInShutdown blocking;
+
+        private DrainingDelivery(BlocksInShutdown blocking) {
+            super(blocking);
+            this.blocking = blocking;
+        }
+
+        @Override
+        public Optional<CompletableFuture<Void>> drained(String subscriptionId) {
+            return blocking.drained(subscriptionId);
         }
     }
 

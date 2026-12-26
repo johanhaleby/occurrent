@@ -148,7 +148,7 @@ class CompetingConsumerShutdownFromAnActionTest {
     @Test
     void a_shutdown_from_an_action_that_starting_the_wrapped_model_runs_lets_another_that_waits_for_that_start_return() throws Exception {
         CallsTheActionInside wrapped = new CallsTheActionInside();
-        CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(wrapped, strategy);
+        CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped), strategy);
         ShutdownFromTheAction outcome = new ShutdownFromTheAction();
         model.subscribe("node", "s1", null, StartAt.subscriptionModelDefault(), shuttingDownOnce(model, outcome)).waitUntilStarted();
         model.stop();
@@ -170,7 +170,7 @@ class CompetingConsumerShutdownFromAnActionTest {
     @Test
     void a_shutdown_from_an_action_that_resuming_a_subscription_that_does_not_compete_runs_lets_another_that_waits_for_that_resume_return_and_give_the_lease_up() throws Exception {
         CallsTheActionInside wrapped = new CallsTheActionInside();
-        CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(wrapped, strategy);
+        CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped), strategy);
         ShutdownFromTheAction outcome = new ShutdownFromTheAction();
         model.subscribe("node", "competing", null, StartAt.subscriptionModelDefault(), event -> {
         }).waitUntilStarted();
@@ -292,7 +292,7 @@ class CompetingConsumerShutdownFromAnActionTest {
     // s1's action calls shutdown() for e1 once another shutdown() has reached the wrapped model's own shutdown(), which
     // waits for the thread that runs the action
     private ShutdownFromTheAction shutdownFromTheActionWhileAnotherShutdownWaitsForIt(InMemorySubscriptionModel wrapped, StartAt startAt) throws Exception {
-        CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(wrapped, strategy);
+        CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped), strategy);
         CountDownLatch inAction = new CountDownLatch(1);
         CountDownLatch otherShutdownInTheWrappedModel = new CountDownLatch(1);
         CountDownLatch actionReturned = new CountDownLatch(1);

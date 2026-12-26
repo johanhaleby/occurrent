@@ -54,11 +54,12 @@ import java.util.function.Consumer;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.awaitility.Awaitility.await;
 
 /**
  * An event that waits for the lease is delivered once the lease is back, or once this model pauses, stops or starts
- * the subscription, and is never lost, also over an {@code InMemorySubscriptionModel} that does not retry an action
+ * the subscription, and is never lost, also over in-memory delivery that does not retry an action
  * that throws, and also when the lease strategy throws while the event waits, which logs a warning, or logging anything
  * for a waiting event throws. Logging for a waiting event that clears the interrupt flag doesn't take an interrupt set
  * as the event came.
@@ -108,9 +109,40 @@ class CompetingConsumerLosesNoHeldEventTest {
     }
 
     @Test
-    void an_event_waiting_for_the_lease_while_this_model_is_stopped_is_delivered_once_it_starts_by_a_model_that_does_not_retry() throws Exception {
+    void a_subscription_that_would_compete_over_an_in_memory_model_is_refused_before_the_lease_strategy_is_asked() {
+        // Given
         InMemorySubscriptionModel inMemory = new InMemorySubscriptionModel(RetryStrategy.none());
         model = new CompetingConsumerSubscriptionModel(inMemory, strategy);
+
+        // When
+        Throwable thrown = catchThrowable(() -> model.subscribe("node", "s1", null, StartAt.subscriptionModelDefault(), e -> received.add(e.getId())));
+
+        // Then
+        assertThat(thrown).isInstanceOf(IllegalStateException.class).hasMessageContainingAll("s1", "can't compete for its lease");
+        assertThat(strategy.registrations).as("[registrations with the lease strategy]").hasValue(0);
+        assertThat(inMemory.subscriptionIds()).as("[subscriptions the in-memory model has]").isEmpty();
+    }
+
+    @Test
+    void a_subscription_that_does_not_compete_over_an_in_memory_model_gets_its_events_without_the_lease_strategy_being_asked() {
+        // Given
+        InMemorySubscriptionModel inMemory = new InMemorySubscriptionModel(RetryStrategy.none());
+        model = new CompetingConsumerSubscriptionModel(inMemory, strategy);
+        StartAt startAt = StartAt.dynamic(context -> context.subscriptionModelType() == CompetingConsumerSubscriptionModel.class ? null : StartAt.now());
+
+        // When
+        model.subscribe("node", "s1", null, startAt, e -> received.add(e.getId())).waitUntilStarted();
+        inMemory.accept(List.of(event("e1"), event("e2")));
+
+        // Then
+        await().atMost(EVENTUALLY).untilAsserted(() -> assertThat(received).as("[events s1 received]").containsExactly("e1", "e2"));
+        assertThat(strategy.registrations).as("[registrations with the lease strategy]").hasValue(0);
+    }
+
+    @Test
+    void an_event_waiting_for_the_lease_while_this_model_is_stopped_is_delivered_once_it_starts_by_a_model_that_does_not_retry() throws Exception {
+        InMemorySubscriptionModel inMemory = new InMemorySubscriptionModel(RetryStrategy.none());
+        model = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(inMemory), strategy);
         subscribeAndBlockInE1(inMemory);
 
         model.stop();
@@ -126,7 +158,7 @@ class CompetingConsumerLosesNoHeldEventTest {
     @Test
     void an_event_for_which_the_lease_strategy_throws_an_error_waits_and_is_delivered_once_it_answers_by_a_model_that_does_not_retry() throws Exception {
         InMemorySubscriptionModel inMemory = new InMemorySubscriptionModel(RetryStrategy.none());
-        model = new CompetingConsumerSubscriptionModel(inMemory, strategy);
+        model = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(inMemory), strategy);
         subscribeAndBlockInE1(inMemory);
 
         strategy.failureOnTheDeliveringThread = new Error("hasLock failed");
@@ -156,7 +188,7 @@ class CompetingConsumerLosesNoHeldEventTest {
     // failure ends the wait, and the thread with it, fails on the looks counted.
     private void theLeaseStrategyKeepsThrowingWhileAnEventWaits(Throwable failure) throws Exception {
         InMemorySubscriptionModel inMemory = new InMemorySubscriptionModel(RetryStrategy.none());
-        model = new CompetingConsumerSubscriptionModel(inMemory, strategy);
+        model = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(inMemory), strategy);
         subscribeAndBlockInE1(inMemory);
 
         strategy.failureOnTheDeliveringThread = failure;
@@ -184,7 +216,7 @@ class CompetingConsumerLosesNoHeldEventTest {
     void an_event_whose_lease_warning_throws_an_error_while_logged_waits_and_is_delivered_once_the_lease_strategy_answers() throws Exception {
         CountDownLatch warningThrew = outOfMemoryOnTheFirst(Level.WARN, "whether this node holds the lease");
         InMemorySubscriptionModel inMemory = new InMemorySubscriptionModel(RetryStrategy.none());
-        model = new CompetingConsumerSubscriptionModel(inMemory, strategy);
+        model = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(inMemory), strategy);
         subscribeAndBlockInE1(inMemory);
 
         strategy.failureOnTheDeliveringThread = new OutOfMemoryError("hasLock failed");
@@ -203,7 +235,7 @@ class CompetingConsumerLosesNoHeldEventTest {
         modelLog.setLevel(Level.DEBUG);
         CountDownLatch debugThrew = outOfMemoryOnTheFirst(Level.DEBUG, "Holding an event");
         InMemorySubscriptionModel inMemory = new InMemorySubscriptionModel(RetryStrategy.none());
-        model = new CompetingConsumerSubscriptionModel(inMemory, strategy);
+        model = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(inMemory), strategy);
         subscribeAndBlockInE1(inMemory);
 
         strategy.failureOnTheDeliveringThread = new OutOfMemoryError("hasLock failed");
@@ -220,7 +252,7 @@ class CompetingConsumerLosesNoHeldEventTest {
         modelLog.setLevel(Level.DEBUG);
         CountDownLatch debugThrew = outOfMemoryOnTheFirst(Level.DEBUG, "Delivering an event without the lease, since this model calls");
         BlockingIsRunning inMemory = new BlockingIsRunning();
-        model = new CompetingConsumerSubscriptionModel(inMemory, strategy);
+        model = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(inMemory), strategy);
         subscribeAndBlockInE1(inMemory);
 
         CompletableFuture<Void> resume = inMemory.resumeBlockedInIsRunning(model);
@@ -238,7 +270,7 @@ class CompetingConsumerLosesNoHeldEventTest {
     @Test
     void an_event_let_through_on_the_look_the_lease_strategy_throws_for_logs_no_warning_that_it_waits() throws Exception {
         BlockingIsRunning inMemory = new BlockingIsRunning();
-        model = new CompetingConsumerSubscriptionModel(inMemory, strategy);
+        model = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(inMemory), strategy);
         subscribeAndBlockInE1(inMemory);
 
         CompletableFuture<Void> resume = inMemory.resumeBlockedInIsRunning(model);
@@ -259,7 +291,7 @@ class CompetingConsumerLosesNoHeldEventTest {
     void warns_once_when_a_model_that_does_not_redeliver_lets_an_event_through() throws Exception {
         modelLog.setLevel(Level.DEBUG);
         InMemorySubscriptionModel inMemory = new InMemorySubscriptionModel(RetryStrategy.none());
-        model = new CompetingConsumerSubscriptionModel(inMemory, strategy);
+        model = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(inMemory), strategy);
         subscribeAndBlockInE1(inMemory);
 
         strategy.fenced = true;
@@ -278,7 +310,7 @@ class CompetingConsumerLosesNoHeldEventTest {
         await().atMost(EVENTUALLY).untilAsserted(() -> assertThat(received).as("[events s1 received, e2 and e3 let through without the lease]").containsExactly("e1", "e2", "e3"));
         assertThat(warnings()).as("[warnings for the two events let through without the lease]").singleElement()
                 .extracting(ILoggingEvent::getFormattedMessage).asString()
-                .contains("Delivering an event without the lease", InMemorySubscriptionModel.class.getName() + " doesn't declare RedeliveringSubscriptions", "Logged once per CompetingConsumerSubscriptionModel", "subscriberId=node", "subscriptionId=s1");
+                .contains("Delivering an event without the lease", CompetingOverInMemoryDelivery.class.getName() + " doesn't declare RedeliveringSubscriptions", "Logged once per CompetingConsumerSubscriptionModel", "subscriberId=node", "subscriptionId=s1");
     }
 
     // shutdown() begins while hasLock is asked for e2, and that hasLock throws. shutdown() lets e2 through once the wait
@@ -343,7 +375,7 @@ class CompetingConsumerLosesNoHeldEventTest {
                 strategy.removeListener(listener);
             }
         };
-        model = new CompetingConsumerSubscriptionModel(inMemory, shuttingDown);
+        model = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(inMemory), shuttingDown);
         subscribeAndBlockInE1(inMemory);
 
         strategy.failureOnTheDeliveringThread = new IllegalStateException("hasLock failed");
@@ -402,7 +434,7 @@ class CompetingConsumerLosesNoHeldEventTest {
     // with the flag clear.
     private InterruptFlags anInterruptedThreadHandsOverAnEventWithoutTheLease() throws Exception {
         HandingOutItsActions inMemory = new HandingOutItsActions();
-        model = new CompetingConsumerSubscriptionModel(inMemory, strategy);
+        model = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(inMemory), strategy);
         List<Boolean> inTheAction = new CopyOnWriteArrayList<>();
         model.subscribe("node", "s1", null, StartAt.subscriptionModelDefault(), e -> {
             inTheAction.add(Thread.currentThread().isInterrupted());
@@ -526,7 +558,7 @@ class CompetingConsumerLosesNoHeldEventTest {
     // it. The lease then goes to another node for a while and back.
     private void theLeaseMovesAwayAndBackWhileAnEventWaits(RetryStrategy retryStrategy) throws Exception {
         InMemorySubscriptionModel inMemory = new InMemorySubscriptionModel(retryStrategy);
-        model = new CompetingConsumerSubscriptionModel(inMemory, strategy);
+        model = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(inMemory), strategy);
         subscribeAndBlockInE1(inMemory);
 
         strategy.fenced = true;
@@ -574,12 +606,14 @@ class CompetingConsumerLosesNoHeldEventTest {
         final CountDownLatch askedWithoutTheLease = new CountDownLatch(1);
         final CountDownLatch threw = new CountDownLatch(1);
         final AtomicInteger failedLooks = new AtomicInteger();
+        final AtomicInteger registrations = new AtomicInteger();
         volatile @Nullable Throwable failureOnTheDeliveringThread;
         volatile boolean fenced;
         volatile @Nullable Thread deliveringThread;
 
         @Override
         public boolean registerCompetingConsumer(String subscriptionId, String subscriberId) {
+            registrations.incrementAndGet();
             String holder = holders.putIfAbsent(subscriptionId, subscriberId);
             return holder == null || holder.equals(subscriberId);
         }

@@ -68,9 +68,9 @@ class CompetingConsumerShutdownOverAFailingWrappedModelTest {
     private final StopsDeliveringOnlyWhenTold wrapped1 = new StopsDeliveringOnlyWhenTold(wrappedModelFailure);
     private final InMemorySubscriptionModel wrapped2 = new InMemorySubscriptionModel(RetryStrategy.none());
     private final InMemorySubscriptionModel wrapped3 = new InMemorySubscriptionModel(RetryStrategy.none());
-    private final CompetingConsumerSubscriptionModel node1 = new CompetingConsumerSubscriptionModel(wrapped1, leases.strategyOf("node-1"));
-    private final CompetingConsumerSubscriptionModel node2 = new CompetingConsumerSubscriptionModel(wrapped2, leases.strategyOf("node-2"));
-    private final CompetingConsumerSubscriptionModel node3 = new CompetingConsumerSubscriptionModel(wrapped3, leases.strategyOf("node-3"));
+    private final CompetingConsumerSubscriptionModel node1 = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped1), leases.strategyOf("node-1"));
+    private final CompetingConsumerSubscriptionModel node2 = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped2), leases.strategyOf("node-2"));
+    private final CompetingConsumerSubscriptionModel node3 = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped3), leases.strategyOf("node-3"));
     private final List<String> receivedByNode1 = new CopyOnWriteArrayList<>();
     private final List<String> receivedByNode2 = new CopyOnWriteArrayList<>();
     private final List<String> receivedByNode3 = new CopyOnWriteArrayList<>();

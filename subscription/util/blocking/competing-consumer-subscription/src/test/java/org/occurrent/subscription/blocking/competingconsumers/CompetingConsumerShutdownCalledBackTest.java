@@ -224,7 +224,7 @@ class CompetingConsumerShutdownCalledBackTest {
     }
 
     private void subscribeOver(InMemorySubscriptionModel wrapped, CompetingConsumerStrategy leases) {
-        CompetingConsumerSubscriptionModel made = new CompetingConsumerSubscriptionModel(wrapped, leases);
+        CompetingConsumerSubscriptionModel made = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped), leases);
         model.set(made);
         made.subscribe("node", "s1", null, StartAt.subscriptionModelDefault(), event -> received.add(event.getId())).waitUntilStarted();
         wrapped.accept(List.of(event("e1")));

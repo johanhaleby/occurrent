@@ -47,7 +47,7 @@ class CompetingConsumerCancelWhenTheWrappedModelFailsTwiceTest {
     private final Error isRunningFailure = new Error("isRunning failed");
     private final GrantingTheFirstToAsk strategy = new GrantingTheFirstToAsk();
     private final FailingAfterTheCancelTookEffect wrapped = new FailingAfterTheCancelTookEffect(cancelFailure, isRunningFailure);
-    private final CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(wrapped, strategy);
+    private final CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped), strategy);
 
     @AfterEach
     void shutdown() {
