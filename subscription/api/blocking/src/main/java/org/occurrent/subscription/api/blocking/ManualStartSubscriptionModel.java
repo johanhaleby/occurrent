@@ -298,7 +298,7 @@ public final class ManualStartSubscriptionModel implements SubscriptionModel, Su
             Subscription subscription = delegate.subscribe(subscriptionId, filter, startAt, action);
             keepUnlessCancelled(subscriptionId, starting, subscription);
             return subscription;
-        } catch (RuntimeException e) {
+        } catch (Throwable e) {
             forgetAfterAFailedStart(subscriptionId, starting, e);
             throw e;
         }
@@ -377,7 +377,7 @@ public final class ManualStartSubscriptionModel implements SubscriptionModel, Su
                 subscribed = subscribe.get();
                 heldPaused = false;
             }
-        } catch (RuntimeException e) {
+        } catch (Throwable e) {
             // Put it back so a subscription that failed to start can be started again, unless it was cancelled meanwhile
             if (!registrations.replace(subscriptionId, starting, deferred)) {
                 withdrawIfCancelledDuringTheStart(subscriptionId, starting.slot(), e);
@@ -393,12 +393,12 @@ public final class ManualStartSubscriptionModel implements SubscriptionModel, Su
         final Subscription subscription;
         try {
             subscription = !heldPaused && delegate.isPaused(subscriptionId) ? delegate.resumeSubscription(subscriptionId) : subscribed;
-        } catch (RuntimeException e) {
+        } catch (Throwable e) {
             // Kept, since the wrapped model has the subscription, so the next resumeSubscription(..) or start(true)
             // resumes it there rather than calling a subscribe the wrapped model would refuse as a duplicate
             try {
                 keepUnlessCancelled(subscriptionId, starting, subscribed);
-            } catch (RuntimeException withdrawal) {
+            } catch (Throwable withdrawal) {
                 e.addSuppressed(withdrawal);
             }
             throw e;
@@ -464,6 +464,18 @@ public final class ManualStartSubscriptionModel implements SubscriptionModel, Su
 
     /**
      * Starts the wrapped model and, when resumeSubscriptionsAutomatically is true, starts the withheld subscriptions in the order they were registered. A subscription whose resumeSubscription call failed is already held paused by the wrapped model, so it comes up first, before the withheld ones.
+     * <p>
+     * With {@code start(true)} the caller asks for every subscription to start, so one faulty subscription must not hold
+     * back the healthy ones. A {@link RuntimeException} from the wrapped model's {@code start(true)}, or from a withheld
+     * subscription, doesn't stop the withheld ones from being tried, and this model counts as started either way.
+     * Afterwards the first such exception is thrown with the later ones added as suppressed, so the wrapped model's
+     * comes first. A withheld subscription that failed to start stays registered unless it was cancelled meanwhile, so
+     * {@code start(true)} or {@link #resumeSubscription(String)} tries it again. An {@link Error} is thrown at once,
+     * with the earlier failures added as suppressed.
+     * <p>
+     * {@code start(false)} starts no withheld subscription, it only lets new ones through. An exception from the wrapped
+     * model's {@code start(false)} is therefore thrown before this model's state changes, so a model that was not
+     * started, or was stopped, goes on withholding what is subscribed afterwards.
      *
      * @see SubscriptionModelLifeCycle#start(boolean)
      */
@@ -471,26 +483,49 @@ public final class ManualStartSubscriptionModel implements SubscriptionModel, Su
     public void start(boolean resumeSubscriptionsAutomatically) {
         // Unconditional, so a subscription the wrapped model has paused is resumed even when that model is already
         // running. Guarding on isRunning() was only ever working around a model that refused a second start.
-        delegate.start(resumeSubscriptionsAutomatically);
+        List<RuntimeException> failures = new ArrayList<>();
+        try {
+            delegate.start(resumeSubscriptionsAutomatically);
+        } catch (RuntimeException e) {
+            // start(false) only lets new subscriptions through, so the state stays as it was when the wrapped model
+            // can't start. start(true) asks for every subscription, so the deferred ones are still tried
+            if (!resumeSubscriptionsAutomatically) {
+                throw e;
+            }
+            failures.add(e);
+        }
         synchronized (stateLock) {
             state = State.RUNNING;
         }
         if (resumeSubscriptionsAutomatically) {
             // Nothing new can be stored as deferred once the transition above is taken, so this walk sees every
             // deferred registration, and a registration racing this method starts itself when it sees the running
-            // state. Fails on the first subscription that throws, leaving the rest registered. A subscription that
-            // asked for a lost start to be held and that a wrapped model held paused doesn't throw, so the walk goes
-            // on past it. A partially started model is the honest outcome, and swallowing the failure to start the
-            // others would hide a broken subscription. A subscription cancelled or replaced while the walk starts it,
-            // and withdrawn from the wrapped model, is no failure of its own, so startDeferred answers null and the
-            // walk goes on past it too, and the later ones still start. Every failure of the wrapped model or of a
-            // withdrawal stops the walk, whatever its type.
+            // state. A RuntimeException is collected and the walk goes on, so one faulty subscription doesn't block
+            // the ones registered after it.
             for (String subscriptionId : registrationOrder) {
                 if (registrations.get(subscriptionId) instanceof Registration.Deferred deferred) {
-                    startDeferred(subscriptionId, deferred);
+                    try {
+                        startDeferred(subscriptionId, deferred);
+                    } catch (RuntimeException e) {
+                        failures.add(e);
+                    } catch (Error e) {
+                        failures.forEach(e::addSuppressed);
+                        throw e;
+                    }
                 }
             }
         }
+        throwFirstWithTheRestSuppressed(failures);
+    }
+
+    private static void throwFirstWithTheRestSuppressed(List<RuntimeException> failures) {
+        if (failures.isEmpty()) {
+            return;
+        }
+        RuntimeException first = failures.get(0);
+        // The wrapped model may throw one instance twice, which addSuppressed refuses to add to itself
+        failures.stream().filter(failure -> failure != first).forEach(first::addSuppressed);
+        throw first;
     }
 
     /**
@@ -639,7 +674,7 @@ public final class ManualStartSubscriptionModel implements SubscriptionModel, Su
         return starting;
     }
 
-    private void forgetAfterAFailedStart(String subscriptionId, Registration.Starting starting, RuntimeException failure) {
+    private void forgetAfterAFailedStart(String subscriptionId, Registration.Starting starting, Throwable failure) {
         boolean[] forgotten = new boolean[1];
         registrations.computeIfPresent(subscriptionId, (id, existing) -> {
             if (!starting.equals(existing)) {
@@ -658,10 +693,10 @@ public final class ManualStartSubscriptionModel implements SubscriptionModel, Su
 
     // A failed start may still have left something in the wrapped model, so a cancel during it withdraws it before
     // the id is freed. The withdrawal's own failure is added to the failure of the start, which is the one thrown
-    private void withdrawIfCancelledDuringTheStart(String subscriptionId, Slot slot, RuntimeException failure) {
+    private void withdrawIfCancelledDuringTheStart(String subscriptionId, Slot slot, Throwable failure) {
         try {
             endCancelledStart(subscriptionId, slot, true);
-        } catch (RuntimeException withdrawal) {
+        } catch (Throwable withdrawal) {
             failure.addSuppressed(withdrawal);
         }
     }

@@ -811,7 +811,7 @@ class ManualStartSubscriptionModelTest {
     }
 
     @Test
-    void a_subscription_that_cannot_start_leaves_the_ones_after_it_registered() {
+    void a_subscription_that_cannot_start_does_not_keep_the_ones_after_it_from_starting() {
         RecordingSubscriptionModel delegate = new RecordingSubscriptionModel();
         ManualStartSubscriptionModel model = ManualStartSubscriptionModel.stoppedByDefault(delegate);
         model.subscribe("first", null, StartAt.now(), __ -> {
@@ -826,7 +826,7 @@ class ManualStartSubscriptionModelTest {
 
         assertThat(model.isRunning("first")).isTrue();
         assertThat(model.isPaused("second")).isTrue();
-        assertThat(model.isPaused("third")).isTrue();
+        assertThat(model.isRunning("third")).isTrue();
     }
 
     @Test
@@ -2020,6 +2020,180 @@ class ManualStartSubscriptionModelTest {
     }
 
     @Test
+    void start_true_goes_on_to_the_next_deferred_subscription_when_an_earlier_one_fails_to_start() {
+        RecordingSubscriptionModel delegate = new RecordingSubscriptionModel();
+        delegate.failSubscribeFor = "s1";
+        ManualStartSubscriptionModel model = ManualStartSubscriptionModel.stoppedByDefault(delegate);
+        model.subscribe("s1", null, StartAt.now(), __ -> {
+        });
+        model.subscribe("s2", null, StartAt.now(), __ -> {
+        });
+        model.subscribe("s3", null, StartAt.now(), __ -> {
+        });
+
+        Throwable startFailure = catchThrowable(() -> model.start(true));
+
+        SoftAssertions.assertSoftly(softly -> {
+            softly.assertThat(startFailure).as("start(true)").isInstanceOf(IllegalStateException.class);
+            softly.assertThat(model.isRunning("s2")).as("s2 is running").isTrue();
+            softly.assertThat(model.isRunning("s3")).as("s3 is running").isTrue();
+            softly.assertThat(model.isPaused("s1")).as("s1 is still registered").isTrue();
+        });
+        delegate.failSubscribeFor = null;
+        model.start(true);
+        assertThat(model.isRunning("s1")).as("s1 is running after a later start").isTrue();
+    }
+
+    @Test
+    void start_true_throws_the_first_start_failure_with_later_ones_suppressed() {
+        RecordingSubscriptionModel delegate = new RecordingSubscriptionModel();
+        delegate.failSubscribeFor = "s1";
+        delegate.alsoFailSubscribeFor = "s3";
+        ManualStartSubscriptionModel model = ManualStartSubscriptionModel.stoppedByDefault(delegate);
+        model.subscribe("s1", null, StartAt.now(), __ -> {
+        });
+        model.subscribe("s2", null, StartAt.now(), __ -> {
+        });
+        model.subscribe("s3", null, StartAt.now(), __ -> {
+        });
+        model.subscribe("s4", null, StartAt.now(), __ -> {
+        });
+
+        Throwable startFailure = catchThrowable(() -> model.start(true));
+
+        SoftAssertions.assertSoftly(softly -> {
+            softly.assertThat(startFailure).as("start(true)").isInstanceOf(IllegalStateException.class).hasMessage("Cannot subscribe s1");
+            softly.assertThat(startFailure.getSuppressed()).as("suppressed").extracting(Throwable::getMessage).containsExactly("Cannot subscribe s3");
+            softly.assertThat(model.isRunning("s2")).as("s2 is running").isTrue();
+            softly.assertThat(model.isRunning("s4")).as("s4 is running").isTrue();
+        });
+    }
+
+    @Test
+    void start_true_rethrows_an_error_at_once_with_earlier_start_failures_suppressed() {
+        RecordingSubscriptionModel delegate = new RecordingSubscriptionModel();
+        delegate.failSubscribeFor = "s1";
+        delegate.throwErrorFor = "s2";
+        ManualStartSubscriptionModel model = ManualStartSubscriptionModel.stoppedByDefault(delegate);
+        model.subscribe("s1", null, StartAt.now(), __ -> {
+        });
+        model.subscribe("s2", null, StartAt.now(), __ -> {
+        });
+        model.subscribe("s3", null, StartAt.now(), __ -> {
+        });
+
+        Throwable startFailure = catchThrowable(() -> model.start(true));
+
+        SoftAssertions.assertSoftly(softly -> {
+            softly.assertThat(startFailure).as("start(true)").isInstanceOf(AssertionError.class).hasMessage("Error while subscribing s2");
+            softly.assertThat(startFailure.getSuppressed()).as("suppressed").extracting(Throwable::getMessage).containsExactly("Cannot subscribe s1");
+            softly.assertThat(model.isRunning("s3")).as("s3 is running").isFalse();
+        });
+        delegate.failSubscribeFor = null;
+        delegate.throwErrorFor = null;
+        model.start(true);
+        assertThat(delegate.isRunning("s2")).as("s2 reached the wrapped model after a later start").isTrue();
+    }
+
+    @Test
+    void start_true_starts_the_subscription_again_after_an_error_from_the_wrapped_model_that_had_already_accepted_it() {
+        RecordingSubscriptionModel delegate = new RecordingSubscriptionModel();
+        delegate.parkOnSubscribe = true;
+        delegate.throwErrorOnResumeFor = "s1";
+        ManualStartSubscriptionModel model = ManualStartSubscriptionModel.stoppedByDefault(delegate);
+        model.subscribe("s1", null, StartAt.now(), __ -> {
+        });
+
+        Throwable startFailure = catchThrowable(() -> model.start(true));
+
+        assertThat(startFailure).as("first start(true)").isInstanceOf(AssertionError.class).hasMessage("Error while resuming s1");
+        delegate.throwErrorOnResumeFor = null;
+        model.start(true);
+        SoftAssertions.assertSoftly(softly -> {
+            softly.assertThat(model.isRunning("s1")).as("s1 is running").isTrue();
+            softly.assertThat(delegate.subscribeCalls).as("subscribes that reached the wrapped model").hasSize(1);
+        });
+    }
+
+    @Test
+    void subscribe_accepts_the_id_again_after_an_error_from_the_wrapped_model_while_running() {
+        RecordingSubscriptionModel delegate = new RecordingSubscriptionModel();
+        delegate.throwErrorFor = "s1";
+        ManualStartSubscriptionModel model = ManualStartSubscriptionModel.stoppedByDefault(delegate);
+        model.start(true);
+
+        Throwable subscribeFailure = catchThrowable(() -> model.subscribe("s1", null, StartAt.now(), __ -> {
+        }));
+
+        assertThat(subscribeFailure).as("first subscribe").isInstanceOf(AssertionError.class).hasMessage("Error while subscribing s1");
+        delegate.throwErrorFor = null;
+        assertThatCode(() -> model.subscribe("s1", null, StartAt.now(), __ -> {
+        })).as("later subscribe").doesNotThrowAnyException();
+        assertThat(model.isRunning("s1")).as("s1 is running").isTrue();
+    }
+
+    @Test
+    void start_true_throws_the_wrapped_model_failure_with_a_subscription_start_failure_suppressed() {
+        RecordingSubscriptionModel delegate = new RecordingSubscriptionModel();
+        delegate.failStart = true;
+        delegate.failSubscribeFor = "s1";
+        ManualStartSubscriptionModel model = ManualStartSubscriptionModel.stoppedByDefault(delegate);
+        model.subscribe("s1", null, StartAt.now(), __ -> {
+        });
+        model.subscribe("s2", null, StartAt.now(), __ -> {
+        });
+
+        Throwable startFailure = catchThrowable(() -> model.start(true));
+
+        SoftAssertions.assertSoftly(softly -> {
+            softly.assertThat(startFailure).as("start(true)").isInstanceOf(IllegalStateException.class).hasMessage("Cannot start the wrapped model");
+            softly.assertThat(startFailure.getSuppressed()).as("suppressed").extracting(Throwable::getMessage).containsExactly("Cannot subscribe s1");
+            softly.assertThat(model.isRunning("s2")).as("s2 is running").isTrue();
+        });
+    }
+
+    @Test
+    void start_true_starts_deferred_subscriptions_and_throws_the_wrapped_model_failure_when_it_fails_to_start() {
+        RecordingSubscriptionModel delegate = new RecordingSubscriptionModel();
+        delegate.failStart = true;
+        ManualStartSubscriptionModel model = ManualStartSubscriptionModel.stoppedByDefault(delegate);
+        model.subscribe("s1", null, StartAt.now(), __ -> {
+        });
+        model.subscribe("s2", null, StartAt.now(), __ -> {
+        });
+
+        Throwable startFailure = catchThrowable(() -> model.start(true));
+
+        SoftAssertions.assertSoftly(softly -> {
+            softly.assertThat(startFailure).as("start(true)").isInstanceOf(IllegalStateException.class).hasMessage("Cannot start the wrapped model");
+            softly.assertThat(model.isRunning()).as("model is running").isTrue();
+            softly.assertThat(model.isRunning("s1")).as("s1 is running").isTrue();
+            softly.assertThat(model.isRunning("s2")).as("s2 is running").isTrue();
+        });
+    }
+
+    @Test
+    void start_false_leaves_the_model_stopped_and_withholding_when_the_wrapped_model_fails_to_start() {
+        RecordingSubscriptionModel delegate = new RecordingSubscriptionModel();
+        delegate.failStart = true;
+        ManualStartSubscriptionModel model = ManualStartSubscriptionModel.stoppedByDefault(delegate);
+
+        Throwable startFailure = catchThrowable(() -> model.start(false));
+        model.subscribe("s1", null, StartAt.now(), __ -> {
+        });
+
+        SoftAssertions.assertSoftly(softly -> {
+            softly.assertThat(startFailure).as("start(false)").isInstanceOf(IllegalStateException.class).hasMessage("Cannot start the wrapped model");
+            softly.assertThat(model.isRunning()).as("model is running").isFalse();
+            softly.assertThat(model.isRunning("s1")).as("s1 is running").isFalse();
+            softly.assertThat(delegate.isRunning("s1")).as("s1 reached the wrapped model").isFalse();
+        });
+        delegate.failStart = false;
+        model.start(true);
+        assertThat(delegate.isRunning("s1")).as("s1 reached the wrapped model after a later start").isTrue();
+    }
+
+    @Test
     void start_true_throws_the_failure_to_withdraw_a_cancelled_subscription_and_keeps_its_id_reserved() throws Exception {
         CountDownLatch firstInstalled = new CountDownLatch(1);
         CountDownLatch releaseFirst = new CountDownLatch(1);
@@ -2321,9 +2495,13 @@ class ManualStartSubscriptionModelTest {
         boolean holdsALostStartPaused = false;
         boolean failNextSubscribe = false;
         boolean failNextResume = false;
+        boolean failStart = false;
         @Nullable CountDownLatch subscribeEntered = null;
         @Nullable CountDownLatch holdSubscribeUntil = null;
         @Nullable String failSubscribeFor = null;
+        @Nullable String alsoFailSubscribeFor = null;
+        @Nullable String throwErrorFor = null;
+        @Nullable String throwErrorOnResumeFor = null;
         @Nullable Checkpoint globalCheckpoint = null;
         boolean running = true;
         int stopCalls = 0;
@@ -2345,8 +2523,11 @@ class ManualStartSubscriptionModelTest {
                 failNextSubscribe = false;
                 throw new IllegalStateException("Cannot subscribe right now");
             }
-            if (subscriptionId.equals(failSubscribeFor)) {
+            if (subscriptionId.equals(failSubscribeFor) || subscriptionId.equals(alsoFailSubscribeFor)) {
                 throw new IllegalStateException("Cannot subscribe " + subscriptionId);
+            }
+            if (subscriptionId.equals(throwErrorFor)) {
+                throw new AssertionError("Error while subscribing " + subscriptionId);
             }
             holdAskedAtSubscribe.add(LostStartHold.isAsked());
             if (holdsALostStartPaused) {
@@ -2368,6 +2549,9 @@ class ManualStartSubscriptionModelTest {
             if (failNextResume) {
                 failNextResume = false;
                 throw new IllegalStateException("Cannot resume right now");
+            }
+            if (subscriptionId.equals(throwErrorOnResumeFor)) {
+                throw new AssertionError("Error while resuming " + subscriptionId);
             }
             if (!paused.remove(subscriptionId)) {
                 throw new IllegalArgumentException("Subscription " + subscriptionId + " is not paused");
@@ -2411,6 +2595,9 @@ class ManualStartSubscriptionModelTest {
             running = true;
             if (resumeSubscriptionsAutomatically) {
                 Set.copyOf(paused).forEach(this::resumeSubscription);
+            }
+            if (failStart) {
+                throw new IllegalStateException("Cannot start the wrapped model");
             }
         }
 
