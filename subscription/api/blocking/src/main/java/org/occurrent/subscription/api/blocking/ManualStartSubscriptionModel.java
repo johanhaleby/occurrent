@@ -464,6 +464,13 @@ public final class ManualStartSubscriptionModel implements SubscriptionModel, Su
 
     /**
      * Starts the wrapped model and, when resumeSubscriptionsAutomatically is true, starts the withheld subscriptions in the order they were registered. A subscription whose resumeSubscription call failed is already held paused by the wrapped model, so it comes up first, before the withheld ones.
+     * <p>
+     * A {@link RuntimeException} from the wrapped model's {@code start(boolean)}, or from a withheld subscription,
+     * doesn't stop the withheld ones from being tried. This model counts as started either way. Afterwards the first such
+     * exception is thrown with the later ones added as suppressed, so the wrapped model's comes first. A withheld
+     * subscription that failed to start stays registered unless it was cancelled meanwhile, so {@code start(true)} or
+     * {@link #resumeSubscription(String)} tries it again. An {@link Error} is thrown at once, with the earlier failures
+     * added as suppressed.
      *
      * @see SubscriptionModelLifeCycle#start(boolean)
      */
@@ -471,26 +478,45 @@ public final class ManualStartSubscriptionModel implements SubscriptionModel, Su
     public void start(boolean resumeSubscriptionsAutomatically) {
         // Unconditional, so a subscription the wrapped model has paused is resumed even when that model is already
         // running. Guarding on isRunning() was only ever working around a model that refused a second start.
-        delegate.start(resumeSubscriptionsAutomatically);
+        List<RuntimeException> failures = new ArrayList<>();
+        // A RuntimeException is collected, so a subscription the wrapped model can't resume doesn't block the deferred ones
+        try {
+            delegate.start(resumeSubscriptionsAutomatically);
+        } catch (RuntimeException e) {
+            failures.add(e);
+        }
         synchronized (stateLock) {
             state = State.RUNNING;
         }
         if (resumeSubscriptionsAutomatically) {
             // Nothing new can be stored as deferred once the transition above is taken, so this walk sees every
             // deferred registration, and a registration racing this method starts itself when it sees the running
-            // state. Fails on the first subscription that throws, leaving the rest registered. A subscription that
-            // asked for a lost start to be held and that a wrapped model held paused doesn't throw, so the walk goes
-            // on past it. A partially started model is the honest outcome, and swallowing the failure to start the
-            // others would hide a broken subscription. A subscription cancelled or replaced while the walk starts it,
-            // and withdrawn from the wrapped model, is no failure of its own, so startDeferred answers null and the
-            // walk goes on past it too, and the later ones still start. Every failure of the wrapped model or of a
-            // withdrawal stops the walk, whatever its type.
+            // state. A RuntimeException is collected and the walk goes on, so one faulty subscription doesn't block
+            // the ones registered after it.
             for (String subscriptionId : registrationOrder) {
                 if (registrations.get(subscriptionId) instanceof Registration.Deferred deferred) {
-                    startDeferred(subscriptionId, deferred);
+                    try {
+                        startDeferred(subscriptionId, deferred);
+                    } catch (RuntimeException e) {
+                        failures.add(e);
+                    } catch (Error e) {
+                        failures.forEach(e::addSuppressed);
+                        throw e;
+                    }
                 }
             }
         }
+        throwFirstWithTheRestSuppressed(failures);
+    }
+
+    private static void throwFirstWithTheRestSuppressed(List<RuntimeException> failures) {
+        if (failures.isEmpty()) {
+            return;
+        }
+        RuntimeException first = failures.get(0);
+        // The wrapped model may throw one instance twice, which addSuppressed refuses to add to itself
+        failures.stream().filter(failure -> failure != first).forEach(first::addSuppressed);
+        throw first;
     }
 
     /**
