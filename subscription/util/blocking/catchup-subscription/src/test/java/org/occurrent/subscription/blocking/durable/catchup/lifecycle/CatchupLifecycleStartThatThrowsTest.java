@@ -8,8 +8,13 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.occurrent.eventstore.api.dcb.DcbCriteria;
+import org.occurrent.eventstore.api.dcb.Tag;
+import org.occurrent.eventstore.inmemory.InMemoryEventStore;
+import org.occurrent.subscription.CatchupCannotResumeException;
 import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.CheckpointAwareCloudEvent;
+import org.occurrent.subscription.DcbSubscriptionFilter;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.UnknownSubscriptionException;
@@ -281,6 +286,41 @@ class CatchupLifecycleStartThatThrowsTest {
 
         // Then start(true) throws what the read of x threw, and w and y resume and deliver what is published after the start
         assertThat(thrown).as("what start(true) threw").isSameAs(readOfXFailed);
+        assertThat(model.isRunning()).as("whether the model runs after start(true)").isTrue();
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
+            assertThat(model.isRunning(W)).as("whether w runs").isTrue();
+            assertThat(model.isRunning(Y)).as("whether y runs").isTrue();
+        });
+        live.publish(new CheckpointAwareCloudEvent(cloudEvent("3"), new StringBasedCheckpoint("checkpoint-3")));
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
+            assertThat(idsDeliveredToW).as("the events w delivered after start(true)").containsExactly("3");
+            assertThat(idsDeliveredToY).as("the events y delivered after start(true)").containsExactly("3");
+        });
+    }
+
+    @Test
+    void a_start_true_of_a_composite_holding_one_paused_subscription_whose_checkpoint_cannot_be_resumed_resumes_the_others_and_throws_the_refusal() {
+        // Given w, x and y paused and the composite model stopped, x a DCB subscription whose stored checkpoint was
+        // stored by a catch-up that replays by time, which a DCB catch-up can't resume from
+        DcbCriteria criteria = DcbCriteria.tags(Tag.parse("name:1"));
+        model = new CatchupSubscriptionModel(new DurableSubscriptionModel(live, storage), history, new InMemoryEventStore(), criteria,
+                new CatchupSubscriptionModelConfig(100, useCheckpointStorage(storage)));
+        List<String> idsDeliveredToW = new CopyOnWriteArrayList<>();
+        List<String> idsDeliveredToY = new CopyOnWriteArrayList<>();
+        givenPaused(model, W, idsDeliveredToW);
+        model.subscribe(X, DcbSubscriptionFilter.filter(criteria), StartAt.now(), event -> {
+        });
+        await().atMost(Duration.ofSeconds(10)).until(() -> model.isRunning(X));
+        model.pauseSubscription(X);
+        givenPaused(model, Y, idsDeliveredToY);
+        model.stop();
+        storage.save(X, new StringBasedCheckpoint("position:time;v:2;at:2020-01-01T00:00:00Z"));
+
+        // When start(true) is made
+        Throwable thrown = catchThrowable(() -> model.start(true));
+
+        // Then start(true) throws the refusal of x, and w and y resume and deliver what is published after the start
+        assertThat(thrown).as("what start(true) threw").isInstanceOf(CatchupCannotResumeException.class).hasMessageContaining(X);
         assertThat(model.isRunning()).as("whether the model runs after start(true)").isTrue();
         await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
             assertThat(model.isRunning(W)).as("whether w runs").isTrue();

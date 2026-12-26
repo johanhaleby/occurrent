@@ -2174,8 +2174,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
 
     // Whether a resume of subscriptionId would replay, decided from what read read before the turn. One not read in time,
     // or whose read moved since, counts as one that would when this model may replay it, so start(true) resumes it one
-    // at a time, and reads it again then. A failed read or a StartAt function that throws counts as one that wouldn't,
-    // as if the subscription weren't there, so the walk asks every later one, and its own resume throws the failure
+    // at a time, and reads it again then. A failed read, a StartAt function that throws or a stored checkpoint this model
+    // can't resume from counts as one that wouldn't, as if the subscription weren't there, so the walk asks every later
+    // one, and its own resume throws the failure
     private boolean resumeWouldReplay(String subscriptionId, @Nullable ResumeRead read) {
         if (hasParkedReplay(subscriptionId)) {
             return false;
@@ -3555,7 +3556,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         return replayThatResumeRuns(subscriptionId, read, true);
     }
 
-    // Without throwsItsOwnFailure, a failed read of the stored position or a StartAt function that throws answers null
+    // Without throwsItsOwnFailure, a failed read of the stored position, a StartAt function that throws or a stored
+    // checkpoint this model can't resume from answers null
     private @Nullable ResumeReplay replayThatResumeRuns(String subscriptionId, ResumeRead read, boolean throwsItsOwnFailure) {
         Subscribed subscription = subscribed.get(subscriptionId);
         if (!mayReplayToResume(subscriptionId, subscription)) {
@@ -3587,7 +3589,15 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         if (stored == null) {
             return null;
         }
-        CatchupReplay replay = replayToResume(subscriptionId, subscription.filter(), subscription.startAt(), subscription.action(), stored);
+        CatchupReplay replay;
+        try {
+            replay = replayToResume(subscriptionId, subscription.filter(), subscription.startAt(), subscription.action(), stored);
+        } catch (Throwable cannotResume) {
+            if (throwsItsOwnFailure) {
+                throw cannotResume;
+            }
+            return null;
+        }
         return replay == null ? null : new ResumeReplay(replay, stored, subscription.cancelledReplayReturned());
     }
 
