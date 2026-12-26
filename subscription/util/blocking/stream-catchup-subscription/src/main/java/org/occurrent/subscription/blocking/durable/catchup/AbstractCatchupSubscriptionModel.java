@@ -3106,7 +3106,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 throw new SubscriptionAlreadyRunningException(subscriptionId);
             }
             // Under the claim, so a publisher still matching when a pause returned is seen here
-            refuseRepositionAcrossUnsettledWork(subscriptionId);
+            if (keepsUnsettledWork(subscriptionId)) {
+                throw unsettledWorkRefusal(subscriptionId, "at a new position");
+            }
             // Only one that runs, so an unknown or paused one reads as it did, also when this fails
             boolean marked = !readsAsPaused && running.getAsBoolean() && repositioning.add(subscriptionId);
             try {
@@ -3598,7 +3600,16 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             }
             return null;
         }
-        return replay == null ? null : new ResumeReplay(replay, stored, subscription.cancelledReplayReturned());
+        if (replay == null) {
+            return null;
+        }
+        if (keepsUnsettledWork(subscriptionId)) {
+            if (throwsItsOwnFailure) {
+                throw unsettledWorkRefusal(subscriptionId, "from the position a catch-up stored for it");
+            }
+            return null;
+        }
+        return new ResumeReplay(replay, stored, subscription.cancelledReplayReturned());
     }
 
     /**
@@ -3732,14 +3743,16 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         }
     }
 
-    // A reposition replays from a stored position, so work the live delegate's subscription still keeps in the process
-    // would run after events that came later
-    private void refuseRepositionAcrossUnsettledWork(String subscriptionId) {
+    // A replay from a stored position can hand the action events the live delegate's subscription still keeps, and
+    // recovering the hold then runs them after events that came later
+    private boolean keepsUnsettledWork(String subscriptionId) {
         Subscribed known = subscribed.get(subscriptionId);
         Subscription live = known == null ? null : known.live().get();
-        if (live != null && ForwardingSubscription.find(live, UnsettledWorkSubscription.class).map(UnsettledWorkSubscription::hasUnsettledWork).orElse(false)) {
-            throw new IllegalStateException("Cannot resume subscription '" + subscriptionId + "' at a new position while the live delegate's subscription holds an event or has admitted events it hasn't processed. Recover the hold, or wait for the events to be processed, first.");
-        }
+        return live != null && ForwardingSubscription.find(live, UnsettledWorkSubscription.class).map(UnsettledWorkSubscription::hasUnsettledWork).orElse(false);
+    }
+
+    private static IllegalStateException unsettledWorkRefusal(String subscriptionId, String resumedFrom) {
+        return new IllegalStateException("Cannot resume subscription '" + subscriptionId + "' " + resumedFrom + " while the live delegate's subscription holds an event or has admitted events it hasn't processed. Recover the hold, or wait for the events to be processed, first.");
     }
 
     /**

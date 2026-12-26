@@ -125,6 +125,68 @@ class StreamCatchupHeldEventOverADurableModelTest {
     }
 
     @Test
+    void a_resume_that_would_replay_a_held_event_from_the_stored_position_is_refused_until_the_hold_is_recovered() {
+        // Given
+        Subscription handle = subscribeAndHandOver();
+        holdTheNextEvent("held");
+        write("suffix");
+        catchup.pauseSubscription(ID);
+        storeAPositionACatchUpStoredBeforeTheHeldEvent();
+        failing.set(false);
+
+        // When
+        Throwable thrown = catchThrowable(() -> catchup.resumeSubscription(ID));
+
+        // Then
+        assertThat(thrown).as("what the resume that would replay threw").isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("from the position a catch-up stored for it");
+        assertThat(InMemorySubscription.holdOf(handle).orElseThrow().recover()).isEqualTo(InMemorySubscription.Recovery.ACCEPTED);
+        await().untilAsserted(() -> assertThat(delivered).contains("suffix"));
+        catchup.resumeSubscription(ID);
+        write("sentinel");
+        await().untilAsserted(() -> assertThat(delivered).contains("sentinel"));
+        assertThat(delivered).containsExactly("held", "suffix", "sentinel");
+    }
+
+    @Test
+    void a_start_that_would_replay_a_held_event_from_the_stored_position_throws_and_leaves_the_subscription_paused() {
+        // Given
+        // Subscribed first, since the helpers below read the hold of the latest subscription of the live model
+        CopyOnWriteArrayList<String> deliveredToTheOther = new CopyOnWriteArrayList<>();
+        Subscription other = catchup.subscribe("other", null, StartAt.now(), event -> deliveredToTheOther.add(event.getId()));
+        assertThat(other.waitUntilStarted(Duration.ofSeconds(10))).as("whether the other subscription started").isTrue();
+        Subscription handle = subscribeAndHandOver();
+        holdTheNextEvent("held");
+        write("suffix");
+        catchup.stop();
+        assertThat(catchup.isRunning("other")).as("whether the other subscription runs while the model is stopped").isFalse();
+        storeAPositionACatchUpStoredBeforeTheHeldEvent();
+        failing.set(false);
+
+        // When
+        Throwable thrown = catchThrowable(() -> catchup.start(true));
+
+        // Then
+        assertThat(thrown).as("what the start that would replay threw").isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("from the position a catch-up stored for it");
+        assertThat(catchup.isPaused(ID)).as("whether the refused subscription is still paused").isTrue();
+        assertThat(catchup.isRunning("other")).as("whether the other subscription runs after the start that threw").isTrue();
+        write("after-start");
+        await().untilAsserted(() -> assertThat(deliveredToTheOther).contains("after-start"));
+        assertThat(catchThrowable(() -> catchup.resumeSubscription(ID))).as("what the subscription's own resume threw")
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("from the position a catch-up stored for it");
+        assertThat(InMemorySubscription.holdOf(handle).orElseThrow().recover()).isEqualTo(InMemorySubscription.Recovery.ACCEPTED);
+        await().untilAsserted(() -> assertThat(delivered).contains("suffix"));
+        catchup.resumeSubscription(ID);
+        write("sentinel");
+        await().untilAsserted(() -> assertThat(delivered).contains("sentinel"));
+        assertThat(delivered).containsExactly("held", "suffix", "sentinel");
+        await().untilAsserted(() -> assertThat(deliveredToTheOther).contains("sentinel"));
+        assertThat(deliveredToTheOther).containsOnlyOnce("after-start");
+    }
+
+    @Test
     void a_resume_at_a_position_of_a_subscription_holding_an_event_is_refused_before_any_checkpoint_access() {
         // Given
         subscribeAndHandOver();
@@ -267,6 +329,11 @@ class StreamCatchupHeldEventOverADurableModelTest {
         failing.set(true);
         write(eventId);
         await().untilAsserted(() -> assertThat(live.subscription().hold()).as("the hold of the in-memory subscription").isPresent());
+    }
+
+    // Global position 2 is the "live" event of the handover, so a replay from it reads everything written after it
+    private void storeAPositionACatchUpStoredBeforeTheHeldEvent() {
+        storage.save(ID, GlobalCheckpoint.of(2));
     }
 
     private void write(String eventId) {
