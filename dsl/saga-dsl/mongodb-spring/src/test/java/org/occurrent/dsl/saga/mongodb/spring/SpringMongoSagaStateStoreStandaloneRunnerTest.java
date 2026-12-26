@@ -80,7 +80,6 @@ import java.util.function.Consumer;
 
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.awaitility.Awaitility.await;
@@ -441,41 +440,21 @@ class SpringMongoSagaStateStoreStandaloneRunnerTest {
     }
 
     @Test
-    void deleting_an_instance_on_a_standalone_server_removes_its_held_records_and_their_chunks_so_the_saga_starts() {
+    void deleting_an_instance_on_a_standalone_server_leaves_its_held_record_so_the_next_saga_start_refuses() {
         restoreAnInstanceHoldingAnEventFromBeforeItsStart();
-        restoreAChunkOfTheHeldRecord();
+        List<Document> recordsBefore = heldRecords();
 
         stateStore.delete(ORDER);
 
         assertAll(
                 () -> assertThat(mongoTemplate.getCollection(COLLECTION).countDocuments()).as("the instance is gone").isZero(),
-                () -> assertThat(heldRecords()).as("the held record is gone").isEmpty(),
-                () -> assertThat(heldChunks()).as("its chunk is gone").isZero()
+                () -> assertThat(heldRecords()).as("the held record is left as it was").isEqualTo(recordsBefore).hasSize(1)
         );
-        assertThatCode(this::runWithQuarantineAndKeepingOff).doesNotThrowAnyException();
-    }
-
-    @Test
-    void deleting_an_already_removed_instance_on_a_standalone_server_still_removes_its_held_records_and_their_chunks() {
-        restoreAnInstanceHoldingAnEventFromBeforeItsStart();
-        restoreAChunkOfTheHeldRecord();
-        assertThat(mongoTemplate.getCollection(COLLECTION).deleteMany(new Document()).getDeletedCount()).as("control: only the instance document is removed").isEqualTo(1);
-
-        stateStore.delete(ORDER);
-
-        assertAll(
-                () -> assertThat(heldRecords()).as("the held record is gone").isEmpty(),
-                () -> assertThat(heldChunks()).as("its chunk is gone").isZero()
-        );
-        assertThatCode(this::runWithQuarantineAndKeepingOff).doesNotThrowAnyException();
-    }
-
-    private void restoreAChunkOfTheHeldRecord() {
-        mongoTemplate.getCollection(COLLECTION + "_skipped_input_chunks").insertOne(new Document("sagaId", ORDER).append("quarantineId", "held").append("seq", 0L));
-    }
-
-    private long heldChunks() {
-        return mongoTemplate.getCollection(COLLECTION + "_skipped_input_chunks").countDocuments();
+        assertThatThrownBy(this::runWithQuarantineAndKeepingOff)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("record with quarantineId \"held\" in <sagaCollection>_skipped_inputs, and its sagaId names the affected instance")
+                .hasMessageContaining("delete each affected instance by hand, together with its records with quarantineId \"held\" and their chunks in <sagaCollection>_skipped_input_chunks")
+                .hasMessageContaining("Restart only once no record with quarantineId \"held\" is left");
     }
 
     @Test

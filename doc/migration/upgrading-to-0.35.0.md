@@ -2391,9 +2391,10 @@ hand, which loses the events it holds.
 
 A saga with quarantine and keeping both off refuses to start on the standalone server while this query finds a record,
 with an `IllegalStateException`. The `sagaId` of each record names an affected instance. Move the data back to a replica
-set and apply the events there, or delete those instances together with their held records and chunks, as the
-[quarantined saga instance runbook](../runbooks/quarantined-saga-instance.md#preventing-the-next-one) describes. Restart
-only once the query finds nothing.
+set and apply the events there, or stop every saga writer and delete those instances together with their held records
+and chunks, as the
+[quarantined saga instance runbook](../runbooks/quarantined-saga-instance.md#preventing-the-next-one) describes. The Java
+`delete(sagaId)` doesn't remove held records on a standalone server. Restart only once the query finds nothing.
 
 `SagaSubscription.release(sagaId)` throws an `IllegalStateException` on the standalone server before it reads or writes
 anything, so it dispatches none of the held inputs' commands there. The timer poller doesn't replay an instance marked

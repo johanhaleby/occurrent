@@ -625,7 +625,8 @@ A standalone server has no transactions, and it writes no record under either id
 The commands remove the same document as the Java call, since the instance is one document keyed by its saga id. From
 0.35.0 both also delete the records of the inputs the instance skipped, under the quarantine id the instance had, the
 records of the events it held before its start event, under `quarantineId: "held"`, and their chunks. On a standalone
-server the Java call throws for an instance that has a quarantine id, so use the commands there for such an instance.
+server the Java call doesn't remove the held records, and it throws for an instance that has a quarantine id. If there
+are held records, stop every saga writer and use the commands instead of the call.
 
 Don't delete the records by saga id alone. An event can start a new instance with the same saga id after the delete,
 and when that instance is quarantined, its records are kept under a quarantine id of its own. A delete by saga id
@@ -733,13 +734,11 @@ db.getCollection("saga-order-fulfilment_skipped_inputs").distinct("sagaId", { qu
 ```
 
 The way to keep the events is to move the data back to a replica set and apply them there, as above. If you can't,
-delete each of those instances, which loses the events it holds. The Java `delete(sagaId)` removes an instance that has
-no quarantine id, together with its held records and their chunks. It also removes the records and chunks of an id whose
-instance is already gone. For an instance that has a quarantine id it throws on a standalone server, so run
-`removeInstance(db)` from step 6 with `sagaId` set to that id.
+delete each of those instances, which loses the events it holds. Stop every saga writer, then run `removeInstance(db)`
+from step 6 with `sagaId` set to each id. The Java `delete(sagaId)` doesn't remove held records on a standalone server.
 
-If you have no store bean to call `delete(sagaId)` on, run `removeInstance(db)` for each id. It removes nothing for an
-id whose instance is already gone, so delete those records and chunks by themselves:
+`removeInstance(db)` removes nothing for an id whose instance is already gone, so delete those records and chunks by
+themselves:
 
 ```javascript
 db.getCollection("saga-order-fulfilment_skipped_inputs").deleteMany({ sagaId: "order-4711", quarantineId: "held" })
