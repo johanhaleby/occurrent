@@ -359,8 +359,19 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
     }
 
     /**
-     * Subscribes {@code subscriptionId} from {@code startAt}. When the oplog no longer reaches back to the
-     * subscription's position, no history loss listener takes it over and
+     * Subscribes {@code subscriptionId} from {@code startAt}. Its {@link Subscription#waitUntilStarted()} completes
+     * once the change stream has opened. For a checkpoint of the past it also waits for
+     * {@link #canResumeFrom(Checkpoint)} to answer {@code true}.
+     * <p>
+     * Only the first start after a subscribe or a resume asks, and a change stream the subscription reopens after that
+     * start doesn't. A failed ask, and an open that fails for any reason except lost history, count as a start too. When
+     * the driver's cursor can't be read, the model doesn't ask.
+     * <p>
+     * When the answer is {@code false}, the wait stays open until the change stream fails because the history is lost. A
+     * history loss listener that takes the subscription over then completes the wait, and so does the restart from now
+     * when {@code restartSubscriptionsOnChangeStreamHistoryLost} is {@code true}.
+     * <p>
+     * When the oplog no longer reaches back to the subscription's position, no history loss listener takes it over and
      * {@code restartSubscriptionsOnChangeStreamHistoryLost} is {@code false}, the subscription ends and frees its id.
      * Its {@link Subscription#waitUntilStarted()} then fails with {@link HistoryLostException}, also when it had
      * already started, and {@link HistoryLostException#lostFrom()} is the position the subscription had reached. A
@@ -612,6 +623,10 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
                     run.move(currentStartAt, restartedAt);
                     // The present is past every event acknowledged at the position left behind
                     internalSubscription.acknowledged.set(null);
+                    // Started once the restart is decided, as with a listener's take-over, so a present the restart can't
+                    // read ends the run without failing the wait. After presentAt, so what a caller writes once the wait
+                    // completes is past it
+                    run.markStarted();
                 }, opening))))
                 .onErrorMap(opening::lostItsHistory, throwable -> historyLostOrItself(throwable, currentStartAt.get(), run.openedAt()))
                 .onErrorMap(StartPositionRefused.class, refused -> refused.refusal);
@@ -628,21 +643,37 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         AtomicReference<StartAt> currentStartAt = internalSubscription.currentStartAt;
         // concatMap can buffer several documents ahead of a slow action, so the position moves only once the action's
         // Mono has completed, and a pause, a cancel or a restart delivers again at most the event in hand
-        return changeStream(internalSubscription.subscriptionId, internalSubscription.filter, currentStartAt, internalSubscription.presentAt, internalSubscription.recordedUntilRead, internalSubscription.refusedResumeTokens, run::whileOpen, (expected, pinned) -> run.compareAndMove(currentStartAt, expected, pinned), run::openedAt, __ -> internalSubscription.changeStreamOpened(run), run::opened, opening,
+        return changeStream(internalSubscription.subscriptionId, internalSubscription.filter, currentStartAt, internalSubscription.presentAt, internalSubscription.recordedUntilRead, internalSubscription.refusedResumeTokens, run::whileOpen, (expected, pinned) -> run.compareAndMove(currentStartAt, expected, pinned), run::openedAt, __ -> internalSubscription.changeStreamOpened(run), run::markStarted, opening,
                         restartPositionStore(internalSubscription, run))
                 .concatMap(cloudEvent -> run.step(() -> deliver(internalSubscription, run, cloudEvent)));
     }
 
     private Flux<Void> readsWithQuietPositions(InternalSubscription internalSubscription, Run run, Opening opening) {
         AtomicReference<StartAt> currentStartAt = internalSubscription.currentStartAt;
-        return openingPosition(currentStartAt, internalSubscription.presentAt, internalSubscription.refusedResumeTokens, (expected, pinned) -> run.compareAndMove(currentStartAt, expected, pinned), (openedAt, __) -> {
+        AtomicBoolean openedAtThePresent = new AtomicBoolean();
+        return openingPosition(currentStartAt, internalSubscription.presentAt, internalSubscription.refusedResumeTokens, (expected, pinned) -> run.compareAndMove(currentStartAt, expected, pinned), (openedAt, atThePresent) -> {
                     run.openedAt(openedAt);
                     opening.opened(openedAt);
+                    openedAtThePresent.set(atThePresent);
                 }, restartPositionStore(internalSubscription, run))
-                .flatMapMany(position -> Flux.usingWhen(
-                        cursorAt(position, internalSubscription.filter, opening).doOnNext(__ -> internalSubscription.changeStreamOpened(run)).doOnSubscribe(__ -> run.opened()),
-                        cursor -> Mono.defer(() -> nextBatch(internalSubscription, run, cursor, opening)).repeat(),
-                        cursor -> Mono.fromRunnable(cursor::close)))
+                .flatMapMany(position -> {
+                    boolean asks = asksWhetherItCanResume(run, position, openedAtThePresent.get());
+                    return Flux.usingWhen(
+                            cursorAt(position, internalSubscription.filter, opening).doOnNext(__ -> internalSubscription.changeStreamOpened(run))
+                                    .doOnSubscribe(__ -> {
+                                        if (!asks) {
+                                            run.markStarted();
+                                        }
+                                    })
+                                    .doOnError(throwable -> {
+                                        if (asks && !MongoCommons.isChangeStreamHistoryLost(throwable)) {
+                                            run.markStarted();
+                                        }
+                                    }),
+                            cursor -> (asks ? startedIfItCanResume(run, position) : Mono.<Void>empty())
+                                    .thenMany(Mono.defer(() -> nextBatch(internalSubscription, run, cursor, opening)).repeat()),
+                            cursor -> Mono.fromRunnable(cursor::close));
+                })
                 .doOnError(throwable -> opening.boundTrackedPosition(throwable, (expected, bounded) -> run.compareAndMove(currentStartAt, expected, bounded)))
                 .onErrorMap(throwable -> opening.refusedResumeTokenOrItself(internalSubscription.subscriptionId, throwable, internalSubscription.refusedResumeTokens))
                 .onErrorResume(DriverChangeStreamCursor.Unavailable.class, unavailable -> {
@@ -651,6 +682,27 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
                     }
                     return readsAhead(internalSubscription, run, opening);
                 });
+    }
+
+    // The aggregate opens with no batch, so a position whose history is gone fails only the first getMore, which the
+    // driver hands back only with an event. So a run that hasn't started asks MongoDB once it opens at a change stream
+    // position of the past. Any other open starts the run as the cursor is subscribed to, and a catch-up position is
+    // refused before it gets here until a change stream has opened
+    private static boolean asksWhetherItCanResume(Run run, StartAt position, boolean atThePresent) {
+        return !atThePresent && position instanceof StartAt.StartAtCheckpoint && !MongoCommons.isCatchupPosition(position) && !run.markedStarted();
+    }
+
+    // For a lost history the start waits for the failing getMore. A failed ask, like an open that fails for another
+    // reason, counts the run as started, as it did before it asked
+    private Mono<Void> startedIfItCanResume(Run run, StartAt position) {
+        return canResumeFrom(((StartAt.StartAtCheckpoint) position).checkpoint)
+                .onErrorReturn(true)
+                .doOnNext(canResume -> {
+                    if (canResume) {
+                        run.markStarted();
+                    }
+                })
+                .then();
     }
 
     // Getting the collection is part of opening the change stream, so what it throws counts as raised by the cursor too.
@@ -886,8 +938,10 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
                 throw e;
             }
             // "Started" only means the change stream Flux was subscribed to, not that the server acknowledged
-            // the command and the cursor is positioned. Weaker than NativeMongoSubscriptionModel's latch,
-            // which only fires after that round trip completes.
+            // the command and the cursor is positioned, since the Flux gives no signal for a read that returns no
+            // events. Weaker than NativeMongoSubscriptionModel's latch, which only fires after that round trip
+            // completes, and than readsWithQuietPositions, which asks MongoDB whether it can resume before a run first
+            // starts at a position of the past.
             return changeStream
                     .doOnError(opening::raisedByCursor)
                     .doOnSubscribe(subscription -> onSubscribe.run())
@@ -1046,6 +1100,8 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         if (takeOver == null) {
             return false;
         }
+        // Before the pause closes the run, since the subscription has started once a listener holds it
+        run.markStarted();
         Run paused;
         synchronized (this) {
             paused = isCurrent(internalSubscription, run) ? pause(subscriptionId) : null;
@@ -1721,6 +1777,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         private boolean hasEnded;
         private volatile @Nullable OpenedAt openedAt;
         private volatile @Nullable HistoryLostException historyLost;
+        private volatile boolean markedStarted;
 
         // A lost history the run ended on is reported ahead of a start signalled before it
         Mono<Void> started() {
@@ -1758,13 +1815,17 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
             }
         }
 
-        // The change stream was subscribed to
-        // Not for a run a pause or a cancel closed before its change stream was subscribed to, since that subscription
-        // has to be resumed or subscribed again before it reads
-        void opened() {
+        // Counts the run as started. Not for a run a pause or a cancel closed first, since that subscription has to be
+        // resumed or subscribed again before it reads
+        void markStarted() {
             if (notClosed()) {
+                markedStarted = true;
                 started.tryEmitEmpty();
             }
+        }
+
+        boolean markedStarted() {
+            return markedStarted;
         }
 
         // Where the run last opened the change stream
