@@ -4305,7 +4305,7 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
                 if (stoppedByUser.get() && !mayRunWhileStopped.contains(key)) {
                     giveUpTheRegistration(beingMade);
                 } else if (beingMade.registered && hasLock(subscriptionId, key.subscriberId())) {
-                    competingConsumerStrategy.releaseCompetingConsumer(subscriptionId, key.subscriberId());
+                    giveUpOnceDrained(key, () -> competingConsumerStrategy.releaseCompetingConsumer(subscriptionId, key.subscriberId()));
                 }
             } catch (Exception e) {
                 // Exception, since a lease strategy written in Kotlin can throw a checked exception

@@ -377,6 +377,73 @@ class CompetingConsumerStopFromAReplayActionOverCatchupTest {
 
     @Test
     @Timeout(60)
+    void a_shutdown_from_a_replay_action_while_the_subscribe_call_is_still_in_progress_hands_the_lease_on_only_once_the_action_has_returned() throws InterruptedException {
+        // Given two nodes that share one lease and one checkpoint storage, where the first node's subscribe call is held after it has started the replay
+        // until shutdown() has begun to shut the catch-up model down, and that shutdown is held until the subscribe call has paused the replay
+        CountDownLatch firstHasStartedTheReplay = new CountDownLatch(1);
+        CountDownLatch catchupShutdownBegun = new CountDownLatch(1);
+        CountDownLatch subscribeHasPausedOrEnded = new CountDownLatch(1);
+        SharedLease lease = new SharedLease();
+        Runnable notYetWatched = lease.whenGivenUp;
+        InMemoryCheckpointStorage storage = new InMemoryCheckpointStorage();
+        ActionThatShutsDown action = new ActionThatShutsDown();
+        CatchupSubscriptionModelConfig whosePositionSaveIsHeldOpen = new CatchupSubscriptionModelConfig(100, CheckpointStorageConfig.useCheckpointStorage(storage)
+                .andPersistCheckpointDuringCatchupPhaseWhen(event -> {
+                    action.holdThePositionSave();
+                    return true;
+                }));
+        CatchupSubscriptionModelConfig whosePositionIsSavedAtOnce = new CatchupSubscriptionModelConfig(100, CheckpointStorageConfig.useCheckpointStorage(storage)
+                .andPersistCheckpointDuringCatchupPhaseWhen(event -> true));
+        Node first = new Node("node-1", lease, inMemory -> new StreamCatchupSubscriptionModel(new DrainingLiveModel(inMemory), new History(1), whosePositionSaveIsHeldOpen) {
+            @Override
+            public Subscription resumeSubscription(String subscriptionId) {
+                // The competing consumer model starts the replay by resuming the subscription it made paused
+                Subscription resumed = super.resumeSubscription(subscriptionId);
+                firstHasStartedTheReplay.countDown();
+                ActionThatShutsDown.awaitUninterruptedly(catchupShutdownBegun);
+                await().atMost(Duration.ofSeconds(20)).until(() -> lease.whenGivenUp != notYetWatched);
+                return resumed;
+            }
+
+            @Override
+            public void pauseSubscription(String subscriptionId) {
+                try {
+                    super.pauseSubscription(subscriptionId);
+                } finally {
+                    subscribeHasPausedOrEnded.countDown();
+                }
+            }
+
+            @Override
+            public void shutdown() {
+                catchupShutdownBegun.countDown();
+                ActionThatShutsDown.awaitUninterruptedly(subscribeHasPausedOrEnded);
+                super.shutdown();
+            }
+        });
+        Node second = new Node("node-2", lease, 1, DrainingLiveModel::new, whosePositionIsSavedAtOnce);
+        nodes.add(first);
+        nodes.add(second);
+
+        // When the first node's replay action shuts the first node down while the subscribe call is still in progress
+        Thread subscribing = new Thread(() -> {
+            try {
+                first.competing.subscribe(first.name, ID, null, StartAtTime.beginningOfTime(), event -> action.handle(first, event));
+            } finally {
+                subscribeHasPausedOrEnded.countDown();
+            }
+        }, "node-1-subscribing");
+        subscribing.setDaemon(true);
+        subscribing.start();
+        assertThat(firstHasStartedTheReplay.await(20, TimeUnit.SECONDS)).as("whether the first node's subscribe call started the replay").isTrue();
+        second.competing.subscribe(second.name, ID, null, StartAtTime.beginningOfTime(), action.recordingDeliveriesOf(second));
+
+        // Then
+        action.assertThatTheLeaseIsHandedOnOnlyOnceTheDeliveryHasEnded(lease, storage, first, second);
+    }
+
+    @Test
+    @Timeout(60)
     void a_shutdown_from_the_action_of_a_live_delivery_returns_at_once_and_hands_the_lease_on_only_once_the_action_has_returned_and_its_position_is_stored() throws InterruptedException {
         // Given two nodes without history that share one lease and one checkpoint storage, over live models that count a delivery as under way until its position is stored
         SharedLease lease = new SharedLease();
@@ -458,7 +525,7 @@ class CompetingConsumerStopFromAReplayActionOverCatchupTest {
             letThePositionBeSaved.countDown();
             boolean handedOn = waitUpTo(AT_ONCE, () -> lease.hasLock(ID, second.name));
 
-            assertAll(
+            assertAll("lease releases: " + lease.releases,
                     () -> assertThat(shutdownThrew.get()).as("what shutdown() threw when called from the action").isNull(),
                     () -> assertThat(shutdownTook.get()).as("how long shutdown() took to return to the action").isLessThan(AT_ONCE),
                     () -> assertThat(actionHasReturned).as("whether the action returned").isTrue(),
@@ -497,8 +564,12 @@ class CompetingConsumerStopFromAReplayActionOverCatchupTest {
         }
 
         private Node(String name, CompetingConsumerStrategy strategy, int events, Function<InMemorySubscriptionModel, LiveModel> liveModel, CatchupSubscriptionModelConfig config) {
+            this(name, strategy, inMemory -> new StreamCatchupSubscriptionModel(liveModel.apply(inMemory), new History(events), config));
+        }
+
+        private Node(String name, CompetingConsumerStrategy strategy, Function<InMemorySubscriptionModel, StreamCatchupSubscriptionModel> catchupModel) {
             this.name = name;
-            this.catchup = new StreamCatchupSubscriptionModel(liveModel.apply(inMemory), new History(events), config);
+            this.catchup = catchupModel.apply(inMemory);
             this.competing = new CompetingConsumerSubscriptionModel(catchup, strategy);
         }
 
@@ -573,8 +644,7 @@ class CompetingConsumerStopFromAReplayActionOverCatchupTest {
             if (!holders.remove(subscriptionId, subscriberId)) {
                 return;
             }
-            releases.add(new Release(subscriberId, System.nanoTime(), Thread.currentThread().getName()));
-            whenGivenUp.run();
+            releases.add(new Release(subscriberId, System.nanoTime(), Thread.currentThread().getName()));            whenGivenUp.run();
             String next = waiting.getOrDefault(subscriptionId, new ArrayDeque<>()).poll();
             if (next != null) {
                 holders.put(subscriptionId, next);
