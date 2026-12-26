@@ -18,10 +18,12 @@ package org.occurrent.subscription.api.blocking;
 
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
+import org.assertj.core.api.SoftAssertions;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
+import org.occurrent.subscription.DuplicateSubscriptionIdException;
 import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.CheckpointWriteCondition;
 import org.occurrent.subscription.CheckpointWriteConditionNotFulfilledException;
@@ -1674,6 +1676,343 @@ class ManualStartSubscriptionModelTest {
         };
     }
 
+    @Test
+    void a_cancelled_subscribe_that_unwinds_late_leaves_a_replacement_with_the_same_id_alone() throws Exception {
+        CountDownLatch firstInstalled = new CountDownLatch(1);
+        CountDownLatch releaseFirst = new CountDownLatch(1);
+        CountDownLatch replacementInstalled = new CountDownLatch(1);
+        CountDownLatch replacementInstalledOrRefused = new CountDownLatch(1);
+        CountDownLatch releaseReplacement = new CountDownLatch(1);
+        AtomicInteger cancelsBeforeReplacementInstalled = new AtomicInteger();
+        List<CloudEvent> receivedByFirst = new CopyOnWriteArrayList<>();
+        List<CloudEvent> receivedByReplacement = new CopyOnWriteArrayList<>();
+        Consumer<CloudEvent> firstAction = receivedByFirst::add;
+        Consumer<CloudEvent> replacementAction = receivedByReplacement::add;
+
+        CancellingSubscriptionModel delegate = new CancellingSubscriptionModel();
+        delegate.afterInstall = action -> {
+            if (action == firstAction) {
+                firstInstalled.countDown();
+                awaitOrFail(releaseFirst);
+            } else {
+                cancelsBeforeReplacementInstalled.set(delegate.cancelCalls.size());
+                replacementInstalled.countDown();
+                replacementInstalledOrRefused.countDown();
+                awaitOrFail(releaseReplacement);
+            }
+        };
+        ManualStartSubscriptionModel model = ManualStartSubscriptionModel.stoppedByDefault(delegate);
+        model.start(true);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            Future<Subscription> first = pool.submit(() -> model.subscribe(SUBSCRIPTION_ID, null, StartAt.now(), firstAction));
+            awaitOrFail(firstInstalled);
+            model.cancelSubscription(SUBSCRIPTION_ID);
+
+            Future<Optional<Subscription>> earlyReplacement = pool.submit(() -> {
+                try {
+                    return Optional.of(model.subscribe(SUBSCRIPTION_ID, null, StartAt.now(), replacementAction));
+                } catch (DuplicateSubscriptionIdException e) {
+                    replacementInstalledOrRefused.countDown();
+                    return Optional.empty();
+                }
+            });
+            awaitOrFail(replacementInstalledOrRefused);
+            boolean refusedWhileFirstWasUnwinding = replacementInstalled.getCount() != 0;
+
+            releaseFirst.countDown();
+            awaitReturnOrThrow(first);
+
+            Subscription replacement;
+            if (refusedWhileFirstWasUnwinding) {
+                Future<Subscription> retry = pool.submit(() -> model.subscribe(SUBSCRIPTION_ID, null, StartAt.now(), replacementAction));
+                awaitOrFail(replacementInstalled);
+                releaseReplacement.countDown();
+                replacement = retry.get(10, TimeUnit.SECONDS);
+            } else {
+                releaseReplacement.countDown();
+                replacement = earlyReplacement.get(10, TimeUnit.SECONDS).orElseThrow();
+            }
+            CloudEvent event = cloudEvent("1");
+            delegate.feed(event);
+
+            SoftAssertions.assertSoftly(softly -> {
+                softly.assertThat(delegate.cancelCalls.subList(cancelsBeforeReplacementInstalled.get(), delegate.cancelCalls.size()))
+                        .as("cancels reaching the wrapped model after the replacement was installed there")
+                        .isEmpty();
+                softly.assertThat(delegate.resumeCalls).as("resumes reaching the wrapped model").isEmpty();
+                softly.assertThat(model.isRunning(SUBSCRIPTION_ID)).as("the replacement is running").isTrue();
+                softly.assertThat(replacement.waitUntilStarted(ofSeconds(1))).as("the replacement's handle reports it started").isTrue();
+                softly.assertThat(receivedByReplacement).as("events received by the replacement").containsExactly(event);
+                softly.assertThat(receivedByFirst).as("events received by the cancelled subscription").isEmpty();
+            });
+        } finally {
+            releaseFirst.countDown();
+            releaseReplacement.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    // The cancelled call may return or throw, either way it has finished unwinding
+    private static void awaitReturnOrThrow(Future<?> call) throws InterruptedException, TimeoutException {
+        try {
+            call.get(10, TimeUnit.SECONDS);
+        } catch (ExecutionException ignored) {
+        }
+    }
+
+    @Test
+    void a_subscription_cancelled_while_start_is_starting_it_is_never_resumed_or_cancelled_on_behalf_of_a_replacement() throws Exception {
+        CountDownLatch firstInstalled = new CountDownLatch(1);
+        CountDownLatch releaseFirst = new CountDownLatch(1);
+        AtomicInteger cancelsBeforeReplacementInstalled = new AtomicInteger();
+        List<CloudEvent> receivedByFirst = new CopyOnWriteArrayList<>();
+        List<CloudEvent> receivedByReplacement = new CopyOnWriteArrayList<>();
+        Consumer<CloudEvent> firstAction = receivedByFirst::add;
+        Consumer<CloudEvent> replacementAction = receivedByReplacement::add;
+        CancellingSubscriptionModel delegate = new CancellingSubscriptionModel();
+        delegate.running = false;
+        delegate.parkOnSubscribe = true;
+        delegate.afterInstall = action -> {
+            if (action == firstAction) {
+                firstInstalled.countDown();
+                awaitOrFail(releaseFirst);
+            } else {
+                cancelsBeforeReplacementInstalled.set(delegate.cancelCalls.size());
+            }
+        };
+        ManualStartSubscriptionModel model = ManualStartSubscriptionModel.stoppedByDefault(delegate);
+        model.subscribe(SUBSCRIPTION_ID, null, StartAt.now(), firstAction);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            Future<?> start = pool.submit(() -> model.start(true));
+            awaitOrFail(firstInstalled);
+            model.cancelSubscription(SUBSCRIPTION_ID);
+            delegate.parkOnSubscribe = false;
+
+            Future<Subscription> earlyReplacement = pool.submit(() -> model.subscribe(SUBSCRIPTION_ID, null, StartAt.now(), replacementAction));
+            Throwable refusal = catchThrowable(() -> earlyReplacement.get(10, TimeUnit.SECONDS));
+            releaseFirst.countDown();
+            awaitReturnOrThrow(start);
+
+            assertThat(refusal).as("subscribe of the same id while the cancelled start is in flight")
+                    .isInstanceOf(ExecutionException.class)
+                    .hasCauseInstanceOf(DuplicateSubscriptionIdException.class)
+                    .hasMessageContaining("withdrawn");
+            model.subscribe(SUBSCRIPTION_ID, null, StartAt.now(), replacementAction);
+            CloudEvent event = cloudEvent("1");
+            delegate.feed(event);
+
+            SoftAssertions.assertSoftly(softly -> {
+                softly.assertThat(delegate.resumeCalls).as("resumes reaching the wrapped model").isEmpty();
+                softly.assertThat(delegate.cancelCalls.subList(cancelsBeforeReplacementInstalled.get(), delegate.cancelCalls.size()))
+                        .as("cancels reaching the wrapped model after the replacement was installed there")
+                        .isEmpty();
+                softly.assertThat(receivedByReplacement).as("events received by the replacement").containsExactly(event);
+                softly.assertThat(receivedByFirst).as("events received by the cancelled subscription").isEmpty();
+            });
+        } finally {
+            releaseFirst.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void the_handle_of_a_deferred_registration_follows_that_registration_and_not_a_later_one_with_the_same_id() {
+        CancellingSubscriptionModel delegate = new CancellingSubscriptionModel();
+        ManualStartSubscriptionModel model = ManualStartSubscriptionModel.stoppedByDefault(delegate);
+        Subscription handle = model.subscribe(SUBSCRIPTION_ID, null, StartAt.now(), __ -> {
+        });
+        boolean startedWhileDeferred = handle.waitUntilStarted(ofSeconds(1));
+
+        model.resumeSubscription(SUBSCRIPTION_ID);
+        boolean startedOnceResumed = handle.waitUntilStarted(ofSeconds(1));
+        model.cancelSubscription(SUBSCRIPTION_ID);
+        boolean startedOnceCancelled = handle.waitUntilStarted(ofSeconds(1));
+        model.start(true);
+        Subscription replacement = model.subscribe(SUBSCRIPTION_ID, null, StartAt.now(), __ -> {
+        });
+
+        SoftAssertions.assertSoftly(softly -> {
+            softly.assertThat(startedWhileDeferred).as("handle while deferred").isFalse();
+            softly.assertThat(startedOnceResumed).as("handle once its registration is live").isTrue();
+            softly.assertThat(startedOnceCancelled).as("handle once cancelled").isFalse();
+            softly.assertThat(handle.waitUntilStarted(ofSeconds(1))).as("handle once a replacement is live").isFalse();
+            softly.assertThat(replacement.waitUntilStarted(ofSeconds(1))).as("the replacement's handle").isTrue();
+        });
+    }
+
+    @Test
+    void a_cancel_the_wrapped_model_refuses_keeps_the_id_reserved_until_a_later_cancel_succeeds() {
+        CancellingSubscriptionModel delegate = new CancellingSubscriptionModel();
+        ManualStartSubscriptionModel model = ManualStartSubscriptionModel.stoppedByDefault(delegate);
+        model.start(true);
+        model.subscribe(SUBSCRIPTION_ID, null, StartAt.now(), __ -> {
+        });
+        delegate.failNextCancel = true;
+
+        Throwable cancelFailure = catchThrowable(() -> model.cancelSubscription(SUBSCRIPTION_ID));
+        Throwable refusal = catchThrowable(() -> model.subscribe(SUBSCRIPTION_ID, null, StartAt.now(), __ -> {
+        }));
+        model.cancelSubscription(SUBSCRIPTION_ID);
+        Throwable afterSecondCancel = catchThrowable(() -> model.subscribe(SUBSCRIPTION_ID, null, StartAt.now(), __ -> {
+        }));
+
+        SoftAssertions.assertSoftly(softly -> {
+            softly.assertThat(cancelFailure).as("the failing cancel").isInstanceOf(IllegalStateException.class).hasMessage("Cannot cancel right now");
+            softly.assertThat(refusal).as("subscribe while the wrapped model still has it")
+                    .isInstanceOf(DuplicateSubscriptionIdException.class)
+                    .hasMessageContaining("withdrawn");
+            softly.assertThat(afterSecondCancel).as("subscribe after the cancel succeeded").isNull();
+        });
+    }
+
+    @Test
+    void a_withdrawal_refused_after_a_cancelled_start_keeps_the_id_reserved_until_a_later_cancel_succeeds() throws Exception {
+        CountDownLatch firstInstalled = new CountDownLatch(1);
+        CountDownLatch releaseFirst = new CountDownLatch(1);
+        Consumer<CloudEvent> firstAction = __ -> {
+        };
+        CancellingSubscriptionModel delegate = new CancellingSubscriptionModel();
+        delegate.afterInstall = action -> {
+            if (action == firstAction) {
+                firstInstalled.countDown();
+                awaitOrFail(releaseFirst);
+            }
+        };
+        ManualStartSubscriptionModel model = ManualStartSubscriptionModel.stoppedByDefault(delegate);
+        model.start(true);
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        try {
+            Future<Subscription> first = pool.submit(() -> model.subscribe(SUBSCRIPTION_ID, null, StartAt.now(), firstAction));
+            awaitOrFail(firstInstalled);
+            model.cancelSubscription(SUBSCRIPTION_ID);
+            // Only the starting thread's withdrawal, made once its subscribe returns, is refused
+            delegate.failNextCancel = true;
+            releaseFirst.countDown();
+            Throwable startFailure = catchThrowable(() -> first.get(10, TimeUnit.SECONDS));
+
+            Throwable refusal = catchThrowable(() -> model.subscribe(SUBSCRIPTION_ID, null, StartAt.now(), __ -> {
+            }));
+            model.cancelSubscription(SUBSCRIPTION_ID);
+            Throwable afterSecondCancel = catchThrowable(() -> model.subscribe(SUBSCRIPTION_ID, null, StartAt.now(), __ -> {
+            }));
+
+            SoftAssertions.assertSoftly(softly -> {
+                softly.assertThat(startFailure).as("the subscribe that ran the withdrawal")
+                        .isInstanceOf(ExecutionException.class)
+                        .cause().isInstanceOf(IllegalStateException.class).hasMessage("Cannot cancel right now");
+                softly.assertThat(refusal).as("subscribe while the wrapped model may still have it")
+                        .isInstanceOf(DuplicateSubscriptionIdException.class)
+                        .hasMessageContaining("withdrawn");
+                softly.assertThat(afterSecondCancel).as("subscribe after the cancel succeeded").isNull();
+            });
+        } finally {
+            releaseFirst.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void start_true_does_not_resume_a_deferred_subscription_the_wrapped_model_holds_paused_for_a_lost_start() {
+        RecordingSubscriptionModel delegate = new RecordingSubscriptionModel();
+        delegate.running = false;
+        delegate.parkOnSubscribe = true;
+        delegate.holdsALostStartPaused = true;
+        ManualStartSubscriptionModel model = ManualStartSubscriptionModel.stoppedByDefault(delegate);
+        LostStartHold.askedDuring(() -> model.subscribe(SUBSCRIPTION_ID, null, StartAt.now(), __ -> {
+        }));
+
+        model.start(true);
+
+        assertThat(delegate.subscribeCalls).as("subscribes in the wrapped model").hasSize(1);
+        assertThat(delegate.resumeCalls).as("resumes in the wrapped model").isEmpty();
+        assertThat(delegate.paused).as("paused in the wrapped model").containsExactly(SUBSCRIPTION_ID);
+    }
+
+    @Test
+    void start_true_goes_on_to_the_next_deferred_subscription_when_a_later_one_is_cancelled_while_the_walk_is_starting_an_earlier_one() throws Exception {
+        CountDownLatch firstInstalled = new CountDownLatch(1);
+        CountDownLatch releaseFirst = new CountDownLatch(1);
+        List<CloudEvent> receivedByThird = new CopyOnWriteArrayList<>();
+        Consumer<CloudEvent> firstAction = __ -> {
+        };
+        CancellingSubscriptionModel delegate = new CancellingSubscriptionModel();
+        delegate.afterInstall = action -> {
+            if (action == firstAction) {
+                firstInstalled.countDown();
+                awaitOrFail(releaseFirst);
+            }
+        };
+        ManualStartSubscriptionModel model = ManualStartSubscriptionModel.stoppedByDefault(delegate);
+        model.subscribe("s1", null, StartAt.now(), firstAction);
+        model.subscribe("s2", null, StartAt.now(), __ -> {
+        });
+        model.subscribe("s3", null, StartAt.now(), receivedByThird::add);
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> start = pool.submit(() -> model.start(true));
+            awaitOrFail(firstInstalled);
+            model.cancelSubscription("s2");
+            releaseFirst.countDown();
+            awaitReturnOrThrow(start);
+
+            CloudEvent event = cloudEvent("1");
+            delegate.feed(event);
+
+            SoftAssertions.assertSoftly(softly -> {
+                softly.assertThat(model.isRunning("s1")).as("s1 is running").isTrue();
+                softly.assertThat(model.isRunning("s3")).as("s3 is running").isTrue();
+                softly.assertThat(receivedByThird).as("events received by s3").containsExactly(event);
+            });
+        } finally {
+            releaseFirst.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void start_true_goes_on_to_the_next_deferred_subscription_when_the_one_it_is_starting_is_cancelled() throws Exception {
+        CountDownLatch firstInstalled = new CountDownLatch(1);
+        CountDownLatch releaseFirst = new CountDownLatch(1);
+        List<CloudEvent> receivedByFirst = new CopyOnWriteArrayList<>();
+        List<CloudEvent> receivedByThird = new CopyOnWriteArrayList<>();
+        Consumer<CloudEvent> firstAction = receivedByFirst::add;
+        CancellingSubscriptionModel delegate = new CancellingSubscriptionModel();
+        delegate.afterInstall = action -> {
+            if (action == firstAction) {
+                firstInstalled.countDown();
+                awaitOrFail(releaseFirst);
+            }
+        };
+        ManualStartSubscriptionModel model = ManualStartSubscriptionModel.stoppedByDefault(delegate);
+        model.subscribe("s1", null, StartAt.now(), firstAction);
+        model.subscribe("s2", null, StartAt.now(), __ -> {
+        });
+        model.subscribe("s3", null, StartAt.now(), receivedByThird::add);
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> start = pool.submit(() -> model.start(true));
+            awaitOrFail(firstInstalled);
+            model.cancelSubscription("s1");
+            releaseFirst.countDown();
+            awaitReturnOrThrow(start);
+
+            CloudEvent event = cloudEvent("1");
+            delegate.feed(event);
+
+            SoftAssertions.assertSoftly(softly -> {
+                softly.assertThat(model.isRunning("s2")).as("s2 is running").isTrue();
+                softly.assertThat(model.isRunning("s3")).as("s3 is running").isTrue();
+                softly.assertThat(receivedByThird).as("events received by s3").containsExactly(event);
+                softly.assertThat(receivedByFirst).as("events received by the cancelled s1").isEmpty();
+            });
+        } finally {
+            releaseFirst.countDown();
+            pool.shutdownNow();
+        }
+    }
+
     private static void awaitOrFail(CountDownLatch latch) {
         try {
             assertThat(latch.await(10, TimeUnit.SECONDS)).isTrue();
@@ -1826,6 +2165,54 @@ class ManualStartSubscriptionModelTest {
         @Override
         public void shutdown() {
             shutdownCalls++;
+        }
+    }
+
+    // Unlike the plain recorder, a cancel here takes the subscription out of the model, as it does in a real one, and
+    // the returned handle reports whether its own subscription is still installed and running
+    private static final class CancellingSubscriptionModel extends RecordingSubscriptionModel {
+        private final Map<String, Consumer<CloudEvent>> installed = new ConcurrentHashMap<>();
+        // Runs on the subscribing thread once the action is installed and before subscribe returns
+        Consumer<Consumer<CloudEvent>> afterInstall = __ -> {
+        };
+        boolean failNextCancel = false;
+
+        @Override
+        public Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
+            super.subscribe(subscriptionId, filter, startAt, action);
+            installed.put(subscriptionId, action);
+            afterInstall.accept(action);
+            return new Subscription() {
+                @Override
+                public String id() {
+                    return subscriptionId;
+                }
+
+                @Override
+                public boolean waitUntilStarted(Duration timeout) {
+                    return installed.get(subscriptionId) == action && !paused.contains(subscriptionId);
+                }
+            };
+        }
+
+        @Override
+        public void cancelSubscription(String subscriptionId) {
+            if (failNextCancel) {
+                failNextCancel = false;
+                throw new IllegalStateException("Cannot cancel right now");
+            }
+            super.cancelSubscription(subscriptionId);
+            installed.remove(subscriptionId);
+            paused.remove(subscriptionId);
+        }
+
+        @Override
+        void feed(CloudEvent cloudEvent) {
+            installed.forEach((subscriptionId, action) -> {
+                if (!paused.contains(subscriptionId)) {
+                    action.accept(cloudEvent);
+                }
+            });
         }
     }
 

@@ -275,7 +275,7 @@ public final class ManualStartSubscriptionModel implements SubscriptionModel, Su
             throw new IllegalStateException(ManualStartSubscriptionModel.class.getSimpleName() + " is shutdown");
         }
 
-        claim(subscriptionId);
+        Registration.Starting starting = claim(subscriptionId);
         try {
             // Pinned before taking the lock, so a slow position source or storage write cannot block start(boolean),
             // and before the registration becomes visible to it, so a resumeSubscription racing in right after
@@ -285,16 +285,20 @@ public final class ManualStartSubscriptionModel implements SubscriptionModel, Su
             pinStartPosition(subscriptionId, startAt);
             synchronized (stateLock) {
                 if (holdPaused || state != State.RUNNING) {
-                    // Replaced rather than put, so a cancelSubscription since the claim stays cancelled
-                    registrations.replace(subscriptionId, Registration.STARTING, new Registration.Deferred(filter, startAt, action, LostStartHold.isAsked()));
-                    return new DeferredSubscription(subscriptionId);
+                    // Replaced rather than put, so a cancelSubscription since the claim stays cancelled. Nothing reached
+                    // the wrapped model on this path, so a cancelled claim only frees the id
+                    Registration.Deferred deferred = new Registration.Deferred(starting.slot(), filter, startAt, action, LostStartHold.isAsked());
+                    if (!registrations.replace(subscriptionId, starting, deferred)) {
+                        registrations.remove(subscriptionId, new Registration.Cancelled(starting.slot(), true));
+                    }
+                    return new DeferredSubscription(subscriptionId, starting.slot());
                 }
             }
             Subscription subscription = delegate.subscribe(subscriptionId, filter, startAt, action);
-            keepUnlessCancelled(subscriptionId, subscription);
+            keepUnlessCancelled(subscriptionId, starting, subscription);
             return subscription;
         } catch (RuntimeException e) {
-            forgetIfStillStarting(subscriptionId);
+            forgetAfterAFailedStart(subscriptionId, starting, e);
             throw e;
         }
     }
@@ -330,13 +334,18 @@ public final class ManualStartSubscriptionModel implements SubscriptionModel, Su
             throw new SubscriptionAlreadyRunningException(subscriptionId,
                     "Subscription " + subscriptionId + " is already being started by another thread.");
         }
+        // Cancelled, and the wrapped model may not have withdrawn it yet, so it is not resumed there
+        if (registration instanceof Registration.Cancelled) {
+            throw new UnknownSubscriptionException(subscriptionId);
+        }
         if (!(registration instanceof Registration.Deferred deferred)) {
             Subscription subscription = delegate.resumeSubscription(subscriptionId);
             reopenAfterStop();
             return subscription;
         }
         // Claim it before touching the wrapped model, so two threads starting the same subscription cannot both subscribe.
-        if (!registrations.replace(subscriptionId, deferred, Registration.STARTING)) {
+        Registration.Starting starting = new Registration.Starting(deferred.slot());
+        if (!registrations.replace(subscriptionId, deferred, starting)) {
             throw new SubscriptionAlreadyRunningException(subscriptionId,
                     "Subscription " + subscriptionId + " is already being started by another thread.");
         }
@@ -355,19 +364,33 @@ public final class ManualStartSubscriptionModel implements SubscriptionModel, Su
             }
         } catch (RuntimeException e) {
             // Put it back so a subscription that failed to start can be started again, unless it was cancelled meanwhile
-            registrations.replace(subscriptionId, Registration.STARTING, deferred);
+            if (!registrations.replace(subscriptionId, starting, deferred)) {
+                withdrawIfCancelledDuringTheStart(subscriptionId, starting.slot(), e);
+            }
             throw e;
-        }
-        // Kept before it is resumed, since the wrapped model has the subscription from here on. When the resume below
-        // throws, the next resumeSubscription(..) or start(true) resumes it in the wrapped model, rather than calling a
-        // subscribe the wrapped model would refuse as a duplicate.
-        if (!keepUnlessCancelled(subscriptionId, subscribed)) {
-            throw new UnknownSubscriptionException(subscriptionId);
         }
         // Subscribing to a stopped model registers a paused subscription rather than a running one, so this is what
         // makes starting work after stop(). Without it the caller is handed a subscription that never delivers. A model
-        // that held a lost start paused in the subscribe paused it on purpose, and a resume would only refuse it again
-        Subscription subscription = !heldPaused && delegate.isPaused(subscriptionId) ? delegate.resumeSubscription(subscriptionId) : subscribed;
+        // that held a lost start paused in the subscribe paused it on purpose, and a resume would only refuse it again.
+        // Resumed while the slot is still starting. pauseSubscription(..) refuses a starting slot, so the only pause
+        // opened here is the one the subscribe made, and a cancel in between keeps the id reserved, so this resume
+        // cannot reach a replacement.
+        final Subscription subscription;
+        try {
+            subscription = !heldPaused && delegate.isPaused(subscriptionId) ? delegate.resumeSubscription(subscriptionId) : subscribed;
+        } catch (RuntimeException e) {
+            // Kept, since the wrapped model has the subscription, so the next resumeSubscription(..) or start(true)
+            // resumes it there rather than calling a subscribe the wrapped model would refuse as a duplicate
+            try {
+                keepUnlessCancelled(subscriptionId, starting, subscribed);
+            } catch (RuntimeException withdrawal) {
+                e.addSuppressed(withdrawal);
+            }
+            throw e;
+        }
+        if (!keepUnlessCancelled(subscriptionId, starting, subscribed)) {
+            throw new UnknownSubscriptionException(subscriptionId);
+        }
         reopenAfterStop();
         return subscription;
     }
@@ -391,8 +414,18 @@ public final class ManualStartSubscriptionModel implements SubscriptionModel, Su
     @Override
     public void cancelSubscription(String subscriptionId) {
         requireNonNull(subscriptionId, "subscriptionId cannot be null");
-        forget(subscriptionId);
-        delegate.cancelSubscription(subscriptionId);
+        Registration.Cancelled reservation = (Registration.Cancelled) registrations.computeIfPresent(subscriptionId, (id, registration) ->
+                registration instanceof Registration.Cancelled cancelled ? cancelled : new Registration.Cancelled(registration.slot(), registration instanceof Registration.Starting));
+        registrationOrder.remove(subscriptionId);
+        if (reservation == null) {
+            delegate.cancelSubscription(subscriptionId);
+        } else if (reservation.startInFlight()) {
+            // Cancelled here too, in case the wrapped model already has it. The thread starting it withdraws it again
+            // once its own call returns, and only then frees the id
+            delegate.cancelSubscription(subscriptionId);
+        } else {
+            withdraw(subscriptionId, reservation);
+        }
     }
 
     /**
@@ -426,10 +459,17 @@ public final class ManualStartSubscriptionModel implements SubscriptionModel, Su
             // state. Fails on the first subscription that throws, leaving the rest registered. A subscription that
             // asked for a lost start to be held and that a wrapped model held paused doesn't throw, so the walk goes
             // on past it. A partially started model is the honest outcome, and swallowing the failure to start the
-            // others would hide a broken subscription.
+            // others would hide a broken subscription. A subscription cancelled or replaced while the walk starts it
+            // is no failure of its own, so the walk goes on past it too, and the later ones still start.
             for (String subscriptionId : registrationOrder) {
-                if (registrations.get(subscriptionId) instanceof Registration.Deferred) {
-                    resumeSubscription(subscriptionId);
+                if (registrations.get(subscriptionId) instanceof Registration.Deferred deferred) {
+                    try {
+                        resumeSubscription(subscriptionId);
+                    } catch (RuntimeException e) {
+                        if (holdsSlot(subscriptionId, deferred.slot())) {
+                            throw e;
+                        }
+                    }
                 }
             }
         }
@@ -453,7 +493,7 @@ public final class ManualStartSubscriptionModel implements SubscriptionModel, Su
      */
     @Override
     public boolean isRunning(String subscriptionId) {
-        return !isWithheld(subscriptionId) && delegate.isRunning(subscriptionId);
+        return !isWithheld(subscriptionId) && !isCancelled(subscriptionId) && delegate.isRunning(subscriptionId);
     }
 
     /**
@@ -465,7 +505,7 @@ public final class ManualStartSubscriptionModel implements SubscriptionModel, Su
         if (shutdown) {
             return false;
         }
-        return isWithheld(subscriptionId) || delegate.isPaused(subscriptionId);
+        return isWithheld(subscriptionId) || !isCancelled(subscriptionId) && delegate.isPaused(subscriptionId);
     }
 
     /**
@@ -473,10 +513,13 @@ public final class ManualStartSubscriptionModel implements SubscriptionModel, Su
      */
     @Override
     public Set<String> subscriptionIds() {
-        Set<String> ids = new HashSet<>(registrations.keySet());
+        Set<String> ids = new HashSet<>();
+        Set<String> cancelled = new HashSet<>();
+        registrations.forEach((id, registration) -> (registration instanceof Registration.Cancelled ? cancelled : ids).add(id));
         IntrospectableSubscriptions.findIn(delegate)
                 .map(IntrospectableSubscriptions::subscriptionIds)
                 .ifPresent(ids::addAll);
+        ids.removeAll(cancelled);
         return Set.copyOf(ids);
     }
 
@@ -559,37 +602,79 @@ public final class ManualStartSubscriptionModel implements SubscriptionModel, Su
         }
     }
 
-    private void claim(String subscriptionId) {
-        if (registrations.putIfAbsent(subscriptionId, Registration.STARTING) != null) {
+    private Registration.Starting claim(String subscriptionId) {
+        Registration.Starting starting = new Registration.Starting(new Slot());
+        Registration existing = registrations.putIfAbsent(subscriptionId, starting);
+        if (existing instanceof Registration.Cancelled) {
+            throw new DuplicateSubscriptionIdException(subscriptionId, "Subscription id " + subscriptionId
+                    + " was cancelled and the wrapped subscription model has not withdrawn it yet. Subscribing again with it once that is done is accepted.");
+        }
+        if (existing != null) {
             throw new DuplicateSubscriptionIdException(subscriptionId);
         }
         registrationOrder.add(subscriptionId);
+        return starting;
     }
 
-    private void forget(String subscriptionId) {
-        registrations.remove(subscriptionId);
-        registrationOrder.remove(subscriptionId);
-    }
-
-    private void forgetIfStillStarting(String subscriptionId) {
-        if (registrations.remove(subscriptionId, Registration.STARTING)) {
+    private void forgetAfterAFailedStart(String subscriptionId, Registration.Starting starting, RuntimeException failure) {
+        if (registrations.remove(subscriptionId, starting)) {
             registrationOrder.remove(subscriptionId);
+        } else {
+            withdrawIfCancelledDuringTheStart(subscriptionId, starting.slot(), failure);
+        }
+    }
+
+    // A failed start may still have left something in the wrapped model, so a cancel during it withdraws it before
+    // the id is freed. The withdrawal's own failure is added to the failure of the start, which is the one thrown
+    private void withdrawIfCancelledDuringTheStart(String subscriptionId, Slot slot, RuntimeException failure) {
+        Registration.Cancelled reservation = new Registration.Cancelled(slot, true);
+        if (reservation.equals(registrations.get(subscriptionId))) {
+            try {
+                withdraw(subscriptionId, reservation);
+            } catch (RuntimeException withdrawal) {
+                failure.addSuppressed(withdrawal);
+            }
         }
     }
 
     // A cancelSubscription while the wrapped model subscribed found nothing there to cancel, so the subscription it
-    // made is cancelled here instead of being kept for an id that is gone
-    private boolean keepUnlessCancelled(String subscriptionId, Subscription subscription) {
-        if (registrations.replace(subscriptionId, Registration.STARTING, new Registration.Live(subscription))) {
+    // made is withdrawn here instead of being kept for an id that is gone. The id stays reserved for this slot until
+    // then, so the withdrawal cannot reach a later subscription with the same id
+    private boolean keepUnlessCancelled(String subscriptionId, Registration.Starting starting, Subscription subscription) {
+        if (registrations.replace(subscriptionId, starting, new Registration.Live(starting.slot(), subscription))) {
             return true;
         }
-        delegate.cancelSubscription(subscriptionId);
+        withdraw(subscriptionId, new Registration.Cancelled(starting.slot(), true));
         return false;
+    }
+
+    // Frees the id once the wrapped model has withdrawn the subscription. When the withdrawal throws, the id stays
+    // reserved, no longer in flight, so the next cancelSubscription(..) tries again
+    private void withdraw(String subscriptionId, Registration.Cancelled reservation) {
+        try {
+            delegate.cancelSubscription(subscriptionId);
+        } catch (RuntimeException e) {
+            if (reservation.startInFlight()) {
+                registrations.replace(subscriptionId, reservation, new Registration.Cancelled(reservation.slot(), false));
+            }
+            throw e;
+        }
+        registrations.remove(subscriptionId, reservation);
     }
 
     private boolean isWithheld(String subscriptionId) {
         Registration registration = registrations.get(subscriptionId);
-        return registration instanceof Registration.Deferred || registration == Registration.STARTING;
+        return registration instanceof Registration.Deferred || registration instanceof Registration.Starting;
+    }
+
+    private boolean isCancelled(String subscriptionId) {
+        return registrations.get(subscriptionId) instanceof Registration.Cancelled;
+    }
+
+    // False once the registration of this slot was cancelled, or replaced by a later one with the same id
+    private boolean holdsSlot(String subscriptionId, Slot slot) {
+        Registration registration = registrations.get(subscriptionId);
+        return registration != null && !(registration instanceof Registration.Cancelled) && registration.slot() == slot;
     }
 
     // The guards decide whether this registration records a position and which one. StartPositionPin writes it and
@@ -690,28 +775,60 @@ public final class ManualStartSubscriptionModel implements SubscriptionModel, Su
         return false;
     }
 
+    // Every registration holds the slot of the subscribe that claimed the id. A thread acting for one slot only
+    // replaces registrations of that slot, so a call that unwinds after its subscription was cancelled cannot attach
+    // to, resume or cancel a later subscription with the same id
     private sealed interface Registration {
-        Registration STARTING = new Starting();
+        Slot slot();
 
         // holdALostStart keeps a hold that the deferred subscribe asked for through LostStartHold, for the subscribe
         // that start(true) or resumeSubscription(..) makes in the wrapped model once that call has returned
-        record Deferred(@Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action, boolean holdALostStart) implements Registration {
+        record Deferred(Slot slot, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action, boolean holdALostStart) implements Registration {
         }
 
-        record Starting() implements Registration {
+        record Starting(Slot slot) implements Registration {
         }
 
-        record Live(Subscription subscription) implements Registration {
+        record Live(Slot slot, Subscription subscription) implements Registration {
         }
+
+        // Keeps the id reserved after a cancel until the wrapped model has withdrawn the subscription. While a thread
+        // is still starting it, that thread withdraws it once its call to the wrapped model returns. A withdrawal that
+        // threw keeps the reservation, no longer in flight, for the next cancelSubscription to try again
+        record Cancelled(Slot slot, boolean startInFlight) implements Registration {
+        }
+    }
+
+    // Compared by identity, one per claimed id
+    private static final class Slot {
     }
 
     // Stands for a registration that has not been started. It answers at once instead of waiting out the timeout,
     // because nothing changes until the application starts the subscription, and waiting would hang every caller that
-    // uses the no-argument waitUntilStarted().
-    private record DeferredSubscription(String id) implements Subscription {
+    // uses the no-argument waitUntilStarted(). Once the registration it was returned for is live it answers for that
+    // subscription, and after a cancel it answers false for good, whatever is later registered under the same id
+    private final class DeferredSubscription implements Subscription {
+        private final String id;
+        private final Slot slot;
+
+        private DeferredSubscription(String id, Slot slot) {
+            this.id = id;
+            this.slot = slot;
+        }
+
+        @Override
+        public String id() {
+            return id;
+        }
+
         @Override
         public boolean waitUntilStarted(Duration timeout) {
-            return false;
+            return registrations.get(id) instanceof Registration.Live live && live.slot() == slot && live.subscription().waitUntilStarted(timeout);
+        }
+
+        @Override
+        public String toString() {
+            return "DeferredSubscription{id='" + id + "'}";
         }
     }
 }
