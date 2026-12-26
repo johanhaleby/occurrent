@@ -25,6 +25,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.occurrent.domain.DomainEvent;
 import org.occurrent.domain.NameDefined;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
@@ -55,6 +56,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.IntStream;
 
@@ -300,6 +302,35 @@ public class InMemorySubscriptionModelTest {
         }
 
         @Test
+        void only_the_events_its_filter_accepts_queue_up_behind_the_held_one_and_are_handled_in_order_after_recovery() {
+            // Given
+            List<String> invocations = new CopyOnWriteArrayList<>();
+            model = new InMemorySubscriptionModel(RetryStrategy.none());
+            InMemorySubscription subscription = (InMemorySubscription) model.subscribe("filtering",
+                    StreamSubscriptionFilter.filter(Filter.type("Test")), cloudEvent -> {
+                        invocations.add(cloudEvent.getId());
+                        if (invocations.size() == 1) {
+                            throw new IllegalStateException("boom");
+                        }
+                    });
+            model.accept(List.of(cloudEvent("1")));
+            InMemorySubscription.Hold hold = awaitHold(subscription);
+
+            // When
+            IntStream.range(0, 1_000).forEach(i -> model.accept(List.of(eventOfOtherType("other-" + i))));
+            model.accept(List.of(eventOfOtherType("other-before"), cloudEvent("2"), eventOfOtherType("other-between"), cloudEvent("3")));
+            int queuedWhileHeld = subscription.queued();
+            hold.recover();
+            model.waitUntilAllEventsProcessed(Duration.ofSeconds(5));
+
+            // Then
+            assertAll(
+                    () -> assertThat(queuedWhileHeld).isEqualTo(3),
+                    () -> assertThat(invocations).containsExactly("1", "1", "2", "3")
+            );
+        }
+
+        @Test
         void two_racing_recoveries_of_one_hold_accept_one_and_run_the_held_event_once_more() throws Exception {
             // Given
             List<String> invocations = new CopyOnWriteArrayList<>();
@@ -359,7 +390,7 @@ public class InMemorySubscriptionModelTest {
                     () -> assertThat(hold.event().getId()).isEqualTo("1"),
                     () -> assertThat(hold.subscriptionId()).isEqualTo("unmatchable"),
                     () -> assertThat(hold.cause()).isSameAs(unreadable),
-                    () -> assertThat(reads).hasValue(3),
+                    () -> assertThat(reads).as("one read on the publishing thread, then maxAttempts reads on the subscription's thread").hasValue(4),
                     () -> assertThat(invocations).isEmpty()
             );
         }
@@ -425,6 +456,40 @@ public class InMemorySubscriptionModelTest {
                 releaseOld.countDown();
                 releaseNew.countDown();
             }
+        }
+    }
+
+    @Nested
+    @DisplayName("when a dynamic start at is resolved")
+    class When_a_dynamic_start_at_is_resolved {
+
+        @Test
+        @Timeout(value = 20, unit = SECONDS)
+        void it_can_wait_for_a_write_made_by_another_thread() throws InterruptedException {
+            // Given
+            CountDownLatch written = new CountDownLatch(1);
+            Thread writer = new Thread(() -> {
+                inMemorySubscriptionModel.accept(List.of(cloudEvent("1")));
+                written.countDown();
+            });
+            AtomicBoolean writeCompletedWhileResolving = new AtomicBoolean();
+            StartAt startAt = StartAt.dynamic(() -> {
+                writer.start();
+                try {
+                    writeCompletedWhileResolving.set(written.await(5, SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return StartAt.now();
+            });
+
+            // When
+            inMemorySubscriptionModel.subscribe("dynamic", null, startAt, cloudEvent -> {
+            });
+            writer.join(5_000);
+
+            // Then
+            assertThat(writeCompletedWhileResolving).as("the write returned while the start at was being resolved").isTrue();
         }
     }
 
@@ -494,6 +559,12 @@ public class InMemorySubscriptionModelTest {
                 .withId(id)
                 .withSource(URI.create("urn:occurrent:test"))
                 .withType("Test")
+                .build();
+    }
+
+    private static CloudEvent eventOfOtherType(String id) {
+        return io.cloudevents.core.builder.CloudEventBuilder.v1(cloudEvent(id))
+                .withType("Other")
                 .build();
     }
 

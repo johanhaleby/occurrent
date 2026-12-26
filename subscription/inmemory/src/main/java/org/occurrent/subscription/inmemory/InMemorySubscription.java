@@ -30,6 +30,7 @@ import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -45,9 +46,10 @@ import static org.occurrent.retry.internal.RetryExecution.executeReportingOutcom
 /**
  * An in-memory subscription, run by its own worker thread.
  * <p>
- * The subscription keeps the events admitted to it in order, and an event stays first in line until its matcher
- * answers {@code false}, its action returns, or its action throws {@link AttemptNotMade}. Both the matcher and the
- * action are retried by the subscription's {@link RetryStrategy}.
+ * The subscription is admitted the events its matcher accepts on the publishing thread, and those whose matcher threw
+ * there. It keeps them in order, and an event stays first in line until its matcher answers {@code false}, its action
+ * returns, or its action throws {@link AttemptNotMade}. The subscription's thread matches an event whose matcher threw
+ * again, and both that matcher and the action are retried by the subscription's {@link RetryStrategy}.
  * <p>
  * When those retries give up, the subscription holds the event. It calls nothing more and keeps the events admitted
  * after it, in order, until {@link Hold#recover()} is called. {@link #hold()} returns the held event and the failure.
@@ -68,7 +70,7 @@ public class InMemorySubscription implements Subscription, Runnable {
 
     /** Lock for the fields below it. The worker never holds it while it calls the matcher, the action or a retry callback. */
     private final Object lock = new Object();
-    private final ArrayDeque<CloudEvent> admitted = new ArrayDeque<>();
+    private final ArrayDeque<Admitted> admitted = new ArrayDeque<>();
     private long admittedCount;
     private long settledCount;
     /** Whether the matcher accepted the first event in line, so a retry or a recovery goes straight to the action. */
@@ -136,7 +138,38 @@ public class InMemorySubscription implements Subscription, Runnable {
                 .toString();
     }
 
-    void admit(List<CloudEvent> batch) {
+    /**
+     * The events of {@code batch} that this subscription's matcher accepts, and those whose matcher threw, which its
+     * thread matches again under the retry strategy.
+     */
+    List<Admitted> select(List<CloudEvent> batch) {
+        List<Admitted> selected = new ArrayList<>(batch.size());
+        for (CloudEvent event : batch) {
+            boolean matches;
+            try {
+                matches = matcher.test(event);
+            } catch (Throwable e) {
+                selected.add(new Admitted(event, false));
+                continue;
+            }
+            if (matches) {
+                selected.add(new Admitted(event, true));
+            }
+        }
+        return selected;
+    }
+
+    /**
+     * Every event of {@code batch}, each to be matched on this subscription's thread.
+     */
+    static List<Admitted> unmatched(List<CloudEvent> batch) {
+        return batch.stream().map(event -> new Admitted(event, false)).toList();
+    }
+
+    void admit(List<Admitted> batch) {
+        if (batch.isEmpty()) {
+            return;
+        }
         synchronized (lock) {
             if (cancelled) {
                 return;
@@ -144,6 +177,15 @@ public class InMemorySubscription implements Subscription, Runnable {
             admitted.addAll(batch);
             admittedCount += batch.size();
             lock.notifyAll();
+        }
+    }
+
+    /**
+     * The number of events admitted to this subscription and not yet settled, the held one included.
+     */
+    int queued() {
+        synchronized (lock) {
+            return admitted.size();
         }
     }
 
@@ -220,8 +262,9 @@ public class InMemorySubscription implements Subscription, Runnable {
                 if (cancelled) {
                     return;
                 }
-                head = admitted.getFirst();
-                matched = headMatched;
+                Admitted first = admitted.getFirst();
+                head = first.event();
+                matched = headMatched || first.matched();
             }
             if (matched || matches(head)) {
                 handle(head);
@@ -355,6 +398,12 @@ public class InMemorySubscription implements Subscription, Runnable {
     private static String heldMessage(Hold hold) {
         return "Subscription " + hold.subscription.id + " holds event " + hold.event.getId() + " because the retries of its "
                 + hold.stage.description + " gave up. Call recover() on the subscription's hold() once the cause is fixed.";
+    }
+
+    /**
+     * An event admitted to this subscription, and whether its matcher already accepted it.
+     */
+    record Admitted(CloudEvent event, boolean matched) {
     }
 
     /**

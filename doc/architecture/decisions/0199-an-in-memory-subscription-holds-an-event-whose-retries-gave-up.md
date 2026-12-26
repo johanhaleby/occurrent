@@ -33,8 +33,10 @@ the cause. `Hold.recover()` starts a new round of the retry strategy at that sta
 is bound to the `Hold` it was called on, not to the subscription id, so a caller that recovers a hold it read earlier
 can't start a round for a later hold it never saw.
 
-**The matcher runs on the subscription's thread, under its retry strategy.** A match is remembered for the event at the
-head, so a recovery at `HANDLING` doesn't call the matcher again.
+**The matcher still runs inside `accept(..)` on the caller's thread, and a subscription keeps only the events it
+matches.** When the matcher throws there, the subscription keeps the event too, and its own thread calls the matcher
+again under the retry strategy. A match is remembered for the event at the head, so a recovery at `HANDLING` doesn't
+call the matcher again.
 
 **`isRunning(id)` answers `false` while the subscription holds an event.** `isPaused(id)` still means that someone paused
 it, and `accept(..)` still admits events to a held subscription that isn't paused.
@@ -65,7 +67,8 @@ That keeps the subscription going, and the event is lost. It's the 0.34.0 behavi
 
 - The default retry strategy, `RetryStrategy.fixed(200)`, retries forever, so a failing event never holds under it. The
   failure shows only in `InMemorySubscription.retryCause()` and in the timeout message of the wait.
-- A held subscription keeps every event admitted behind it in memory until it's recovered or cancelled.
+- A held subscription keeps every event admitted behind it in memory until it's recovered or cancelled. Those are the
+  events its filter accepted and the ones whose matcher threw. An event the filter rejects is never kept.
 - The worker threads aren't daemon threads, like the cached pool before them. `shutdown()` waits 5 seconds for them and
   then interrupts the ones still running.
 - A matcher that throws now holds its event at `MATCHING` once the retries give up, where 0.34.0 threw out of

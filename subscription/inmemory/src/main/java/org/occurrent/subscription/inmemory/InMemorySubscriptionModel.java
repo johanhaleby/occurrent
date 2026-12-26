@@ -40,7 +40,9 @@ import org.occurrent.subscription.inmemory.internal.WorkerThreads;
 
 import java.time.Duration;
 import java.util.Comparator;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.StringJoiner;
 import java.util.concurrent.ConcurrentHashMap;
@@ -156,24 +158,15 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
     }
 
     private Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action, boolean holdPaused) {
-        synchronized (lifecycle) {
-            return subscribeUnderLifecycle(subscriptionId, filter, startAt, action, holdPaused);
-        }
-    }
-
-    private Subscription subscribeUnderLifecycle(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action, boolean holdPaused) {
-        if (shutdown) {
-            throw new IllegalStateException("Cannot subscribe when shutdown");
-        } else if (subscriptionId == null) {
-            throw new IllegalArgumentException("subscriptionId cannot be null");
-        } else if (action == null) {
+        requireSubscribable(subscriptionId);
+        if (action == null) {
             throw new IllegalArgumentException("action cannot be null");
-        } else if (isKnown(subscriptionId)) {
-            throw new DuplicateSubscriptionIdException(subscriptionId);
         } else if (startAt == null) {
             throw new IllegalArgumentException(StartAt.class.getSimpleName() + " cannot be null");
         }
 
+        // Resolved before taking the lifecycle lock, since a dynamic StartAt runs caller code that may wait for a write,
+        // and every write needs that lock in accept
         StartAt startAtToUse = startAt.get(new SubscriptionModelContext(InMemorySubscriptionModel.class));
         if (startAtToUse == null || (!startAtToUse.isNow() && !startAtToUse.isDefault())) {
             throw new UnsupportedStartAtException(startAt, InMemorySubscriptionModel.class.getSimpleName() + " only supports starting from 'now' and 'default' (StartAt.now() or StartAt.subscriptionModelDefault())");
@@ -181,14 +174,28 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
 
         final Predicate<CloudEvent> matcher = SubscriptionFilterMatcher.matcherFor(filter, dataFieldReader);
 
-        InMemorySubscription subscription = new InMemorySubscription(subscriptionId, action, matcher, retryStrategy);
-        launch(subscription);
-        // Published only once its worker runs, so a launch that throws leaves no subscription and admits nothing
-        subscriptions.put(subscriptionId, subscription);
-        if (!running || holdPaused) {
-            pausedSubscriptions.put(subscriptionId, true);
+        synchronized (lifecycle) {
+            // Checked again, since a shutdown or a subscribe with the same id may have come in while StartAt was resolved
+            requireSubscribable(subscriptionId);
+            InMemorySubscription subscription = new InMemorySubscription(subscriptionId, action, matcher, retryStrategy);
+            launch(subscription);
+            // Published only once its worker runs, so a launch that throws leaves no subscription and admits nothing
+            subscriptions.put(subscriptionId, subscription);
+            if (!running || holdPaused) {
+                pausedSubscriptions.put(subscriptionId, true);
+            }
+            return subscription;
         }
-        return subscription;
+    }
+
+    private void requireSubscribable(String subscriptionId) {
+        if (shutdown) {
+            throw new IllegalStateException("Cannot subscribe when shutdown");
+        } else if (subscriptionId == null) {
+            throw new IllegalArgumentException("subscriptionId cannot be null");
+        } else if (isKnown(subscriptionId)) {
+            throw new DuplicateSubscriptionIdException(subscriptionId);
+        }
     }
 
     private void launch(InMemorySubscription subscription) {
@@ -229,21 +236,34 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
 
     /**
      * Admits {@code cloudEvents} to every subscription that is not paused, while this model runs. A held subscription
-     * still admits them, behind the event it holds. Each subscription's worker applies the subscription's filter.
+     * still admits them, behind the event it holds.
+     * <p>
+     * The subscription's filter is applied on the calling thread, so a subscription keeps only the events its filter
+     * accepts. An event whose matcher throws is kept too, and the subscription's thread matches it again under the
+     * subscription's retry strategy.
      */
     @Override
     public void accept(List<CloudEvent> cloudEvents) {
         List<CloudEvent> batch = List.copyOf(cloudEvents);
-        if (batch.isEmpty()) {
+        if (batch.isEmpty() || !running) {
             return;
         }
+        // Matched before taking the lifecycle lock, since a matcher can run caller code
+        Map<InMemorySubscription, List<InMemorySubscription.Admitted>> selected = new IdentityHashMap<>();
+        subscriptions.values().forEach(subscription -> {
+            if (!pausedSubscriptions.containsKey(subscription.id())) {
+                selected.put(subscription, subscription.select(batch));
+            }
+        });
         synchronized (lifecycle) {
             if (!running) {
                 return;
             }
             subscriptions.values().forEach(subscription -> {
                 if (!pausedSubscriptions.containsKey(subscription.id())) {
-                    subscription.admit(batch);
+                    // A subscription that was subscribed or resumed after the match above is matched on its own thread
+                    List<InMemorySubscription.Admitted> admitted = selected.get(subscription);
+                    subscription.admit(admitted == null ? InMemorySubscription.unmatched(batch) : admitted);
                 }
             });
         }

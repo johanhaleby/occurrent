@@ -1367,11 +1367,14 @@ queueing events nobody handled, and `waitUntilAllEventsProcessed` returned norma
   handler's or matcher's failure as the cause. It also throws when such a subscription is cancelled before its events
   are handled. A timeout message names the busy subscriptions, followed by `(retrying after ...)` and the latest failure
   when a retry is under way.
-* The filter's matcher runs on the subscription's thread under its retry strategy. A matcher that keeps throwing holds
-  the event at `MATCHING`, where in 0.34.0 the exception came out of `accept(..)`.
+* The filter's matcher still runs inside `accept(..)`, and a subscription keeps only the events it matches. When the
+  matcher throws there, the exception no longer comes out of `accept(..)` as in 0.34.0. The subscription keeps the
+  event, its own thread calls the matcher again under the retry strategy, and a matcher that keeps throwing holds the
+  event at `MATCHING`.
 * Each subscription runs on a platform thread of its own, which isn't a daemon thread, the same as the cached pool in
   0.34.0. `shutdown()` waits up to 5 seconds for those threads and then interrupts the ones still running.
-* A held subscription keeps every event admitted behind it in memory until it's recovered or cancelled.
+* A held subscription keeps every event admitted behind it in memory until it's recovered or cancelled. An event its
+  filter rejects is never kept.
 * The constructors `InMemorySubscriptionModel(ExecutorService, RetryStrategy)`,
   `InMemorySubscriptionModel(ExecutorService, RetryStrategy, Supplier<BlockingQueue<CloudEvent>>)` and
   `InMemorySubscriptionModel(ExecutorService, RetryStrategy, Supplier<BlockingQueue<CloudEvent>>, DataFieldReader)` are
