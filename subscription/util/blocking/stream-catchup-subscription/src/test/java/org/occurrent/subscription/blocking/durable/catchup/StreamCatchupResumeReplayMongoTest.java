@@ -25,6 +25,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mongodb.ConnectionString;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
+import com.sun.management.HotSpotDiagnosticMXBean;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
 import org.awaitility.Awaitility;
@@ -85,9 +86,12 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.mongodb.MongoDBContainer;
 
+import java.lang.management.ManagementFactory;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
@@ -96,6 +100,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -1088,16 +1093,27 @@ class StreamCatchupResumeReplayMongoTest {
         catchThrowable(() -> catchupB.pauseSubscription(subscriptionId));
         gapLock.leaveGap.countDown();
         CopyOnWriteArrayList<String> receivedByNew = new CopyOnWriteArrayList<>();
-        catchupB.subscribe(subscriptionId, StartAt.now(), event -> receivedByNew.add(nameOf(event)));
+        Subscription newSubscription = catchupB.subscribe(subscriptionId, StartAt.now(), event -> receivedByNew.add(nameOf(event)));
+        Object recordOfTheNewSubscribe = subscribedOf(catchupB).get(subscriptionId);
 
         // Then the cancelled replay was not held, so the new subscription is not paused
         assertThat(catchupB.hasParkedReplay(subscriptionId)).as("the cancelled replay is held").isFalse();
         assertThat(catchupB.isPaused(subscriptionId)).as("the new subscription is paused").isFalse();
         assertThat(catchupB.isRunning(subscriptionId)).as("the new subscription runs").isTrue();
         // And it delivers what is written after it started
+        boolean started = newSubscription.waitUntilStarted(Duration.ofSeconds(10));
+        if (!started) {
+            printTheStateOf(catchupB, subscriptionId, recordOfTheNewSubscribe);
+        }
+        assertThat(started).as("the new subscription started").isTrue();
         append("afterTheSubscribe", 4);
-        await("the new subscription delivers what was written after it started").atMost(10, SECONDS)
-                .untilAsserted(() -> assertThat(receivedByNew).contains("afterTheSubscribe"));
+        try {
+            await("the new subscription delivers what was written after it started").atMost(10, SECONDS)
+                    .untilAsserted(() -> assertThat(receivedByNew).contains("afterTheSubscribe"));
+        } catch (Throwable timedOut) {
+            printTheStateOf(catchupB, subscriptionId, recordOfTheNewSubscribe);
+            throw timedOut;
+        }
         // And a pause of it succeeds and pauses it
         assertThatCode(() -> catchupB.pauseSubscription(subscriptionId)).as("the pause of the new subscription").doesNotThrowAnyException();
         assertThat(catchupB.isPaused(subscriptionId)).as("the new subscription is paused after the pause").isTrue();
@@ -2829,6 +2845,59 @@ class StreamCatchupResumeReplayMongoTest {
         Field field = AbstractCatchupSubscriptionModel.class.getDeclaredField("subscribed");
         field.setAccessible(true);
         return (ConcurrentMap<String, ?>) field.get(model);
+    }
+
+    // Prints what the model holds for subscriptionId and a dump of the threads, for a failure that only CI has shown.
+    // Nothing is thrown from here, so the failure being reported stays the one the test fails with
+    private static void printTheStateOf(AbstractCatchupSubscriptionModel model, String subscriptionId, @Nullable Object recordOfTheNewSubscribe) {
+        System.out.println("STATE of " + subscriptionId);
+        printStateLine("currentAttempt", () -> {
+            Object attempt = entryOf(model, "currentAttempt", subscriptionId);
+            if (attempt == null) {
+                return "none";
+            }
+            return "present, done.isDone=" + ((CompletableFuture<?>) fieldOf(attempt, "done")).isDone()
+                    + ", earlierAttemptsDone.isDone=" + ((CompletableFuture<?>) fieldOf(attempt, "earlierAttemptsDone")).isDone();
+        });
+        printStateLine("droppedReplaysReturned", () -> {
+            Object returned = entryOf(model, "droppedReplaysReturned", subscriptionId);
+            return returned == null ? "none" : "present, isDone=" + ((CompletableFuture<?>) returned).isDone();
+        });
+        printStateLine("subscribed", () -> {
+            Object record = subscribedOf(model).get(subscriptionId);
+            if (record == null) {
+                return "none";
+            }
+            return "present, made by the new subscribe=" + (record == recordOfTheNewSubscribe)
+                    + ", liveCalls.inAction=" + fieldOf(fieldOf(record, "liveCalls"), "inAction");
+        });
+        printStateLine("thread dump", () -> {
+            Path dump = Path.of("target", "thread-dump-" + subscriptionId + "-" + System.nanoTime() + ".txt").toAbsolutePath();
+            Files.createDirectories(dump.getParent());
+            ManagementFactory.getPlatformMXBean(HotSpotDiagnosticMXBean.class)
+                    .dumpThreads(dump.toString(), HotSpotDiagnosticMXBean.ThreadDumpFormat.TEXT_PLAIN);
+            return dump + "\n" + Files.readString(dump);
+        });
+    }
+
+    private static void printStateLine(String name, Callable<String> read) {
+        try {
+            System.out.println("STATE " + name + ": " + read.call());
+        } catch (Throwable unreadable) {
+            System.out.println("STATE " + name + ": could not be read, " + unreadable);
+        }
+    }
+
+    private static @Nullable Object entryOf(AbstractCatchupSubscriptionModel model, String mapName, String subscriptionId) throws Exception {
+        Field field = AbstractCatchupSubscriptionModel.class.getDeclaredField(mapName);
+        field.setAccessible(true);
+        return ((ConcurrentMap<?, ?>) field.get(model)).get(subscriptionId);
+    }
+
+    private static Object fieldOf(Object target, String name) throws Exception {
+        Field field = target.getClass().getDeclaredField(name);
+        field.setAccessible(true);
+        return field.get(target);
     }
 
     // An id that a ConcurrentHashMap holding exactly it and the given id iterates first, as the map of what B's subscriptions were made with
