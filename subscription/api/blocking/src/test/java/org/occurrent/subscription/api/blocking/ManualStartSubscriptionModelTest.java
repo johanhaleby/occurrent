@@ -2089,6 +2089,30 @@ class ManualStartSubscriptionModelTest {
             softly.assertThat(startFailure.getSuppressed()).as("suppressed").extracting(Throwable::getMessage).containsExactly("Cannot subscribe s1");
             softly.assertThat(model.isRunning("s3")).as("s3 is running").isFalse();
         });
+        delegate.failSubscribeFor = null;
+        delegate.throwErrorFor = null;
+        model.start(true);
+        assertThat(delegate.isRunning("s2")).as("s2 reached the wrapped model after a later start").isTrue();
+    }
+
+    @Test
+    void start_true_throws_the_wrapped_model_failure_with_a_subscription_start_failure_suppressed() {
+        RecordingSubscriptionModel delegate = new RecordingSubscriptionModel();
+        delegate.failStart = true;
+        delegate.failSubscribeFor = "s1";
+        ManualStartSubscriptionModel model = ManualStartSubscriptionModel.stoppedByDefault(delegate);
+        model.subscribe("s1", null, StartAt.now(), __ -> {
+        });
+        model.subscribe("s2", null, StartAt.now(), __ -> {
+        });
+
+        Throwable startFailure = catchThrowable(() -> model.start(true));
+
+        SoftAssertions.assertSoftly(softly -> {
+            softly.assertThat(startFailure).as("start(true)").isInstanceOf(IllegalStateException.class).hasMessage("Cannot start the wrapped model");
+            softly.assertThat(startFailure.getSuppressed()).as("suppressed").extracting(Throwable::getMessage).containsExactly("Cannot subscribe s1");
+            softly.assertThat(model.isRunning("s2")).as("s2 is running").isTrue();
+        });
     }
 
     @Test
@@ -2109,6 +2133,27 @@ class ManualStartSubscriptionModelTest {
             softly.assertThat(model.isRunning("s1")).as("s1 is running").isTrue();
             softly.assertThat(model.isRunning("s2")).as("s2 is running").isTrue();
         });
+    }
+
+    @Test
+    void start_false_leaves_the_model_stopped_and_withholding_when_the_wrapped_model_fails_to_start() {
+        RecordingSubscriptionModel delegate = new RecordingSubscriptionModel();
+        delegate.failStart = true;
+        ManualStartSubscriptionModel model = ManualStartSubscriptionModel.stoppedByDefault(delegate);
+
+        Throwable startFailure = catchThrowable(() -> model.start(false));
+        model.subscribe("s1", null, StartAt.now(), __ -> {
+        });
+
+        SoftAssertions.assertSoftly(softly -> {
+            softly.assertThat(startFailure).as("start(false)").isInstanceOf(IllegalStateException.class).hasMessage("Cannot start the wrapped model");
+            softly.assertThat(model.isRunning()).as("model is running").isFalse();
+            softly.assertThat(model.isRunning("s1")).as("s1 is running").isFalse();
+            softly.assertThat(delegate.isRunning("s1")).as("s1 reached the wrapped model").isFalse();
+        });
+        delegate.failStart = false;
+        model.start(true);
+        assertThat(delegate.isRunning("s1")).as("s1 reached the wrapped model after a later start").isTrue();
     }
 
     @Test
