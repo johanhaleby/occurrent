@@ -45,6 +45,8 @@ import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.CheckpointWriteCondition;
 import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.api.reactor.internal.NativeRun;
+import org.occurrent.subscription.api.reactor.internal.RestartPositionStoringListener;
 import org.occurrent.subscription.mongodb.MongoOperationTimeCheckpoint;
 import org.occurrent.subscription.mongodb.internal.MongoCommons;
 import org.occurrent.subscription.mongodb.spring.reactor.ReactorCheckpointStorage;
@@ -81,6 +83,8 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.SECONDS;
@@ -216,9 +220,44 @@ class ReactorDurableSubscriptionModelRestartAfterHistoryLossMongoTest {
                 .as("events delivered once the next process resumed the subscription").contains(writtenAfterTheRestart.getId()));
     }
 
+    @Test
+    void a_process_that_stops_after_a_plain_resume_of_a_pause_while_the_restart_position_is_being_stored_is_resumed_by_the_next_process_where_the_restart_put_it() {
+        // Given
+        BsonTimestamp lostUpTo = storeACheckpointWhoseHistoryIsLost();
+        HistoryLostUpTo firstProcess = new HistoryLostUpTo(mongoClient, databaseName, lostUpTo);
+        RestartStoreHeldUntilCancelled restartStore = new RestartStoreHeldUntilCancelled();
+        ReactorDurableSubscriptionModel first = subscribe(firstProcess, mongoModel -> mongoModel.addHistoryLossListener(restartStore));
+        assertThat(awaitQuietly(restartStore.reached)).as("restart at the present storing where it opens").isTrue();
+        assertThat(timeOf(requireNonNull(restartStore.held.get()))).as("position the restart pinned").isGreaterThan(lostUpTo);
+        first.pauseSubscription(SUBSCRIPTION_ID);
+        assertThat(awaitQuietly(restartStore.cancelled)).as("restart store cancelled by the pause").isTrue();
+        assertThat(timeOf(requireNonNull(storage.read(SUBSCRIPTION_ID).block(TIMEOUT)))).as("checkpoint stored when the pause took effect").isEqualTo(lostUpTo);
+        first.resumeSubscription(SUBSCRIPTION_ID);
+        await().atMost(TIMEOUT).until(() -> !firstProcess.openedAt.isEmpty());
+        stop(first);
+
+        // When
+        CloudEvent writtenAfterTheRestart = write("WrittenAfterTheRestart");
+        waitUntilTheServerClockIsPast(operationTimeNow());
+        HistoryLostUpTo nextProcess = new HistoryLostUpTo(mongoClient, databaseName, lostUpTo);
+        subscribe(nextProcess);
+
+        // Then
+        await().atMost(TIMEOUT).until(() -> !nextProcess.openedAt.isEmpty());
+        assertThat(nextProcess.lost).as("change streams the next process opened where history is lost").hasValue(0);
+        await().atMost(TIMEOUT).untilAsserted(() -> assertThat(delivered).extracting(CloudEvent::getId)
+                .as("events delivered once the next process resumed the subscription").contains(writtenAfterTheRestart.getId()));
+    }
+
     private ReactorDurableSubscriptionModel subscribe(ReactiveMongoOperations subscriberTemplate) {
+        return subscribe(subscriberTemplate, mongoModel -> {
+        });
+    }
+
+    private ReactorDurableSubscriptionModel subscribe(ReactiveMongoOperations subscriberTemplate, Consumer<ReactorMongoSubscriptionModel> beforeTheDurableModel) {
         ReactorMongoSubscriptionModel mongoModel = new ReactorMongoSubscriptionModel(subscriberTemplate, eventCollectionName, TimeRepresentation.RFC_3339_STRING,
                 ReactorMongoSubscriptionModelConfig.withConfig().backoff(Duration.ofMillis(20), Duration.ofMillis(200)).restartSubscriptionsOnChangeStreamHistoryLost(true));
+        beforeTheDurableModel.accept(mongoModel);
         ReactorDurableSubscriptionModel model = new ReactorDurableSubscriptionModel(mongoModel, storage);
         running.add(model);
         model.subscribe(SUBSCRIPTION_ID, null, StartAt.subscriptionModelDefault(), cloudEvent -> Mono.fromRunnable(() -> delivered.add(cloudEvent)));
@@ -366,6 +405,22 @@ class ReactorDurableSubscriptionModelRestartAfterHistoryLossMongoTest {
                     default -> throw new UnsupportedOperationException(method.toString());
                 };
             });
+        }
+    }
+
+    // Told the restart position ahead of the durable model, holds the first restart store until a pause cancels it, so
+    // the durable model never saves that position
+    private static final class RestartStoreHeldUntilCancelled implements RestartPositionStoringListener {
+        final AtomicReference<@Nullable Checkpoint> held = new AtomicReference<>();
+        final CountDownLatch reached = new CountDownLatch(1);
+        final CountDownLatch cancelled = new CountDownLatch(1);
+
+        @Override
+        public Mono<Void> restartingAfterHistoryLoss(String subscriptionId, Checkpoint restartedFrom, NativeRun run) {
+            if (!held.compareAndSet(null, restartedFrom)) {
+                return Mono.empty();
+            }
+            return Mono.<Void>never().doOnSubscribe(__ -> reached.countDown()).doOnCancel(cancelled::countDown);
         }
     }
 
