@@ -1093,7 +1093,7 @@ class StreamCatchupResumeReplayMongoTest {
         catchThrowable(() -> catchupB.pauseSubscription(subscriptionId));
         gapLock.leaveGap.countDown();
         CopyOnWriteArrayList<String> receivedByNew = new CopyOnWriteArrayList<>();
-        catchupB.subscribe(subscriptionId, StartAt.now(), event -> receivedByNew.add(nameOf(event)));
+        Subscription newSubscription = catchupB.subscribe(subscriptionId, StartAt.now(), event -> receivedByNew.add(nameOf(event)));
         Object recordOfTheNewSubscribe = subscribedOf(catchupB).get(subscriptionId);
 
         // Then the cancelled replay was not held, so the new subscription is not paused
@@ -1101,6 +1101,11 @@ class StreamCatchupResumeReplayMongoTest {
         assertThat(catchupB.isPaused(subscriptionId)).as("the new subscription is paused").isFalse();
         assertThat(catchupB.isRunning(subscriptionId)).as("the new subscription runs").isTrue();
         // And it delivers what is written after it started
+        boolean started = newSubscription.waitUntilStarted(Duration.ofSeconds(10));
+        if (!started) {
+            printTheStateOf(catchupB, subscriptionId, recordOfTheNewSubscribe);
+        }
+        assertThat(started).as("the new subscription started").isTrue();
         append("afterTheSubscribe", 4);
         try {
             await("the new subscription delivers what was written after it started").atMost(10, SECONDS)
