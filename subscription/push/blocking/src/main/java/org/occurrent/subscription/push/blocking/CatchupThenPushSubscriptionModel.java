@@ -766,7 +766,13 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
             // attempt delivers. The replay itself is the episode, so a later attempt for the same id starts its own.
             CatchupListener startListener = catchupListeners.get(subscriptionId);
             if (startListener != null) {
-                startListener.catchupStarted(replay);
+                try {
+                    startListener.catchupStarted(replay);
+                } catch (RuntimeException | Error e) {
+                    // This replay never gets a thread, so it gives the id up for a later start or resume to relaunch
+                    forget(subscriptionId, replay);
+                    throw e;
+                }
             }
         }
         Thread.ofVirtual().name("occurrent-push-catchup-" + subscriptionId).start(replay);
@@ -1065,6 +1071,9 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
      * cursor this model does not keep. Under {@code start(false)} the replays that gave up their id before this call
      * are left for {@link #resumeSubscription(String)} to pick up one at a time, which is what "do not resume
      * subscriptions automatically" has to mean for a subscription whose catch-up is the thing that was stopped.
+     * <p>
+     * If the {@link CatchupListener} throws while a replay is relaunched, this call throws that exception and the
+     * replay doesn't run. A later {@code start(true)} or {@link #resumeSubscription(String)} tries it again.
      */
     @Override
     public synchronized void start(boolean resumeSubscriptionsAutomatically) {

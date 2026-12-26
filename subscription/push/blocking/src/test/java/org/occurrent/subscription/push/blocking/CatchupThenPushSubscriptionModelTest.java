@@ -1158,6 +1158,60 @@ class CatchupThenPushSubscriptionModelTest {
         await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(folded).endsWith("2", "3", "4"));
     }
 
+    @Test
+    void a_replay_whose_start_listener_fails_on_start_is_replayed_by_a_later_start() throws Exception {
+        InMemoryCheckpointStorage marker = new InMemoryCheckpointStorage();
+        PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
+        InMemoryEventStore store = new InMemoryEventStore(feed::accept);
+        store.write("s1", List.of(cloudEvent("1", "Created"), cloudEvent("2", "Updated"), cloudEvent("3", "Updated")));
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, marker);
+
+        CountDownLatch folding = new CountDownLatch(1);
+        CountDownLatch releaseFold = new CountDownLatch(1);
+        List<String> folded = new CopyOnWriteArrayList<>();
+        Subscription subscription = model.subscribe("sub", null, StartAt.subscriptionModelDefault(), ce -> {
+            folded.add(ce.getId());
+            if (folded.size() == 1) {
+                folding.countDown();
+                awaitLatch(releaseFold);
+            }
+        });
+
+        assertThat(folding.await(5, TimeUnit.SECONDS)).isTrue();
+        model.stop();
+        releaseFold.countDown();
+        assertThat(subscription.waitUntilStarted(Duration.ofSeconds(5))).isFalse();
+
+        AtomicBoolean listenerFails = new AtomicBoolean(true);
+        IllegalStateException listenerFailure = new IllegalStateException("listener boom");
+        model.listenForCatchup("sub", new CatchupListener() {
+            @Override
+            public void catchupStarted(Object episode) {
+                if (listenerFails.get()) {
+                    throw listenerFailure;
+                }
+            }
+
+            @Override
+            public void historyRead(Object episode) {
+            }
+        });
+
+        assertThat(catchThrowable(() -> model.start(true))).isSameAs(listenerFailure);
+        assertThat(model.isCatchingUp("sub")).isFalse();
+        assertThat(marker.exists("sub")).isFalse();
+
+        listenerFails.set(false);
+        model.start(true);
+
+        awaitHandover(model, marker, "sub");
+        assertThat(marker.exists("sub")).isTrue();
+        assertThat(model.isCatchingUp("sub")).isFalse();
+        assertThat(model.isRunning("sub")).isTrue();
+        assertThat(folded).endsWith("1", "2", "3");
+    }
+
     /**
      * A Copilot review finding: {@code launchReplay}'s completion used to remove its {@code interruptibleReplays}
      * entry by key alone, the same mistake {@code forget(..)} already guards against for {@code replayingSubscriptions}
