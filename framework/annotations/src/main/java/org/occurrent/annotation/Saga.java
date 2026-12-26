@@ -221,11 +221,11 @@ public @interface Saga {
      * it dispatches. The default MongoDB store keeps the instances of each saga id in a {@code saga-<id>} collection,
      * so under a new id every instance is recreated from its start event and dispatches its commands again. Stop every
      * instance on the old id before the first one on the new id starts. Stopping them doesn't prevent the repeats.
-     * {@link #historyWithoutEffects()} prevents them, at a cost it describes.
      * With more than one instance, what else a new id needs depends on where each instance keeps what it builds and
      * which broker queue or consumer group it consumes, as
      * <a href="https://github.com/johanhaleby/occurrent/blob/main/doc/migration/upgrading-to-0.35.0.md#changing-a-checkpoint-or-marker-that-several-instances-share">the
      * upgrade guide</a> describes.
+     * {@link #historyWithoutEffects()} prevents them, at a cost it describes.
      */
     Catchup catchup() default Catchup.FROM_EVENT_STORE;
 
