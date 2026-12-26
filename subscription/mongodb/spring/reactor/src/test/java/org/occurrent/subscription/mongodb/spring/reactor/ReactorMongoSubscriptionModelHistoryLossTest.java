@@ -49,6 +49,7 @@ import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.HistoryLossHandling;
 import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.reactor.HistoryLostException;
 import org.occurrent.subscription.api.reactor.Subscription;
 import org.occurrent.subscription.internal.SharedStorageMessages;
@@ -411,6 +412,81 @@ class ReactorMongoSubscriptionModelHistoryLossTest {
         Thread reporter = loss.reportedOnAThreadOfItsOwn();
         assertThat(loss.checkingErrorCode.await(10, SECONDS)).as("the model reads the error code").isTrue();
         return reporter;
+    }
+
+    @Test
+    void a_named_subscription_that_loses_its_history_after_it_started_fails_a_later_wait_with_the_position_it_lost() {
+        subscriptionModel = modelOver(false);
+        Checkpoint checkpoint = requireNonNull(subscriptionModel.globalCheckpoint().block(Duration.ofSeconds(10)));
+        // Only the getMore fails, so the change stream has opened and the subscription has started before the loss
+        FailPoint.failNext(mongoClient, SUBSCRIBER_APPLICATION_NAME, "getMore", new Document("errorCode", HISTORY_LOST));
+
+        Subscription subscription = subscriptionModel.subscribe("sub", null, StartAt.checkpoint(checkpoint), event -> Mono.empty());
+        await().atMost(10, SECONDS).untilAsserted(() -> assertThat(modelLog.list).as("what the model logged about the lost history")
+                .anyMatch(event -> event.getFormattedMessage().contains("will not restart subscription")));
+        assertThat(commands.changeStreamsOpened()).as("change streams opened").hasSize(1);
+
+        // Retried since the failure is logged a moment before the subscription ends
+        await().atMost(10, SECONDS).untilAsserted(() -> StepVerifier.create(subscription.waitUntilStarted())
+                .expectErrorSatisfies(throwable -> assertThat(throwable).isInstanceOfSatisfying(HistoryLostException.class, lost -> {
+                    assertThat(lost.lostFrom().asString()).as("lost position").isEqualTo(checkpoint.asString());
+                    assertThat(lost).rootCause().isInstanceOfSatisfying(MongoCommandException.class,
+                            cause -> assertThat(cause.getErrorCode()).isEqualTo(HISTORY_LOST));
+                }))
+                .verify(Duration.ofSeconds(2)));
+    }
+
+    @Test
+    void a_flux_from_a_checkpoint_the_history_no_longer_reaches_back_to_fails_with_that_checkpoint_when_the_model_ends_lost_subscriptions() {
+        subscriptionModel = modelOver(false);
+        Checkpoint checkpoint = requireNonNull(subscriptionModel.globalCheckpoint().block(Duration.ofSeconds(10)));
+        FailPoint.failNext(mongoClient, SUBSCRIBER_APPLICATION_NAME, "aggregate", new Document("errorCode", HISTORY_LOST));
+
+        StepVerifier.create(subscriptionModel.subscribe((SubscriptionFilter) null, StartAt.checkpoint(checkpoint)))
+                .expectErrorSatisfies(throwable -> assertThat(throwable).isInstanceOfSatisfying(HistoryLostException.class, lost -> {
+                    assertThat(lost.lostFrom().asString()).as("lost position").isEqualTo(checkpoint.asString());
+                    assertThat(lost).rootCause().isInstanceOfSatisfying(MongoCommandException.class,
+                            cause -> assertThat(cause.getErrorCode()).isEqualTo(HISTORY_LOST));
+                }))
+                .verify(Duration.ofSeconds(15));
+    }
+
+    @Test
+    void a_history_loss_reported_late_by_a_run_that_was_paused_leaves_the_resumed_subscription_alone() throws InterruptedException {
+        TemplateWhoseNextOpenLosesItsHistory template = new TemplateWhoseNextOpenLosesItsHistory(subscriberClient, databaseName);
+        subscriptionModel = modelOver(template, false);
+        CopyOnWriteArrayList<String> delivered = new CopyOnWriteArrayList<>();
+        template.nextOpenIs(loss.opens());
+        subscriptionModel.subscribe("sub",null, StartAt.now(), event -> Mono.fromRunnable(() -> delivered.add(event.getId())));
+        assertThat(loss.opened.await(10, SECONDS)).as("the change stream was opened").isTrue();
+        Thread reporter = loss.reportedOnAThreadOfItsOwn();
+        assertThat(loss.checkingErrorCode.await(10, SECONDS)).as("the model reads the error code").isTrue();
+
+        subscriptionModel.pauseSubscription("sub");
+        Subscription resumed = subscriptionModel.resumeSubscription("sub");
+        waitUntilStarted(resumed);
+        loss.release();
+        reporter.join(SECONDS.toMillis(10));
+        assertThat(reporter.isAlive()).as("the late loss is still being handled").isFalse();
+
+        NameDefined event = nameDefined();
+        write(event);
+        await().atMost(10, SECONDS).untilAsserted(() -> assertThat(delivered).as("delivered").containsExactly(event.eventId()));
+        StepVerifier.create(resumed.waitUntilStarted()).expectComplete().verify(Duration.ofSeconds(5));
+        assertThat(subscriptionModel.isRunning("sub")).as("running").isTrue();
+    }
+
+    @Test
+    void a_subscription_restarted_after_its_history_is_lost_warns_that_events_are_skipped() {
+        subscriptionModel = modelOver(true);
+        FailPoint.failNext(mongoClient, SUBSCRIBER_APPLICATION_NAME, "aggregate", new Document("errorCode", HISTORY_LOST));
+
+        subscriptionModel.subscribe("sub", null, StartAt.now(), event -> Mono.empty());
+
+        await().atMost(10, SECONDS).untilAsserted(() -> assertThat(modelLog.list).as("what the model logged about the restart")
+                .filteredOn(event -> event.getLevel() == Level.WARN && event.getFormattedMessage().contains("will restart subscription from current time"))
+                .singleElement().satisfies(event -> assertThat(event.getFormattedMessage())
+                        .contains("The events from the lost position up to the restart are skipped.")));
     }
 
     private ReactorMongoSubscriptionModel modelOver(boolean restartLostSubscriptions) {

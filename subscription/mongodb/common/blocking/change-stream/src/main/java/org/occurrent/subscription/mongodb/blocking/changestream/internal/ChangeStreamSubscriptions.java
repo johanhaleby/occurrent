@@ -1115,7 +1115,7 @@ public final class ChangeStreamSubscriptions {
         BsonTimestamp operationTime = MongoCommons.operationTimeAfter(reply);
         if (operationTime == null) {
             if (!restartPositionStoredBySomeListener(subscriptionId)) {
-                log.warn("There was not enough oplog to resume subscription {}, will restart subscription from current time. The reply to {} had no {}, so the restart asks for it again when it opens the change stream. Reply was: {}",
+                log.warn("There was not enough oplog to resume subscription {}, will restart subscription from current time. The events from the lost position up to the restart are skipped. The reply to {} had no {}, so the restart asks for it again when it opens the change stream. Reply was: {}",
                         subscriptionId, MongoCommons.CURRENT_OPERATION_TIME_COMMAND.toJson(), MongoCommons.OPERATION_TIME, reply.toJson(), historyLost);
                 return StartAt.now();
             }
@@ -1130,7 +1130,7 @@ public final class ChangeStreamSubscriptions {
             log.warn("There was not enough oplog to resume subscription {}, and a listener failed on operation time {}, where it would restart, so it is not restarted yet. Its retry strategy decides whether to try the restart again.", subscriptionId, operationTime, e);
             throw e;
         }
-        log.warn("There was not enough oplog to resume subscription {}, will restart subscription from current time, operation time {}.", subscriptionId, operationTime, historyLost);
+        log.warn("There was not enough oplog to resume subscription {}, will restart subscription from current time, operation time {}. The events from the lost position up to the restart are skipped.", subscriptionId, operationTime, historyLost);
         return StartAt.checkpoint(present);
     }
 

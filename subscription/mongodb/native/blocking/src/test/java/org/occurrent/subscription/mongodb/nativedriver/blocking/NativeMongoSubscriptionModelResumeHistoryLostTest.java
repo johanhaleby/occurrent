@@ -16,6 +16,9 @@
 
 package org.occurrent.subscription.mongodb.nativedriver.blocking;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.mongodb.ConnectionString;
 import com.mongodb.MongoClientSettings;
 import com.mongodb.MongoCommandException;
@@ -38,11 +41,13 @@ import org.occurrent.subscription.api.blocking.HistoryLossReportingSubscriptions
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.mongodb.MongoOperationTimeCheckpoint;
 import org.occurrent.subscription.mongodb.MongoResumeTokenCheckpoint;
+import org.slf4j.LoggerFactory;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.mongodb.MongoDBContainer;
 
 import java.time.Duration;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -78,6 +83,11 @@ class NativeMongoSubscriptionModelResumeHistoryLostTest {
         var retryingRewind = new AtomicBoolean();
         var delivered = new LinkedBlockingQueue<CloudEvent>();
         var missing = StartAt.checkpoint(new StringBasedCheckpoint("{\"operationTime\":null}"));
+        var modelLog = new ListAppender<ILoggingEvent>();
+        modelLog.list = new CopyOnWriteArrayList<>();
+        modelLog.start();
+        var logger = (Logger) LoggerFactory.getLogger(NativeMongoSubscriptionModel.class);
+        logger.addAppender(modelLog);
 
         try (var client = MongoClients.create(MongoClientSettings.builder().applyConnectionString(connection).addCommandListener(commands).build());
              var executor = Executors.newCachedThreadPool()) {
@@ -146,6 +156,10 @@ class NativeMongoSubscriptionModelResumeHistoryLostTest {
                     write(events, "after-restart");
                     assertThat(delivered.poll(START_TIMEOUT.toSeconds(), SECONDS))
                             .extracting(CloudEvent::getId).isEqualTo("after-restart");
+                    assertThat(modelLog.list).as("what the model logged about the restart")
+                            .filteredOn(logged -> logged.getFormattedMessage().contains("will restart subscription from current time"))
+                            .singleElement().satisfies(logged -> assertThat(logged.getFormattedMessage())
+                                    .contains("The events from the lost position up to the restart are skipped."));
                 } else {
                     assertHistoryLost(recovered, lastHandled);
                     assertHistoryLost(original, lastHandled);
@@ -166,6 +180,8 @@ class NativeMongoSubscriptionModelResumeHistoryLostTest {
                 releaseRewind.countDown();
                 model.shutdown();
                 FailPoint.off(client);
+                logger.detachAppender(modelLog);
+                modelLog.stop();
             }
         }
     }
