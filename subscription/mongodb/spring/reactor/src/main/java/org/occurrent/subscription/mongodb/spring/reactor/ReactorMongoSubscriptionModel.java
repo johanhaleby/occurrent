@@ -195,6 +195,9 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
     // to a second on the server by default, so a quiet change stream gets a new token about as often.
     private static final Duration QUIET_POSITION_CHECK_INTERVAL = Duration.ofSeconds(1);
 
+    // The longest the start of a run waits to hear whether it can resume before the cursor reads anyway
+    private static final Duration RESUME_PROBE_TIMEOUT = Duration.ofSeconds(5);
+
     private final ReactiveMongoOperations mongo;
     private final KnownClusterTime knownClusterTime;
     private final LongSupplier nanoTime;
@@ -692,10 +695,12 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         return !atThePresent && position instanceof StartAt.StartAtCheckpoint && !MongoCommons.isCatchupPosition(position) && !run.markedStarted();
     }
 
-    // For a lost history the start waits for the failing getMore. A failed ask, like an open that fails for another
-    // reason, counts the run as started, as it did before it asked
+    // For a lost history the start waits for the failing getMore. An ask that fails or times out, like an open that
+    // fails for another reason, counts the run as started. The timeout is needed because canResumeFrom asks again
+    // for as long as the failure is transient, and nothing is read while it does
     private Mono<Void> startedIfItCanResume(Run run, StartAt position) {
         return canResumeFrom(((StartAt.StartAtCheckpoint) position).checkpoint)
+                .timeout(RESUME_PROBE_TIMEOUT)
                 .onErrorReturn(true)
                 .doOnNext(canResume -> {
                     if (canResume) {
