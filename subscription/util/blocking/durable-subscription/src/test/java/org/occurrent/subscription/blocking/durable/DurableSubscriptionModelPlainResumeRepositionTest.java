@@ -58,6 +58,7 @@ class DurableSubscriptionModelPlainResumeRepositionTest {
     private static final Checkpoint QUIET_BEFORE_THE_RESUME = new StringBasedCheckpoint("quiet-before-the-resume");
     private static final Checkpoint QUIET_AFTER_THE_RESUME = new StringBasedCheckpoint("quiet-after-the-resume");
     private static final Checkpoint EVENT_OF_THE_RUNNING_HANDLER = new StringBasedCheckpoint("event-of-the-running-handler");
+    private static final Checkpoint RESTARTED_FROM = new StringBasedCheckpoint("restarted-from");
 
     private final RepositionableQuietPositionReportingModel wrapped = new RepositionableQuietPositionReportingModel();
     private final InMemoryCheckpointStorage storage = new InMemoryCheckpointStorage();
@@ -173,6 +174,24 @@ class DurableSubscriptionModelPlainResumeRepositionTest {
         assertAll(
                 () -> assertThat(storage.read(SUBSCRIPTION_ID)).as("checkpoint stored").isEqualTo(STORED_BY_ANOTHER_NODE),
                 () -> assertThat(wrapped.resumedAt).as("checkpoints the wrapped model was repositioned to").containsExactly(STORED_BY_ANOTHER_NODE)
+        );
+    }
+
+    @Test
+    void a_plain_resume_after_a_pause_that_came_once_the_restart_position_after_lost_history_was_stored_goes_to_that_position() {
+        // Given
+        DurableSubscriptionModel model = new DurableSubscriptionModel(wrapped, storage, withQuietPositions());
+        subscribeAndStoreTheCheckpointOfAnEvent(model);
+        wrapped.historyLossListeners.getFirst().restartingAfterHistoryLoss(SUBSCRIPTION_ID, RESTARTED_FROM, () -> true);
+        model.pauseSubscription(SUBSCRIPTION_ID);
+
+        // When
+        model.resumeSubscription(SUBSCRIPTION_ID);
+
+        // Then
+        assertAll(
+                () -> assertThat(storage.read(SUBSCRIPTION_ID)).as("checkpoint stored").isEqualTo(RESTARTED_FROM),
+                () -> assertThat(wrapped.resumedAt).as("checkpoints the wrapped model was repositioned to").containsExactly(RESTARTED_FROM)
         );
     }
 
