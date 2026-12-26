@@ -208,6 +208,11 @@ class SagaReleaseFailureOnARecordAnotherCallAppliedTest {
         }
 
         @Override
+        public boolean holdsEventsBeforeTheStart() {
+            return inMemory.holdsEventsBeforeTheStart();
+        }
+
+        @Override
         public SagaStateCodec<Order> stateCodec() {
             return inMemory.stateCodec();
         }

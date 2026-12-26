@@ -106,6 +106,12 @@ public final class InMemorySagaStateStore<S extends @Nullable Object> implements
     }
 
     @Override
+    public boolean holdsEventsBeforeTheStart() {
+        // Every write here is atomic, so the runner never asks
+        return false;
+    }
+
+    @Override
     public SagaActivation activate(String subscriptionId) {
         requireNonNull(subscriptionId, "subscriptionId cannot be null");
         // An entry with no saga left still holds records, which only a saga that ran wrote

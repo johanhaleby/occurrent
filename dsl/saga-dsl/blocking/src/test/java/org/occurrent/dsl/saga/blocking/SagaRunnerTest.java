@@ -1387,6 +1387,11 @@ class SagaRunnerTest {
             }
 
             @Override
+            public boolean holdsEventsBeforeTheStart() {
+                return skippedInputs.holdsEventsBeforeTheStart();
+            }
+
+            @Override
             public List<String> findReleasingSagaIds(String after, int limit) {
                 return skippedInputs.findReleasingSagaIds(after, limit);
             }

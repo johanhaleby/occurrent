@@ -517,6 +517,18 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
         }
     }
 
+    // Asked once when a saga starts on a standalone server, where the collection holds only records restored from a
+    // replica set, so a read without an index on the quarantine id alone stays small
+    @Override
+    public boolean holdsEventsBeforeTheStart() {
+        return joiningCallersTransaction(() -> {
+            Query query = Query.query(where(SKIPPED_QUARANTINE_ID).is(HOLD_ID)).limit(1);
+            query.fields().include(ID);
+            Supplier<List<Document>> read = () -> mongoOperations.find(majorityRead(query), Document.class, skippedInputsCollectionName);
+            return !retried(read).isEmpty();
+        });
+    }
+
     @Override
     public SagaActivation activate(String subscriptionId) {
         Document id = activationId(subscriptionId);
@@ -1935,7 +1947,8 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
      * On a replica set the store deletes every instance in a transaction with its records under
      * {@link SagaStateStoreSkippedInputs#HOLD_ID}, whether it has started or not, so an election that rolls back a fold
      * of those records cannot bring them back for an instance that is gone. On a standalone server, which writes no
-     * record under {@code HOLD_ID}, an instance without a quarantine id goes in a write of its own.
+     * record under {@code HOLD_ID}, an instance without a quarantine id goes in a write of its own, and any record
+     * under {@code HOLD_ID}, which only a restore from a replica set can have put there, stays.
      * <p>
      * For an instance with a quarantine id, the store logs a warning that names the instance, the quarantine id and the
      * number of records it deletes with it. Inside a MongoDB transaction of the caller's, it logs it before the caller

@@ -1874,9 +1874,13 @@ can count the failure against that record, or end the quarantine when no record 
 set, in ascending order, after the id `after` (all of them when it is `null`), and at most `limit` of them. The timer
 poller asks for them on every poll and goes on with their release, starting each poll after the last id the previous
 one listed and from the first id again once a poll lists fewer than `limit`. It implements `requireAtomicTransitions()`,
-which `SagaRunner.run` calls when quarantine is on, before the saga gets its first input. It throws an
+which `SagaRunner.run` calls before the saga gets its first input. It throws an
 `IllegalStateException` when the store can't make those writes atomic in the database it's connected to, and does
-nothing otherwise. It implements `fits(candidate)`, which a release calls before every write it makes that writes the
+nothing otherwise. It implements `holdsEventsBeforeTheStart()`, which returns whether it holds a record under
+`quarantineId: "held"` for any instance. `run` asks only a store whose `requireAtomicTransitions()` throws, for a saga
+with quarantine and keeping both off, and refuses the saga when the answer is `true`. A store that always writes
+atomically can return `false`, and a decorator passes both calls on to the store it wraps. It implements
+`fits(candidate)`, which a release calls before every write it makes that writes the
 whole instance, and for the write that applies a record before it dispatches the record's commands. A live input calls it too, for
 the write that applies the input, on every compare-and-set attempt before that attempt dispatches the input's commands.
 When it returns `false` there, that attempt dispatches nothing and the input fails like any other failing input, see
@@ -2461,6 +2465,13 @@ db.getCollection("saga-order-fulfilment_skipped_inputs").find({ quarantineId: "h
 On the replica set, an instance that has not started applies the events it holds once its start event applies, and
 one that has started applies what is left at its next event. Wait for that before you move the data, or delete the instance by
 hand, which loses the events it holds.
+
+A saga with quarantine and keeping both off refuses to start on the standalone server while this query finds a record,
+with an `IllegalStateException`. The `sagaId` of each record names an affected instance. Move the data back to a replica
+set and apply the events there, or stop every saga writer and delete those instances together with their held records
+and chunks, as the
+[quarantined saga instance runbook](../runbooks/quarantined-saga-instance.md#preventing-the-next-one) describes. The Java
+`delete(sagaId)` doesn't remove held records on a standalone server. Restart only once the query finds nothing.
 
 `SagaSubscription.release(sagaId)` throws an `IllegalStateException` on the standalone server before it reads or writes
 anything, so it dispatches none of the held inputs' commands there. The timer poller doesn't replay an instance marked
