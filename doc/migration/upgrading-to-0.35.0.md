@@ -278,6 +278,9 @@ other sections compile fine and behave differently, so read them first.
   `waitUntilStarted(..)` and `start(true)` throw `UnsupportedStartAtException` for the refused start. Through a
   mongos, a subscription with an earlier checkpoint counts as started once the change stream's first reply
   comes, whatever that setting is. Compiles unchanged.
+- [A reactor MongoDB subscription whose history is lost fails with `HistoryLostException`](#a-reactor-mongodb-subscription-whose-history-is-lost-fails-with-historylostexception).
+  With restarts off, a plain `subscribe(..)` on `ReactorMongoSubscriptionModel` fails with `HistoryLostException`
+  instead of MongoDB's error, and a subscription with an id fails its `waitUntilStarted()` with it. Compiles unchanged.
 - [A MongoDB subscription refuses a checkpoint with a missing operation time](#a-mongodb-subscription-refuses-a-checkpoint-with-a-missing-operation-time).
   The earlier rewind stays pending if a replacement start supplies the refused checkpoint directly or by calling
   the rewind's `get(..)`. A plain resume can encounter the same refusal. Pass a start with a valid checkpoint to resume
@@ -5669,6 +5672,32 @@ for opening the change stream and for its `maxAwaitTime`, or the server's defaul
 To rebuild from the event store, follow the
 [recovery runbook](../runbooks/mongodb-subscription-refused-rewind.md).
 Follow it even if the model has freed the id.
+
+## A reactor MongoDB subscription whose history is lost fails with `HistoryLostException`
+
+With `restartSubscriptionsOnChangeStreamHistoryLost` off, `ReactorMongoSubscriptionModel` now reports a change stream
+whose history MongoDB no longer has with a `HistoryLostException`. `lostFrom()` on it is the position the subscription
+had reached, and its cause is MongoDB's error, code 286 (`ChangeStreamHistoryLost`).
+
+* A plain `subscribe(filter, startAt)` fails its `Flux` with `HistoryLostException`, where it failed with MongoDB's
+  error before. When the model knows no position to name, the `Flux` still fails with MongoDB's error.
+* A subscription with an id that no history-loss listener takes over ends and frees its id, as before. A
+  `waitUntilStarted()` called after that fails with the `HistoryLostException`, also when the subscription had already
+  started. Before, the model only logged the error, and the handle kept answering that the subscription had started.
+
+### Who is affected
+
+Code that uses `ReactorMongoSubscriptionModel` with restarts off and handles MongoDB's error from a plain
+`subscribe(..)` `Flux`, such as an `onErrorResume` that matches a `MongoCommandException` with code 286. The reactive
+Spring Boot starter turns restarts on by default, so this reaches it only with
+`occurrent.subscription.mongodb.restart-on-change-stream-history-lost=false`.
+
+### What to do
+
+Catch `HistoryLostException` from `org.occurrent.subscription.api.reactor` instead, and read MongoDB's error from
+`getCause()` when you need it. Keep the MongoDB error handling as well for a subscription that can start without a
+position, such as at `StartAt.now()`. To rebuild from the event store, follow the
+[recovery runbook](../runbooks/mongodb-subscription-refused-rewind.md).
 
 ## A subscription handle throws once the model gives the subscription up
 
