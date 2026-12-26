@@ -36,12 +36,16 @@ import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.UnknownSubscriptionException;
 import org.occurrent.subscription.internal.LostStartHold;
 
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadMXBean;
+import java.lang.reflect.Field;
 import java.net.URI;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -2213,6 +2217,91 @@ class ManualStartSubscriptionModelTest {
         @Override
         public String asString() {
             return value;
+        }
+    }
+
+    @Test
+    void a_replacement_registered_while_a_failed_subscribe_is_cleaned_up_is_started_by_start() throws Exception {
+        RecordingSubscriptionModel delegate = new RecordingSubscriptionModel();
+        ManualStartSubscriptionModel model = ManualStartSubscriptionModel.stoppedByDefault(delegate);
+        HookedRegistrationOrder registrationOrder = installHookedRegistrationOrder(model);
+        model.start(true);
+        List<CloudEvent> received = new CopyOnWriteArrayList<>();
+        AtomicReference<Thread> replacing = new AtomicReference<>();
+        AtomicReference<Throwable> replacingFailure = new AtomicReference<>();
+        Thread failing = Thread.currentThread();
+        // Another thread cancels the id and registers it again while the failed subscribe is being cleaned up
+        registrationOrder.beforeNextRemoveOn(failing, () -> {
+            Thread thread = new Thread(() -> {
+                try {
+                    model.cancelSubscription(SUBSCRIPTION_ID);
+                    model.subscribePaused(SUBSCRIPTION_ID, null, StartAt.now(), received::add);
+                } catch (Throwable t) {
+                    replacingFailure.set(t);
+                }
+            });
+            thread.setDaemon(true);
+            replacing.set(thread);
+            thread.start();
+            awaitTerminatedOrBlockedBy(thread, failing);
+        });
+        delegate.failNextSubscribe = true;
+
+        assertThatThrownBy(() -> model.subscribe(SUBSCRIPTION_ID, null, StartAt.now(), __ -> {
+        })).isInstanceOf(IllegalStateException.class).hasMessage("Cannot subscribe right now");
+
+        assertThat(replacing.get()).isNotNull();
+        replacing.get().join(10_000);
+        assertThat(replacing.get().isAlive()).isFalse();
+        assertThat(replacingFailure.get()).isNull();
+
+        model.start(true);
+        delegate.feed(cloudEvent("1"));
+
+        assertThat(received).extracting(CloudEvent::getId).containsExactly("1");
+    }
+
+    private static HookedRegistrationOrder installHookedRegistrationOrder(ManualStartSubscriptionModel model) throws ReflectiveOperationException {
+        Field field = ManualStartSubscriptionModel.class.getDeclaredField("registrationOrder");
+        field.setAccessible(true);
+        HookedRegistrationOrder registrationOrder = new HookedRegistrationOrder();
+        field.set(model, registrationOrder);
+        return registrationOrder;
+    }
+
+    // Waiting on the monitor owner rather than on the BLOCKED state ignores a passing block on an unrelated monitor
+    private static void awaitTerminatedOrBlockedBy(Thread thread, Thread owner) {
+        ThreadMXBean threads = ManagementFactory.getThreadMXBean();
+        long deadline = System.nanoTime() + ofSeconds(10).toNanos();
+        while (thread.getState() != Thread.State.TERMINATED) {
+            var info = threads.getThreadInfo(thread.threadId());
+            if (info != null && info.getLockOwnerId() == owner.threadId()) {
+                return;
+            }
+            if (System.nanoTime() > deadline) {
+                throw new AssertionError("Thread neither terminated nor blocked on " + owner.getName());
+            }
+            Thread.onSpinWait();
+        }
+    }
+
+    private static final class HookedRegistrationOrder extends CopyOnWriteArrayList<String> {
+        private transient @Nullable Thread hookedThread;
+        private transient @Nullable Runnable hook;
+
+        void beforeNextRemoveOn(Thread thread, Runnable action) {
+            hookedThread = thread;
+            hook = action;
+        }
+
+        @Override
+        public boolean remove(Object o) {
+            if (Thread.currentThread() == hookedThread && hook != null) {
+                Runnable action = hook;
+                hook = null;
+                action.run();
+            }
+            return super.remove(o);
         }
     }
 

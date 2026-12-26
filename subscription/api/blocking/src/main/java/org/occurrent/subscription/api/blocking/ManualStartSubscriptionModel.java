@@ -640,9 +640,18 @@ public final class ManualStartSubscriptionModel implements SubscriptionModel, Su
     }
 
     private void forgetAfterAFailedStart(String subscriptionId, Registration.Starting starting, RuntimeException failure) {
-        if (registrations.remove(subscriptionId, starting)) {
-            registrationOrder.remove(subscriptionId);
-        } else {
+        boolean[] forgotten = new boolean[1];
+        registrations.computeIfPresent(subscriptionId, (id, existing) -> {
+            if (!starting.equals(existing)) {
+                return existing;
+            }
+            // Removed while the map still holds the id. Once it's free a replacement can claim it, and a removal by id
+            // would then take the replacement out of the startup queue
+            registrationOrder.remove(id);
+            forgotten[0] = true;
+            return null;
+        });
+        if (!forgotten[0]) {
             withdrawIfCancelledDuringTheStart(subscriptionId, starting.slot(), failure);
         }
     }
