@@ -37,6 +37,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.StringJoiner;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -80,6 +81,8 @@ public class InMemorySubscription implements Subscription, UnsettledWorkSubscrip
     private final Map<DrainWait, Long> drains = new HashMap<>();
     private volatile boolean cancelled;
     private volatile @Nullable Throwable retryCause;
+    /** The accept(..) calls that took this subscription part and haven't offered it their whole batch yet. */
+    private final AtomicInteger offersUnderWay = new AtomicInteger();
 
     /** Counted down once, by whichever of {@link #run()} and {@link #shutdown()} comes first. */
     private final CountDownLatch startSettled = new CountDownLatch(1);
@@ -136,9 +139,21 @@ public class InMemorySubscription implements Subscription, UnsettledWorkSubscrip
 
     @Override
     public boolean hasUnsettledWork() {
+        // Read before the counts, since an offer admits its event before it ends
+        boolean offering = offersUnderWay.get() > 0;
         synchronized (lock) {
-            return !cancelled && (hold != null || settledCount != admittedCount);
+            return !cancelled && (offering || hold != null || settledCount != admittedCount);
         }
+    }
+
+    // Called by accept(..) under the model's lifecycle lock, once it has taken this subscription part
+    void offeringBegins() {
+        offersUnderWay.incrementAndGet();
+    }
+
+    // Called once accept(..) has offered its whole batch to this subscription
+    void offeringEnded() {
+        offersUnderWay.decrementAndGet();
     }
 
     /**

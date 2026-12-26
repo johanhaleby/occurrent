@@ -26,6 +26,7 @@ import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
+import org.occurrent.filter.Filter;
 import org.occurrent.retry.Backoff;
 import org.occurrent.retry.RetryStrategy;
 import org.occurrent.subscription.Checkpoint;
@@ -33,6 +34,7 @@ import org.occurrent.subscription.CheckpointAwareCloudEvent;
 import org.occurrent.subscription.CheckpointWriteCondition;
 import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.StreamSubscriptionFilter;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
@@ -43,13 +45,17 @@ import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
 import org.occurrent.subscription.inmemory.InMemorySubscription;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
 
+import java.lang.reflect.Proxy;
 import java.net.URI;
 import java.time.Duration;
 import java.util.List;
 import java.util.OptionalLong;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -136,9 +142,60 @@ class StreamCatchupHeldEventOverADurableModelTest {
         assertThat(storage.callsWhilePoisoned).as("checkpoint storage calls made by the refused resume").hasValue(0);
     }
 
+    @Test
+    void a_resume_at_a_position_is_refused_while_a_publisher_is_still_matching_an_event_for_the_subscription() throws InterruptedException {
+        // Given
+        Subscription handle = subscribeAndHandOver(StreamSubscriptionFilter.filter(Filter.type("type")));
+        CountDownLatch matching = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicReference<Thread> publisher = new AtomicReference<>();
+        CloudEvent stalling = stallingInTheMatcher(event("stalled"), publisher, matching, release);
+        publisher.set(new Thread(() -> inMemory.accept(List.of(stalling)), "publisher"));
+        AtomicReference<@Nullable Throwable> thrown = new AtomicReference<>();
+        Thread resumer = new Thread(() -> thrown.set(catchThrowable(() -> catchup.resumeSubscription(ID, StartAt.now()))), "resumer");
+        try {
+            publisher.get().start();
+            assertThat(matching.await(10, TimeUnit.SECONDS)).as("whether the publisher reached the matcher").isTrue();
+            catchup.pauseSubscription(ID);
+            assertThat(catchup.isPaused(ID)).as("whether the subscription is paused").isTrue();
+            assertThat(delivered).as("events delivered since the handover while the publisher is matching").isEmpty();
+            assertThat(InMemorySubscription.holdOf(handle)).as("the hold while the publisher is matching").isEmpty();
+            storage.poisonEverything();
+
+            // When
+            resumer.start();
+            resumer.join(Duration.ofSeconds(10).toMillis());
+
+            // Then
+            assertThat(resumer.isAlive()).as("whether the resume at a position is still blocked").isFalse();
+            assertThat(thrown.get()).as("what the resume at a position threw").isInstanceOf(IllegalStateException.class);
+            assertThat(storage.callsWhilePoisoned).as("checkpoint storage calls made by the refused resume").hasValue(0);
+        } finally {
+            release.countDown();
+            publisher.get().join(Duration.ofSeconds(10).toMillis());
+            resumer.join(Duration.ofSeconds(10).toMillis());
+        }
+        assertThat(publisher.get().isAlive()).as("whether the publisher is still running").isFalse();
+    }
+
+    // The filter's matcher reads the type on the publishing thread, so a stall there is a stall inside the matcher
+    private static CloudEvent stallingInTheMatcher(CloudEvent event, AtomicReference<Thread> publisher, CountDownLatch matching, CountDownLatch release) {
+        return (CloudEvent) Proxy.newProxyInstance(CloudEvent.class.getClassLoader(), new Class<?>[]{CloudEvent.class}, (proxy, method, args) -> {
+            if (method.getName().equals("getAttribute") &&Thread.currentThread() == publisher.get() && matching.getCount() > 0) {
+                matching.countDown();
+                release.await(30, TimeUnit.SECONDS);
+            }
+            return method.invoke(event, args);
+        });
+    }
+
     private Subscription subscribeAndHandOver() {
+        return subscribeAndHandOver(null);
+    }
+
+    private Subscription subscribeAndHandOver(@Nullable SubscriptionFilter filter) {
         write("history");
-        Subscription handle = catchup.subscribe(ID, StartAt.checkpoint(GlobalCheckpoint.of(0)), event -> {
+        Subscription handle = catchup.subscribe(ID, filter, StartAt.checkpoint(GlobalCheckpoint.of(0)), event -> {
             if (failing.get()) {
                 throw handlerFailure;
             }
@@ -160,8 +217,11 @@ class StreamCatchupHeldEventOverADurableModelTest {
     }
 
     private void write(String eventId) {
-        CloudEvent event = CloudEventBuilder.v1().withId(eventId).withSource(URI.create("urn:test")).withType("type").build();
-        eventStore.write(eventId, List.of(event));
+        eventStore.write(eventId, List.of(event(eventId)));
+    }
+
+    private static CloudEvent event(String eventId) {
+        return CloudEventBuilder.v1().withId(eventId).withSource(URI.create("urn:test")).withType("type").build();
     }
 
     private static final class PoisonedStorageException extends RuntimeException {
