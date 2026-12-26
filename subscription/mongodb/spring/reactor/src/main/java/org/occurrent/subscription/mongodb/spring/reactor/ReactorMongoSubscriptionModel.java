@@ -84,6 +84,7 @@ import reactor.util.retry.Retry;
 import reactor.util.retry.RetryBackoffSpec;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -91,6 +92,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
@@ -695,13 +697,15 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         return !atThePresent && position instanceof StartAt.StartAtCheckpoint && !MongoCommons.isCatchupPosition(position) && !run.markedStarted();
     }
 
-    // For a lost history the start waits for the failing getMore. An ask that fails or times out, like an open that
-    // fails for another reason, counts the run as started. The timeout is needed because canResumeFrom asks again
-    // for as long as the failure is transient, and nothing is read while it does
+    // For a lost history the start waits for the failing getMore. The start waits at most RESUME_PROBE_TIMEOUT for the
+    // probe, and a probe that fails or isn't answered by then counts the run as started. The probe goes on until its
+    // command returns, so a cursor it opened is closed, but no new attempt starts after the deadline
     private Mono<Void> startedIfItCanResume(Run run, StartAt position) {
-        return canResumeFrom(((StartAt.StartAtCheckpoint) position).checkpoint)
-                .timeout(RESUME_PROBE_TIMEOUT)
+        Mono<Boolean> probe = canResumeFrom(((StartAt.StartAtCheckpoint) position).checkpoint, Instant.now().plus(RESUME_PROBE_TIMEOUT))
                 .onErrorReturn(true)
+                .cache();
+        probe.subscribe();
+        return probe.timeout(RESUME_PROBE_TIMEOUT, Mono.just(true))
                 .doOnNext(canResume -> {
                     if (canResume) {
                         run.markStarted();
@@ -1250,10 +1254,20 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
     @Override
     public Mono<Boolean> canResumeFrom(Checkpoint checkpoint) {
         requireNonNull(checkpoint, Checkpoint.class.getSimpleName() + " cannot be null");
+        return canResumeFrom(checkpoint, null);
+    }
+
+    private static boolean isBefore(@Nullable Instant askUntil) {
+        return askUntil == null || Instant.now().isBefore(askUntil);
+    }
+
+    private Mono<Boolean> canResumeFrom(Checkpoint checkpoint, @Nullable Instant askUntil) {
         return Mono.defer(() -> MongoCommons.changeStreamHistoryProbe(eventCollection, checkpoint)
                 // Only the command is asked again, so a checkpoint this model cannot read fails at once
                 .map(probe -> mongo.executeCommand(probe)
-                        .retryWhen(unboundedBackoff().filter(MongoCommons::isTransientFailure)
+                        // The deadline is checked again here, since a retry scheduled before it can come due after it
+                        .transformDeferred(command -> isBefore(askUntil) ? command : Mono.<Document>error(new TimeoutException("No new attempt after " + askUntil)))
+                        .retryWhen(unboundedBackoff().filter(throwable -> MongoCommons.isTransientFailure(throwable) && isBefore(askUntil))
                                 .doBeforeRetry(retrySignal -> log.warn("Asking MongoDB whether collection {} can resume from checkpoint {} failed with {}: {}. Will ask again.",
                                         eventCollection, checkpoint.asString(), retrySignal.failure().getClass().getName(), retrySignal.failure().getMessage(), retrySignal.failure())))
                         .flatMap(reply -> MongoCommons.killChangeStreamHistoryProbeCursor(eventCollection, reply)
@@ -1264,7 +1278,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
                         .onErrorResume(MongoCommons::isChangeStreamHistoryLost, __ -> Mono.just(false))
                         // A subscription reopens at the time inside a token MongoDB refuses, so that time is what has to be in the oplog
                         .onErrorResume(throwable -> MongoCommons.isChangeStreamResumeTokenNotFound(throwable) && MongoCommons.clusterTimeOf(checkpoint) != null,
-                                __ -> canResumeFrom(new MongoOperationTimeCheckpoint(requireNonNull(MongoCommons.clusterTimeOf(checkpoint))))))
+                                __ -> canResumeFrom(new MongoOperationTimeCheckpoint(requireNonNull(MongoCommons.clusterTimeOf(checkpoint))), askUntil)))
                 .orElseGet(() -> Mono.just(true)));
     }
 
