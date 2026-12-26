@@ -2096,6 +2096,43 @@ class ManualStartSubscriptionModelTest {
     }
 
     @Test
+    void start_true_starts_the_subscription_again_after_an_error_from_the_wrapped_model_that_had_already_accepted_it() {
+        RecordingSubscriptionModel delegate = new RecordingSubscriptionModel();
+        delegate.parkOnSubscribe = true;
+        delegate.throwErrorOnResumeFor = "s1";
+        ManualStartSubscriptionModel model = ManualStartSubscriptionModel.stoppedByDefault(delegate);
+        model.subscribe("s1", null, StartAt.now(), __ -> {
+        });
+
+        Throwable startFailure = catchThrowable(() -> model.start(true));
+
+        assertThat(startFailure).as("first start(true)").isInstanceOf(AssertionError.class).hasMessage("Error while resuming s1");
+        delegate.throwErrorOnResumeFor = null;
+        model.start(true);
+        SoftAssertions.assertSoftly(softly -> {
+            softly.assertThat(model.isRunning("s1")).as("s1 is running").isTrue();
+            softly.assertThat(delegate.subscribeCalls).as("subscribes that reached the wrapped model").hasSize(1);
+        });
+    }
+
+    @Test
+    void subscribe_accepts_the_id_again_after_an_error_from_the_wrapped_model_while_running() {
+        RecordingSubscriptionModel delegate = new RecordingSubscriptionModel();
+        delegate.throwErrorFor = "s1";
+        ManualStartSubscriptionModel model = ManualStartSubscriptionModel.stoppedByDefault(delegate);
+        model.start(true);
+
+        Throwable subscribeFailure = catchThrowable(() -> model.subscribe("s1", null, StartAt.now(), __ -> {
+        }));
+
+        assertThat(subscribeFailure).as("first subscribe").isInstanceOf(AssertionError.class).hasMessage("Error while subscribing s1");
+        delegate.throwErrorFor = null;
+        assertThatCode(() -> model.subscribe("s1", null, StartAt.now(), __ -> {
+        })).as("later subscribe").doesNotThrowAnyException();
+        assertThat(model.isRunning("s1")).as("s1 is running").isTrue();
+    }
+
+    @Test
     void start_true_throws_the_wrapped_model_failure_with_a_subscription_start_failure_suppressed() {
         RecordingSubscriptionModel delegate = new RecordingSubscriptionModel();
         delegate.failStart = true;
@@ -2464,6 +2501,7 @@ class ManualStartSubscriptionModelTest {
         @Nullable String failSubscribeFor = null;
         @Nullable String alsoFailSubscribeFor = null;
         @Nullable String throwErrorFor = null;
+        @Nullable String throwErrorOnResumeFor = null;
         @Nullable Checkpoint globalCheckpoint = null;
         boolean running = true;
         int stopCalls = 0;
@@ -2511,6 +2549,9 @@ class ManualStartSubscriptionModelTest {
             if (failNextResume) {
                 failNextResume = false;
                 throw new IllegalStateException("Cannot resume right now");
+            }
+            if (subscriptionId.equals(throwErrorOnResumeFor)) {
+                throw new AssertionError("Error while resuming " + subscriptionId);
             }
             if (!paused.remove(subscriptionId)) {
                 throw new IllegalArgumentException("Subscription " + subscriptionId + " is not paused");

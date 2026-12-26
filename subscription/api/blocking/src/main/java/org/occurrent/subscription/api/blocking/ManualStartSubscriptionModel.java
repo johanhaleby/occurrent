@@ -298,7 +298,7 @@ public final class ManualStartSubscriptionModel implements SubscriptionModel, Su
             Subscription subscription = delegate.subscribe(subscriptionId, filter, startAt, action);
             keepUnlessCancelled(subscriptionId, starting, subscription);
             return subscription;
-        } catch (RuntimeException e) {
+        } catch (Throwable e) {
             forgetAfterAFailedStart(subscriptionId, starting, e);
             throw e;
         }
@@ -393,12 +393,12 @@ public final class ManualStartSubscriptionModel implements SubscriptionModel, Su
         final Subscription subscription;
         try {
             subscription = !heldPaused && delegate.isPaused(subscriptionId) ? delegate.resumeSubscription(subscriptionId) : subscribed;
-        } catch (RuntimeException e) {
+        } catch (Throwable e) {
             // Kept, since the wrapped model has the subscription, so the next resumeSubscription(..) or start(true)
             // resumes it there rather than calling a subscribe the wrapped model would refuse as a duplicate
             try {
                 keepUnlessCancelled(subscriptionId, starting, subscribed);
-            } catch (RuntimeException withdrawal) {
+            } catch (Throwable withdrawal) {
                 e.addSuppressed(withdrawal);
             }
             throw e;
@@ -674,7 +674,7 @@ public final class ManualStartSubscriptionModel implements SubscriptionModel, Su
         return starting;
     }
 
-    private void forgetAfterAFailedStart(String subscriptionId, Registration.Starting starting, RuntimeException failure) {
+    private void forgetAfterAFailedStart(String subscriptionId, Registration.Starting starting, Throwable failure) {
         boolean[] forgotten = new boolean[1];
         registrations.computeIfPresent(subscriptionId, (id, existing) -> {
             if (!starting.equals(existing)) {
@@ -696,7 +696,7 @@ public final class ManualStartSubscriptionModel implements SubscriptionModel, Su
     private void withdrawIfCancelledDuringTheStart(String subscriptionId, Slot slot, Throwable failure) {
         try {
             endCancelledStart(subscriptionId, slot, true);
-        } catch (RuntimeException withdrawal) {
+        } catch (Throwable withdrawal) {
             failure.addSuppressed(withdrawal);
         }
     }
