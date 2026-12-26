@@ -25,6 +25,8 @@ import org.occurrent.retry.internal.RetryExecution.Outcome;
 import org.occurrent.subscription.DurationToTimeoutConverter;
 import org.occurrent.subscription.DurationToTimeoutConverter.Timeout;
 import org.occurrent.subscription.api.blocking.Subscription;
+import org.occurrent.subscription.api.blocking.internal.ForwardingSubscription;
+import org.occurrent.subscription.api.blocking.internal.UnsettledWorkSubscription;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -58,7 +60,7 @@ import static org.occurrent.retry.internal.RetryExecution.executeReportingOutcom
  * {@link AttemptNotMade} thrown by the matcher, or by a callback of the retry strategy, is a failure like any other.
  */
 @NullMarked
-public class InMemorySubscription implements Subscription, Runnable {
+public class InMemorySubscription implements Subscription, UnsettledWorkSubscription, Runnable {
     private static final Logger log = LoggerFactory.getLogger(InMemorySubscription.class);
 
     private final String id;
@@ -114,6 +116,28 @@ public class InMemorySubscription implements Subscription, Runnable {
     public Optional<Hold> hold() {
         synchronized (lock) {
             return Optional.ofNullable(hold);
+        }
+    }
+
+    /**
+     * The event held by the in-memory subscription that {@code subscription} stands for, as {@link #hold()} returns
+     * it. Use this when an {@link InMemorySubscriptionModel} is the live delegate of a catch-up model, whose
+     * {@code subscribe(..)} returns its own handle rather than this subscription. Once the catch-up has handed over,
+     * that handle stands for the in-memory subscription that runs it at the moment of the call, and recovering the hold
+     * returned here retries the held event on that subscription, with no checkpoint read and no new subscribe.
+     *
+     * @param subscription A handle {@link InMemorySubscriptionModel} returned, or one a model wrapping it returned.
+     * @return The hold, or empty when the subscription holds nothing, or when the handle stands for no in-memory
+     * subscription yet, as before a catch-up replay has handed over.
+     */
+    public static Optional<Hold> holdOf(Subscription subscription) {
+        return ForwardingSubscription.find(subscription, InMemorySubscription.class).flatMap(InMemorySubscription::hold);
+    }
+
+    @Override
+    public boolean hasUnsettledWork() {
+        synchronized (lock) {
+            return !cancelled && (hold != null || settledCount != admittedCount);
         }
     }
 

@@ -54,8 +54,10 @@ import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.api.blocking.SubscriptionModel;
 import org.occurrent.subscription.api.blocking.SubscriptionModelCapability;
 import org.occurrent.subscription.api.blocking.internal.DrainingSubscriptions;
+import org.occurrent.subscription.api.blocking.internal.ForwardingSubscription;
 import org.occurrent.subscription.api.blocking.internal.RetryExhaustingSubscriptions;
 import org.occurrent.subscription.api.blocking.internal.StartRefusalListeners;
+import org.occurrent.subscription.api.blocking.internal.UnsettledWorkSubscription;
 import org.occurrent.subscription.blocking.durable.catchup.CheckpointStorageConfig.PersistCheckpointDuringCatchupPhase;
 import org.occurrent.subscription.blocking.durable.catchup.CheckpointStorageConfig.UseCheckpointInStorage;
 import org.occurrent.subscription.internal.BoundedIdCache;
@@ -667,13 +669,16 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      *                                resume at a given position doesn't refuse it as running.
      * @param liveCalls               The calls the live delegate has in the subscriber's action for the subscription,
      *                                so a later subscribe of the id waits for them once a cancel has forgotten it.
+     * @param live                    The handle the last handover of the subscription returned, which stands for the
+     *                                subscription the live delegate runs, and {@code null} before the first handover.
      */
     record Subscribed(AbstractCatchupSubscriptionModel owner, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action,
                       CompletableFuture<Void> cancelledReplayReturned, AtomicReference<@Nullable Checkpoint> lostLiveStart,
-                      HistoryLost historyLost, AtomicBoolean didNotGoLive, LiveCalls liveCalls) {
+                      HistoryLost historyLost, AtomicBoolean didNotGoLive, LiveCalls liveCalls, AtomicReference<@Nullable Subscription> live) {
 
         private Subscribed(AbstractCatchupSubscriptionModel owner, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
-            this(owner, filter, startAt, action, CompletableFuture.completedFuture(null), new AtomicReference<>(), new HistoryLost(), new AtomicBoolean(), new LiveCalls());
+            this(owner, filter, startAt, action, CompletableFuture.completedFuture(null), new AtomicReference<>(), new HistoryLost(), new AtomicBoolean(), new LiveCalls(),
+                    new AtomicReference<>());
         }
 
         // Put by the same subscribe as made, also as the copy a cancel that threw kept in its place, which takes over
@@ -3084,6 +3089,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         SubscriptionModel liveDelegate = getWrappedSubscriptionModel();
         RepositionableSubscriptions repositionable = RepositionableSubscriptions.findIn(liveDelegate)
                 .orElseThrow(() -> new UnsupportedOperationException(liveDelegate.getClass().getSimpleName() + " is not repositionable"));
+        refuseRepositionAcrossUnsettledWork(subscriptionId);
         try (Claim ignored = claim(subscriptionId)) {
             boolean readsAsPaused = paused.getAsBoolean();
             // Decided here and not by the live delegate, which can run the subscription before it reports it as running,
@@ -3654,6 +3660,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 runningCatchupSubscriptions.remove(subscriptionId);
             }
             markDidNotGoLive(subscriptionId, false);
+            rememberLive(subscriptionId, attempt.replay.handle);
             live.complete(resumed);
             return attempt.replay.handle;
         }
@@ -3670,6 +3677,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         // Before a pending pause is applied, so the subscription reads as the live delegate says from here on
         subscribingLive.remove(subscriptionId, attempt);
         markDidNotGoLive(subscriptionId, false);
+        rememberLive(subscriptionId, attempt.replay.handle);
         live.complete(subscription);
         applyPendingPauseIfAny(subscriptionId);
         return attempt.replay.handle;
@@ -3679,6 +3687,23 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         Subscribed made = subscribed.get(subscriptionId);
         if (made != null) {
             made.didNotGoLive().set(didNotGoLive);
+        }
+    }
+
+    private void rememberLive(String subscriptionId, LiveHandle handle) {
+        Subscribed made = subscribed.get(subscriptionId);
+        if (made != null) {
+            made.live().set(handle);
+        }
+    }
+
+    // A reposition replays from a stored position, so work the live delegate's subscription still keeps in the process
+    // would run after events that came later
+    private void refuseRepositionAcrossUnsettledWork(String subscriptionId) {
+        Subscribed known = subscribed.get(subscriptionId);
+        Subscription live = known == null ? null : known.live().get();
+        if (live != null && ForwardingSubscription.find(live, UnsettledWorkSubscription.class).map(UnsettledWorkSubscription::hasUnsettledWork).orElse(false)) {
+            throw new IllegalStateException("Cannot resume subscription '" + subscriptionId + "' at a new position while the live delegate's subscription holds an event or has admitted events it hasn't processed. Recover the hold, or wait for the events to be processed, first.");
         }
     }
 
@@ -4679,7 +4704,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * handing over, as one a cancel ends does, and throws what that replay failed with otherwise, as
      * {@link CatchupSubscription} does.
      */
-    static final class LiveHandle implements Subscription {
+    static final class LiveHandle implements Subscription, ForwardingSubscription {
         // How long a wait asks the subscription it follows at a time, so it notices a takeover in between
         private static final Duration FOLLOW_SLICE = Duration.ofMillis(EARLIER_ATTEMPT_POLL_MILLIS);
         // Longer than any wait that ends, so a wait at least this long never ends on its own
@@ -4703,6 +4728,13 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
 
         CompletableFuture<Subscription> live() {
             return live;
+        }
+
+        // The subscription the live delegate got, or the one a takeover that follows handed over to
+        @Override
+        public Optional<Subscription> forwardedTo() {
+            CompletableFuture<Subscription> current = live;
+            return current.isDone() && !current.isCompletedExceptionally() ? Optional.of(current.join()) : Optional.empty();
         }
 
         // Follows the replay a takeover started, whose handover completes what live() returns from now on. When the
@@ -6724,7 +6756,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             if (made != null) {
                 // Before the cancel under way is removed, so one of them always has the replay. Kept in place, also when
                 // a cancel the live delegate's cancel made for the same id on this thread went through.
-                Subscribed kept = new Subscribed(made.owner(), made.filter(), made.startAt(), made.action(), current.replaysReturned, made.lostLiveStart(), made.historyLost(), made.didNotGoLive(), made.liveCalls());
+                Subscribed kept = new Subscribed(made.owner(), made.filter(), made.startAt(), made.action(), current.replaysReturned, made.lostLiveStart(), made.historyLost(), made.didNotGoLive(), made.liveCalls(), made.live());
                 Subscribed now;
                 synchronized (subscribed) {
                     now = subscribed.compute(subscriptionId, (id, was) -> was == null || was == made ? kept : was);

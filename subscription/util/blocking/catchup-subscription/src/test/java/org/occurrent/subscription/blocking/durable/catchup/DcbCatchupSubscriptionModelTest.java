@@ -49,6 +49,10 @@ import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
 import org.occurrent.subscription.api.blocking.CheckpointStorage;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
+import org.occurrent.subscription.inmemory.InMemorySubscription;
+import org.occurrent.retry.Backoff;
+import org.occurrent.retry.RetryStrategy;
+import java.util.OptionalLong;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
 import org.occurrent.subscription.internal.CatchupCheckpoints;
 
@@ -1904,6 +1908,112 @@ class DcbCatchupSubscriptionModelTest {
                 inTheFirstCall.run();
             }
             calls.add("call " + call + " returns");
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    void an_event_held_after_the_handover_is_recovered_through_the_catch_up_handle_without_touching_the_checkpoint_storage() {
+        // Given an in-memory subscription model whose retries give up
+        inMemorySubscriptionModel.shutdown();
+        inMemorySubscriptionModel = new InMemorySubscriptionModel(RetryStrategy.retry().maxAttempts(2).backoff(Backoff.fixed(10)));
+        eventStore = new InMemoryEventStore(inMemorySubscriptionModel);
+        AtomicReference<Subscription> inMemorySubscription = new AtomicReference<>();
+        CheckpointAwareSubscriptionModel live = new CheckpointAwareInMemorySubscriptionModel(inMemorySubscriptionModel) {
+            @Override
+            public Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
+                Subscription made = super.subscribe(subscriptionId, filter, startAt, action);
+                inMemorySubscription.set(made);
+                return made;
+            }
+        };
+        PoisonableCheckpointStorage storage = new PoisonableCheckpointStorage();
+        DcbCatchupSubscriptionModel catchup = new DcbCatchupSubscriptionModel(live, eventStore, DcbCriteria.tags(Tag.parse("name:1")),
+                new CatchupSubscriptionModelConfig(100, useCheckpointStorage(storage).andPersistCheckpointDuringCatchupPhaseForEveryNEvents(1)));
+        NameDefined history = nameDefined("history");
+        NameDefined beforeHold = nameDefined("live");
+        NameDefined held = nameDefined("held");
+        NameDefined suffix = nameDefined("suffix");
+        NameDefined sentinel = nameDefined("sentinel");
+        CopyOnWriteArrayList<String> delivered = new CopyOnWriteArrayList<>();
+        AtomicBoolean failing = new AtomicBoolean();
+        RuntimeException handlerFailure = new RuntimeException("the handler failed");
+
+        appendTagged("name:1", history);
+        Subscription handle = catchup.subscribe("subscription", StartAt.checkpoint(GlobalCheckpoint.of(0)), event -> {
+            if (failing.get()) {
+                throw handlerFailure;
+            }
+            delivered.add(event.getId());
+        });
+        assertThat(handle.waitUntilStarted(Duration.ofSeconds(10))).as("whether the subscription started").isTrue();
+        appendTagged("name:1", beforeHold);
+        await().untilAsserted(() -> assertThat(delivered).containsExactly(history.eventId(), beforeHold.eventId()));
+        delivered.clear();
+
+        failing.set(true);
+        appendTagged("name:1", held);
+        // Waits on the in-memory subscription's own handle, so the hold is known to exist before the catch-up's handle is asked
+        await().untilAsserted(() -> assertThat(((InMemorySubscription) inMemorySubscription.get()).hold()).as("the hold of the in-memory subscription").isPresent());
+        appendTagged("name:1", suffix);
+
+        // When
+        assertThat(InMemorySubscription.holdOf(handle)).as("the hold reached through the catch-up handle").isPresent();
+        InMemorySubscription.Hold hold = InMemorySubscription.holdOf(handle).orElseThrow();
+        assertThat(hold.cause()).isSameAs(handlerFailure);
+        assertThat(hold.event().getId()).isEqualTo(held.eventId());
+        storage.poisoned.set(true);
+        failing.set(false);
+
+        // Then
+        assertThat(hold.recover()).isEqualTo(InMemorySubscription.Recovery.ACCEPTED);
+        await().untilAsserted(() -> assertThat(delivered).contains(suffix.eventId()));
+        appendTagged("name:1", sentinel);
+        await().untilAsserted(() -> assertThat(delivered).contains(sentinel.eventId()));
+        assertThat(delivered).containsExactly(held.eventId(), suffix.eventId(), sentinel.eventId());
+        assertThat(storage.callsWhilePoisoned).as("checkpoint storage calls made after the recovery").hasValue(0);
+        catchup.shutdown();
+    }
+
+    private static final class PoisonableCheckpointStorage extends InMemoryCheckpointStorage {
+        final AtomicBoolean poisoned = new AtomicBoolean();
+        final AtomicInteger callsWhilePoisoned = new AtomicInteger();
+
+        private void refuseIfPoisoned() {
+            if (poisoned.get()) {
+                callsWhilePoisoned.incrementAndGet();
+                throw new IllegalStateException("Poisoned checkpoint storage");
+            }
+        }
+
+        @Override
+        public @Nullable Checkpoint read(String subscriptionId) {
+            refuseIfPoisoned();
+            return super.read(subscriptionId);
+        }
+
+        @Override
+        public boolean exists(String subscriptionId) {
+            refuseIfPoisoned();
+            return super.exists(subscriptionId);
+        }
+
+        @Override
+        public OptionalLong writeVersion(String subscriptionId) {
+            refuseIfPoisoned();
+            return super.writeVersion(subscriptionId);
+        }
+
+        @Override
+        public Checkpoint save(String subscriptionId, Checkpoint checkpoint, CheckpointWriteCondition condition) {
+            refuseIfPoisoned();
+            return super.save(subscriptionId, checkpoint, condition);
+        }
+
+        @Override
+        public void delete(String subscriptionId) {
+            refuseIfPoisoned();
+            super.delete(subscriptionId);
         }
     }
 
