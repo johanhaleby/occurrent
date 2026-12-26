@@ -63,6 +63,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.mongodb.MongoDBContainer;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.core.publisher.Sinks;
 import reactor.core.scheduler.Schedulers;
 
 import java.lang.reflect.InvocationTargetException;
@@ -190,6 +191,31 @@ class ReactorDurableSubscriptionModelRestartAfterHistoryLossMongoTest {
         assertThat(process.openedAt).as("positions the change stream opened at").last().isEqualTo(timeOf(stored));
     }
 
+    @Test
+    void a_process_that_stops_after_a_plain_resume_of_a_pause_before_the_restart_position_is_stored_is_resumed_by_the_next_process_where_the_restart_put_it() {
+        // Given
+        BsonTimestamp lostUpTo = storeACheckpointWhoseHistoryIsLost();
+        HistoryLostUpTo firstProcess = new HistoryLostUpTo(mongoClient, databaseName, lostUpTo);
+        firstProcess.holdTheClockReadAfterTheLoss();
+        ReactorDurableSubscriptionModel first = subscribe(firstProcess);
+        assertThat(awaitQuietly(firstProcess.clockReadHeld)).as("restart at the present reading the server clock before it stores where it opens").isTrue();
+        first.pauseSubscription(SUBSCRIPTION_ID);
+        assertThat(timeOf(requireNonNull(storage.read(SUBSCRIPTION_ID).block(TIMEOUT)))).as("checkpoint stored when the pause took effect").isEqualTo(lostUpTo);
+        firstProcess.releaseTheClockRead();
+        first.resumeSubscription(SUBSCRIPTION_ID);
+        await().atMost(TIMEOUT).until(() -> !firstProcess.openedAt.isEmpty());
+        stop(first);
+
+        // When
+        CloudEvent writtenAfterTheRestart = write("WrittenAfterTheRestart");
+        waitUntilTheServerClockIsPast(operationTimeNow());
+        subscribe(new HistoryLostUpTo(mongoClient, databaseName, lostUpTo));
+
+        // Then
+        await().atMost(TIMEOUT).untilAsserted(() -> assertThat(delivered).extracting(CloudEvent::getId)
+                .as("events delivered once the next process resumed the subscription").contains(writtenAfterTheRestart.getId()));
+    }
+
     private ReactorDurableSubscriptionModel subscribe(ReactiveMongoOperations subscriberTemplate) {
         ReactorMongoSubscriptionModel mongoModel = new ReactorMongoSubscriptionModel(subscriberTemplate, eventCollectionName, TimeRepresentation.RFC_3339_STRING,
                 ReactorMongoSubscriptionModelConfig.withConfig().backoff(Duration.ofMillis(20), Duration.ofMillis(200)).restartSubscriptionsOnChangeStreamHistoryLost(true));
@@ -264,10 +290,32 @@ class ReactorDurableSubscriptionModelRestartAfterHistoryLossMongoTest {
         private final BsonTimestamp lostUpTo;
         final AtomicInteger lost = new AtomicInteger();
         final List<@Nullable BsonTimestamp> openedAt = new CopyOnWriteArrayList<>();
+        private final AtomicBoolean holdsTheClockReadAfterTheLoss = new AtomicBoolean();
+        private final Sinks.Empty<Void> clockReadReleased = Sinks.empty();
+        final CountDownLatch clockReadHeld = new CountDownLatch(1);
 
         HistoryLostUpTo(MongoClient client, String databaseName, BsonTimestamp lostUpTo) {
             super(client, databaseName);
             this.lostUpTo = lostUpTo;
+        }
+
+        // Holds the first read of the server clock after a 286, which a restart at the present makes before it stores
+        // where it opens, until releaseTheClockRead. A pause cancels it, as it cancels the run that waits on it
+        void holdTheClockReadAfterTheLoss() {
+            holdsTheClockReadAfterTheLoss.set(true);
+        }
+
+        void releaseTheClockRead() {
+            clockReadReleased.tryEmitEmpty();
+        }
+
+        @Override
+        public Mono<Document> executeCommand(Document command) {
+            boolean readsTheClock = command.equals(MongoCommons.SERVER_CLOCK_COMMAND) || command.equals(MongoCommons.LEGACY_SERVER_CLOCK_COMMAND);
+            if (readsTheClock && lost.get() > 0 && holdsTheClockReadAfterTheLoss.getAndSet(false)) {
+                return clockReadReleased.asMono().doOnSubscribe(__ -> clockReadHeld.countDown()).then(super.executeCommand(command));
+            }
+            return super.executeCommand(command);
         }
 
         @Override
