@@ -178,6 +178,59 @@ class StreamCatchupHeldEventOverADurableModelTest {
         assertThat(publisher.get().isAlive()).as("whether the publisher is still running").isFalse();
     }
 
+    @Test
+    void a_resume_at_a_position_is_refused_when_a_publisher_starts_matching_before_the_resume_claims_the_paused_subscription() throws InterruptedException {
+        // Given
+        subscribeAndHandOver(StreamSubscriptionFilter.filter(Filter.type("type")));
+        CountDownLatch reachedTheClaim = new CountDownLatch(1);
+        CountDownLatch letTheResumeClaim = new CountDownLatch(1);
+        CountDownLatch matching = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicReference<Thread> publisher = new AtomicReference<>();
+        CloudEvent stalling = stallingInTheMatcher(event("stalled"), publisher, matching, release);
+        publisher.set(new Thread(() -> inMemory.accept(List.of(stalling)), "publisher"));
+        AtomicReference<@Nullable Throwable> thrown = new AtomicReference<>();
+        Thread resumer = new Thread(() -> thrown.set(catchThrowable(() -> catchup.resumeSubscription(ID, StartAt.now()))), "resumer");
+        catchup.runBetweenTheRepositionableCheckAndTheClaimOfAResume(() -> {
+            if (Thread.currentThread() == resumer && reachedTheClaim.getCount() > 0) {
+                reachedTheClaim.countDown();
+                try {
+                    letTheResumeClaim.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        });
+        try {
+            resumer.start();
+            assertThat(reachedTheClaim.await(10, TimeUnit.SECONDS)).as("whether the resume reached its claim").isTrue();
+            publisher.get().start();
+            assertThat(matching.await(10, TimeUnit.SECONDS)).as("whether the publisher reached the matcher").isTrue();
+            catchup.pauseSubscription(ID);
+            assertThat(catchup.isPaused(ID)).as("whether the subscription is paused").isTrue();
+            storage.poisonEverything();
+
+            // When
+            letTheResumeClaim.countDown();
+            resumer.join(Duration.ofSeconds(10).toMillis());
+
+            // Then
+            assertThat(resumer.isAlive()).as("whether the resume at a position is still blocked").isFalse();
+            assertThat(thrown.get()).as("what the resume at a position threw").isInstanceOf(IllegalStateException.class);
+            assertThat(storage.callsWhilePoisoned).as("checkpoint storage calls made by the refused resume").hasValue(0);
+        } finally {
+            letTheResumeClaim.countDown();
+            release.countDown();
+            publisher.get().join(Duration.ofSeconds(10).toMillis());
+            resumer.join(Duration.ofSeconds(10).toMillis());
+        }
+        assertThat(publisher.get().isAlive()).as("whether the publisher is still running").isFalse();
+        assertThat(catchup.isPaused(ID)).as("whether the subscription is still paused after the publisher finished").isTrue();
+        // The live delegate may still deliver the event it was offered before the pause returned, and nothing replayed
+        // runs ahead of it
+        assertThat(delivered).as("events delivered since the refused resume").isSubsetOf("stalled");
+    }
+
     // The filter's matcher reads the type on the publishing thread, so a stall there is a stall inside the matcher
     private static CloudEvent stallingInTheMatcher(CloudEvent event, AtomicReference<Thread> publisher, CountDownLatch matching, CountDownLatch release) {
         return (CloudEvent) Proxy.newProxyInstance(CloudEvent.class.getClassLoader(), new Class<?>[]{CloudEvent.class}, (proxy, method, args) -> {

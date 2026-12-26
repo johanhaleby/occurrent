@@ -328,6 +328,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // the replay it started may already run. Exists for the same reason
     private volatile Runnable betweenTheHandoverLockAndTheClaimOfASubscribe = () -> {
     };
+    // Runs on the thread of a resume at a position once it has found the live delegate repositionable, before it takes
+    // the claim. Exists for the same reason
+    private volatile Runnable betweenTheRepositionableCheckAndTheClaimOfAResume = () -> {
+    };
     // Runs with the id on the thread of a lifecycle call that found the id's handover lock held, once per wait, after
     // its first poll for the lock failed. Exists for the same reason
     private volatile Consumer<String> whenACallWaitsForTheHandoverLock = subscriptionId -> {
@@ -3089,7 +3093,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         SubscriptionModel liveDelegate = getWrappedSubscriptionModel();
         RepositionableSubscriptions repositionable = RepositionableSubscriptions.findIn(liveDelegate)
                 .orElseThrow(() -> new UnsupportedOperationException(liveDelegate.getClass().getSimpleName() + " is not repositionable"));
-        refuseRepositionAcrossUnsettledWork(subscriptionId);
+        betweenTheRepositionableCheckAndTheClaimOfAResume.run();
         try (Claim ignored = claim(subscriptionId)) {
             boolean readsAsPaused = paused.getAsBoolean();
             // Decided here and not by the live delegate, which can run the subscription before it reports it as running,
@@ -3098,6 +3102,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             if (known != null && !known.didNotGoLive().get() && !readsAsPaused && !isReplayingToResume(subscriptionId)) {
                 throw new SubscriptionAlreadyRunningException(subscriptionId);
             }
+            // Under the claim, so a publisher still matching when a pause returned is seen here
+            refuseRepositionAcrossUnsettledWork(subscriptionId);
             // Only one that runs, so an unknown or paused one reads as it did, also when this fails
             boolean marked = !readsAsPaused && running.getAsBoolean() && repositioning.add(subscriptionId);
             try {
@@ -5538,6 +5544,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // Package-private for the same reason as runBetweenHandoverLockAndAction
     void runBetweenTheHandoverLockAndTheClaimOfASubscribe(Runnable hook) {
         this.betweenTheHandoverLockAndTheClaimOfASubscribe = Objects.requireNonNull(hook, "hook cannot be null");
+    }
+
+    // Package-private for the same reason as runBetweenHandoverLockAndAction
+    void runBetweenTheRepositionableCheckAndTheClaimOfAResume(Runnable hook) {
+        this.betweenTheRepositionableCheckAndTheClaimOfAResume = Objects.requireNonNull(hook, "hook cannot be null");
     }
 
     // Package-private for the same reason as runBetweenHandoverLockAndAction
