@@ -1212,6 +1212,46 @@ class CatchupThenPushSubscriptionModelTest {
         assertThat(folded).endsWith("1", "2", "3");
     }
 
+    @Test
+    void a_subscribe_whose_start_listener_fails_leaves_no_subscription_behind() throws Exception {
+        InMemoryCheckpointStorage marker = new InMemoryCheckpointStorage();
+        PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
+        InMemoryEventStore store = new InMemoryEventStore(feed::accept);
+        store.write("s1", List.of(cloudEvent("1", "Created"), cloudEvent("2", "Updated"), cloudEvent("3", "Updated")));
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, marker);
+
+        AtomicBoolean listenerFails = new AtomicBoolean(true);
+        IllegalStateException listenerFailure = new IllegalStateException("listener boom");
+        model.listenForCatchup("sub", new CatchupListener() {
+            @Override
+            public void catchupStarted(Object episode) {
+                if (listenerFails.get()) {
+                    throw listenerFailure;
+                }
+            }
+
+            @Override
+            public void historyRead(Object episode) {
+            }
+        });
+        List<String> folded = new CopyOnWriteArrayList<>();
+
+        assertThat(catchThrowable(() -> model.subscribe("sub", null, StartAt.subscriptionModelDefault(), ce -> folded.add(ce.getId())))).isSameAs(listenerFailure);
+        listenerFails.set(false);
+        model.stop();
+        model.start(true);
+
+        // A replay runs on another thread, so the handler has to stay untouched for a while
+        await().during(Duration.ofMillis(500)).atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(folded).isEmpty());
+        assertThat(model.isCatchingUp("sub")).isFalse();
+
+        model.subscribe("sub", null, StartAt.subscriptionModelDefault(), ce -> folded.add(ce.getId()));
+        awaitHandover(model, marker, "sub");
+        store.write("s1", List.of(cloudEvent("4", "Updated")));
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(folded).containsExactly("1", "2", "3", "4"));
+    }
+
     /**
      * A Copilot review finding: {@code launchReplay}'s completion used to remove its {@code interruptibleReplays}
      * entry by key alone, the same mistake {@code forget(..)} already guards against for {@code replayingSubscriptions}

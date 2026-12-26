@@ -484,7 +484,18 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
             interruptibleReplays.put(subscriptionId, launch);
             // A launcher with nothing replaying is what relaunchInterruptedReplay runs, so a replay held back here
             // runs on a resume or a start(true) as an interrupted one does
-            replay = holdPaused ? CompletableFuture.completedFuture(false) : launch.get();
+            try {
+                replay = holdPaused ? CompletableFuture.completedFuture(false) : launch.get();
+            } catch (RuntimeException | Error e) {
+                // The caller gets no Subscription, so nothing stays installed for a later start to run. The marker is
+                // left alone, since this call did not write it
+                try {
+                    uninstall(subscriptionId);
+                } catch (RuntimeException | Error uninstallFailure) {
+                    e.addSuppressed(uninstallFailure);
+                }
+                throw e;
+            }
         }
         return new CatchingUpSubscription(subscriptionId, replay);
     }
@@ -1195,20 +1206,25 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
             if (catchupMarker != null) {
                 catchupMarker.delete(subscriptionId);
             }
-            // Removing the replay entry is what stops a replay in flight, since shouldKeepReplaying reads this map.
-            // All of it under the monitor, so a subscribe running at the same time installs everything or nothing.
-            replayingSubscriptions.remove(subscriptionId);
-            pauseRequestedDuringReplay.remove(subscriptionId);
-            // A cancel is not a stop, so nothing is kept to launch again. This is also the recovery from a failed
-            // catch-up, freeing the id and releasing the registration that was refusing (ADR 104).
-            interruptibleReplays.remove(subscriptionId);
-            handoversBySubscriptionId.remove(subscriptionId);
-            liveFeed.cancelSubscription(subscriptionId);
-            PairedReader pairedReader = pairedReaders.remove(subscriptionId);
-            if (pairedReader != null) {
-                pairedReader.close();
-            }
+            uninstall(subscriptionId);
         });
+    }
+
+    // Removes everything subscribe installs for the id. Call holding the monitor, so no subscribe for the id sees it
+    // half removed
+    private void uninstall(String subscriptionId) {
+        // Removing the replay entry is what stops a replay in flight, since shouldKeepReplaying reads this map
+        replayingSubscriptions.remove(subscriptionId);
+        pauseRequestedDuringReplay.remove(subscriptionId);
+        // Nothing is kept to launch again. For a cancel this is also the recovery from a failed catch-up, freeing the
+        // id and releasing the registration that was refusing (ADR 104)
+        interruptibleReplays.remove(subscriptionId);
+        handoversBySubscriptionId.remove(subscriptionId);
+        liveFeed.cancelSubscription(subscriptionId);
+        PairedReader pairedReader = pairedReaders.remove(subscriptionId);
+        if (pairedReader != null) {
+            pairedReader.close();
+        }
     }
 
     /**
