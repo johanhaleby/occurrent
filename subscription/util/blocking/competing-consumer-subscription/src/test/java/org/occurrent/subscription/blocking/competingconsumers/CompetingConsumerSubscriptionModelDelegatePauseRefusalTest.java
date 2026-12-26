@@ -655,6 +655,28 @@ class CompetingConsumerSubscriptionModelDelegatePauseRefusalTest {
                     "resume:" + SUBSCRIPTION_ID + ":" + SUBSCRIBER_ID);
         }
 
+        @Test
+        void a_resume_that_throws_while_its_delivery_still_runs_leaves_the_strategy_acquiring_the_lease_once_the_delivery_ends() {
+            // Given
+            StoppableRecordingStrategy stoppable = new StoppableRecordingStrategy(recording);
+            CompletableFuture<Void> replay = draining.startAReplayAndThrowOnTheNextResume(SUBSCRIPTION_ID);
+            CompetingConsumerSubscriptionModel model = subscribedModelWith(stoppable);
+
+            // When
+            replay.complete(null);
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(model.isRunning(SUBSCRIPTION_ID)
+                    || recording.calls.contains("release:" + SUBSCRIPTION_ID + ":" + SUBSCRIBER_ID)).isTrue());
+            returnsInTime(() -> recording.loseTheLease(SUBSCRIPTION_ID, SUBSCRIBER_ID));
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(draining.isRunning(SUBSCRIPTION_ID)).isFalse());
+            returnsInTime(() -> stoppable.theLeaseFreesUpUnlessStopped(SUBSCRIPTION_ID, SUBSCRIBER_ID));
+
+            // Then
+            assertAll(
+                    () -> await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(model.isRunning(SUBSCRIPTION_ID)).isTrue()),
+                    () -> assertThat(stoppable.stopped).as("stopped acquiring after %s", recording.calls).isEmpty()
+            );
+        }
+
         private CompetingConsumerSubscriptionModel subscribedModelWith(CompetingConsumerStrategy strategy) {
             CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(draining, strategy);
             models.add(model);
@@ -765,6 +787,7 @@ class CompetingConsumerSubscriptionModelDelegatePauseRefusalTest {
         private final Set<String> paused = ConcurrentHashMap.newKeySet();
         private final Map<String, CompletableFuture<Void>> deliveries = new ConcurrentHashMap<>();
         private final List<CompletableFuture<Void>> everyDelivery = new CopyOnWriteArrayList<>();
+        private final Map<String, CompletableFuture<Void>> replaysThatThrow = new ConcurrentHashMap<>();
         private final CountDownLatch resumeEntered = new CountDownLatch(1);
         private volatile @Nullable CountDownLatch resumeGate;
         private volatile @Nullable CountDownLatch pauseGate;
@@ -806,6 +829,15 @@ class CompetingConsumerSubscriptionModelDelegatePauseRefusalTest {
             return delivery;
         }
 
+        // Makes the subscription paused, as a catch-up model does, and its next resume starts a replay and then throws
+        // while the replay still runs
+        CompletableFuture<Void> startAReplayAndThrowOnTheNextResume(String subscriptionId) {
+            CompletableFuture<Void> replay = new CompletableFuture<>();
+            everyDelivery.add(replay);
+            replaysThatThrow.put(subscriptionId, replay);
+            return replay;
+        }
+
         CountDownLatch blockResume() {
             CountDownLatch gate = new CountDownLatch(1);
             resumeGate = gate;
@@ -840,6 +872,18 @@ class CompetingConsumerSubscriptionModelDelegatePauseRefusalTest {
         @Override
         public Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
             running.add(subscriptionId);
+            actions.put(subscriptionId, action);
+            return new FakeSubscription(subscriptionId);
+        }
+
+        // Only a subscription given a replay with startAReplayAndThrowOnTheNextResume is made paused, and every other one
+        // competes for the lease straight away
+        @Override
+        public Subscription subscribePaused(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
+            if (!replaysThatThrow.containsKey(subscriptionId)) {
+                throw new UnsupportedOperationException("subscribePaused");
+            }
+            paused.add(subscriptionId);
             actions.put(subscriptionId, action);
             return new FakeSubscription(subscriptionId);
         }
@@ -894,6 +938,13 @@ class CompetingConsumerSubscriptionModelDelegatePauseRefusalTest {
                     Thread.currentThread().interrupt();
                     throw new IllegalStateException(e);
                 }
+            }
+            @Nullable CompletableFuture<Void> replay = replaysThatThrow.remove(subscriptionId);
+            if (replay != null) {
+                paused.remove(subscriptionId);
+                running.add(subscriptionId);
+                deliveries.put(subscriptionId, replay);
+                throw new IllegalStateException("The resume failed after its replay started");
             }
             paused.remove(subscriptionId);
             running.add(subscriptionId);
