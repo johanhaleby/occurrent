@@ -135,7 +135,7 @@ public final class RetryImpl implements RetryStrategy.Retry {
                 return e;
             }
         });
-        return new RetryImpl(backoff, maxAttempts, errorMapper.andThen(matchingError), retryPredicate, errorListener, onBeforeRetryListener, onAfterRetryListener, onRetryableErrorListener);
+        return new RetryImpl(backoff, maxAttempts, matchingError, retryPredicate, errorListener, onBeforeRetryListener, onAfterRetryListener, onRetryableErrorListener);
     }
 
     @Override
