@@ -19,6 +19,7 @@ package org.occurrent.broker.rabbitmq.blocking;
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
+import com.rabbitmq.client.AlreadyClosedException;
 import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.ConnectionFactory;
 import com.rabbitmq.client.ShutdownSignalException;
@@ -1228,13 +1229,23 @@ public abstract class AbstractRabbitMqSourceRetryContract extends RabbitMqSource
     private final List<Connection> connectionsToClose = new CopyOnWriteArrayList<>();
 
     @org.junit.jupiter.api.AfterEach
-    protected void closeTheConnectionsOfTheTest() {
-        connectionsToClose.forEach(connection -> {
+    protected void closeTheConnectionsOfTheTest() throws Exception {
+        Exception failure = null;
+        for (Connection connection : connectionsToClose) {
             try {
-                connection.close();
-            } catch (Exception ignored) {
-                // Closed by the test
+                connection.close(CLOSE_TIMEOUT_MILLIS);
+            } catch (AlreadyClosedException ignored) {
+                // Ignores only an already closed connection, such as one the test closed
+            } catch (Exception e) {
+                if (failure == null) {
+                    failure = e;
+                } else {
+                    failure.addSuppressed(e);
+                }
             }
-        });
+        }
+        if (failure != null) {
+            throw failure;
+        }
     }
 }
