@@ -84,6 +84,7 @@ class StreamCatchupStartThatThrowsRunsParkedReplaysTest {
     private final IllegalStateException checkpointReadFailure = new IllegalStateException("checkpoint storage failed for the parked replay");
     private volatile boolean holdCheckpointRead;
     private volatile boolean failCheckpointReadWhileParked;
+    private volatile @Nullable RuntimeException failureOfTheCheckpointReadOfX;
     private volatile Runnable inTheStartBeforeItThrows = () -> {
     };
     private volatile boolean resumeLeavesTheWrappedModelStopped;
@@ -148,6 +149,10 @@ class StreamCatchupStartThatThrowsRunsParkedReplaysTest {
                 }
                 if (failCheckpointReadWhileParked && X.equals(subscriptionId) && model.hasParkedReplay(X)) {
                     throw checkpointReadFailure;
+                }
+                RuntimeException readOfXFails = failureOfTheCheckpointReadOfX;
+                if (readOfXFails != null && X.equals(subscriptionId)) {
+                    throw readOfXFails;
                 }
                 return super.read(subscriptionId);
             }
@@ -345,6 +350,43 @@ class StreamCatchupStartThatThrowsRunsParkedReplaysTest {
         }
 
         assertThat(start).as("start returns while the checkpoint read for x is blocked").succeedsWithin(5, TimeUnit.SECONDS);
+    }
+
+    @Test
+    void start_true_resumes_the_other_paused_subscriptions_and_throws_the_failed_checkpoint_read_of_the_one_that_could_not_resume() {
+        // Given w, x and y paused and the model stopped, w and y on either side of x in the order the model holds them,
+        // and the checkpoint read of x failing
+        releaseTheListener.countDown();
+        CopyOnWriteArrayList<String> idsDeliveredToW = new CopyOnWriteArrayList<>();
+        CopyOnWriteArrayList<String> idsDeliveredToY = new CopyOnWriteArrayList<>();
+        givenPaused(W, idsDeliveredToW);
+        givenPaused(X, idsDeliveredToX);
+        givenPaused(Y, idsDeliveredToY);
+        model.stop();
+        IllegalStateException readOfXFailed = new IllegalStateException("checkpoint storage failed for x");
+        failureOfTheCheckpointReadOfX = readOfXFailed;
+
+        // When start(true) is made
+        Throwable thrown = catchThrowable(() -> model.start(true));
+
+        // Then start(true) throws what the read of x threw, and w and y resume and deliver what is written after the start
+        assertThat(thrown).as("what start(true) threw").isSameAs(readOfXFailed);
+        assertThat(model.isRunning()).as("whether the model runs after start(true)").isTrue();
+        eventually(10, () -> {
+            assertThat(model.isRunning(W)).as("whether w runs").isTrue();
+            assertThat(model.isRunning(Y)).as("whether y runs").isTrue();
+        });
+        List<String> written = idsOf(writeEvents(1));
+        eventually(10, () -> {
+            assertThat(idsDeliveredToW).as("the events w delivered after start(true)").containsExactlyElementsOf(written);
+            assertThat(idsDeliveredToY).as("the events y delivered after start(true)").containsExactlyElementsOf(written);
+        });
+    }
+
+    private void givenPaused(String subscriptionId, List<String> idsDelivered) {
+        model.subscribe(subscriptionId, StartAt.now(), event -> idsDelivered.add(event.getId()));
+        eventually(10, () -> assertThat(model.isRunning(subscriptionId)).as("whether %s runs", subscriptionId).isTrue());
+        model.pauseSubscription(subscriptionId);
     }
 
     @ParameterizedTest

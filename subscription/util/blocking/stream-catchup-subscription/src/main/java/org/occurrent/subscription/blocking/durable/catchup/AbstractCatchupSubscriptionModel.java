@@ -1351,9 +1351,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         }
         LifecycleCall call = attempt.call();
         try {
-            // Reading the stored positions counts as part of starting the live delegate, so a read that throws stops the
-            // model again, as a live delegate that throws does. What it answers decides nothing, since a start(true)
-            // resumes each subscription the live delegate holds paused either way
+            // Walking the stored positions counts as part of starting the live delegate, so a walk that throws stops the
+            // model again, as a live delegate that throws does. A failure of one subscription doesn't throw here, its own
+            // resume throws it. What it answers decides nothing, since a start(true) resumes each subscription the live
+            // delegate holds paused either way
             if (resumeSubscriptionsAutomatically) {
                 anyResumeReplays(startResumes.reads());
             }
@@ -2173,7 +2174,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
 
     // Whether a resume of subscriptionId would replay, decided from what read read before the turn. One not read in time,
     // or whose read moved since, counts as one that would when this model may replay it, so start(true) resumes it one
-    // at a time, and reads it again then. A read that threw is thrown here, as it was when this read it itself
+    // at a time, and reads it again then. A failed read, a StartAt function that throws or a stored checkpoint this model
+    // can't resume from counts as one that wouldn't, as if the subscription weren't there, so the walk asks every later
+    // one, and its own resume throws the failure
     private boolean resumeWouldReplay(String subscriptionId, @Nullable ResumeRead read) {
         if (hasParkedReplay(subscriptionId)) {
             return false;
@@ -2182,7 +2185,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             return mayReplayToResume(subscriptionId, subscribed.get(subscriptionId));
         }
         try {
-            return replayThatResumeRuns(subscriptionId, read) != null;
+            return replayThatResumeRuns(subscriptionId, read, false) != null;
         } catch (ReadAgain moved) {
             return true;
         }
@@ -3550,6 +3553,12 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // cancel of it is under way the stored position alone decides, whatever the live delegate reports as paused. Decided
     // from what read read outside the lock, which is used only while it is current, see ResumeRead
     private @Nullable ResumeReplay replayThatResumeRuns(String subscriptionId, ResumeRead read) {
+        return replayThatResumeRuns(subscriptionId, read, true);
+    }
+
+    // Without throwsItsOwnFailure, a failed read of the stored position, a StartAt function that throws or a stored
+    // checkpoint this model can't resume from answers null
+    private @Nullable ResumeReplay replayThatResumeRuns(String subscriptionId, ResumeRead read, boolean throwsItsOwnFailure) {
         Subscribed subscription = subscribed.get(subscriptionId);
         if (!mayReplayToResume(subscriptionId, subscription)) {
             return null;
@@ -3558,17 +3567,37 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         if (mine == null || !mine.asked() || mine.made() != subscription || !Objects.equals(positionMoves.get(subscriptionId), mine.positionMovedAt())) {
             throw ReadAgain.MOVED;
         }
-        if (subscription.startAt().isDynamic() && subscription.startAt().get(generateSubscriptionModelContext()) == null) {
+        boolean startsNothing;
+        try {
+            startsNothing = subscription.startAt().isDynamic() && subscription.startAt().get(generateSubscriptionModelContext()) == null;
+        } catch (Throwable startAtFailed) {
+            if (throwsItsOwnFailure) {
+                throw startAtFailed;
+            }
+            return null;
+        }
+        if (startsNothing) {
             return null;
         }
         if (mine.failed() != null) {
-            throw thrownAsItIs(mine.failed());
+            if (throwsItsOwnFailure) {
+                throw thrownAsItIs(mine.failed());
+            }
+            return null;
         }
         Checkpoint stored = mine.stored();
         if (stored == null) {
             return null;
         }
-        CatchupReplay replay = replayToResume(subscriptionId, subscription.filter(), subscription.startAt(), subscription.action(), stored);
+        CatchupReplay replay;
+        try {
+            replay = replayToResume(subscriptionId, subscription.filter(), subscription.startAt(), subscription.action(), stored);
+        } catch (Throwable cannotResume) {
+            if (throwsItsOwnFailure) {
+                throw cannotResume;
+            }
+            return null;
+        }
         return replay == null ? null : new ResumeReplay(replay, stored, subscription.cancelledReplayReturned());
     }
 
