@@ -47,8 +47,11 @@ import org.occurrent.filter.Filter;
 import org.occurrent.subscription.*;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
 import org.occurrent.subscription.api.blocking.CheckpointStorage;
+import org.occurrent.subscription.api.blocking.RepositionableSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
+import org.occurrent.subscription.blocking.durable.DurableSubscriptionModel;
 import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
+import org.occurrent.subscription.api.blocking.internal.ForwardingSubscription;
 import org.occurrent.subscription.inmemory.InMemorySubscription;
 import org.occurrent.retry.Backoff;
 import org.occurrent.retry.RetryStrategy;
@@ -1975,9 +1978,130 @@ class DcbCatchupSubscriptionModelTest {
         catchup.shutdown();
     }
 
+    @Test
+    @Timeout(60)
+    void a_resume_that_would_replay_a_held_event_from_the_stored_position_is_refused_until_the_hold_is_recovered() {
+        // Given an in-memory subscription model whose retries give up
+        inMemorySubscriptionModel.shutdown();
+        inMemorySubscriptionModel = new InMemorySubscriptionModel(RetryStrategy.retry().maxAttempts(2).backoff(Backoff.fixed(10)));
+        eventStore = new InMemoryEventStore(inMemorySubscriptionModel);
+        InMemoryCheckpointStorage storage = new InMemoryCheckpointStorage();
+        DurableSubscriptionModel durable = new DurableSubscriptionModel(new PositionedInMemorySubscriptionModel(inMemorySubscriptionModel), storage);
+        DcbCatchupSubscriptionModel catchup = new DcbCatchupSubscriptionModel(durable, eventStore,
+                DcbCriteria.tags(Tag.parse("name:1")), new CatchupSubscriptionModelConfig(100, useCheckpointStorage(storage).andPersistCheckpointDuringCatchupPhaseForEveryNEvents(1)));
+        NameDefined history = nameDefined("history");
+        NameDefined held = nameDefined("held");
+        NameDefined suffix = nameDefined("suffix");
+        NameDefined sentinel = nameDefined("sentinel");
+        CopyOnWriteArrayList<String> delivered = new CopyOnWriteArrayList<>();
+        AtomicBoolean failing = new AtomicBoolean();
+
+        appendTagged("name:1", history);
+        Subscription handle = catchup.subscribe("subscription", StartAt.checkpoint(GlobalCheckpoint.of(0)), event -> {
+            if (failing.get()) {
+                throw new IllegalArgumentException("the handler failed");
+            }
+            delivered.add(event.getId());
+        });
+        assertThat(handle.waitUntilStarted(Duration.ofSeconds(10))).as("whether the subscription started").isTrue();
+        await().untilAsserted(() -> assertThat(delivered).containsExactly(history.eventId()));
+        delivered.clear();
+
+        failing.set(true);
+        appendTagged("name:1", held);
+        await().untilAsserted(() -> assertThat(InMemorySubscription.holdOf(handle)).as("the hold of the in-memory subscription").isPresent());
+        appendTagged("name:1", suffix);
+        catchup.pauseSubscription("subscription");
+        // The handover stored a live token, so save the position of the replayed history, which is from before the held event
+        storage.save("subscription", GlobalCheckpoint.of(1));
+        failing.set(false);
+
+        // When
+        Throwable thrown = catchThrowable(() -> catchup.resumeSubscription("subscription"));
+
+        // Then
+        assertThat(thrown).as("what the resume that would replay threw").isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("from the position a catch-up stored for it");
+        assertThat(InMemorySubscription.holdOf(handle).orElseThrow().recover()).isEqualTo(InMemorySubscription.Recovery.ACCEPTED);
+        await().untilAsserted(() -> assertThat(delivered).contains(suffix.eventId()));
+        assertThat(storage.read("subscription")).as("the position the durable model stored for the recovered event").isInstanceOf(StringBasedCheckpoint.class);
+        catchup.resumeSubscription("subscription");
+        appendTagged("name:1", sentinel);
+        await().untilAsserted(() -> assertThat(delivered).contains(sentinel.eventId()));
+        assertThat(delivered).containsExactly(held.eventId(), suffix.eventId(), sentinel.eventId());
+        catchup.shutdown();
+    }
+
+    @Test
+    @Timeout(60)
+    void a_resume_replays_no_event_that_the_hold_delivered_after_the_resume_read_the_stored_position() {
+        // Given an in-memory subscription model whose retries give up
+        inMemorySubscriptionModel.shutdown();
+        inMemorySubscriptionModel = new InMemorySubscriptionModel(RetryStrategy.retry().maxAttempts(2).backoff(Backoff.fixed(10)));
+        eventStore = new InMemoryEventStore(inMemorySubscriptionModel);
+        PoisonableCheckpointStorage storage = new PoisonableCheckpointStorage();
+        DurableSubscriptionModel durable = new DurableSubscriptionModel(new PositionedInMemorySubscriptionModel(inMemorySubscriptionModel), storage);
+        DcbCatchupSubscriptionModel catchup = new DcbCatchupSubscriptionModel(durable, eventStore,
+                DcbCriteria.tags(Tag.parse("name:1")), new CatchupSubscriptionModelConfig(100, useCheckpointStorage(storage).andPersistCheckpointDuringCatchupPhaseForEveryNEvents(1)));
+        NameDefined history = nameDefined("history");
+        NameDefined held = nameDefined("held");
+        NameDefined suffix = nameDefined("suffix");
+        NameDefined sentinel = nameDefined("sentinel");
+        CopyOnWriteArrayList<String> delivered = new CopyOnWriteArrayList<>();
+        AtomicBoolean failing = new AtomicBoolean();
+
+        appendTagged("name:1", history);
+        Subscription handle = catchup.subscribe("subscription", StartAt.checkpoint(GlobalCheckpoint.of(0)), event -> {
+            if (failing.get()) {
+                throw new IllegalArgumentException("the handler failed");
+            }
+            delivered.add(event.getId());
+        });
+        assertThat(handle.waitUntilStarted(Duration.ofSeconds(10))).as("whether the subscription started").isTrue();
+        await().untilAsserted(() -> assertThat(delivered).containsExactly(history.eventId()));
+        delivered.clear();
+
+        failing.set(true);
+        appendTagged("name:1", held);
+        await().untilAsserted(() -> assertThat(InMemorySubscription.holdOf(handle)).as("the hold of the in-memory subscription").isPresent());
+        appendTagged("name:1", suffix);
+        catchup.pauseSubscription("subscription");
+        // A replay needs the live start to run, and replays through position 3, which is the suffix event
+        storage.save("subscription", new StringBasedCheckpoint(CatchupCheckpoints.format(1, 0, 3, new StringBasedCheckpoint("token-1"))));
+        failing.set(false);
+        InMemorySubscription live = ForwardingSubscription.find(handle, InMemorySubscription.class).orElseThrow();
+        AtomicReference<InMemorySubscription.@Nullable Recovery> recovery = new AtomicReference<>();
+        storage.afterNextRead(() -> {
+            recovery.set(InMemorySubscription.holdOf(handle).orElseThrow().recover());
+            await().untilAsserted(() -> {
+                assertThat(delivered).containsExactly(held.eventId(), suffix.eventId());
+                assertThat(live.hasUnsettledWork()).as("whether the in-memory subscription keeps unsettled work").isFalse();
+            });
+        });
+
+        // When
+        // Waits for the handle, so the later event is written once the resume has started
+        Throwable thrown = catchThrowable(() -> assertThat(catchup.resumeSubscription("subscription").waitUntilStarted(Duration.ofSeconds(10)))
+                .as("whether the resumed subscription started").isTrue());
+
+        // Then
+        assertThat(thrown).as("what the resume threw").isNull();
+        assertThat(recovery).as("the recovery made after the resume read the stored position").hasValue(InMemorySubscription.Recovery.ACCEPTED);
+        appendTagged("name:1", sentinel);
+        await().untilAsserted(() -> assertThat(delivered).contains(sentinel.eventId()));
+        assertThat(delivered).as("what reached the handler").containsExactly(held.eventId(), suffix.eventId(), sentinel.eventId());
+        catchup.shutdown();
+    }
+
     private static final class PoisonableCheckpointStorage extends InMemoryCheckpointStorage {
         final AtomicBoolean poisoned = new AtomicBoolean();
         final AtomicInteger callsWhilePoisoned = new AtomicInteger();
+        private final AtomicReference<@Nullable Runnable> afterNextRead = new AtomicReference<>();
+
+        // Runs once, between the next read of the stored value and its return
+        void afterNextRead(Runnable action) {
+            afterNextRead.set(action);
+        }
 
         private void refuseIfPoisoned() {
             if (poisoned.get()) {
@@ -1989,7 +2113,12 @@ class DcbCatchupSubscriptionModelTest {
         @Override
         public @Nullable Checkpoint read(String subscriptionId) {
             refuseIfPoisoned();
-            return super.read(subscriptionId);
+            Checkpoint read = super.read(subscriptionId);
+            Runnable action = afterNextRead.getAndSet(null);
+            if (action != null) {
+                action.run();
+            }
+            return read;
         }
 
         @Override
@@ -2111,6 +2240,27 @@ class DcbCatchupSubscriptionModelTest {
         @Override
         public void cancelSubscription(String subscriptionId) {
             delegate.cancelSubscription(subscriptionId);
+        }
+    }
+
+    // Gives live events a position for a durable model to store. The durable model is only repositionable when the model it wraps is,
+    // and the in-memory model below has no positions to seek to, so a resume continues from its own queue
+    private static final class PositionedInMemorySubscriptionModel extends CheckpointAwareInMemorySubscriptionModel implements RepositionableSubscriptions {
+        private final AtomicInteger positions = new AtomicInteger();
+
+        private PositionedInMemorySubscriptionModel(InMemorySubscriptionModel delegate) {
+            super(delegate);
+        }
+
+        @Override
+        public Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
+            return super.subscribe(subscriptionId, filter, startAt,
+                    event -> action.accept(new CheckpointAwareCloudEvent(event, new StringBasedCheckpoint("token-" + positions.incrementAndGet()))));
+        }
+
+        @Override
+        public Subscription resumeSubscription(String subscriptionId, StartAt startAt) {
+            return resumeSubscription(subscriptionId);
         }
     }
 

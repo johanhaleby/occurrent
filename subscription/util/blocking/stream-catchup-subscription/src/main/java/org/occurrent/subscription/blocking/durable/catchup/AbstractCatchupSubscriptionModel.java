@@ -2804,7 +2804,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * What was read is used in the turn only while the subscription has the same record, and no write or delete of its
      * stored position by these models, or by the live delegate on their behalf, has returned since the read began. A
      * catch-up model checks the first two, and the live delegate checks its own writes in
-     * {@link PreparedResumeSubscriptions#resumeAsPrepared}. Otherwise the turn throws {@link ReadAgain}.
+     * {@link PreparedResumeSubscriptions#resumeAsPrepared}. A catch-up model also uses a stored position only when the live
+     * subscription kept no unsettled work as the read began, since settling that work can store a newer one. Otherwise
+     * the turn throws {@link ReadAgain}.
      */
     static final class ResumeRead {
         private final String subscriptionId;
@@ -2845,9 +2847,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     }
 
     // What replayThatResumeRuns reads from storage for one model, with what it was read under. Asked is false when the
-    // read found the subscription not one this model would replay, so nothing was read
-    private record StoredForResume(@Nullable Subscribed made, @Nullable Long positionMovedAt, boolean asked, @Nullable Checkpoint stored,
-                                   @Nullable Throwable failed) {
+    // read found the subscription not one this model would replay, so nothing was read. withUnsettledWork is whether
+    // the live subscription kept unsettled work when the read began, since settling it can store a newer position
+    private record StoredForResume(@Nullable Subscribed made, @Nullable Long positionMovedAt, boolean asked, boolean withUnsettledWork,
+                                   @Nullable Checkpoint stored, @Nullable Throwable failed) {
     }
 
     /**
@@ -2873,14 +2876,17 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         Long positionMovedAt = positionMoves.get(subscriptionId);
         Subscribed made = subscribed.get(subscriptionId);
         if (made == null || made.owner() != this || shuttingDown) {
-            return new StoredForResume(made, positionMovedAt, false, null, null);
+            return new StoredForResume(made, positionMovedAt, false, false, null, null);
         }
+        // Asked before the read, since a paused subscription admits no new events, so work it settles later is work it
+        // kept here
+        boolean withUnsettledWork = keepsUnsettledWork(subscriptionId);
         try {
             Checkpoint stored = returnIfCheckpointStorageConfigIs(UseCheckpointInStorage.class, cfg -> cfg.storage().read(subscriptionId)).orElse(null);
-            return new StoredForResume(made, positionMovedAt, true, stored, null);
+            return new StoredForResume(made, positionMovedAt, true, withUnsettledWork, stored, null);
         } catch (Throwable e) {
             // Throwable, since a storage written in Kotlin can throw a checked exception
-            return new StoredForResume(made, positionMovedAt, true, null, e);
+            return new StoredForResume(made, positionMovedAt, true, withUnsettledWork, null, e);
         }
     }
 
@@ -3106,7 +3112,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 throw new SubscriptionAlreadyRunningException(subscriptionId);
             }
             // Under the claim, so a publisher still matching when a pause returned is seen here
-            refuseRepositionAcrossUnsettledWork(subscriptionId);
+            if (keepsUnsettledWork(subscriptionId)) {
+                throw unsettledWorkRefusal(subscriptionId, "at a new position");
+            }
             // Only one that runs, so an unknown or paused one reads as it did, also when this fails
             boolean marked = !readsAsPaused && running.getAsBoolean() && repositioning.add(subscriptionId);
             try {
@@ -3598,7 +3606,19 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             }
             return null;
         }
-        return replay == null ? null : new ResumeReplay(replay, stored, subscription.cancelledReplayReturned());
+        if (replay == null) {
+            return null;
+        }
+        if (keepsUnsettledWork(subscriptionId)) {
+            if (throwsItsOwnFailure) {
+                throw unsettledWorkRefusal(subscriptionId, "from the position a catch-up stored for it");
+            }
+            return null;
+        }
+        if (mine.withUnsettledWork()) {
+            throw ReadAgain.MOVED;
+        }
+        return new ResumeReplay(replay, stored, subscription.cancelledReplayReturned());
     }
 
     /**
@@ -3732,14 +3752,16 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         }
     }
 
-    // A reposition replays from a stored position, so work the live delegate's subscription still keeps in the process
-    // would run after events that came later
-    private void refuseRepositionAcrossUnsettledWork(String subscriptionId) {
+    // A replay from a stored position can hand the action events the live delegate's subscription still keeps, and
+    // recovering the hold then runs them after events that came later
+    private boolean keepsUnsettledWork(String subscriptionId) {
         Subscribed known = subscribed.get(subscriptionId);
         Subscription live = known == null ? null : known.live().get();
-        if (live != null && ForwardingSubscription.find(live, UnsettledWorkSubscription.class).map(UnsettledWorkSubscription::hasUnsettledWork).orElse(false)) {
-            throw new IllegalStateException("Cannot resume subscription '" + subscriptionId + "' at a new position while the live delegate's subscription holds an event or has admitted events it hasn't processed. Recover the hold, or wait for the events to be processed, first.");
-        }
+        return live != null && ForwardingSubscription.find(live, UnsettledWorkSubscription.class).map(UnsettledWorkSubscription::hasUnsettledWork).orElse(false);
+    }
+
+    private static IllegalStateException unsettledWorkRefusal(String subscriptionId, String resumedFrom) {
+        return new IllegalStateException("Cannot resume subscription '" + subscriptionId + "' " + resumedFrom + " while the live delegate's subscription holds an event or has admitted events it hasn't processed. Recover the hold, or wait for the events to be processed, first.");
     }
 
     /**

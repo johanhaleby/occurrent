@@ -44,6 +44,7 @@ import org.occurrent.subscription.blocking.durable.DurableSubscriptionModel;
 import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
 import org.occurrent.subscription.inmemory.InMemorySubscription;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
+import org.occurrent.subscription.internal.CatchupCheckpoints;
 
 import java.lang.reflect.Proxy;
 import java.net.URI;
@@ -122,6 +123,100 @@ class StreamCatchupHeldEventOverADurableModelTest {
         await().untilAsserted(() -> assertThat(delivered).contains("sentinel"));
         assertThat(delivered).containsExactly("held", "suffix", "sentinel");
         assertThat(storage.callsWhilePoisoned).as("checkpoint reads made after the recovery").hasValue(0);
+    }
+
+    @Test
+    void a_resume_that_would_replay_a_held_event_from_the_stored_position_is_refused_until_the_hold_is_recovered() {
+        // Given
+        Subscription handle = subscribeAndHandOver();
+        holdTheNextEvent("held");
+        write("suffix");
+        catchup.pauseSubscription(ID);
+        storeAPositionACatchUpStoredBeforeTheHeldEvent();
+        failing.set(false);
+
+        // When
+        Throwable thrown = catchThrowable(() -> catchup.resumeSubscription(ID));
+
+        // Then
+        assertThat(thrown).as("what the resume that would replay threw").isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("from the position a catch-up stored for it");
+        assertThat(InMemorySubscription.holdOf(handle).orElseThrow().recover()).isEqualTo(InMemorySubscription.Recovery.ACCEPTED);
+        await().untilAsserted(() -> assertThat(delivered).contains("suffix"));
+        catchup.resumeSubscription(ID);
+        write("sentinel");
+        await().untilAsserted(() -> assertThat(delivered).contains("sentinel"));
+        assertThat(delivered).containsExactly("held", "suffix", "sentinel");
+    }
+
+    @Test
+    void a_resume_replays_no_event_that_the_hold_delivered_after_the_resume_read_the_stored_position() {
+        // Given
+        Subscription handle = subscribeAndHandOver();
+        holdTheNextEvent("held");
+        write("suffix");
+        catchup.pauseSubscription(ID);
+        // A replay needs the live start to run, and replays through position 4, which is the suffix event
+        storage.save(ID, new StringBasedCheckpoint(CatchupCheckpoints.format(2, 1, 4, new StringBasedCheckpoint("token-1"))));
+        failing.set(false);
+        AtomicReference<InMemorySubscription.@Nullable Recovery> recovery = new AtomicReference<>();
+        storage.afterNextRead(() -> {
+            recovery.set(InMemorySubscription.holdOf(handle).orElseThrow().recover());
+            await().untilAsserted(() -> {
+                assertThat(delivered).containsExactly("held", "suffix");
+                assertThat(live.subscription().hasUnsettledWork()).as("whether the in-memory subscription keeps unsettled work").isFalse();
+            });
+        });
+
+        // When
+        // Waits for the handle, so the later event is written once the resume has started
+        Throwable thrown = catchThrowable(() -> assertThat(catchup.resumeSubscription(ID).waitUntilStarted(Duration.ofSeconds(10)))
+                .as("whether the resumed subscription started").isTrue());
+
+        // Then
+        assertThat(thrown).as("what the resume threw").isNull();
+        assertThat(recovery).as("the recovery made after the resume read the stored position").hasValue(InMemorySubscription.Recovery.ACCEPTED);
+        write("sentinel");
+        await().untilAsserted(() -> assertThat(delivered).contains("sentinel"));
+        assertThat(delivered).as("what reached the handler").containsExactly("held", "suffix", "sentinel");
+    }
+
+    @Test
+    void a_start_that_would_replay_a_held_event_from_the_stored_position_throws_and_leaves_the_subscription_paused() {
+        // Given
+        // Subscribed first, since the helpers below read the hold of the latest subscription of the live model
+        CopyOnWriteArrayList<String> deliveredToTheOther = new CopyOnWriteArrayList<>();
+        Subscription other = catchup.subscribe("other", null, StartAt.now(), event -> deliveredToTheOther.add(event.getId()));
+        assertThat(other.waitUntilStarted(Duration.ofSeconds(10))).as("whether the other subscription started").isTrue();
+        Subscription handle = subscribeAndHandOver();
+        holdTheNextEvent("held");
+        write("suffix");
+        catchup.stop();
+        assertThat(catchup.isRunning("other")).as("whether the other subscription runs while the model is stopped").isFalse();
+        storeAPositionACatchUpStoredBeforeTheHeldEvent();
+        failing.set(false);
+
+        // When
+        Throwable thrown = catchThrowable(() -> catchup.start(true));
+
+        // Then
+        assertThat(thrown).as("what the start that would replay threw").isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("from the position a catch-up stored for it");
+        assertThat(catchup.isPaused(ID)).as("whether the refused subscription is still paused").isTrue();
+        assertThat(catchup.isRunning("other")).as("whether the other subscription runs after the start that threw").isTrue();
+        write("after-start");
+        await().untilAsserted(() -> assertThat(deliveredToTheOther).contains("after-start"));
+        assertThat(catchThrowable(() -> catchup.resumeSubscription(ID))).as("what the subscription's own resume threw")
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("from the position a catch-up stored for it");
+        assertThat(InMemorySubscription.holdOf(handle).orElseThrow().recover()).isEqualTo(InMemorySubscription.Recovery.ACCEPTED);
+        await().untilAsserted(() -> assertThat(delivered).contains("suffix"));
+        catchup.resumeSubscription(ID);
+        write("sentinel");
+        await().untilAsserted(() -> assertThat(delivered).contains("sentinel"));
+        assertThat(delivered).containsExactly("held", "suffix", "sentinel");
+        await().untilAsserted(() -> assertThat(deliveredToTheOther).contains("sentinel"));
+        assertThat(deliveredToTheOther).containsOnlyOnce("after-start");
     }
 
     @Test
@@ -269,6 +364,11 @@ class StreamCatchupHeldEventOverADurableModelTest {
         await().untilAsserted(() -> assertThat(live.subscription().hold()).as("the hold of the in-memory subscription").isPresent());
     }
 
+    // Global position 2 is the "live" event of the handover, so a replay from it reads everything written after it
+    private void storeAPositionACatchUpStoredBeforeTheHeldEvent() {
+        storage.save(ID, GlobalCheckpoint.of(2));
+    }
+
     private void write(String eventId) {
         eventStore.write(eventId, List.of(event(eventId)));
     }
@@ -288,6 +388,12 @@ class StreamCatchupHeldEventOverADurableModelTest {
         final AtomicInteger callsWhilePoisoned = new AtomicInteger();
         private volatile boolean readsPoisoned;
         private volatile boolean writesPoisoned;
+        private final AtomicReference<@Nullable Runnable> afterNextRead = new AtomicReference<>();
+
+        // Runs once, between the next read of the stored value and its return
+        void afterNextRead(Runnable action) {
+            afterNextRead.set(action);
+        }
 
         void poisonReads() {
             readsPoisoned = true;
@@ -308,7 +414,12 @@ class StreamCatchupHeldEventOverADurableModelTest {
         @Override
         public @Nullable Checkpoint read(String subscriptionId) {
             refuseIf(readsPoisoned, "read");
-            return super.read(subscriptionId);
+            Checkpoint read = super.read(subscriptionId);
+            Runnable action = afterNextRead.getAndSet(null);
+            if (action != null) {
+                action.run();
+            }
+            return read;
         }
 
         @Override
