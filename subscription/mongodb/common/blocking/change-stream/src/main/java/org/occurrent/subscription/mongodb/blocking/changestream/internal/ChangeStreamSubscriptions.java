@@ -1228,8 +1228,10 @@ public final class ChangeStreamSubscriptions {
         Checkpoint lostFrom = MongoCommons.lostFrom(currentStartAt, openedAt);
         UnsupportedStartAtException refusal = new StartPositionLostException(lostFrom == null ? currentStartAt : StartAt.checkpoint(lostFrom), lostFrom,
                 "There was not enough oplog to resume subscription \"" + subscriptionId + "\"" + (lostFrom == null ? "" : " from " + lostFrom.asString())
-                        + ", and restartSubscriptionsOnChangeStreamHistoryLost is off, so it is not restarted. Use a catch-up subscription to get up to speed, "
-                        + "remove its checkpoint from the durable storage when one stores it, or turn restartSubscriptionsOnChangeStreamHistoryLost on. "
+                        + ", and restartSubscriptionsOnChangeStreamHistoryLost is off, so it is not restarted. To get the events it missed, replay or "
+                        + "rebuild it from the event store with a catch-up subscription. Removing its checkpoint from the durable storage, or turning "
+                        + "restartSubscriptionsOnChangeStreamHistoryLost on, resumes it from the present and skips the events written between the lost "
+                        + "position and now. "
                         + SharedStorageMessages.CHECKPOINT_DELETE_WHEN_SEVERAL_INSTANCES_RUN_IT);
         refusal.initCause(historyLost);
         return refusal;
