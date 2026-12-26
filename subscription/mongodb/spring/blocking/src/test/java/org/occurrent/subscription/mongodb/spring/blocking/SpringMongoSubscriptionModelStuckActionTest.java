@@ -47,7 +47,7 @@ import org.occurrent.eventstore.mongodb.spring.blocking.SpringMongoEventStore;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 import org.occurrent.retry.RetryStrategy;
 import org.occurrent.subscription.StartAt;
-import org.occurrent.subscription.UnsupportedStartAtException;
+import org.occurrent.subscription.StartPositionLostException;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.mongodb.internal.MongoCommons;
 import org.occurrent.testing.mongodb.OccurrentMongoFlush;
@@ -190,7 +190,7 @@ class SpringMongoSubscriptionModelStuckActionTest {
         // Then: the wait that came while the run waited for the stuck call counted it as started, and the next one throws
         assertThat(startedWhileWaiting).as("answer while the resumed run waited for the stuck call").isTrue();
         assertThat(catchThrowable(() -> resumed.waitUntilStarted(Duration.ofSeconds(1)))).as("thrown once the history was lost")
-                .isExactlyInstanceOf(UnsupportedStartAtException.class)
+                .isExactlyInstanceOf(StartPositionLostException.class)
                 .hasMessageStartingWith("There was not enough oplog to resume subscription \"" + subscriptionId + "\"")
                 .rootCause().isInstanceOfSatisfying(MongoCommandException.class, e -> assertThat(e.getErrorCode()).isEqualTo(MongoCommons.CHANGE_STREAM_HISTORY_LOST_ERROR_CODE));
         assertThat(subscriptionModel.subscriptionIds()).as("ids the model knows").doesNotContain(subscriptionId);

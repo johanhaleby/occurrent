@@ -78,7 +78,7 @@ class CompetingConsumerReportsItsStatusTest {
 
     private final Wrapped wrapped = new Wrapped();
     private final Strategy strategy = new Strategy();
-    private final CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(wrapped, strategy);
+    private final CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(new ReportingRefusals(wrapped), strategy);
 
     @AfterEach
     void shutdown() {
@@ -1247,6 +1247,25 @@ class CompetingConsumerReportsItsStatusTest {
         @Override
         public void removeStartRefusalListener(StartRefusalListener listener) {
             listeners.remove(listener);
+        }
+    }
+
+    private static final class ReportingRefusals extends CompetingOverInMemoryDelivery implements StartRefusalReportingSubscriptions {
+        private final Wrapped reporting;
+
+        private ReportingRefusals(Wrapped reporting) {
+            super(reporting);
+            this.reporting = reporting;
+        }
+
+        @Override
+        public void addStartRefusalListener(StartRefusalListener listener) {
+            reporting.addStartRefusalListener(listener);
+        }
+
+        @Override
+        public void removeStartRefusalListener(StartRefusalListener listener) {
+            reporting.removeStartRefusalListener(listener);
         }
     }
 

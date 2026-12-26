@@ -43,6 +43,7 @@ import org.occurrent.subscription.StartAt.SubscriptionModelContext;
 import org.occurrent.subscription.SubscriptionAlreadyRunningException;
 import org.occurrent.subscription.SubscriptionNotRunningException;
 import org.occurrent.subscription.UnknownSubscriptionException;
+import org.occurrent.subscription.StartPositionLostException;
 import org.occurrent.subscription.UnsupportedStartAtException;
 import org.occurrent.subscription.api.blocking.HistoryLossReportingSubscriptions.HistoryLossListener;
 import org.occurrent.subscription.api.blocking.QuietPositionReportingSubscriptions.QuietPositionListener;
@@ -1115,7 +1116,7 @@ public final class ChangeStreamSubscriptions {
         BsonTimestamp operationTime = MongoCommons.operationTimeAfter(reply);
         if (operationTime == null) {
             if (!restartPositionStoredBySomeListener(subscriptionId)) {
-                log.warn("There was not enough oplog to resume subscription {}, will restart subscription from current time. The reply to {} had no {}, so the restart asks for it again when it opens the change stream. Reply was: {}",
+                log.warn("There was not enough oplog to resume subscription {}, will restart subscription from current time. The events from the lost position up to the restart are skipped. The reply to {} had no {}, so the restart asks for it again when it opens the change stream. Reply was: {}",
                         subscriptionId, MongoCommons.CURRENT_OPERATION_TIME_COMMAND.toJson(), MongoCommons.OPERATION_TIME, reply.toJson(), historyLost);
                 return StartAt.now();
             }
@@ -1130,7 +1131,7 @@ public final class ChangeStreamSubscriptions {
             log.warn("There was not enough oplog to resume subscription {}, and a listener failed on operation time {}, where it would restart, so it is not restarted yet. Its retry strategy decides whether to try the restart again.", subscriptionId, operationTime, e);
             throw e;
         }
-        log.warn("There was not enough oplog to resume subscription {}, will restart subscription from current time, operation time {}.", subscriptionId, operationTime, historyLost);
+        log.warn("There was not enough oplog to resume subscription {}, will restart subscription from current time, operation time {}. The events from the lost position up to the restart are skipped.", subscriptionId, operationTime, historyLost);
         return StartAt.checkpoint(present);
     }
 
@@ -1225,10 +1226,11 @@ public final class ChangeStreamSubscriptions {
     // current one when there is no checkpoint to name, such as for a start at the present
     private static UnsupportedStartAtException historyLostRefusalOf(String subscriptionId, StartAt currentStartAt, @Nullable OpenedAt openedAt, RuntimeException historyLost) {
         Checkpoint lostFrom = MongoCommons.lostFrom(currentStartAt, openedAt);
-        UnsupportedStartAtException refusal = new UnsupportedStartAtException(lostFrom == null ? currentStartAt : StartAt.checkpoint(lostFrom),
+        UnsupportedStartAtException refusal = new StartPositionLostException(lostFrom == null ? currentStartAt : StartAt.checkpoint(lostFrom), lostFrom,
                 "There was not enough oplog to resume subscription \"" + subscriptionId + "\"" + (lostFrom == null ? "" : " from " + lostFrom.asString())
-                        + ", and restartSubscriptionsOnChangeStreamHistoryLost is off, so it is not restarted. Use a catch-up subscription to get up to speed, "
-                        + "remove its checkpoint from the durable storage when one stores it, or turn restartSubscriptionsOnChangeStreamHistoryLost on. "
+                        + ", and restartSubscriptionsOnChangeStreamHistoryLost is off, so it is not restarted. To get the events it missed, replay or "
+                        + "rebuild it from the event store with a catch-up subscription. Removing its checkpoint from the durable storage, or turning "
+                        + "restartSubscriptionsOnChangeStreamHistoryLost on, gives up the events it missed, since neither replays them. "
                         + SharedStorageMessages.CHECKPOINT_DELETE_WHEN_SEVERAL_INSTANCES_RUN_IT);
         refusal.initCause(historyLost);
         return refusal;
@@ -2290,7 +2292,10 @@ public final class ChangeStreamSubscriptions {
     // A new exception for every handle that throws the refusal, with the refusal as its cause. start(true) adds the
     // failures after the first to it as suppressed, and those would otherwise show up in what every other handle throws
     private static UnsupportedStartAtException copyOf(UnsupportedStartAtException refusal) {
-        UnsupportedStartAtException copy = new UnsupportedStartAtException(refusal.startAt(), requireNonNull(refusal.getMessage()));
+        String message = requireNonNull(refusal.getMessage());
+        UnsupportedStartAtException copy = refusal instanceof StartPositionLostException lost
+                ? new StartPositionLostException(lost.startAt(), lost.lostFrom().orElse(null), message)
+                : new UnsupportedStartAtException(refusal.startAt(), message);
         copy.initCause(refusal);
         return copy;
     }

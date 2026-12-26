@@ -58,7 +58,7 @@ class CompetingConsumerShutdownOverAHasLockThatWaitsTest {
     private final List<String> received = new CopyOnWriteArrayList<>();
     private final WaitsForE2BeforeItShutsDown wrapped = new WaitsForE2BeforeItShutsDown(e2Delivered);
     private final HasLockWaitsForShutdown strategy = new HasLockWaitsForShutdown(inHasLockForE2, strategyShutDown);
-    private final CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(wrapped, strategy);
+    private final CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped), strategy);
 
     @AfterEach
     void releaseEveryWait() {

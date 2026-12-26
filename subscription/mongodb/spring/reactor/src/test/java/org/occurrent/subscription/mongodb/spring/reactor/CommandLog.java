@@ -91,6 +91,7 @@ final class CommandLog implements CommandListener {
 
     private final List<Sent> sent = new CopyOnWriteArrayList<>();
     private final ConcurrentMap<Integer, Sent> byRequestId = new ConcurrentHashMap<>();
+    private final ConcurrentMap<String, Runnable> onNextFailure = new ConcurrentHashMap<>();
 
     @Override
     public void commandStarted(CommandStartedEvent event) {
@@ -113,6 +114,18 @@ final class CommandLog implements CommandListener {
         if (command != null) {
             command.failure = event.getThrowable();
         }
+        Runnable action = onNextFailure.remove(event.getCommandName());
+        if (action != null) {
+            action.run();
+        }
+    }
+
+    /**
+     * Runs {@code action} once, when the next command named {@code commandName} fails. It runs on the driver's thread
+     * before the client's caller gets the error.
+     */
+    void whenNextFails(String commandName, Runnable action) {
+        onNextFailure.put(commandName, action);
     }
 
     /**

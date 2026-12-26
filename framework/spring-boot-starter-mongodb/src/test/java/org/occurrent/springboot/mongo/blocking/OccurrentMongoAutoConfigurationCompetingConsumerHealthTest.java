@@ -22,7 +22,9 @@ import org.occurrent.subscription.UnsupportedStartAtException;
 import org.occurrent.subscription.api.blocking.CompetingConsumerStrategy;
 import org.occurrent.subscription.api.blocking.StartRefusalReportingSubscriptions;
 import org.occurrent.subscription.api.blocking.SubscriptionModel;
+import org.occurrent.subscription.api.blocking.SubscriptionModelCapability;
 import org.occurrent.subscription.api.blocking.SubscriptionModelWrapper;
+import org.occurrent.subscription.api.blocking.internal.ProcessLocalSubscriptions;
 import org.occurrent.subscription.blocking.competingconsumers.CompetingConsumerStatus;
 import org.occurrent.subscription.blocking.competingconsumers.CompetingConsumerStatus.State;
 import org.occurrent.subscription.blocking.competingconsumers.CompetingConsumerSubscriptionModel;
@@ -500,7 +502,7 @@ class OccurrentMongoAutoConfigurationCompetingConsumerHealthTest {
         CompetingConsumerStrategy strategy = mock(CompetingConsumerStrategy.class);
         when(strategy.registerCompetingConsumer(anyString(), anyString())).thenReturn(true);
         when(strategy.hasLock(anyString(), anyString())).thenReturn(true);
-        CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(new InMemorySubscriptionModel(), strategy);
+        CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(new InMemoryModelToCompeteOver(), strategy);
         model.subscribe("node", "running", null, StartAt.subscriptionModelDefault(), __ -> {
         });
 
@@ -560,7 +562,16 @@ class OccurrentMongoAutoConfigurationCompetingConsumerHealthTest {
         });
     }
 
-    private static final class RefusingModel extends InMemorySubscriptionModel implements StartRefusalReportingSubscriptions {
+    // CompetingConsumerSubscriptionModel refuses to compete over an in-memory model, so the tests' model doesn't report
+    // ProcessLocalSubscriptions
+    private static class InMemoryModelToCompeteOver extends InMemorySubscriptionModel {
+        @Override
+        public <T extends SubscriptionModelCapability> Optional<T> capability(Class<T> type) {
+            return type == ProcessLocalSubscriptions.class ? Optional.empty() : super.capability(type);
+        }
+    }
+
+    private static final class RefusingModel extends InMemoryModelToCompeteOver implements StartRefusalReportingSubscriptions {
         private final List<StartRefusalListener> listeners = new CopyOnWriteArrayList<>();
 
         void reportRefusal(String subscriptionId) {

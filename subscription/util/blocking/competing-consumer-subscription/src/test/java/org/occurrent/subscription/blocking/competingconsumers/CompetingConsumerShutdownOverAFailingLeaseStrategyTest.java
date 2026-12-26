@@ -62,7 +62,7 @@ class CompetingConsumerShutdownOverAFailingLeaseStrategyTest {
 
     private final FailingOnShutdown strategy = new FailingOnShutdown();
     private final InMemorySubscriptionModel inMemory = new InMemorySubscriptionModel(RetryStrategy.none());
-    private final CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(inMemory, strategy);
+    private final CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(inMemory), strategy);
     private final List<String> received = new CopyOnWriteArrayList<>();
     private final List<String> shutdownCalls = new CopyOnWriteArrayList<>();
 
@@ -85,7 +85,7 @@ class CompetingConsumerShutdownOverAFailingLeaseStrategyTest {
         };
         strategy.shutdownRecorder = shutdownCalls;
         strategy.blockShutdown = true;
-        CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(wrapped, strategy);
+        CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped), strategy);
         subscribeAndDeliverE1(model, wrapped);
         strategy.fenced = true;
 
@@ -115,7 +115,7 @@ class CompetingConsumerShutdownOverAFailingLeaseStrategyTest {
                 super.shutdown();
             }
         };
-        CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(wrapped, strategy);
+        CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped), strategy);
         subscribeAndDeliverE1(model, wrapped);
         strategy.fenced = true;
 
@@ -187,7 +187,7 @@ class CompetingConsumerShutdownOverAFailingLeaseStrategyTest {
         IllegalStateException closed = new IllegalStateException("shared resource closed");
         strategy.shutdownFailure = closed;
         InMemorySubscriptionModel wrapped = shutDownThenThrowing(closed);
-        CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(wrapped, strategy);
+        CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped), strategy);
         subscribeAndDeliverE1(model, wrapped);
         strategy.fenced = true;
 
@@ -215,7 +215,7 @@ class CompetingConsumerShutdownOverAFailingLeaseStrategyTest {
         strategy.shutdownFailure = leaseStrategyFailure;
         strategy.removeListenerFailure = removeListenerFailure;
         InMemorySubscriptionModel wrapped = shutDownThenThrowing(wrappedModelFailure);
-        CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(wrapped, strategy);
+        CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped), strategy);
         subscribeAndDeliverE1(model, wrapped);
 
         Throwable thrown = catchThrowable(model::shutdown);

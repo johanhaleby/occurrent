@@ -63,7 +63,9 @@ other sections compile fine and behave differently, so read them first.
   `DcbCriteria`. `UpgradeToOccurrent_0_35` rewrites the constructor.
 - [An in-memory subscription holds a failed event](#an-in-memory-subscription-holds-a-failed-event). The
   `InMemorySubscriptionModel` constructors that take an `ExecutorService` are removed. **Breaks the build** if you call
-  one, and `UpgradeToOccurrent_0_35` rewrites a call that passes `Executors.newCachedThreadPool()`.
+  one, and `UpgradeToOccurrent_0_35` rewrites a call that passes `Executors.newCachedThreadPool()`. A
+  `CompetingConsumerSubscriptionModel` built on an `InMemorySubscriptionModel` throws from a `subscribe(..)` that would
+  compete for its lease.
 
 ### Sagas
 
@@ -285,6 +287,12 @@ other sections compile fine and behave differently, so read them first.
   `waitUntilStarted(..)` and `start(true)` throw `UnsupportedStartAtException` for the refused start. Through a
   mongos, a subscription with an earlier checkpoint counts as started once the change stream's first reply
   comes, whatever that setting is. Compiles unchanged.
+- [A reactor MongoDB subscription whose history is lost fails with `HistoryLostException`](#a-reactor-mongodb-subscription-whose-history-is-lost-fails-with-historylostexception).
+  With restarts off, a plain `subscribe(..)` on `ReactorMongoSubscriptionModel` fails with `HistoryLostException`
+  instead of MongoDB's error, and a subscription with an id fails its `waitUntilStarted()` with it. Compiles unchanged.
+- [A blocking MongoDB subscription refused for lost history throws `StartPositionLostException`](#a-blocking-mongodb-subscription-refused-for-lost-history-throws-startpositionlostexception).
+  The refusal is a new subclass of `UnsupportedStartAtException` whose `lostFrom()` names the lost checkpoint, so a
+  check for the exact class no longer matches it. Compiles unchanged.
 - [A MongoDB subscription refuses a checkpoint with a missing operation time](#a-mongodb-subscription-refuses-a-checkpoint-with-a-missing-operation-time).
   The earlier rewind stays pending if a replacement start supplies the refused checkpoint directly or by calling
   the rewind's `get(..)`. A plain resume can encounter the same refusal. Pass a start with a valid checkpoint to resume
@@ -1403,6 +1411,26 @@ event. A failure then shows only in `InMemorySubscription.retryCause()` and in t
   gives up.
 
 See [ADR 199](../architecture/decisions/0199-an-in-memory-subscription-holds-an-event-whose-retries-gave-up.md).
+
+### A competing consumer refuses to compete over an in-memory model
+
+A `CompetingConsumerSubscriptionModel` built on an `InMemorySubscriptionModel` now throws an `IllegalStateException`
+from `subscribe(..)` when the subscription would compete for its lease. The same holds for one built on a
+`ManualStartSubscriptionModel` around an `InMemorySubscriptionModel`. It throws before it asks the lease strategy or the
+in-memory model for anything. The in-memory model keeps no history, so in 0.34.0 a consumer that took the lease
+over never got the events the previous owner had queued and not yet handled.
+
+A subscription whose `StartAt` returns `null` for the competing consumer model doesn't compete, and every node gets
+every event:
+
+```java
+StartAt doesNotCompete = StartAt.dynamic(context ->
+        context.subscriptionModelType() == CompetingConsumerSubscriptionModel.class ? null : StartAt.now());
+competingConsumerModel.subscribe("subscriberId", "subscriptionId", null, doesNotCompete, this::handle);
+```
+
+If only one node may handle each event, build the competing consumer model on a durable subscription model, such as
+the MongoDB one, instead.
 
 ## A saga applies a stream version that arrives after a higher one
 
@@ -5757,6 +5785,58 @@ for opening the change stream and for its `maxAwaitTime`, or the server's defaul
 To rebuild from the event store, follow the
 [recovery runbook](../runbooks/mongodb-subscription-refused-rewind.md).
 Follow it even if the model has freed the id.
+
+## A reactor MongoDB subscription whose history is lost fails with `HistoryLostException`
+
+With `restartSubscriptionsOnChangeStreamHistoryLost` off, `ReactorMongoSubscriptionModel` now reports a change stream
+whose history MongoDB no longer has with a `HistoryLostException`. `lostFrom()` on it is the position the subscription
+had reached, and its cause is MongoDB's error, code 286 (`ChangeStreamHistoryLost`).
+
+* A plain `subscribe(filter, startAt)` fails its `Flux` with `HistoryLostException`, where it failed with MongoDB's
+  error before. When the model knows no position to name, the `Flux` still fails with MongoDB's error.
+* A subscription with an id that no history-loss listener takes over ends and frees its id, as before. A
+  `waitUntilStarted()` called after that fails with the `HistoryLostException`, also when the subscription had already
+  started. Before, the model only logged the error, and the handle kept answering that the subscription had started.
+
+### Who is affected
+
+Code that uses `ReactorMongoSubscriptionModel` with restarts off and handles MongoDB's error from a plain
+`subscribe(..)` `Flux`, such as an `onErrorResume` that matches a `MongoCommandException` with code 286. The reactive
+Spring Boot starter turns restarts on by default, so this reaches it only with
+`occurrent.subscription.mongodb.restart-on-change-stream-history-lost=false`.
+
+### What to do
+
+Catch `HistoryLostException` from `org.occurrent.subscription.api.reactor` instead, and read MongoDB's error from
+`getCause()` when you need it. Keep the MongoDB error handling as well for a subscription that can start without a
+position, such as at `StartAt.now()`. To rebuild from the event store, follow the
+[recovery runbook](../runbooks/mongodb-subscription-refused-rewind.md).
+
+## A blocking MongoDB subscription refused for lost history throws `StartPositionLostException`
+
+With `restartSubscriptionsOnChangeStreamHistoryLost` off, `NativeMongoSubscriptionModel` and
+`SpringMongoSubscriptionModel` refuse a subscription whose checkpoint the change stream history no longer has, and
+`waitUntilStarted(..)` and `start(true)` throw the refusal. That refusal is now a `StartPositionLostException`, a new
+subclass of `UnsupportedStartAtException` in `org.occurrent.subscription`. `lostFrom()` on it names the checkpoint the
+history no longer reaches back to, and is empty when the subscription had no checkpoint to name. MongoDB's error, code
+286 (`ChangeStreamHistoryLost`), is in its cause chain. The other refusals stay a plain `UnsupportedStartAtException`.
+
+In the Spring Boot starter, this reaches a subscription that runs without a catch-up. With the default store
+capabilities every annotated subscription runs through a catch-up, which refuses a lost stored position with
+`CatchupCannotResumeException` as before. What each startup mode does with the refusal is unchanged. Under
+`startupMode = BACKGROUND` the `competingConsumers` health indicator now names `StartPositionLostException` as the
+failure of the refused id.
+
+### Who is affected
+
+Code that checks for the exact class, such as `isExactlyInstanceOf(UnsupportedStartAtException.class)` or a
+comparison of `getClass()`. A `catch (UnsupportedStartAtException e)` still catches the refusal. Compiles unchanged.
+
+### What to do
+
+Match `StartPositionLostException` to tell a loss of history from the other refusals, instead of reading the message.
+To rebuild from the event store, follow the
+[recovery runbook](../runbooks/mongodb-subscription-refused-rewind.md).
 
 ## A subscription handle throws once the model gives the subscription up
 

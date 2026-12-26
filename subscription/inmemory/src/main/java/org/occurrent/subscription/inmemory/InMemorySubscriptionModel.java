@@ -36,6 +36,7 @@ import org.occurrent.subscription.UnsupportedStartAtException;
 import org.occurrent.subscription.api.blocking.IntrospectableSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.api.blocking.SubscriptionModel;
+import org.occurrent.subscription.api.blocking.internal.ProcessLocalSubscriptions;
 import org.occurrent.subscription.inmemory.internal.WorkerThreads;
 
 import java.time.Duration;
@@ -62,9 +63,14 @@ import java.util.stream.Collectors;
  * Each subscription runs on its own platform thread and keeps the events admitted to it, however many, until each one
  * settles. A subscription whose retries give up on an event holds it, as {@link InMemorySubscription} describes, and the
  * other subscriptions go on.
+ * <p>
+ * A {@code CompetingConsumerSubscriptionModel} built on this model throws when a subscription would compete for its
+ * lease, since a consumer that takes the lease over gets none of the events the previous owner had not handled. A
+ * subscription whose {@code StartAt} answers {@code null} for the competing consumer model doesn't compete, and runs
+ * on every node.
  */
 @NullMarked
-public class InMemorySubscriptionModel implements SubscriptionModel, IntrospectableSubscriptions, Consumer<List<CloudEvent>> {
+public class InMemorySubscriptionModel implements SubscriptionModel, IntrospectableSubscriptions, ProcessLocalSubscriptions, Consumer<List<CloudEvent>> {
 
     /** How long {@link #shutdown()} waits for the worker threads to end before it interrupts them. */
     private static final long WORKER_SHUTDOWN_GRACE_NANOS = TimeUnit.SECONDS.toNanos(5);

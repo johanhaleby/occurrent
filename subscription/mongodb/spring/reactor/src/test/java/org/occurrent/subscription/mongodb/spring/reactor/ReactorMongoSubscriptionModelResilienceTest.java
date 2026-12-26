@@ -34,6 +34,7 @@ import org.occurrent.eventstore.mongodb.spring.reactor.EventStoreConfig;
 import org.occurrent.eventstore.mongodb.spring.reactor.ReactorMongoEventStore;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.api.reactor.HistoryLostException;
 import org.occurrent.subscription.api.reactor.Subscription;
 import org.occurrent.testing.mongodb.OccurrentMongoFlush;
 import org.occurrent.testsupport.mongodb.MongoTestDatabase;
@@ -342,7 +343,7 @@ public class ReactorMongoSubscriptionModelResilienceTest {
 
             // Then
             StepVerifier.create(subscription.waitUntilStarted())
-                    .expectErrorMatches(throwable -> throwable == historyLost)
+                    .expectErrorMatches(throwable -> throwable instanceof HistoryLostException && throwable.getCause() == historyLost)
                     .verify(Duration.ofSeconds(5));
         }
 

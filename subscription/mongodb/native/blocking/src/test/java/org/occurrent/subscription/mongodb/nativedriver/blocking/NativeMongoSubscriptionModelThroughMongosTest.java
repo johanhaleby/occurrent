@@ -37,6 +37,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.StartPositionLostException;
 import org.occurrent.subscription.UnsupportedStartAtException;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.mongodb.MongoOperationTimeCheckpoint;
@@ -253,7 +254,7 @@ class NativeMongoSubscriptionModelThroughMongosTest {
     }
 
     private static void assertIsTheRefusalOfAHistoryLostFor(String subscriptionId, Throwable thrown) {
-        assertThat(thrown).isExactlyInstanceOf(UnsupportedStartAtException.class)
+        assertThat(thrown).isExactlyInstanceOf(StartPositionLostException.class)
                 .hasMessageStartingWith("There was not enough oplog to resume subscription \"" + subscriptionId + "\"")
                 .rootCause().isInstanceOfSatisfying(MongoException.class, e -> assertThat(e.getCode()).isEqualTo(MongoCommons.CHANGE_STREAM_HISTORY_LOST_ERROR_CODE));
     }
@@ -270,7 +271,7 @@ class NativeMongoSubscriptionModelThroughMongosTest {
         Throwable thrown = catchThrowable(() -> assertTimeoutPreemptively(Duration.ofSeconds(60), () -> wait.accept(subscription)));
 
         // Then
-        assertThat(thrown).isExactlyInstanceOf(UnsupportedStartAtException.class)
+        assertThat(thrown).isExactlyInstanceOf(StartPositionLostException.class)
                 .hasMessageStartingWith("There was not enough oplog to resume subscription \"" + subscriptionId + "\"")
                 .isInstanceOfSatisfying(UnsupportedStartAtException.class, refusal -> assertThat(refusal.startAt())
                         .isInstanceOfSatisfying(StartAt.StartAtCheckpoint.class, refused -> assertThat(refused.checkpoint).isEqualTo(lost)))

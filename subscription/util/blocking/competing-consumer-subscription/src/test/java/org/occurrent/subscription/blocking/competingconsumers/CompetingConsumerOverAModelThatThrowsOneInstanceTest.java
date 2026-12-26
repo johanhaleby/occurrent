@@ -42,7 +42,7 @@ class CompetingConsumerOverAModelThatThrowsOneInstanceTest {
 
     private final IllegalStateException closed = new IllegalStateException("wrapped model closed");
     private final ThrowingOneInstance wrapped = new ThrowingOneInstance(closed);
-    private final CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(wrapped, new GrantingTheFirstToAsk());
+    private final CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped), new GrantingTheFirstToAsk());
 
     @AfterEach
     void shutdown() {

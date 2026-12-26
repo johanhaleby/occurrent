@@ -29,6 +29,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.occurrent.mongodb.timerepresentation.TimeRepresentation;
 import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.StartPositionLostException;
 import org.occurrent.subscription.UnsupportedStartAtException;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.internal.SharedStorageMessages;
@@ -106,7 +107,7 @@ class NativeMongoSubscriptionModelHistoryLostAtStartTest {
             subscription.waitUntilStarted();
         }));
 
-        assertThat(thrown).isExactlyInstanceOf(UnsupportedStartAtException.class)
+        assertThat(thrown).isExactlyInstanceOf(StartPositionLostException.class)
                 .hasMessageStartingWith("There was not enough oplog to resume subscription \"" + subscriptionId + "\"")
                 .hasMessageContaining(SharedStorageMessages.CHECKPOINT_DELETE_WHEN_SEVERAL_INSTANCES_RUN_IT)
                 .hasMessageNotContaining(SharedStorageMessages.CHECKPOINT_WHEN_SEVERAL_INSTANCES_RUN_IT)
