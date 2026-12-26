@@ -343,17 +343,22 @@ public final class ManualStartSubscriptionModel implements SubscriptionModel, Su
             reopenAfterStop();
             return subscription;
         }
-        return startDeferred(subscriptionId, deferred);
+        Subscription started = startDeferred(subscriptionId, deferred);
+        if (started == null) {
+            throw new UnknownSubscriptionException(subscriptionId);
+        }
+        return started;
     }
 
-    // Throws UnknownSubscriptionException when the registration was cancelled or replaced before or during the start,
-    // and the wrapped model has withdrawn what this start left there
-    private Subscription startDeferred(String subscriptionId, Registration.Deferred deferred) {
+    // Returns null when the registration was cancelled or replaced, so this start did not happen, and every
+    // withdrawal this start ran succeeded. Every failure of the wrapped model, and of a withdrawal, is thrown,
+    // whatever its type.
+    private @Nullable Subscription startDeferred(String subscriptionId, Registration.Deferred deferred) {
         // Claim it before touching the wrapped model, so two threads starting the same subscription cannot both subscribe.
         Registration.Starting starting = new Registration.Starting(deferred.slot());
         if (!registrations.replace(subscriptionId, deferred, starting)) {
             if (!holdsSlot(subscriptionId, deferred.slot())) {
-                throw new UnknownSubscriptionException(subscriptionId);
+                return null;
             }
             throw new SubscriptionAlreadyRunningException(subscriptionId,
                     "Subscription " + subscriptionId + " is already being started by another thread.");
@@ -398,7 +403,7 @@ public final class ManualStartSubscriptionModel implements SubscriptionModel, Su
             throw e;
         }
         if (!keepUnlessCancelled(subscriptionId, starting, subscribed)) {
-            throw new UnknownSubscriptionException(subscriptionId);
+            return null;
         }
         reopenAfterStop();
         return subscription;
@@ -423,21 +428,25 @@ public final class ManualStartSubscriptionModel implements SubscriptionModel, Su
     @Override
     public void cancelSubscription(String subscriptionId) {
         requireNonNull(subscriptionId, "subscriptionId cannot be null");
+        // An id with no registration here is reserved too, since the wrapped model may hold a subscription this model
+        // never registered, so a subscribe of the id cannot install one there before this cancel arrives and removes it
         boolean[] afterTheStart = new boolean[1];
-        Registration reservation = registrations.computeIfPresent(subscriptionId, (id, registration) -> {
-            Registration.Cancelled cancelled = registration instanceof Registration.Cancelled existing ? existing
-                    : new Registration.Cancelled(registration.slot(), registration instanceof Registration.Starting);
+        Registration.Cancelled reservation = (Registration.Cancelled) registrations.compute(subscriptionId, (id, registration) -> {
+            Registration.Cancelled cancelled;
+            if (registration == null) {
+                cancelled = Registration.Cancelled.ofAnUnregisteredId();
+            } else if (registration instanceof Registration.Cancelled existing) {
+                cancelled = existing;
+            } else {
+                cancelled = new Registration.Cancelled(registration.slot(), registration instanceof Registration.Starting);
+            }
             afterTheStart[0] = cancelled.enterCancel();
             return cancelled;
         });
         registrationOrder.remove(subscriptionId);
-        if (reservation == null) {
-            delegate.cancelSubscription(subscriptionId);
-        } else {
-            // Cancelled here also while a start is in flight, in case the wrapped model already has it. The thread
-            // starting it withdraws it again once its own call returns
-            cancelInTheWrappedModel(subscriptionId, (Registration.Cancelled) reservation, afterTheStart[0]);
-        }
+        // Cancelled here also while a start is in flight, in case the wrapped model already has it. The thread
+        // starting it withdraws it again once its own call returns
+        cancelInTheWrappedModel(subscriptionId, reservation, afterTheStart[0]);
     }
 
     /**
@@ -472,17 +481,12 @@ public final class ManualStartSubscriptionModel implements SubscriptionModel, Su
             // asked for a lost start to be held and that a wrapped model held paused doesn't throw, so the walk goes
             // on past it. A partially started model is the honest outcome, and swallowing the failure to start the
             // others would hide a broken subscription. A subscription cancelled or replaced while the walk starts it,
-            // and withdrawn from the wrapped model, is no failure of its own, so the walk goes on past it too, and the
-            // later ones still start. A withdrawal that throws stops the walk with its failure.
+            // and withdrawn from the wrapped model, is no failure of its own, so startDeferred answers null and the
+            // walk goes on past it too, and the later ones still start. Every failure of the wrapped model or of a
+            // withdrawal stops the walk, whatever its type.
             for (String subscriptionId : registrationOrder) {
                 if (registrations.get(subscriptionId) instanceof Registration.Deferred deferred) {
-                    try {
-                        startDeferred(subscriptionId, deferred);
-                    } catch (UnknownSubscriptionException e) {
-                        if (holdsSlot(subscriptionId, deferred.slot())) {
-                            throw e;
-                        }
-                    }
+                    startDeferred(subscriptionId, deferred);
                 }
             }
         }
@@ -827,16 +831,28 @@ public final class ManualStartSubscriptionModel implements SubscriptionModel, Su
         // model's cancelSubscription for this slot is still running, and one such call made after the start returned
         // succeeded. A cancel that is slow to reach the wrapped model therefore cannot cancel a later subscription
         // with the same id, and a withdrawal that threw keeps the id reserved for the next cancelSubscription to try
-        // again. Compared by identity, so a thread only frees the reservation it saw.
+        // again. Compared by identity, so a thread only frees the reservation it saw. A reservation for an id with no
+        // registration here is freed once its cancels have returned, also when they threw, since nothing registered
+        // here waits to be withdrawn and a failed cancel of an id this model never had must not keep the id from use.
         final class Cancelled implements Registration {
             private final Slot slot;
+            private final boolean ofAnUnregisteredId;
             private boolean startInFlight;
             private int cancelsInFlight;
             private boolean withdrawn;
 
             Cancelled(Slot slot, boolean startInFlight) {
+                this(slot, startInFlight, false);
+            }
+
+            private Cancelled(Slot slot, boolean startInFlight, boolean ofAnUnregisteredId) {
                 this.slot = slot;
                 this.startInFlight = startInFlight;
+                this.ofAnUnregisteredId = ofAnUnregisteredId;
+            }
+
+            static Cancelled ofAnUnregisteredId() {
+                return new Cancelled(new Slot(), false, true);
             }
 
             @Override
@@ -853,7 +869,7 @@ public final class ManualStartSubscriptionModel implements SubscriptionModel, Su
 
             synchronized void exitCancel(boolean afterTheStart, boolean succeeded) {
                 cancelsInFlight--;
-                withdrawn |= afterTheStart && succeeded;
+                withdrawn |= afterTheStart && (succeeded || ofAnUnregisteredId);
             }
 
             // A start that reached the wrapped model enters its own withdrawal in the same step, so a cancel that

@@ -33,6 +33,7 @@ import org.occurrent.subscription.StartAt.SubscriptionModelContext;
 import org.occurrent.subscription.StartPositionAlreadyPinnedException;
 import org.occurrent.subscription.SubscriptionAlreadyRunningException;
 import org.occurrent.subscription.SubscriptionFilter;
+import org.occurrent.subscription.UnknownSubscriptionException;
 import org.occurrent.subscription.internal.LostStartHold;
 
 import java.net.URI;
@@ -2124,6 +2125,77 @@ class ManualStartSubscriptionModelTest {
         }
     }
 
+    @Test
+    void start_true_throws_when_the_subscription_is_cancelled_between_the_paused_check_and_the_resume_and_the_withdrawal_fails() {
+        CancellingSubscriptionModel delegate = new CancellingSubscriptionModel();
+        // The wrapped model takes the subscription in paused, as a stopped one does, so the start goes on to resume it
+        delegate.parkOnSubscribe = true;
+        ManualStartSubscriptionModel model = ManualStartSubscriptionModel.stoppedByDefault(delegate);
+        model.subscribe("s1", null, StartAt.now(), __ -> {
+        });
+        // The caller's cancel lands just before the resume, and the withdrawal that follows the failed resume throws
+        delegate.beforeResume = subscriptionId -> {
+            model.cancelSubscription(subscriptionId);
+            delegate.failNextCancel = true;
+            throw new UnknownSubscriptionException(subscriptionId);
+        };
+
+        Throwable startFailure = catchThrowable(() -> model.start(true));
+
+        // Hard, so that a start that returns normally fails here rather than on the suppressed failures of null
+        assertThat(startFailure).as("start(true)").isInstanceOf(UnknownSubscriptionException.class);
+        SoftAssertions.assertSoftly(softly -> {
+            softly.assertThat(startFailure.getSuppressed()).as("the failed withdrawal")
+                    .singleElement()
+                    .satisfies(suppressed -> assertThat(suppressed)
+                            .isInstanceOf(IllegalStateException.class)
+                            .hasMessage("Cannot cancel right now"));
+            softly.assertThat(delegate.completedCancels).as("the caller's cancel removed the subscription").hasValue(1);
+        });
+    }
+
+    @Test
+    void a_cancel_of_an_id_without_a_registration_keeps_the_id_reserved_until_the_wrapped_cancel_returned() throws Exception {
+        CountDownLatch cancelEntered = new CountDownLatch(1);
+        CountDownLatch releaseCancel = new CountDownLatch(1);
+        List<CloudEvent> received = new CopyOnWriteArrayList<>();
+        CancellingSubscriptionModel delegate = new CancellingSubscriptionModel();
+        delegate.beforeCancel = () -> {
+            cancelEntered.countDown();
+            awaitOrFail(releaseCancel);
+        };
+        ManualStartSubscriptionModel model = ManualStartSubscriptionModel.stoppedByDefault(delegate);
+        model.start(true);
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> cancel = pool.submit(() -> model.cancelSubscription(SUBSCRIPTION_ID));
+            awaitOrFail(cancelEntered);
+
+            Throwable refusal = catchThrowable(() -> model.subscribe(SUBSCRIPTION_ID, null, StartAt.now(), __ -> {
+            }));
+            releaseCancel.countDown();
+            cancel.get(10, TimeUnit.SECONDS);
+            Throwable subscribeFailure = catchThrowable(() -> model.subscribe(SUBSCRIPTION_ID, null, StartAt.now(), received::add));
+            int cancelsWhenSubscriptionWasInstalled = delegate.completedCancels.get();
+            CloudEvent event = cloudEvent("1");
+            delegate.feed(event);
+
+            SoftAssertions.assertSoftly(softly -> {
+                softly.assertThat(refusal).as("subscribe while the cancel has not reached the wrapped model")
+                        .isInstanceOf(DuplicateSubscriptionIdException.class)
+                        .hasMessageContaining("withdrawn");
+                softly.assertThat(subscribeFailure).as("subscribe once the cancel has returned").isNull();
+                softly.assertThat(model.isRunning(SUBSCRIPTION_ID)).as("the subscription is running").isTrue();
+                softly.assertThat(received).as("events received by the subscription").containsExactly(event);
+                softly.assertThat(delegate.completedCancels).as("wrapped cancels after the subscription was installed")
+                        .hasValue(cancelsWhenSubscriptionWasInstalled);
+            });
+        } finally {
+            releaseCancel.countDown();
+            pool.shutdownNow();
+        }
+    }
+
     private static void awaitOrFail(CountDownLatch latch) {
         try {
             assertThat(latch.await(10, TimeUnit.SECONDS)).isTrue();
@@ -2293,6 +2365,15 @@ class ManualStartSubscriptionModelTest {
         Runnable beforeCancel = () -> {
         };
         final AtomicInteger completedCancels = new AtomicInteger();
+        // Runs on the resuming thread before the resume does anything
+        Consumer<String> beforeResume = __ -> {
+        };
+
+        @Override
+        public Subscription resumeSubscription(String subscriptionId) {
+            beforeResume.accept(subscriptionId);
+            return super.resumeSubscription(subscriptionId);
+        }
 
         @Override
         public Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
