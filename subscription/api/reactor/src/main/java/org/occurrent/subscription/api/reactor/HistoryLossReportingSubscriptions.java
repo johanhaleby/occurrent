@@ -59,6 +59,11 @@ public interface HistoryLossReportingSubscriptions extends SubscriptionModelCapa
      * {@link HistoryLostException}, whose {@link HistoryLostException#lostFrom()} is the position {@code startAt}
      * holds, instead of starting from the present or failing with what the model got. A history lost after the
      * {@code Flux} has read past {@code startAt} is handled as {@code subscribe} handles it.
+     * <p>
+     * A dynamic {@code startAt} is checked against the position it resolves to each time the {@code Flux} opens before
+     * it has read anything, and {@code lostFrom()} is the position of the opening that failed. A start at the present
+     * names no position and is handled as {@code subscribe} handles it, also when the {@code Flux} opens again from
+     * where it started.
      *
      * @param filter  The filter to use, or {@code null} for no filter.
      * @param startAt The position to start from.

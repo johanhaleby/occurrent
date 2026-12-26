@@ -25,6 +25,7 @@ import com.mongodb.ConnectionString;
 import com.mongodb.MongoClientSettings;
 import com.mongodb.MongoCommandException;
 import com.mongodb.ServerAddress;
+import com.mongodb.client.model.changestream.ChangeStreamDocument;
 import com.mongodb.reactivestreams.client.MongoClient;
 import com.mongodb.reactivestreams.client.MongoClients;
 import com.mongodb.reactivestreams.client.MongoCollection;
@@ -33,6 +34,7 @@ import io.cloudevents.core.builder.CloudEventBuilder;
 import org.bson.BsonDocument;
 import org.bson.BsonInt32;
 import org.bson.BsonString;
+import org.bson.BsonTimestamp;
 import org.bson.Document;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -53,6 +55,8 @@ import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.reactor.HistoryLostException;
 import org.occurrent.subscription.api.reactor.Subscription;
 import org.occurrent.subscription.internal.SharedStorageMessages;
+import org.occurrent.subscription.mongodb.MongoOperationTimeCheckpoint;
+import org.occurrent.subscription.mongodb.MongoResumeTokenCheckpoint;
 import org.occurrent.testing.mongodb.OccurrentMongoFlush;
 import org.occurrent.testsupport.mongodb.MongoTestDatabase;
 import org.occurrent.testsupport.mongodb.ReplicaSetReadyMongoDBContainer;
@@ -74,10 +78,13 @@ import reactor.test.StepVerifier;
 import java.net.URI;
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
@@ -102,6 +109,9 @@ class ReactorMongoSubscriptionModelHistoryLossTest {
 
     private static final String SUBSCRIBER_APPLICATION_NAME = "history-loss-subscriber";
     private static final int HISTORY_LOST = 286;
+    private static final int FAILED_TO_PARSE = 9;
+    private static final int UNKNOWN_ERROR = 8;
+    private static final int CHANGE_STREAM_FATAL_ERROR = 280;
 
     @Container
     private static final MongoDBContainer mongoDBContainer = ReplicaSetReadyMongoDBContainer.withDefaultVersion()
@@ -248,6 +258,141 @@ class ReactorMongoSubscriptionModelHistoryLossTest {
                 .verify(Duration.ofSeconds(15));
 
         assertThat(commands.changeStreamsOpened()).as("change streams opened by the Flux that lost its start").hasSize(openedBefore + 1);
+    }
+
+    @Test
+    void a_flux_that_fails_if_its_start_is_lost_fails_with_the_checkpoint_a_dynamic_start_answered_and_never_opens_a_second_change_stream_when_the_model_restarts_lost_subscriptions() {
+        subscriptionModel = modelOver(true);
+        Checkpoint start = requireNonNull(subscriptionModel.globalCheckpoint().block(Duration.ofSeconds(10)));
+        int openedBefore = commands.changeStreamsOpened().size();
+        FailPoint.failNext(mongoClient, SUBSCRIBER_APPLICATION_NAME, "aggregate", new Document("errorCode", HISTORY_LOST));
+
+        // Bounded, since a model that restarts the Flux from the present never ends it
+        StepVerifier.create(subscriptionModel.subscribeFailingIfStartLost(null, StartAt.dynamic(() -> StartAt.checkpoint(start))).take(Duration.ofSeconds(3)))
+                .expectErrorSatisfies(throwable -> assertThat(throwable).isInstanceOfSatisfying(HistoryLostException.class, lost -> {
+                    assertThat(lost.lostFrom().asString()).isEqualTo(start.asString());
+                    assertThat(lost).hasRootCauseInstanceOf(com.mongodb.MongoCommandException.class);
+                }))
+                .verify(Duration.ofSeconds(15));
+
+        assertThat(commands.changeStreamsOpened()).as("change streams opened by the Flux that lost its start").hasSize(openedBefore + 1);
+    }
+
+    @Test
+    void a_flux_that_fails_if_its_start_is_lost_fails_with_the_checkpoint_a_dynamic_start_answered_after_it_first_answered_now() {
+        subscriptionModel = modelOver(true);
+        Checkpoint start = requireNonNull(subscriptionModel.globalCheckpoint().block(Duration.ofSeconds(10)));
+        AtomicInteger supplierCalls = new AtomicInteger();
+        // FailedToParse makes the model give the dynamic start back, so the retry asks the supplier again
+        FailPoint.failNext(mongoClient, SUBSCRIBER_APPLICATION_NAME, "aggregate", new Document("errorCode", FAILED_TO_PARSE));
+        StartAt startAt = StartAt.dynamic(() -> {
+            if (supplierCalls.incrementAndGet() == 1) {
+                return StartAt.now();
+            }
+            failNextAggregateFromAnyThread(HISTORY_LOST);
+            return StartAt.checkpoint(start);
+        });
+
+        StepVerifier.create(subscriptionModel.subscribeFailingIfStartLost(null, startAt).take(Duration.ofSeconds(3)))
+                .expectErrorSatisfies(throwable -> assertThat(throwable).isInstanceOfSatisfying(HistoryLostException.class,
+                        lost -> assertThat(lost.lostFrom().asString()).isEqualTo(start.asString())))
+                .verify(Duration.ofSeconds(15));
+
+        assertAll(
+                () -> assertThat(commands.changeStreamsOpened()).as("change streams opened by the Flux that lost its start").hasSize(2),
+                () -> assertThat(supplierCalls).as("calls to the supplier").hasValue(2)
+        );
+    }
+
+    @Test
+    void a_flux_that_fails_if_its_start_is_lost_is_restarted_when_a_dynamic_start_answered_now_and_the_history_is_lost_as_it_reopens_at_the_recorded_present() {
+        AtomicInteger supplierCalls = new AtomicInteger();
+
+        verifiesTheRestartWhenTheHistoryIsLostAsItReopensAtTheRecordedPresent(StartAt.dynamic(() -> {
+            supplierCalls.incrementAndGet();
+            return StartAt.now();
+        }));
+
+        assertThat(supplierCalls).as("calls to the supplier").hasValue(1);
+    }
+
+    @Test
+    void a_flux_that_fails_if_its_start_is_lost_is_restarted_when_it_started_at_now_and_the_history_is_lost_as_it_reopens_at_the_recorded_present() {
+        verifiesTheRestartWhenTheHistoryIsLostAsItReopensAtTheRecordedPresent(StartAt.now());
+    }
+
+    private void verifiesTheRestartWhenTheHistoryIsLostAsItReopensAtTheRecordedPresent(StartAt startAt) {
+        subscriptionModel = modelOver(true);
+        CopyOnWriteArrayList<String> delivered = new CopyOnWriteArrayList<>();
+        CopyOnWriteArrayList<Throwable> failures = new CopyOnWriteArrayList<>();
+        // Armed as the first opening fails, so it is the retry that loses its history
+        commands.whenNextFails("aggregate", () -> failNextAggregateFromAnyThread(HISTORY_LOST));
+        // An error the driver doesn't retry by itself and that leaves the recorded position in place
+        FailPoint.failNext(mongoClient, SUBSCRIBER_APPLICATION_NAME, "aggregate", new Document("errorCode", UNKNOWN_ERROR));
+
+        subscriptionModel.subscribeFailingIfStartLost(null, startAt).subscribe(event -> delivered.add(event.getId()), failures::add);
+
+        await().atMost(10, SECONDS).until(() -> commands.changeStreamsOpened().size() >= 3 || !failures.isEmpty());
+        assertThat(failures).isEmpty();
+        // Written until one arrives, since the restarted change stream may not have opened on the server yet
+        await().atMost(10, SECONDS).untilAsserted(() -> {
+            write(nameDefined());
+            assertThat(delivered).as("delivered by the restarted change stream").isNotEmpty();
+        });
+        assertAll(
+                () -> assertThat(failures).isEmpty(),
+                () -> assertThat(commands.changeStreamsOpened()).as("change streams opened, the first one, the retry and the restarted one").hasSize(3),
+                () -> assertThat(commands.changeStreamsOpened().get(1).failure()).as("what the retry failed with")
+                        .isInstanceOfSatisfying(MongoCommandException.class, failure -> assertThat(failure.getErrorCode()).isEqualTo(HISTORY_LOST)),
+                () -> assertThat(modelLog.list).extracting(ILoggingEvent::getFormattedMessage).as("the restart from the present")
+                        .anyMatch(message -> message.contains("will restart subscription from current time"))
+        );
+    }
+
+    @Test
+    void a_flux_that_fails_if_its_start_is_lost_fails_with_the_earlier_checkpoint_a_dynamic_start_answered_after_its_resume_token_was_refused() {
+        subscriptionModel = modelOver(true);
+        Checkpoint earlier = requireNonNull(subscriptionModel.globalCheckpoint().block(Duration.ofSeconds(10)));
+        BsonDocument refusedToken = resumeTokenOfAnotherCollectionLaterThan(((MongoOperationTimeCheckpoint) earlier).operationTime);
+        AtomicInteger supplierCalls = new AtomicInteger();
+        // Forced, since the server accepts a token of another collection until a later event exists
+        FailPoint.failNext(mongoClient, SUBSCRIBER_APPLICATION_NAME, "aggregate", new Document("errorCode", CHANGE_STREAM_FATAL_ERROR));
+        StartAt startAt = StartAt.dynamic(() -> {
+            if (supplierCalls.incrementAndGet() == 1) {
+                return StartAt.checkpoint(new MongoResumeTokenCheckpoint(refusedToken));
+            }
+            failNextAggregateFromAnyThread(HISTORY_LOST);
+            return StartAt.checkpoint(earlier);
+        });
+
+        StepVerifier.create(subscriptionModel.subscribeFailingIfStartLost(null, startAt).take(Duration.ofSeconds(3)))
+                .expectErrorSatisfies(throwable -> assertThat(throwable).isInstanceOfSatisfying(HistoryLostException.class,
+                        lost -> assertThat(lost.lostFrom().asString()).isEqualTo(earlier.asString())))
+                .verify(Duration.ofSeconds(15));
+
+        assertAll(
+                () -> assertThat(commands.changeStreamsOpened()).as("change streams opened by the Flux that lost its start").hasSize(2),
+                () -> assertThat(supplierCalls).as("calls to the supplier").hasValue(2)
+        );
+    }
+
+    @Test
+    void a_flux_that_fails_if_its_start_is_lost_is_restarted_when_a_dynamic_start_answered_now_and_the_model_restarts_lost_subscriptions() {
+        subscriptionModel = modelOver(true);
+        CopyOnWriteArrayList<String> delivered = new CopyOnWriteArrayList<>();
+        CopyOnWriteArrayList<Throwable> failures = new CopyOnWriteArrayList<>();
+        FailPoint.failNext(mongoClient, SUBSCRIBER_APPLICATION_NAME, "aggregate", new Document("errorCode", HISTORY_LOST));
+
+        subscriptionModel.subscribeFailingIfStartLost(null, StartAt.dynamic(() -> StartAt.now())).subscribe(event -> delivered.add(event.getId()), failures::add);
+
+        await().atMost(10, SECONDS).until(() -> commands.changeStreamsOpened().size() == 2);
+        // Written until one arrives, since the restarted change stream may not have opened on the server yet
+        await().atMost(10, SECONDS).untilAsserted(() -> {
+            write(nameDefined());
+            assertThat(delivered).as("delivered by the restarted change stream").isNotEmpty();
+        });
+        assertThat(failures).isEmpty();
+        assertThat(commands.changeStreamsOpened()).as("change streams opened, the lost one and the restarted one").hasSize(2);
     }
 
     @Test
@@ -496,6 +641,22 @@ class ReactorMongoSubscriptionModelHistoryLossTest {
     private ReactorMongoSubscriptionModel modelOver(ReactiveMongoTemplate template, boolean restartLostSubscriptions) {
         return new ReactorMongoSubscriptionModel(template, eventCollection, TimeRepresentation.RFC_3339_STRING,
                 ReactorMongoSubscriptionModelConfig.withConfig().backoff(Duration.of(20, MILLIS), Duration.of(200, MILLIS)).restartSubscriptionsOnChangeStreamHistoryLost(restartLostSubscriptions));
+    }
+
+    // A dynamic start can run on a retry thread where Reactor refuses to block, and a command listener on a driver thread
+    private void failNextAggregateFromAnyThread(int errorCode) {
+        CompletableFuture.runAsync(() -> FailPoint.failNext(mongoClient, SUBSCRIBER_APPLICATION_NAME, "aggregate", new Document("errorCode", errorCode)))
+                .orTimeout(10, SECONDS)
+                .join();
+    }
+
+    // The second of two changes, so its cluster time is strictly later than the given time
+    private BsonDocument resumeTokenOfAnotherCollectionLaterThan(BsonTimestamp time) {
+        MongoCollection<Document> otherCollection = mongoClient.getDatabase(databaseName).getCollection("other-" + UUID.randomUUID());
+        Mono.from(otherCollection.insertOne(new Document("change", 1))).block(Duration.ofSeconds(10));
+        Mono.from(otherCollection.insertOne(new Document("change", 2))).block(Duration.ofSeconds(10));
+        List<ChangeStreamDocument<Document>> changes = Flux.from(otherCollection.watch().startAtOperationTime(time)).take(2).collectList().block(Duration.ofSeconds(10));
+        return requireNonNull(changes).get(1).getResumeToken();
     }
 
     private static void waitUntilStarted(Subscription subscription) {

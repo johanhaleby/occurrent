@@ -92,6 +92,7 @@ import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import java.util.function.BiPredicate;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -284,8 +285,10 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
      * Does what {@link #subscribe(SubscriptionFilter, StartAt)} does, except when the oplog no longer reaches back to
      * the position {@code startAt} holds before the {@code Flux} has read a change stream document. The {@code Flux}
      * then fails with {@link HistoryLostException}, whatever {@code restartSubscriptionsOnChangeStreamHistoryLost} is
-     * configured to. A {@code startAt} that holds no position, such as {@link StartAt#now()} or a dynamic one, is
-     * handled as {@code subscribe} handles it.
+     * configured to. Each time the change stream opens before that document is read, the position it opens from is
+     * the one checked, so a dynamic {@code startAt} that answers another position is checked against that one. A
+     * start at the present, such as {@link StartAt#now()} or the model default, names no position and is handled as
+     * {@code subscribe} handles it, also when the {@code Flux} opens again from where it started.
      */
     @Override
     public Flux<CloudEvent> subscribeFailingIfStartLost(@Nullable SubscriptionFilter filter, StartAt startAt) {
@@ -323,7 +326,6 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         requireNonNull(startAtWithEvidence, StartAt.class.getSimpleName() + " cannot be null");
         // A Flux delivers whatever the change stream has from the native position, see ADR 192
         StartAt startAt = GoverningCheckpoint.decode(startAtWithEvidence, "").startAt();
-        Checkpoint start = failIfStartLost && !startAt.isDynamic() && startAt instanceof StartAt.StartAtCheckpoint position ? position.checkpoint : null;
         // currentStartAt tracks the last change-stream document read (even if it produced no delivered
         // CloudEvent), so a resubscribe from retryWhen resumes gap-free. Safe here since the caller consumes
         // the Flux directly. The named-subscription paths below advance only on action completion.
@@ -336,9 +338,10 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
             AtomicReference<StartAt> currentStartAt = new AtomicReference<>(subscribedAt);
             AtomicReference<Present> presentAt = new AtomicReference<>(presentNow());
             AtomicReference<@Nullable OpenedAt> openedAt = new AtomicReference<>();
-            // Only while the Flux hasn't moved off startAt, so a loss after it has read on is handled as subscribe handles it
             Opening opening = new Opening();
-            Predicate<Throwable> startLost = throwable -> start != null && opening.lostItsHistory(throwable) && currentStartAt.get() == subscribedAt;
+            // Judged on the position the failing opening started from, until a document is read. A later loss is handled
+            // as subscribe handles it
+            Predicate<Throwable> startLost = throwable -> failIfStartLost && opening.lostItsHistory(throwable) && !opened.get() && opening.openedFrom() != null;
             return changeStream(null, filter, currentStartAt, presentAt, new AtomicReference<>(), new RefusedResumeTokens(), Runnable::run, currentStartAt::compareAndSet, openedAt::set, readPosition -> {
                 opened.set(true);
                 currentStartAt.set(readPosition);
@@ -347,7 +350,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
                 // Set before currentStartAt, so an opening that reads StartAt.now() also reads this moment
                 presentAt.set(presentNow());
                 currentStartAt.set(StartAt.now());
-            }, opening))).onErrorMap(opening::lostItsHistory, throwable -> startLost.test(throwable) ? new HistoryLostException(requireNonNull(start), throwable)
+            }, opening))).onErrorMap(opening::lostItsHistory, throwable -> startLost.test(throwable) ? new HistoryLostException(requireNonNull(opening.openedFrom()), throwable)
                             : historyLostOrItself(throwable, currentStartAt.get(), openedAt.get()))
                     .onErrorMap(StartPositionRefused.class, refused -> refused.refusal);
         });
@@ -627,7 +630,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
 
     private Flux<Void> readsWithQuietPositions(InternalSubscription internalSubscription, Run run, Opening opening) {
         AtomicReference<StartAt> currentStartAt = internalSubscription.currentStartAt;
-        return openingPosition(currentStartAt, internalSubscription.presentAt, internalSubscription.refusedResumeTokens, (expected, pinned) -> run.compareAndMove(currentStartAt, expected, pinned), openedAt -> {
+        return openingPosition(currentStartAt, internalSubscription.presentAt, internalSubscription.refusedResumeTokens, (expected, pinned) -> run.compareAndMove(currentStartAt, expected, pinned), (openedAt, __) -> {
                     run.openedAt(openedAt);
                     opening.opened(openedAt);
                 })
@@ -818,9 +821,10 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
                                           AtomicReference<@Nullable OpenedAt> recordedUntilRead, RefusedResumeTokens refusedResumeTokens, Consumer<Runnable> whileOpen, BiPredicate<StartAt, StartAt> recordOpeningPosition,
                                           Consumer<OpenedAt> opened, Consumer<StartAt> onDocumentRead, Runnable onSubscribe, Opening opening) {
         SubscriptionModelContext subscriptionModelContext = new SubscriptionModelContext(ReactorMongoSubscriptionModel.class);
-        return openingPosition(currentStartAt, presentAt, refusedResumeTokens, recordOpeningPosition, openedAt -> {
+        return openingPosition(currentStartAt, presentAt, refusedResumeTokens, recordOpeningPosition, (openedAt, atThePresent) -> {
             opened.accept(openedAt);
             opening.opened(openedAt);
+            opening.startedFrom(openedAt, atThePresent);
             whileOpen.accept(() -> {
                 if (MongoCommons.recordWhereItOpened(openedAt, recordOpeningPosition) && currentStartAt.get() == openedAt.openingPosition()) {
                     recordedUntilRead.set(openedAt);
@@ -900,7 +904,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
     // change stream opens. record compares and sets the position, and opened is told where the stream opens. Emits the
     // position to send MongoDB, which is the time inside a resume token refusedResumeTokens holds
     private Mono<StartAt> openingPosition(AtomicReference<StartAt> currentStartAt, AtomicReference<Present> presentAt, RefusedResumeTokens refusedResumeTokens, BiPredicate<StartAt, StartAt> record,
-                                          Consumer<OpenedAt> opened) {
+                                          BiConsumer<OpenedAt, Boolean> opened) {
         return Mono.defer(() -> {
             SubscriptionModelContext subscriptionModelContext = new SubscriptionModelContext(ReactorMongoSubscriptionModel.class);
             StartAt tracked = currentStartAt.get();
@@ -912,15 +916,17 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
                 throw refusedOrItself(e);
             }
             if (openedAt != null) {
-                opened.accept(openedAt);
+                opened.accept(openedAt, false);
                 return Mono.just(openedAt.changeStreamPosition());
             }
             return operationTimeAsOf(presentAt.get())
                     .flatMap(operationTime -> {
-                        StartAt pinned = MongoCommons.pinnedTo(tracked, new MongoOperationTimeCheckpoint(operationTime));
+                        // One instance in both positions, so a reopening from the recorded one is known by it
+                        Checkpoint present = new MongoOperationTimeCheckpoint(operationTime);
+                        StartAt pinned = MongoCommons.pinnedTo(tracked, present);
                         if (record.test(tracked, pinned)) {
-                            StartAt openingPosition = StartAt.checkpoint(new MongoOperationTimeCheckpoint(operationTime));
-                            opened.accept(new OpenedAt(openingPosition, pinned));
+                            StartAt openingPosition = StartAt.checkpoint(present);
+                            opened.accept(new OpenedAt(openingPosition, pinned), true);
                             return Mono.just(openingPosition);
                         }
                         return openingPosition(currentStartAt, presentAt, refusedResumeTokens, record, opened);
@@ -1843,6 +1849,8 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
     private static final class Opening {
         private volatile @Nullable OpenedAt openedAt;
         private volatile boolean readSinceOpened;
+        private volatile @Nullable Checkpoint openedFrom;
+        private volatile @Nullable Checkpoint pinnedAtPresent;
         // What the change stream's own cursor last failed with, so a 280 that a listener, an action or a position
         // function threw is never taken for MongoDB refusing the resume token
         private volatile @Nullable Throwable raisedByCursor;
@@ -1860,6 +1868,22 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         void opened(OpenedAt openedAt) {
             this.openedAt = openedAt;
             readSinceOpened = false;
+        }
+
+        // Called by each opening as it starts, and not by the restore after a failed one. A position that an opening
+        // at the present recorded names no start, however often the stream is reopened from it. A refused token in
+        // the position asked for makes the stream open at the token's time, and the position asked for is still kept
+        void startedFrom(OpenedAt openedAt, boolean atThePresent) {
+            Checkpoint from = openedAt.openingPosition() instanceof StartAt.StartAtCheckpoint position ? position.checkpoint : null;
+            if (atThePresent) {
+                pinnedAtPresent = from;
+            }
+            openedFrom = from == pinnedAtPresent ? null : from;
+        }
+
+        // The start the latest opening named, or null when it started at the present
+        @Nullable Checkpoint openedFrom() {
+            return openedFrom;
         }
 
         void read() {
