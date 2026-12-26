@@ -489,10 +489,14 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
             } catch (RuntimeException | Error e) {
                 // The caller gets no Subscription, so nothing stays installed for a later start to run. The marker is
                 // left alone, since this call did not write it
-                try {
-                    uninstall(subscriptionId);
-                } catch (RuntimeException | Error uninstallFailure) {
-                    e.addSuppressed(uninstallFailure);
+                // A start listener can cancel this id and subscribe it again before it throws. That replacement is
+                // someone else's, so it stays
+                if (interruptibleReplays.get(subscriptionId) == launch) {
+                    try {
+                        uninstall(subscriptionId);
+                    } catch (RuntimeException | Error uninstallFailure) {
+                        e.addSuppressed(uninstallFailure);
+                    }
                 }
                 throw e;
             }

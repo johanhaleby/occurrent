@@ -1252,6 +1252,43 @@ class CatchupThenPushSubscriptionModelTest {
         await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(folded).containsExactly("1", "2", "3", "4"));
     }
 
+    @Test
+    void a_replacement_subscribed_by_a_failing_start_listener_survives_the_failed_subscribe() throws Exception {
+        InMemoryCheckpointStorage marker = new InMemoryCheckpointStorage();
+        PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
+        InMemoryEventStore store = new InMemoryEventStore(feed::accept);
+        store.write("s1", List.of(cloudEvent("1", "Created"), cloudEvent("2", "Updated"), cloudEvent("3", "Updated")));
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, marker);
+
+        AtomicBoolean firstStart = new AtomicBoolean(true);
+        IllegalStateException listenerFailure = new IllegalStateException("listener boom");
+        List<String> replaced = new CopyOnWriteArrayList<>();
+        List<String> replacement = new CopyOnWriteArrayList<>();
+        model.listenForCatchup("sub", new CatchupListener() {
+            @Override
+            public void catchupStarted(Object episode) {
+                if (firstStart.getAndSet(false)) {
+                    model.cancelSubscription("sub");
+                    model.subscribe("sub", null, StartAt.subscriptionModelDefault(), ce -> replacement.add(ce.getId()));
+                    throw listenerFailure;
+                }
+            }
+
+            @Override
+            public void historyRead(Object episode) {
+            }
+        });
+
+        assertThat(catchThrowable(() -> model.subscribe("sub", null, StartAt.subscriptionModelDefault(), ce -> replaced.add(ce.getId())))).isSameAs(listenerFailure);
+
+        awaitHandover(model, marker, "sub");
+        store.write("s1", List.of(cloudEvent("4", "Updated")));
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(replacement).containsExactly("1", "2", "3", "4"));
+        assertThat(model.isRunning("sub")).isTrue();
+        assertThat(replaced).isEmpty();
+    }
+
     /**
      * A Copilot review finding: {@code launchReplay}'s completion used to remove its {@code interruptibleReplays}
      * entry by key alone, the same mistake {@code forget(..)} already guards against for {@code replayingSubscriptions}
