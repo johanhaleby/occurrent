@@ -20,6 +20,7 @@ import com.rabbitmq.client.ConnectionFactory;
 import com.rabbitmq.client.GetResponse;
 import com.rabbitmq.client.impl.recovery.AutorecoveringConnection;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.occurrent.retry.RetryStrategy;
@@ -42,6 +43,8 @@ import static org.awaitility.Awaitility.await;
  * says how to make an owner and build a source on it. The tests are public so that the subclass in another package
  * inherits them.
  */
+// A separate thread, since the client's RPC waits ignore an interrupt
+@Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 public abstract class AbstractRabbitMqSourceBuildContract extends AbstractRabbitMqSourceRetryContract {
 
     @ParameterizedTest

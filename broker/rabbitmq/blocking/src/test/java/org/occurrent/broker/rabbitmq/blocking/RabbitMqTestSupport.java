@@ -37,6 +37,9 @@ import java.util.UUID;
 @Testcontainers
 public abstract class RabbitMqTestSupport {
 
+    // Without a timeout, close() waits forever on a stalled connection
+    private static final int CLOSE_TIMEOUT_MILLIS = 10_000;
+
     @Container
     private static final RabbitMQContainer rabbitMQContainer = new RabbitMQContainer("rabbitmq:" + rabbitMqVersion()).withReuse(true);
 
@@ -58,7 +61,7 @@ public abstract class RabbitMqTestSupport {
 
     @AfterEach
     protected void closeConnection() throws Exception {
-        connection.close();
+        connection.close(CLOSE_TIMEOUT_MILLIS);
     }
 
     protected Connection connection() {
