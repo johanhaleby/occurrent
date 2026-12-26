@@ -331,6 +331,40 @@ public class InMemorySubscriptionModelTest {
         }
 
         @Test
+        @Timeout(value = 10, unit = SECONDS)
+        void an_event_reaches_its_action_before_its_filter_has_matched_the_next_one_of_the_same_publish() {
+            // Given a filter whose matching of the second event waits for the first one to be handled
+            CountDownLatch firstHandled = new CountDownLatch(1);
+            AtomicBoolean handledWhileMatchingTheSecond = new AtomicBoolean();
+            List<String> invocations = new CopyOnWriteArrayList<>();
+            DataFieldReader jackson = new JacksonDataFieldReader();
+            model = new InMemorySubscriptionModel(RetryStrategy.none(), (cloudEvent, path) -> {
+                if (cloudEvent.getId().equals("2")) {
+                    try {
+                        handledWhileMatchingTheSecond.set(firstHandled.await(5, SECONDS));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                return jackson.read(cloudEvent, path);
+            });
+            model.subscribe("waiting-matcher", StreamSubscriptionFilter.filter(Filter.data("amount", eq(42))), cloudEvent -> {
+                invocations.add(cloudEvent.getId());
+                firstHandled.countDown();
+            });
+
+            // When
+            model.accept(List.of(eventWithAmount("1"), eventWithAmount("2")));
+            model.waitUntilAllEventsProcessed(Duration.ofSeconds(5));
+
+            // Then
+            assertAll(
+                    () -> assertThat(handledWhileMatchingTheSecond).as("the first event was handled while the second was being matched").isTrue(),
+                    () -> assertThat(invocations).containsExactly("1", "2")
+            );
+        }
+
+        @Test
         void two_racing_recoveries_of_one_hold_accept_one_and_run_the_held_event_once_more() throws Exception {
             // Given
             List<String> invocations = new CopyOnWriteArrayList<>();

@@ -40,9 +40,7 @@ import org.occurrent.subscription.inmemory.internal.WorkerThreads;
 
 import java.time.Duration;
 import java.util.Comparator;
-import java.util.IdentityHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 import java.util.StringJoiner;
 import java.util.concurrent.ConcurrentHashMap;
@@ -72,8 +70,9 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
     private static final long WORKER_SHUTDOWN_GRACE_NANOS = TimeUnit.SECONDS.toNanos(5);
 
     /**
-     * Lock for admission and every change to which subscriptions exist or are paused, so a batch passed to
-     * {@link #accept(List)} reaches each subscription wholly before or wholly after such a change.
+     * Lock for every change to which subscriptions exist or are paused, and for {@link #accept(List)}'s choice of the
+     * subscriptions a batch is offered to, so a batch reaches each subscription wholly before or wholly after such a
+     * change.
      */
     private final Object lifecycle = new Object();
     private final ConcurrentMap<String, InMemorySubscription> subscriptions;
@@ -238,35 +237,33 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
      * Admits {@code cloudEvents} to every subscription that is not paused, while this model runs. A held subscription
      * still admits them, behind the event it holds.
      * <p>
-     * The subscription's filter is applied on the calling thread, so a subscription keeps only the events its filter
-     * accepts. An event whose matcher throws is kept too, and the subscription's thread matches it again under the
-     * subscription's retry strategy.
+     * The subscriptions that take part are those not paused when this is called, and each of them is offered the whole
+     * batch, even if it is paused while the batch is offered. A subscription subscribed or resumed meanwhile is offered
+     * none of it.
+     * <p>
+     * The subscription's filter is applied on the calling thread, one event at a time, and an event it accepts is
+     * admitted before the filter runs on the next one. A subscription keeps only the events its filter accepts. An
+     * event whose matcher throws is kept too, and the subscription's thread matches it again under the subscription's
+     * retry strategy.
      */
     @Override
     public void accept(List<CloudEvent> cloudEvents) {
         List<CloudEvent> batch = List.copyOf(cloudEvents);
-        if (batch.isEmpty() || !running) {
+        if (batch.isEmpty()) {
             return;
         }
-        // Matched before taking the lifecycle lock, since a matcher can run caller code
-        Map<InMemorySubscription, List<InMemorySubscription.Admitted>> selected = new IdentityHashMap<>();
-        subscriptions.values().forEach(subscription -> {
-            if (!pausedSubscriptions.containsKey(subscription.id())) {
-                selected.put(subscription, subscription.select(batch));
-            }
-        });
+        List<InMemorySubscription> takingPart;
         synchronized (lifecycle) {
             if (!running) {
                 return;
             }
-            subscriptions.values().forEach(subscription -> {
-                if (!pausedSubscriptions.containsKey(subscription.id())) {
-                    // A subscription that was subscribed or resumed after the match above is matched on its own thread
-                    List<InMemorySubscription.Admitted> admitted = selected.get(subscription);
-                    subscription.admit(admitted == null ? InMemorySubscription.unmatched(batch) : admitted);
-                }
-            });
+            takingPart = subscriptions.values().stream()
+                    .filter(subscription -> !pausedSubscriptions.containsKey(subscription.id()))
+                    .toList();
         }
+        // Matched outside the lifecycle lock, since a matcher can run caller code, and a cancelled subscription drops
+        // what it is offered
+        takingPart.forEach(subscription -> batch.forEach(subscription::offer));
     }
 
     /**

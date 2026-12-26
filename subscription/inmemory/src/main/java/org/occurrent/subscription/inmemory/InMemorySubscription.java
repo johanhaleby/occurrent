@@ -30,9 +30,7 @@ import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
 import java.util.ArrayDeque;
-import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.StringJoiner;
@@ -139,43 +137,26 @@ public class InMemorySubscription implements Subscription, Runnable {
     }
 
     /**
-     * The events of {@code batch} that this subscription's matcher accepts, and those whose matcher threw, which its
-     * thread matches again under the retry strategy.
+     * Admits {@code event} if this subscription's matcher accepts it, or if the matcher throws, in which case its thread
+     * matches the event again under the retry strategy. Called on the publishing thread, outside every lock, so the
+     * event can reach the action before the matcher runs on the next one.
      */
-    List<Admitted> select(List<CloudEvent> batch) {
-        List<Admitted> selected = new ArrayList<>(batch.size());
-        for (CloudEvent event : batch) {
-            boolean matches;
-            try {
-                matches = matcher.test(event);
-            } catch (Throwable e) {
-                selected.add(new Admitted(event, false));
-                continue;
+    void offer(CloudEvent event) {
+        boolean matched;
+        try {
+            if (!matcher.test(event)) {
+                return;
             }
-            if (matches) {
-                selected.add(new Admitted(event, true));
-            }
-        }
-        return selected;
-    }
-
-    /**
-     * Every event of {@code batch}, each to be matched on this subscription's thread.
-     */
-    static List<Admitted> unmatched(List<CloudEvent> batch) {
-        return batch.stream().map(event -> new Admitted(event, false)).toList();
-    }
-
-    void admit(List<Admitted> batch) {
-        if (batch.isEmpty()) {
-            return;
+            matched = true;
+        } catch (Throwable e) {
+            matched = false;
         }
         synchronized (lock) {
             if (cancelled) {
                 return;
             }
-            admitted.addAll(batch);
-            admittedCount += batch.size();
+            admitted.add(new Admitted(event, matched));
+            admittedCount++;
             lock.notifyAll();
         }
     }
