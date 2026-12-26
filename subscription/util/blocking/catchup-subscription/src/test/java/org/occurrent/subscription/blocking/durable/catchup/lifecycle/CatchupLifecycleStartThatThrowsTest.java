@@ -9,7 +9,9 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.occurrent.subscription.Checkpoint;
+import org.occurrent.subscription.CheckpointAwareCloudEvent;
 import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.UnknownSubscriptionException;
 import org.occurrent.subscription.api.blocking.SubscriptionModel;
 import org.occurrent.subscription.blocking.durable.DurableSubscriptionModel;
@@ -23,7 +25,9 @@ import org.occurrent.subscription.blocking.durable.catchup.lifecycle.LifecycleCa
 import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -41,13 +45,17 @@ import static org.occurrent.subscription.blocking.durable.catchup.lifecycle.Owed
  * A start(true) whose live model throws after it started leaves the model running and throws what the live model threw.
  * Either catch-up model also resumes the paused subscriptions it holds, which a model with checkpoint storage does
  * one at a time (1701). When the live start throws before it took effect, either model stops again and resumes
- * nothing.
+ * nothing. A checkpoint read that throws for one paused subscription fails that subscription's resume only, so a
+ * start(true) of the composite model resumes the others and throws what the read threw.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 @Timeout(60)
 class CatchupLifecycleStartThatThrowsTest {
 
     private static final String A = "a";
+    private static final String W = "w";
+    private static final String X = "x";
+    private static final String Y = "y";
     private static final Duration BOUND = Duration.ofSeconds(25);
 
     private final StorageThatCanHoldARead storage = new StorageThatCanHoldARead();
@@ -254,6 +262,43 @@ class CatchupLifecycleStartThatThrowsTest {
         }
     }
 
+    @Test
+    void a_start_true_of_a_composite_whose_checkpoint_read_of_one_paused_subscription_throws_resumes_the_others_and_throws_what_the_read_threw() {
+        // Given w, x and y paused and the composite model stopped, w and y on either side of x in the order the model
+        // holds them, and the checkpoint read of x failing
+        SubscriptionModel model = modelOf(true);
+        List<String> idsDeliveredToW = new CopyOnWriteArrayList<>();
+        List<String> idsDeliveredToY = new CopyOnWriteArrayList<>();
+        givenPaused(model, W, idsDeliveredToW);
+        givenPaused(model, X, new CopyOnWriteArrayList<>());
+        givenPaused(model, Y, idsDeliveredToY);
+        model.stop();
+        IllegalStateException readOfXFailed = new IllegalStateException("checkpoint storage failed for x");
+        storage.failReadsOf(X, readOfXFailed);
+
+        // When start(true) is made
+        Throwable thrown = catchThrowable(() -> model.start(true));
+
+        // Then start(true) throws what the read of x threw, and w and y resume and deliver what is published after the start
+        assertThat(thrown).as("what start(true) threw").isSameAs(readOfXFailed);
+        assertThat(model.isRunning()).as("whether the model runs after start(true)").isTrue();
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
+            assertThat(model.isRunning(W)).as("whether w runs").isTrue();
+            assertThat(model.isRunning(Y)).as("whether y runs").isTrue();
+        });
+        live.publish(new CheckpointAwareCloudEvent(cloudEvent("3"), new StringBasedCheckpoint("checkpoint-3")));
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
+            assertThat(idsDeliveredToW).as("the events w delivered after start(true)").containsExactly("3");
+            assertThat(idsDeliveredToY).as("the events y delivered after start(true)").containsExactly("3");
+        });
+    }
+
+    private static void givenPaused(SubscriptionModel model, String subscriptionId, List<String> idsDelivered) {
+        model.subscribe(subscriptionId, StartAt.now(), event -> idsDelivered.add(event.getId()));
+        await().atMost(Duration.ofSeconds(10)).until(() -> model.isRunning(subscriptionId));
+        model.pauseSubscription(subscriptionId);
+    }
+
     private static void awaitLatch(CountDownLatch latch) {
         try {
             assertThat(latch.await(BOUND.toSeconds(), TimeUnit.SECONDS)).isTrue();
@@ -279,10 +324,13 @@ class CatchupLifecycleStartThatThrowsTest {
     }
 
     /**
-     * Holds back every read of a subscription, once held, until it is released
+     * Holds back every read of a subscription, once held, until it is released, and fails every read of a subscription
+     * once told to
      */
     private static final class StorageThatCanHoldARead extends InMemoryCheckpointStorage {
         private volatile @Nullable String held;
+        private volatile @Nullable String failing;
+        private volatile @Nullable RuntimeException failure;
         private final CountDownLatch entered = new CountDownLatch(1);
         private final CountDownLatch released = new CountDownLatch(1);
 
@@ -298,8 +346,17 @@ class CatchupLifecycleStartThatThrowsTest {
             released.countDown();
         }
 
+        void failReadsOf(String subscriptionId, RuntimeException failure) {
+            this.failure = failure;
+            failing = subscriptionId;
+        }
+
         @Override
         public @Nullable Checkpoint read(String subscriptionId) {
+            RuntimeException failure = this.failure;
+            if (failure != null && subscriptionId.equals(failing)) {
+                throw failure;
+            }
             if (subscriptionId.equals(held)) {
                 entered.countDown();
                 try {

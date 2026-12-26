@@ -501,8 +501,9 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
         AbstractCatchupSubscriptionModel.LifecycleCall call = begun.call();
         Map<AbstractCatchupSubscriptionModel, AbstractCatchupSubscriptionModel.StartAttempt> attempts = begun.attempts();
         try {
-            // Reading the stored positions counts as part of starting the delegate, as a child's own start does. What it
-            // answers decides nothing, since a start(true) resumes each subscription the delegate holds paused either way
+            // Walking the stored positions counts as part of starting the delegate, as a child's own start does. A failure
+            // of one subscription doesn't throw here, its own resume throws it. What it answers decides nothing, since a
+            // start(true) resumes each subscription the delegate holds paused either way
             if (resumeSubscriptionsAutomatically) {
                 presentCatchupModels().anyMatch(model -> model.anyResumeReplays(startResumes.reads()));
             }
