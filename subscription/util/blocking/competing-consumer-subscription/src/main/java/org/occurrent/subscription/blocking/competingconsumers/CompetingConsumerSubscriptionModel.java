@@ -886,15 +886,15 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
     public Subscription subscribe(String subscriberId, String subscriptionId, SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
         Objects.requireNonNull(subscriberId, "SubscriberId cannot be null");
         Objects.requireNonNull(subscriptionId, "SubscriptionId cannot be null");
-        boolean competes = startAt.get(new SubscriptionModelContext(CompetingConsumerSubscriptionModel.class)) != null;
-        if (competes && wrappedModelIsProcessLocal) {
-            throw new IllegalStateException("Subscription " + subscriptionId + " can't compete for its lease, since " + getWrappedSubscriptionModel().getClass().getSimpleName()
-                    + " keeps no history, so a consumer that takes the lease over gets none of the events the previous owner had not handled. Use a durable subscription model,"
-                    + " or a StartAt that returns null for " + CompetingConsumerSubscriptionModel.class.getSimpleName() + " so the subscription doesn't compete and runs on every node.");
-        }
         actOnARefusedStartNotActedOnYet(subscriptionId);
         BeingMade beingMade = reserveSubscriptionId(SubscriptionIdAndSubscriberId.from(subscriptionId, subscriberId));
         try {
+            boolean competes = startAt.get(new SubscriptionModelContext(CompetingConsumerSubscriptionModel.class)) != null;
+            if (competes && wrappedModelIsProcessLocal) {
+                throw new IllegalStateException("Subscription " + subscriptionId + " can't compete for its lease, since " + getWrappedSubscriptionModel().getClass().getSimpleName()
+                        + " keeps no history, so a consumer that takes the lease over gets none of the events the previous owner had not handled. Use a durable subscription model,"
+                        + " or a StartAt that returns null for " + CompetingConsumerSubscriptionModel.class.getSimpleName() + " so the subscription doesn't compete and runs on every node.");
+            }
             if (!competes) {
                 // Not allowed to start the competing consumer subscription, delegate to parent instead. One case: a
                 // non-durable in-memory subscription started on multiple nodes, where every node should receive every

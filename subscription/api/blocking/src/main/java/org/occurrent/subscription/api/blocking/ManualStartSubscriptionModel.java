@@ -30,6 +30,7 @@ import org.occurrent.subscription.SubscriptionAlreadyRunningException;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.SubscriptionNotRunningException;
 import org.occurrent.subscription.UnknownSubscriptionException;
+import org.occurrent.subscription.api.blocking.internal.ProcessLocalSubscriptions;
 import org.occurrent.subscription.api.blocking.internal.StartPositionPin;
 import org.occurrent.subscription.internal.LostStartHold;
 
@@ -509,12 +510,17 @@ public final class ManualStartSubscriptionModel implements SubscriptionModel, Su
 
     /**
      * Empty for {@link RedeliveringSubscriptions} when the delegate doesn't declare it, as {@code DurableSubscriptionModel}
-     * and the catch-up models answer, so this model is found to declare it only when the delegate does.
+     * and the catch-up models answer, so this model is found to declare it only when the delegate does. A delegate that
+     * keeps no history, such as an {@code InMemorySubscriptionModel}, is answered for too, since starting a subscription
+     * by hand adds none.
      */
     @Override
     public <T extends SubscriptionModelCapability> Optional<T> capability(Class<T> type) {
         if (type == RedeliveringSubscriptions.class && RedeliveringSubscriptions.findIn(delegate).isEmpty()) {
             return Optional.empty();
+        }
+        if (type == ProcessLocalSubscriptions.class) {
+            return delegate.capability(type);
         }
         return RedeliveringSubscriptions.super.capability(type);
     }

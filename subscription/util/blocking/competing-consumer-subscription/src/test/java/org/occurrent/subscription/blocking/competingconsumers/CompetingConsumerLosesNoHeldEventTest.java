@@ -34,6 +34,7 @@ import org.occurrent.retry.RetryStrategy;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CompetingConsumerStrategy;
+import org.occurrent.subscription.api.blocking.ManualStartSubscriptionModel;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
 import org.slf4j.LoggerFactory;
@@ -47,6 +48,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
@@ -56,6 +58,7 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.awaitility.Awaitility.await;
+import static org.junit.jupiter.api.Assertions.assertAll;
 
 /**
  * An event that waits for the lease is delivered once the lease is back, or once this model pauses, stops or starts
@@ -128,6 +131,79 @@ class CompetingConsumerLosesNoHeldEventTest {
         // Given
         InMemorySubscriptionModel inMemory = new InMemorySubscriptionModel(RetryStrategy.none());
         model = new CompetingConsumerSubscriptionModel(inMemory, strategy);
+        StartAt startAt = StartAt.dynamic(context -> context.subscriptionModelType() == CompetingConsumerSubscriptionModel.class ? null : StartAt.now());
+
+        // When
+        model.subscribe("node", "s1", null, startAt, e -> received.add(e.getId())).waitUntilStarted();
+        inMemory.accept(List.of(event("e1"), event("e2")));
+
+        // Then
+        await().atMost(EVENTUALLY).untilAsserted(() -> assertThat(received).as("[events s1 received]").containsExactly("e1", "e2"));
+        assertThat(strategy.registrations).as("[registrations with the lease strategy]").hasValue(0);
+    }
+
+    @Test
+    @Timeout(value = 30, unit = SECONDS)
+    void a_subscription_cancelled_while_its_dynamic_start_position_is_being_asked_for_is_not_made() throws Exception {
+        // Given
+        InMemorySubscriptionModel inMemory = new InMemorySubscriptionModel(RetryStrategy.none());
+        model = new CompetingConsumerSubscriptionModel(inMemory, strategy);
+        CountDownLatch asked = new CountDownLatch(1);
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        StartAt startAt = StartAt.dynamic(context -> {
+            if (context.subscriptionModelType() != CompetingConsumerSubscriptionModel.class) {
+                return StartAt.now();
+            }
+            asked.countDown();
+            release.orTimeout(5, SECONDS).join();
+            return null;
+        });
+
+        // When
+        CompletableFuture<Subscription> subscribing = CompletableFuture.supplyAsync(() -> model.subscribe("node", "s1", null, startAt, e -> received.add(e.getId())));
+        assertThat(asked.await(5, SECONDS)).as("[the start position was asked for]").isTrue();
+        // The cancel may throw for an id the model does not know yet, which is not what is under test
+        catchThrowable(() -> model.cancelSubscription("s1"));
+        release.complete(null);
+        Throwable thrown = catchThrowable(() -> subscribing.get(5, SECONDS));
+        inMemory.accept(List.of(event("e1")));
+        // Gives a subscription that was made after all the time to deliver
+        Thread.sleep(AWAY_FOR.toMillis());
+
+        // Then
+        assertAll(
+                () -> assertThat(thrown).as("[what the subscribe threw]").isInstanceOf(ExecutionException.class)
+                        .cause().isInstanceOf(IllegalStateException.class).hasMessageContainingAll("s1", "was not made", "cancelled while it was being made"),
+                () -> assertThat(model.subscriptionIds()).as("[subscriptions the competing consumer model has]").isEmpty(),
+                () -> assertThat(inMemory.subscriptionIds()).as("[subscriptions the in-memory model has]").isEmpty(),
+                () -> assertThat(received).as("[events s1 received]").isEmpty()
+        );
+    }
+
+    @Test
+    void a_subscription_that_would_compete_over_a_manually_started_in_memory_model_is_refused_before_the_lease_strategy_is_asked() {
+        // Given
+        InMemorySubscriptionModel inMemory = new InMemorySubscriptionModel(RetryStrategy.none());
+        model = new CompetingConsumerSubscriptionModel(ManualStartSubscriptionModel.stoppedByDefault(inMemory), strategy);
+        model.start();
+
+        // When
+        Throwable thrown = catchThrowable(() -> model.subscribe("node", "s1", null, StartAt.subscriptionModelDefault(), e -> received.add(e.getId())));
+
+        // Then
+        assertAll(
+                () -> assertThat(thrown).as("[what the subscribe threw]").isInstanceOf(IllegalStateException.class).hasMessageContainingAll("s1", "can't compete for its lease"),
+                () -> assertThat(strategy.registrations).as("[registrations with the lease strategy]").hasValue(0),
+                () -> assertThat(inMemory.subscriptionIds()).as("[subscriptions the in-memory model has]").isEmpty()
+        );
+    }
+
+    @Test
+    void a_subscription_that_does_not_compete_over_a_manually_started_in_memory_model_gets_its_events_without_the_lease_strategy_being_asked() {
+        // Given
+        InMemorySubscriptionModel inMemory = new InMemorySubscriptionModel(RetryStrategy.none());
+        model = new CompetingConsumerSubscriptionModel(ManualStartSubscriptionModel.stoppedByDefault(inMemory), strategy);
+        model.start();
         StartAt startAt = StartAt.dynamic(context -> context.subscriptionModelType() == CompetingConsumerSubscriptionModel.class ? null : StartAt.now());
 
         // When

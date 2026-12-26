@@ -1409,8 +1409,9 @@ See [ADR 199](../architecture/decisions/0199-an-in-memory-subscription-holds-an-
 ### A competing consumer refuses to compete over an in-memory model
 
 A `CompetingConsumerSubscriptionModel` built on an `InMemorySubscriptionModel` now throws an `IllegalStateException`
-from `subscribe(..)` when the subscription would compete for its lease. It throws before it asks the lease strategy or
-the in-memory model for anything. The in-memory model keeps no history, so in 0.34.0 a consumer that took the lease
+from `subscribe(..)` when the subscription would compete for its lease. The same holds for one built on a
+`ManualStartSubscriptionModel` around an `InMemorySubscriptionModel`. It throws before it asks the lease strategy or the
+in-memory model for anything. The in-memory model keeps no history, so in 0.34.0 a consumer that took the lease
 over never got the events the previous owner had queued and not yet handled.
 
 A subscription whose `StartAt` returns `null` for the competing consumer model doesn't compete, and every node gets
