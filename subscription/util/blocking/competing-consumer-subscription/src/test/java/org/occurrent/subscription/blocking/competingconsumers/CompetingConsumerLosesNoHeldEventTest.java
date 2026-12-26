@@ -181,6 +181,205 @@ class CompetingConsumerLosesNoHeldEventTest {
     }
 
     @Test
+    void a_subscription_cancelled_while_a_start_position_that_says_not_to_compete_is_asked_for_does_not_run_its_action() throws Exception {
+        // Given
+        InMemoryWithAWindowBeforeSubscribeReturns inMemory = new InMemoryWithAWindowBeforeSubscribeReturns();
+        model = new CompetingConsumerSubscriptionModel(inMemory, strategy);
+
+        // When
+        Throwable thrown = cancelWhileTheStartPositionIsAskedFor(inMemory, null);
+
+        // Then
+        assertAll(
+                () -> assertThat(inMemory.askedToSubscribe).as("[subscriptions the in-memory model was asked to make]").isEmpty(),
+                () -> assertThat(thrown).as("[what the subscribe threw]").isInstanceOf(ExecutionException.class)
+                        .cause().isInstanceOf(IllegalStateException.class).hasMessageContainingAll("s1", "was not made", "cancelled while it was being made"),
+                () -> assertThat(received).as("[events the action of s1 ran for]").isEmpty(),
+                () -> assertThat(model.subscriptionIds()).as("[subscriptions the competing consumer model has]").isEmpty(),
+                () -> assertThat(inMemory.subscriptionIds()).as("[subscriptions the in-memory model has]").isEmpty()
+        );
+    }
+
+    @Test
+    void an_event_handed_to_a_subscription_that_does_not_compete_and_is_cancelled_while_the_wrapped_model_makes_it_is_delivered_once() {
+        // Given
+        InMemoryWithAWindowBeforeSubscribeReturns inMemory = new InMemoryWithAWindowBeforeSubscribeReturns();
+        model = new CompetingConsumerSubscriptionModel(inMemory, strategy);
+        StartAt startAt = StartAt.dynamic(context -> context.subscriptionModelType() == CompetingConsumerSubscriptionModel.class ? null : StartAt.now());
+        CountDownLatch actionRan = new CountDownLatch(1);
+        CompletableFuture<Throwable> cancelThrew = new CompletableFuture<>();
+        AtomicBoolean cancelReturnedBeforeTheSubscribeDid = new AtomicBoolean();
+        inMemory.beforeSubscribeReturns = () -> {
+            writeAnEventAndGiveTheActionTimeToRun(inMemory, actionRan);
+            new Thread(() -> cancelThrew.complete(catchThrowable(() -> model.cancelSubscription("s1")))).start();
+            catchThrowable(() -> cancelThrew.get(5, SECONDS));
+            cancelReturnedBeforeTheSubscribeDid.set(cancelThrew.isDone());
+        };
+
+        // When
+        CompletableFuture<Subscription> subscribing = CompletableFuture.supplyAsync(() -> model.subscribe("node", "s1", null, startAt, e -> {
+            received.add(e.getId());
+            actionRan.countDown();
+        }));
+        Throwable thrown = catchThrowable(() -> subscribing.get(10, SECONDS));
+
+        // Then
+        assertAll(
+                () -> assertThat(cancelReturnedBeforeTheSubscribeDid).as("[the cancel returned before the wrapped subscribe did]").isTrue(),
+                () -> assertThat(cancelThrew).as("[what the cancel threw]").isCompletedWithValue(null),
+                () -> assertThat(thrown).as("[what the subscribe threw]").isInstanceOf(ExecutionException.class)
+                        .cause().isInstanceOf(IllegalStateException.class).hasMessageContainingAll("s1", "was not made", "cancelled while it was being made"),
+                () -> assertThat(received).as("[events the action of s1 ran for, where e1 was read before the cancel]").containsExactly("e1"),
+                () -> assertThat(model.subscriptionIds()).as("[subscriptions the competing consumer model has]").isEmpty(),
+                () -> assertThat(inMemory.subscriptionIds()).as("[subscriptions the in-memory model has]").isEmpty()
+        );
+    }
+
+    @Test
+    void a_subscription_that_competes_and_is_cancelled_while_the_wrapped_model_makes_it_does_not_run_its_action_and_holds_no_lease() {
+        // Given
+        InMemoryWithAWindowBeforeSubscribeReturns inMemory = new InMemoryWithAWindowBeforeSubscribeReturns();
+        model = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(inMemory), strategy);
+        StartAt startAt = StartAt.dynamic(context -> StartAt.now());
+        CountDownLatch actionRan = new CountDownLatch(1);
+        CompletableFuture<Throwable> cancelThrew = new CompletableFuture<>();
+        AtomicBoolean cancelReturnedBeforeTheWrappedCallDid = new AtomicBoolean();
+        Runnable writeAndCancel = () -> {
+            writeAnEventAndGiveTheActionTimeToRun(inMemory, actionRan);
+            new Thread(() -> cancelThrew.complete(catchThrowable(() -> model.cancelSubscription("s1")))).start();
+            catchThrowable(() -> cancelThrew.get(5, SECONDS));
+            cancelReturnedBeforeTheWrappedCallDid.set(cancelThrew.isDone());
+        };
+        // The cancel runs inside whichever of the two calls the competing route makes
+        inMemory.beforeSubscribeReturns = writeAndCancel;
+        inMemory.beforeSubscribePausedReturns = writeAndCancel;
+
+        // When
+        CompletableFuture<Subscription> subscribing = CompletableFuture.supplyAsync(() -> model.subscribe("node", "s1", null, startAt, e -> {
+            received.add(e.getId());
+            actionRan.countDown();
+        }));
+        Throwable thrown = catchThrowable(() -> subscribing.get(10, SECONDS));
+        // Time for a late run of the action to show
+        catchThrowable(() -> actionRan.await(1, SECONDS));
+        System.out.println("D wrapped calls=" + inMemory.wrappedCalls + ", events the action ran for=" + received + ", subscribe threw=" + thrown);
+
+        // Then
+        assertAll(
+                () -> assertThat(inMemory.askedToSubscribe).as("[subscriptions the in-memory model was asked to make]").containsExactly("s1"),
+                () -> assertThat(cancelReturnedBeforeTheWrappedCallDid).as("[the cancel returned before the wrapped call did]").isTrue(),
+                () -> assertThat(cancelThrew).as("[what the cancel threw]").isCompletedWithValue(null),
+                () -> assertThat(thrown).as("[what the subscribe threw]").isInstanceOf(ExecutionException.class)
+                        .cause().isInstanceOf(IllegalStateException.class).hasMessageContainingAll("s1", "was not made", "cancelled while it was being made"),
+                () -> assertThat(received).as("[events the action of s1 ran for]").isEmpty(),
+                () -> assertThat(strategy.holders).as("[leases held or registered for]").isEmpty(),
+                () -> assertThat(model.subscriptionIds()).as("[subscriptions the competing consumer model has]").isEmpty(),
+                () -> assertThat(inMemory.subscriptionIds()).as("[subscriptions the in-memory model has]").isEmpty()
+        );
+    }
+
+    @Test
+    void an_event_handed_to_a_subscription_that_competes_over_a_model_that_cannot_pause_it_and_is_cancelled_while_it_is_made_is_delivered_once() {
+        // Given
+        InMemoryWithAWindowBeforeSubscribeReturns inMemory = new InMemoryWithAWindowBeforeSubscribeReturns();
+        inMemory.refusesSubscribePaused = true;
+        model = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(inMemory), strategy);
+        StartAt startAt = StartAt.dynamic(context -> StartAt.now());
+        CountDownLatch actionRan = new CountDownLatch(1);
+        CompletableFuture<Throwable> cancelThrew = new CompletableFuture<>();
+        AtomicBoolean cancelReturnedBeforeTheWrappedCallDid = new AtomicBoolean();
+        inMemory.beforeSubscribeReturns = () -> {
+            writeAnEventAndGiveTheActionTimeToRun(inMemory, actionRan);
+            System.out.println("D2 events the action had run for when the cancel was called=" + received);
+            new Thread(() -> cancelThrew.complete(catchThrowable(() -> model.cancelSubscription("s1")))).start();
+            catchThrowable(() -> cancelThrew.get(5, SECONDS));
+            cancelReturnedBeforeTheWrappedCallDid.set(cancelThrew.isDone());
+        };
+
+        // When
+        CompletableFuture<Subscription> subscribing = CompletableFuture.supplyAsync(() -> model.subscribe("node", "s1", null, startAt, e -> {
+            received.add(e.getId());
+            actionRan.countDown();
+        }));
+        Throwable thrown = catchThrowable(() -> subscribing.get(10, SECONDS));
+        System.out.println("D2 wrapped calls=" + inMemory.wrappedCalls + ", events the action ran for=" + received + ", subscribe threw=" + thrown);
+
+        // Then
+        assertAll(
+                () -> assertThat(inMemory.wrappedCalls).as("[calls the in-memory model got, the first of which it refused]").containsExactly("subscribePaused", "subscribe"),
+                () -> assertThat(cancelReturnedBeforeTheWrappedCallDid).as("[the cancel returned before the wrapped subscribe did]").isTrue(),
+                () -> assertThat(cancelThrew).as("[what the cancel threw]").isCompletedWithValue(null),
+                () -> assertThat(thrown).as("[what the subscribe threw]").isInstanceOf(ExecutionException.class)
+                        .cause().isInstanceOf(IllegalStateException.class).hasMessageContainingAll("s1", "was not made", "cancelled while it was being made"),
+                () -> assertThat(received).as("[events the action of s1 ran for, where e1 was read before the cancel]").containsExactly("e1"),
+                () -> assertThat(strategy.holders).as("[leases held or registered for]").isEmpty(),
+                () -> assertThat(model.subscriptionIds()).as("[subscriptions the competing consumer model has]").isEmpty(),
+                () -> assertThat(inMemory.subscriptionIds()).as("[subscriptions the in-memory model has]").isEmpty()
+        );
+    }
+
+    @Test
+    void a_subscription_cancelled_while_a_start_position_that_says_to_compete_is_asked_for_does_not_run_its_action_and_holds_no_lease() throws Exception {
+        // Given
+        InMemoryWithAWindowBeforeSubscribeReturns inMemory = new InMemoryWithAWindowBeforeSubscribeReturns();
+        model = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(inMemory), strategy);
+
+        // When
+        Throwable thrown = cancelWhileTheStartPositionIsAskedFor(inMemory, StartAt.now());
+
+        // Then
+        assertAll(
+                () -> assertThat(inMemory.askedToSubscribe).as("[subscriptions the in-memory model was asked to make]").isEmpty(),
+                () -> assertThat(thrown).as("[what the subscribe threw]").isInstanceOf(ExecutionException.class)
+                        .cause().isInstanceOf(IllegalStateException.class).hasMessageContainingAll("s1", "was not made", "cancelled while it was being made"),
+                () -> assertThat(received).as("[events the action of s1 ran for]").isEmpty(),
+                () -> assertThat(strategy.holders).as("[leases held or registered for]").isEmpty(),
+                () -> assertThat(model.subscriptionIds()).as("[subscriptions the competing consumer model has]").isEmpty(),
+                () -> assertThat(inMemory.subscriptionIds()).as("[subscriptions the in-memory model has]").isEmpty()
+        );
+    }
+
+    // Cancels s1 while its start position is being asked for, and then answers answerToTheCompetingModel. An event is
+    // written before the wrapped model's subscribe returns, if that is reached. Returns what the subscribe threw.
+    private @Nullable Throwable cancelWhileTheStartPositionIsAskedFor(InMemoryWithAWindowBeforeSubscribeReturns inMemory, @Nullable StartAt answerToTheCompetingModel) throws InterruptedException {
+        CountDownLatch asked = new CountDownLatch(1);
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        StartAt startAt = StartAt.dynamic(context -> {
+            if (context.subscriptionModelType() != CompetingConsumerSubscriptionModel.class) {
+                return StartAt.now();
+            }
+            asked.countDown();
+            release.orTimeout(5, SECONDS).join();
+            return answerToTheCompetingModel;
+        });
+        CountDownLatch actionRan = new CountDownLatch(1);
+        inMemory.beforeSubscribeReturns = () -> writeAnEventAndGiveTheActionTimeToRun(inMemory, actionRan);
+
+        CompletableFuture<Subscription> subscribing = CompletableFuture.supplyAsync(() -> model.subscribe("node", "s1", null, startAt, e -> {
+            received.add(e.getId());
+            actionRan.countDown();
+        }));
+        assertThat(asked.await(5, SECONDS)).as("[the start position was asked for]").isTrue();
+        // The cancel may throw for an id the model does not know yet, which is not what is under test
+        catchThrowable(() -> model.cancelSubscription("s1"));
+        release.complete(null);
+        Throwable thrown = catchThrowable(() -> subscribing.get(10, SECONDS));
+        // Time for a late run of the action to show
+        actionRan.await(1, SECONDS);
+        return thrown;
+    }
+
+    private static void writeAnEventAndGiveTheActionTimeToRun(InMemorySubscriptionModel inMemory, CountDownLatch actionRan) {
+        inMemory.accept(List.of(event("e1")));
+        try {
+            // The action need not run, so give up waiting after a second
+            actionRan.await(1, SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    @Test
     void a_subscription_that_would_compete_over_a_manually_started_in_memory_model_is_refused_before_the_lease_strategy_is_asked() {
         // Given
         InMemorySubscriptionModel inMemory = new InMemorySubscriptionModel(RetryStrategy.none());
@@ -670,6 +869,45 @@ class CompetingConsumerLosesNoHeldEventTest {
 
     private static CloudEvent event(String id) {
         return CloudEventBuilder.v1().withId(id).withSource(URI.create("urn:test")).withType("Tested").build();
+    }
+
+    // Records each id it is asked to subscribe, running or paused, and which of the two calls it got. Runs
+    // beforeSubscribeReturns or beforeSubscribePausedReturns after the call has published the subscription and before it
+    // returns. Refuses subscribePaused when refusesSubscribePaused is set, as a model that cannot hold a subscription
+    // paused does.
+    static final class InMemoryWithAWindowBeforeSubscribeReturns extends InMemorySubscriptionModel {
+        final List<String> askedToSubscribe = new CopyOnWriteArrayList<>();
+        final List<String> wrappedCalls = new CopyOnWriteArrayList<>();
+        volatile boolean refusesSubscribePaused;
+        volatile Runnable beforeSubscribeReturns = () -> {
+        };
+        volatile Runnable beforeSubscribePausedReturns = () -> {
+        };
+
+        InMemoryWithAWindowBeforeSubscribeReturns() {
+            super(RetryStrategy.none());
+        }
+
+        @Override
+        public Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
+            askedToSubscribe.add(subscriptionId);
+            wrappedCalls.add("subscribe");
+            Subscription subscription = super.subscribe(subscriptionId, filter, startAt, action);
+            beforeSubscribeReturns.run();
+            return subscription;
+        }
+
+        @Override
+        public Subscription subscribePaused(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
+            askedToSubscribe.add(subscriptionId);
+            wrappedCalls.add("subscribePaused");
+            if (refusesSubscribePaused) {
+                throw new UnsupportedOperationException("This model cannot hold a subscription paused");
+            }
+            Subscription subscription = super.subscribePaused(subscriptionId, filter, startAt, action);
+            beforeSubscribePausedReturns.run();
+            return subscription;
+        }
     }
 
     // Reports the lease of a subscription held by the node it went to, unless fenced, which closes it without telling

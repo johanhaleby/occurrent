@@ -895,6 +895,12 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
                         + " keeps no history, so a consumer that takes the lease over gets none of the events the previous owner had not handled. Use a durable subscription model,"
                         + " or a StartAt that returns null for " + CompetingConsumerSubscriptionModel.class.getSimpleName() + " so the subscription doesn't compete and runs on every node.");
             }
+            // A cancel or shutdown while the StartAt was asked for is seen before the wrapped model is called
+            synchronized (this) {
+                if (shutDown || beingMade.cancelled) {
+                    throw notMade(beingMade);
+                }
+            }
             if (!competes) {
                 // Not allowed to start the competing consumer subscription, delegate to parent instead. One case: a
                 // non-durable in-memory subscription started on multiple nodes, where every node should receive every
