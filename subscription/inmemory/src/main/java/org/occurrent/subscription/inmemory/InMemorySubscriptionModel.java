@@ -266,10 +266,25 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
             takingPart = subscriptions.values().stream()
                     .filter(subscription -> !pausedSubscriptions.containsKey(subscription.id()))
                     .toList();
+            // Under the lock, so a pause that returns before this sees the subscription as offered to
+            takingPart.forEach(InMemorySubscription::offeringBegins);
         }
         // Matched outside the lifecycle lock, since a matcher can run caller code, and a cancelled subscription drops
         // what it is offered
-        takingPart.forEach(subscription -> batch.forEach(subscription::offer));
+        int ended = 0;
+        try {
+            for (InMemorySubscription subscription : takingPart) {
+                try {
+                    batch.forEach(subscription::offer);
+                } finally {
+                    subscription.offeringEnded();
+                    ended++;
+                }
+            }
+        } finally {
+            // An offer that threw ends the call, so the subscriptions after it are offered nothing
+            takingPart.subList(ended, takingPart.size()).forEach(InMemorySubscription::offeringEnded);
+        }
     }
 
     /**

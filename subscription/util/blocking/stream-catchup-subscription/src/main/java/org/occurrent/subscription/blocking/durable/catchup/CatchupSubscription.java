@@ -20,9 +20,11 @@ package org.occurrent.subscription.blocking.durable.catchup;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import org.occurrent.subscription.api.blocking.Subscription;
+import org.occurrent.subscription.api.blocking.internal.ForwardingSubscription;
 
 import java.time.Duration;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -41,7 +43,7 @@ import java.util.function.BooleanSupplier;
  * caller's deadline has passed, a wait answers {@code false} unless it has seen the subscription start.
  */
 @NullMarked
-record CatchupSubscription(String id, Future<Subscription> delegatedSubscription, BooleanSupplier wontStart) implements Subscription {
+record CatchupSubscription(String id, Future<Subscription> delegatedSubscription, BooleanSupplier wontStart) implements Subscription, ForwardingSubscription {
 
     // The longest wait a subscription is asked for at a time, so a wait it cuts short loses at most a millisecond and
     // a clock tick
@@ -100,6 +102,15 @@ record CatchupSubscription(String id, Future<Subscription> delegatedSubscription
             answer = askUntil(subscription, System.nanoTime() + LONGEST_ASK_NANOS, wontStart).answer();
         } while (answer == StartAnswer.NOT_STARTED_BY_DEADLINE);
         return answer == StartAnswer.STARTED;
+    }
+
+    // The handle the replay returned, or the one its handover gave the live delegate while the replay is still pending
+    @Override
+    public Optional<Subscription> forwardedTo() {
+        if (delegatedSubscription.state() == Future.State.SUCCESS) {
+            return Optional.of(delegatedSubscription.resultNow());
+        }
+        return delegatedSubscription instanceof ReplayResult replay ? Optional.ofNullable(replay.handedOver) : Optional.empty();
     }
 
     // Waits for the replay a slice at a time, since a cancel can return while the replay is still in the action, and

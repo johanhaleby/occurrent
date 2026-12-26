@@ -25,6 +25,8 @@ import org.occurrent.retry.internal.RetryExecution.Outcome;
 import org.occurrent.subscription.DurationToTimeoutConverter;
 import org.occurrent.subscription.DurationToTimeoutConverter.Timeout;
 import org.occurrent.subscription.api.blocking.Subscription;
+import org.occurrent.subscription.api.blocking.internal.ForwardingSubscription;
+import org.occurrent.subscription.api.blocking.internal.UnsettledWorkSubscription;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -35,6 +37,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.StringJoiner;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -58,7 +61,7 @@ import static org.occurrent.retry.internal.RetryExecution.executeReportingOutcom
  * {@link AttemptNotMade} thrown by the matcher, or by a callback of the retry strategy, is a failure like any other.
  */
 @NullMarked
-public class InMemorySubscription implements Subscription, Runnable {
+public class InMemorySubscription implements Subscription, UnsettledWorkSubscription, Runnable {
     private static final Logger log = LoggerFactory.getLogger(InMemorySubscription.class);
 
     private final String id;
@@ -78,6 +81,8 @@ public class InMemorySubscription implements Subscription, Runnable {
     private final Map<DrainWait, Long> drains = new HashMap<>();
     private volatile boolean cancelled;
     private volatile @Nullable Throwable retryCause;
+    /** The accept(..) calls that took this subscription part and haven't offered it their whole batch yet. */
+    private final AtomicInteger offersUnderWay = new AtomicInteger();
 
     /** Counted down once, by whichever of {@link #run()} and {@link #shutdown()} comes first. */
     private final CountDownLatch startSettled = new CountDownLatch(1);
@@ -115,6 +120,40 @@ public class InMemorySubscription implements Subscription, Runnable {
         synchronized (lock) {
             return Optional.ofNullable(hold);
         }
+    }
+
+    /**
+     * The event held by the in-memory subscription that {@code subscription} stands for, as {@link #hold()} returns
+     * it. Use this when an {@link InMemorySubscriptionModel} is the live delegate of a catch-up model, whose
+     * {@code subscribe(..)} returns its own handle rather than this subscription. Once the catch-up has handed over,
+     * that handle stands for the in-memory subscription that runs it at the moment of the call, and recovering the hold
+     * returned here retries the held event on that subscription, with no checkpoint read and no new subscribe.
+     *
+     * @param subscription A handle {@link InMemorySubscriptionModel} returned, or one a model wrapping it returned.
+     * @return The hold, or empty when the subscription holds nothing, or when the handle stands for no in-memory
+     * subscription yet, as before a catch-up replay has handed over.
+     */
+    public static Optional<Hold> holdOf(Subscription subscription) {
+        return ForwardingSubscription.find(subscription, InMemorySubscription.class).flatMap(InMemorySubscription::hold);
+    }
+
+    @Override
+    public boolean hasUnsettledWork() {
+        // Read before the counts, since an offer admits its event before it ends
+        boolean offering = offersUnderWay.get() > 0;
+        synchronized (lock) {
+            return !cancelled && (offering || hold != null || settledCount != admittedCount);
+        }
+    }
+
+    // Called by accept(..) under the model's lifecycle lock, once it has taken this subscription part
+    void offeringBegins() {
+        offersUnderWay.incrementAndGet();
+    }
+
+    // Called once accept(..) has offered its whole batch to this subscription
+    void offeringEnded() {
+        offersUnderWay.decrementAndGet();
     }
 
     /**
