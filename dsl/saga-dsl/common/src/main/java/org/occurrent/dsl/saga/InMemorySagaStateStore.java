@@ -87,11 +87,12 @@ import static java.util.Objects.requireNonNull;
  *
  * @param <S> the user state type
  */
-public final class InMemorySagaStateStore<S extends @Nullable Object> implements SagaStateStore<S>, SagaStateStoreQueries<S>, SagaStateStoreSkippedInputs {
+public final class InMemorySagaStateStore<S extends @Nullable Object> implements SagaStateStore<S>, SagaStateStoreQueries<S>, SagaStateStoreSkippedInputs, SagaStateStoreActivations {
 
     private static final Logger log = LoggerFactory.getLogger(InMemorySagaStateStore.class);
 
     private final ConcurrentMap<String, Instance> instances = new ConcurrentHashMap<>();
+    private final ConcurrentMap<String, SagaActivation> activations = new ConcurrentHashMap<>();
 
     // The records map from quarantine id to the records under it, each an immutable map from key to record. A read of the
     // records takes them whole, so the lowest seq it returns is the lowest recorded. The saga is null once a delete removed
@@ -102,6 +103,18 @@ public final class InMemorySagaStateStore<S extends @Nullable Object> implements
     @Override
     public void requireAtomicTransitions() {
         // Every write is one compute on the instance's id, so a transition is atomic
+    }
+
+    @Override
+    public SagaActivation activate(String subscriptionId) {
+        requireNonNull(subscriptionId, "subscriptionId cannot be null");
+        // An entry with no saga left still holds records, which only a saga that ran wrote
+        return activations.computeIfAbsent(subscriptionId, id -> instances.isEmpty() ? SagaActivation.HISTORY : SagaActivation.LIVE);
+    }
+
+    @Override
+    public void goLive(String subscriptionId) {
+        activations.put(requireNonNull(subscriptionId, "subscriptionId cannot be null"), SagaActivation.LIVE);
     }
 
     @Override

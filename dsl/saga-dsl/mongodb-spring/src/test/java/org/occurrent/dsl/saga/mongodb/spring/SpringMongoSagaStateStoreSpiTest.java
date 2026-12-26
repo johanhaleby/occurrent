@@ -21,9 +21,11 @@ import com.mongodb.client.MongoClients;
 import org.bson.Document;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.occurrent.dsl.saga.SagaEnvelope;
+import org.occurrent.dsl.saga.SagaStateStoreActivations.SagaActivation;
 import org.occurrent.dsl.saga.SagaStatus;
 import org.occurrent.dsl.saga.codec.SagaCodec;
 import org.occurrent.dsl.saga.codec.StoredSaga;
@@ -38,6 +40,8 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.mongodb.MongoDBContainer;
 
+import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
@@ -124,6 +128,104 @@ class SpringMongoSagaStateStoreSpiTest {
         assertThatThrownBy(() -> new SpringMongoSagaStateStore<>(mongoOperations, COLLECTION, rawFlowStateType()))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("CloudEventConverter");
+    }
+
+    @Nested
+    class activations {
+
+        private static final Instant FAR_FUTURE = Instant.parse("9999-01-01T00:00:00Z");
+
+        private final MongoOperations mongoOperations = mongoOperations();
+
+        @Test
+        void a_store_holding_no_instance_activates_a_saga_as_replaying_history() {
+            assertThat(store().activate("orders"))
+                    .as("a saga that has applied nothing has no live delivery to keep, so its replay is history")
+                    .isEqualTo(SagaActivation.HISTORY);
+        }
+
+        @Test
+        void a_store_holding_a_saga_instance_activates_a_saga_as_live() {
+            saveAnInstance(store());
+
+            assertThat(store().activate("orders"))
+                    .as("an instance saved before activations were recorded may still owe commands, so the saga is live")
+                    .isEqualTo(SagaActivation.LIVE);
+        }
+
+        @Test
+        void the_recorded_activation_is_what_a_new_store_over_the_same_collection_answers() {
+            SpringMongoSagaStateStore<OrderState> first = store();
+            first.activate("orders");
+            saveAnInstance(first);
+
+            assertThat(store().activate("orders"))
+                    .as("a restart in the middle of the first replay must go on folding history, although an instance exists by then")
+                    .isEqualTo(SagaActivation.HISTORY);
+        }
+
+        @Test
+        void going_live_is_what_every_later_activation_answers() {
+            SpringMongoSagaStateStore<OrderState> first = store();
+            first.activate("orders");
+
+            first.goLive("orders");
+
+            assertThat(first.activate("orders"))
+                    .as("the store that recorded going live must answer it")
+                    .isEqualTo(SagaActivation.LIVE);
+            assertThat(store().activate("orders"))
+                    .as("a restart after going live must never treat a replayed event as history again")
+                    .isEqualTo(SagaActivation.LIVE);
+        }
+
+        @Test
+        void the_activations_of_two_subscriptions_in_one_collection_are_independent() {
+            SpringMongoSagaStateStore<OrderState> store = store();
+            store.activate("orders");
+
+            assertThat(store.activate("payments"))
+                    .as("another subscription's activation record is not a saga instance")
+                    .isEqualTo(SagaActivation.HISTORY);
+
+            store.goLive("orders");
+
+            assertThat(store().activate("payments"))
+                    .as("one subscription going live must not take another one live")
+                    .isEqualTo(SagaActivation.HISTORY);
+        }
+
+        @Test
+        void no_read_of_saga_instances_returns_the_activation_record() {
+            SpringMongoSagaStateStore<OrderState> store = store();
+            store.activate("orders");
+            store.goLive("orders");
+            SagaEnvelope<OrderState> instance = saveAnInstance(store);
+
+            assertThat(store.find("orders"))
+                    .as("the subscription id of an activation record must not be found as a saga id")
+                    .isEmpty();
+            for (SagaStatus status : SagaStatus.values()) {
+                assertThat(store.findByStatus(status, FAR_FUTURE, 10))
+                        .as("the activation record must not be listed as an instance with status %s", status)
+                        .extracting(StoredSaga::sagaId)
+                        .containsExactlyElementsOf(status == instance.status() ? List.of(instance.sagaId()) : List.of());
+            }
+            assertThat(store.findWithDueTimers(FAR_FUTURE, 10))
+                    .as("the activation record must not be handed to the timer poll")
+                    .extracting(StoredSaga::sagaId)
+                    .containsExactly(instance.sagaId());
+        }
+
+        private SpringMongoSagaStateStore<OrderState> store() {
+            return new SpringMongoSagaStateStore<>(mongoOperations, COLLECTION, OrderState.class);
+        }
+
+        private SagaEnvelope<OrderState> saveAnInstance(SpringMongoSagaStateStore<OrderState> store) {
+            SagaEnvelope<OrderState> envelope = SagaDocumentFixtures.coreActiveWithTimers();
+            assertThat(SagaEnvelopes.of(store, null).compareAndSave(envelope.sagaId(), envelope, 0)).isTrue();
+            return envelope;
+        }
     }
 
     private static SpringMongoSagaStateStore<FlowState<ReviewEvent>> flowStore(MongoOperations mongoOperations) {

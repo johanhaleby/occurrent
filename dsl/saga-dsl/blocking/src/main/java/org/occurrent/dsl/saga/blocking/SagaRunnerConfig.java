@@ -72,10 +72,13 @@ import static java.util.Objects.requireNonNull;
  * @param keepEventsBeforeTheStart whether an event that reaches an instance that has not started is kept and applied
  *                             once the instance starts, true by default. {@link #dropEventsBeforeTheStart()} turns it
  *                             off, and says what that loses
+ * @param historyWithoutEffects whether the history a saga replays before it first goes live updates its state without
+ *                             dispatching a command or arming a timer, false by default.
+ *                             {@link #applyHistoryWithoutEffects()} turns it on, and says what a rebuild under it needs
  */
 public record SagaRunnerConfig(Duration timerPollInterval, int timerBatchLimit, int maxCasAttempts,
                                RedeliveryDetection redeliveryDetection, Optional<Duration> quarantineAfter,
-                               int reorderWindow, boolean keepEventsBeforeTheStart) {
+                               int reorderWindow, boolean keepEventsBeforeTheStart, boolean historyWithoutEffects) {
 
     /** How long one event keeps failing before {@link #defaults()} quarantines its instance. */
     public static final Duration DEFAULT_QUARANTINE_AFTER = Duration.ofMinutes(5);
@@ -106,7 +109,7 @@ public record SagaRunnerConfig(Duration timerPollInterval, int timerBatchLimit, 
     /** A configuration that keeps the events that reach an instance before its start. */
     public SagaRunnerConfig(Duration timerPollInterval, int timerBatchLimit, int maxCasAttempts,
                             RedeliveryDetection redeliveryDetection, Optional<Duration> quarantineAfter, int reorderWindow) {
-        this(timerPollInterval, timerBatchLimit, maxCasAttempts, redeliveryDetection, quarantineAfter, reorderWindow, true);
+        this(timerPollInterval, timerBatchLimit, maxCasAttempts, redeliveryDetection, quarantineAfter, reorderWindow, true, false);
     }
 
     /** A configuration with the default reorder window. */
@@ -139,17 +142,19 @@ public record SagaRunnerConfig(Duration timerPollInterval, int timerBatchLimit, 
      */
     public static SagaRunnerConfig defaults() {
         return new SagaRunnerConfig(Duration.ofSeconds(15), 100, 50, RedeliveryDetection.REQUIRED, Optional.of(DEFAULT_QUARANTINE_AFTER),
-                SagaExecutionSupport.DEFAULT_REORDER_WINDOW, true);
+                SagaExecutionSupport.DEFAULT_REORDER_WINDOW, true, false);
     }
 
     /** A copy of this configuration with a different poll interval. */
     public SagaRunnerConfig withTimerPollInterval(Duration interval) {
-        return new SagaRunnerConfig(interval, timerBatchLimit, maxCasAttempts, redeliveryDetection, quarantineAfter, reorderWindow, keepEventsBeforeTheStart);
+        return new SagaRunnerConfig(interval, timerBatchLimit, maxCasAttempts, redeliveryDetection, quarantineAfter, reorderWindow, keepEventsBeforeTheStart,
+                historyWithoutEffects);
     }
 
     /** A copy of this configuration with a different redelivery-detection posture. */
     public SagaRunnerConfig withRedeliveryDetection(RedeliveryDetection detection) {
-        return new SagaRunnerConfig(timerPollInterval, timerBatchLimit, maxCasAttempts, detection, quarantineAfter, reorderWindow, keepEventsBeforeTheStart);
+        return new SagaRunnerConfig(timerPollInterval, timerBatchLimit, maxCasAttempts, detection, quarantineAfter, reorderWindow, keepEventsBeforeTheStart,
+                historyWithoutEffects);
     }
 
     /**
@@ -181,7 +186,8 @@ public record SagaRunnerConfig(Duration timerPollInterval, int timerBatchLimit, 
      */
     public SagaRunnerConfig withQuarantineAfter(Duration quarantineAfter) {
         requireNonNull(quarantineAfter, "quarantineAfter cannot be null, use disableQuarantine() to never quarantine");
-        return new SagaRunnerConfig(timerPollInterval, timerBatchLimit, maxCasAttempts, redeliveryDetection, Optional.of(quarantineAfter), reorderWindow, keepEventsBeforeTheStart);
+        return new SagaRunnerConfig(timerPollInterval, timerBatchLimit, maxCasAttempts, redeliveryDetection, Optional.of(quarantineAfter), reorderWindow, keepEventsBeforeTheStart,
+                historyWithoutEffects);
     }
 
     /**
@@ -193,7 +199,8 @@ public record SagaRunnerConfig(Duration timerPollInterval, int timerBatchLimit, 
      * {@link org.occurrent.dsl.saga.SagaStatus#QUARANTINED} says what that can be.
      */
     public SagaRunnerConfig disableQuarantine() {
-        return new SagaRunnerConfig(timerPollInterval, timerBatchLimit, maxCasAttempts, redeliveryDetection, Optional.empty(), reorderWindow, keepEventsBeforeTheStart);
+        return new SagaRunnerConfig(timerPollInterval, timerBatchLimit, maxCasAttempts, redeliveryDetection, Optional.empty(), reorderWindow, keepEventsBeforeTheStart,
+                historyWithoutEffects);
     }
 
     /**
@@ -208,7 +215,38 @@ public record SagaRunnerConfig(Duration timerPollInterval, int timerBatchLimit, 
      * have a single member.
      */
     public SagaRunnerConfig dropEventsBeforeTheStart() {
-        return new SagaRunnerConfig(timerPollInterval, timerBatchLimit, maxCasAttempts, redeliveryDetection, quarantineAfter, reorderWindow, false);
+        return new SagaRunnerConfig(timerPollInterval, timerBatchLimit, maxCasAttempts, redeliveryDetection, quarantineAfter, reorderWindow, false,
+                historyWithoutEffects);
+    }
+
+    /**
+     * A copy of this configuration where the history a saga replays before it first goes live updates the state of
+     * each instance and dispatches no command and arms no timer for it. Off by default, and then a replay dispatches the
+     * commands of every event it delivers, as in 0.34.0.
+     * <p>
+     * It's for a rebuild under a new subscription id, which replays the whole history into a new store. The saga goes
+     * live as soon as that first catch-up has read the history, and every event after that runs {@code onStart} and the
+     * reactions as before, whatever extensions it has. The state store records when that happened, so a restart
+     * before it goes on applying the history without effects, and a restart after it reacts to the events it hasn't
+     * applied, even when no live event arrived before the restart. This needs a state store that implements
+     * {@link org.occurrent.dsl.saga.SagaStateStoreActivations} and a subscription model that tells the saga when its
+     * catch-ups begin and end through
+     * {@link org.occurrent.subscription.api.blocking.ReplayAwareSubscriptions#listenForCatchup}, as
+     * {@code CatchupThenPushSubscriptionModel}, {@code StreamCatchupSubscriptionModel}, {@code DcbCatchupSubscriptionModel}
+     * and {@code CatchupSubscriptionModel} do, and without them every event is live.
+     * <p>
+     * A rebuild under it needs every writer of the events the saga handles stopped from when the old id stops until
+     * the new id is live. An event written in between is read by the new id's replay, so it updates the state and gets
+     * no reaction from either id, and the commands it should have caused are never dispatched.
+     * <p>
+     * The state store records that the saga is live a moment after the history read ends, on the saga's timer thread.
+     * If the process crashes before then, or closing the saga gives up after 10 seconds on a store that refuses the
+     * write, the store still says the saga is replaying. After a restart, an event the saga hadn't applied yet then
+     * updates the state of its instance, and its commands are never dispatched.
+     */
+    public SagaRunnerConfig applyHistoryWithoutEffects() {
+        return new SagaRunnerConfig(timerPollInterval, timerBatchLimit, maxCasAttempts, redeliveryDetection, quarantineAfter, reorderWindow, keepEventsBeforeTheStart,
+                true);
     }
 
     /**
@@ -217,6 +255,7 @@ public record SagaRunnerConfig(Duration timerPollInterval, int timerBatchLimit, 
      * @throws IllegalArgumentException if {@code reorderWindow} is less than 1
      */
     public SagaRunnerConfig withReorderWindow(int reorderWindow) {
-        return new SagaRunnerConfig(timerPollInterval, timerBatchLimit, maxCasAttempts, redeliveryDetection, quarantineAfter, reorderWindow, keepEventsBeforeTheStart);
+        return new SagaRunnerConfig(timerPollInterval, timerBatchLimit, maxCasAttempts, redeliveryDetection, quarantineAfter, reorderWindow, keepEventsBeforeTheStart,
+                historyWithoutEffects);
     }
 }

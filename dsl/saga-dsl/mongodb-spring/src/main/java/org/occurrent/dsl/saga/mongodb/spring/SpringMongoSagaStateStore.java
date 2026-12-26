@@ -30,6 +30,8 @@ import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.model.Filters;
 import com.mongodb.client.model.Sorts;
 import com.mongodb.client.model.FindOneAndDeleteOptions;
+import com.mongodb.client.model.FindOneAndUpdateOptions;
+import com.mongodb.client.model.ReturnDocument;
 import com.mongodb.client.model.IndexOptions;
 import com.mongodb.client.model.Indexes;
 import com.mongodb.client.model.Projections;
@@ -61,6 +63,7 @@ import org.jspecify.annotations.Nullable;
 import org.occurrent.application.converter.CloudEventConverter;
 import org.occurrent.dsl.saga.SagaReadRefusedException;
 import org.occurrent.dsl.saga.SagaStateStore;
+import org.occurrent.dsl.saga.SagaStateStoreActivations;
 import org.occurrent.dsl.saga.SagaStateStoreQueries;
 import org.occurrent.dsl.saga.SagaStateStoreSkippedInputs;
 import org.occurrent.dsl.saga.SagaStatus;
@@ -248,7 +251,7 @@ import static org.springframework.data.mongodb.core.query.Criteria.where;
  * @param <S> the user state type
  */
 @NullMarked
-public final class SpringMongoSagaStateStore<S extends @Nullable Object> implements SagaStateStore<S>, SagaStateStoreQueries<S>, SagaStateStoreSkippedInputs {
+public final class SpringMongoSagaStateStore<S extends @Nullable Object> implements SagaStateStore<S>, SagaStateStoreQueries<S>, SagaStateStoreSkippedInputs, SagaStateStoreActivations {
 
     private static final Logger log = LoggerFactory.getLogger(SpringMongoSagaStateStore.class);
 
@@ -301,6 +304,9 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
     // Written by the insert of an instance and kept by every later write, so a delete can tell the instance it read from
     // one inserted under the same saga id after it
     private static final String INSTANCE_ID = "instanceId";
+    // The _id field of a subscription's activation document, and the field that holds its SagaActivation
+    private static final String ACTIVATION = "activation";
+    private static final String ACTIVATION_PHASE = "phase";
 
     /** The status of an instance quarantined with a quarantine id, see {@link SagaCodec#QUARANTINED_RECORDING}. */
     public static final String QUARANTINED_RECORDING = SagaCodec.QUARANTINED_RECORDING;
@@ -508,6 +514,45 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
     public void requireAtomicTransitions() {
         if (deployment == MongoDeployment.OTHER) {
             throw new IllegalStateException(STANDALONE_SERVER_MESSAGE);
+        }
+    }
+
+    @Override
+    public SagaActivation activate(String subscriptionId) {
+        Document id = activationId(subscriptionId);
+        Document recorded = retried(() -> readActivationData(instances(MongoDatabaseUtils.getDatabase(databaseFactory)), Filters.eq(ID, id)));
+        if (recorded == null) {
+            // A saga id is a string, so only an instance matches the type, and a record can outlive its instance
+            boolean holdsInstances = retried(() -> readActivationData(instances(MongoDatabaseUtils.getDatabase(databaseFactory)), Filters.type(ID, BsonType.STRING)) != null
+                                                   || readActivationData(skippedInputs(MongoDatabaseUtils.getDatabase(databaseFactory)), Filters.empty()) != null);
+            SagaActivation initial = holdsInstances ? SagaActivation.LIVE : SagaActivation.HISTORY;
+            // An upsert that loses to another one on the unique _id fails, and the retry then finds the winner's
+            recorded = retried(() -> writeDurably(collectionName, collection -> collection.findOneAndUpdate(Filters.eq(ID, id), Updates.setOnInsert(ACTIVATION_PHASE, initial.name()),
+                    new FindOneAndUpdateOptions().upsert(true).returnDocument(ReturnDocument.AFTER))));
+        }
+        return SagaActivation.valueOf(Objects.requireNonNull(recorded, "activation").getString(ACTIVATION_PHASE));
+    }
+
+    @Override
+    public void goLive(String subscriptionId) {
+        Document id = activationId(subscriptionId);
+        retried(() -> writeDurably(collectionName, collection -> collection.updateOne(Filters.eq(ID, id), Updates.set(ACTIVATION_PHASE, SagaActivation.LIVE.name()),
+                new UpdateOptions().upsert(true))));
+    }
+
+    // The activation of a subscription is a document in the instances collection, so dropping the collection drops it
+    // with the instances. Its _id is a document, and every read of an instance is by a string _id or by status, so no
+    // read of an instance returns it
+    private static Document activationId(String subscriptionId) {
+        return new Document(ACTIVATION, Objects.requireNonNull(subscriptionId, "subscriptionId cannot be null"));
+    }
+
+    // At read concern majority, from the primary, so a phase a failover can roll back isn't acted on
+    private @Nullable Document readActivationData(MongoCollection<Document> collection, Bson filter) {
+        try {
+            return collection.withReadConcern(ReadConcern.MAJORITY).withReadPreference(ReadPreference.primary()).find(filter).projection(Projections.include(ID, ACTIVATION_PHASE)).first();
+        } catch (RuntimeException e) {
+            throw translated(e);
         }
     }
 

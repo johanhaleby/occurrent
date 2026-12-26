@@ -43,9 +43,15 @@ import static java.util.Objects.requireNonNull;
  *   <li>An event with a {@code null} {@link #sagaId(Object)} belongs to no instance and is skipped.</li>
  *   <li>A correlated event whose type is not in {@link #startEventTypes()} and for which no instance exists is skipped.</li>
  *   <li>For each input the executor computes {@code s' = evolve(state, input)}, then {@code react(s', input)}: react sees
- *       the state <em>after</em> the fold. Replay only ever folds {@link #evolve}, so it produces no effects.</li>
+ *       the state <em>after</em> the fold.</li>
+ *   <li>A replay calls {@code onStart} and {@code react} for every event it applies, so a saga under a new id
+ *       dispatches the commands of its whole history again. A saga run to apply its history without effects is the
+ *       exception. For it, an event delivered before the saga's start point is history, and the executor applies it
+ *       with {@link #evolve} only, calls neither {@code onStart} nor {@code react} for it, and so dispatches no command
+ *       and arms no timer for it. {@link SagaStateStoreActivations} says where the start point is.</li>
  *   <li>{@link #onStart(Object, Object)} runs exactly once, when a start event creates the instance, after the first
- *       {@code evolve} and before that event's {@code react}, and the effects are concatenated in that order.</li>
+ *       {@code evolve} and before that event's {@code react}, and the effects are concatenated in that order. A start
+ *       event from the history of a saga that applies it without effects creates the instance without it.</li>
  *   <li>{@link #isTerminal(Object)} is absorbing: a terminal instance ignores further inputs, and the executor cancels
  *       all of the instance's outstanding timers when a state first becomes terminal.</li>
  *   <li>Timeouts never start an instance and are ignored by a terminal instance.</li>
@@ -74,15 +80,17 @@ public interface Saga<E, S extends @Nullable Object, C> {
     S initialState();
 
     /**
-     * Fold {@code input} (a domain event or a fired timer) onto {@code state} and return the new state. Pure. This is the
-     * only function used when rehydrating an instance from history, so replay never produces effects.
+     * Fold {@code input} (a domain event or a fired timer) onto {@code state} and return the new state. Pure. For a saga
+     * that applies its history without effects, this is the only function the executor calls for an event before the
+     * saga's start point, see {@link SagaStateStoreActivations}.
      */
     S evolve(S state, SagaInput<E> input);
 
     /**
      * Decide what should happen now that {@code input} has been applied. {@code state} is the state <em>after</em>
-     * {@link #evolve}. Returns the effects to run (commands to issue, timers to start or cancel), or an empty list. Pure:
-     * never called during replay.
+     * {@link #evolve}. Returns the effects to run (commands to issue, timers to start or cancel), or an empty list. Pure.
+     * Called for every event a replay applies, unless the saga applies its history without effects, and then never
+     * for an event before the saga's start point, see {@link SagaStateStoreActivations}.
      */
     List<SagaEffect<C>> react(S state, SagaInput<E> input);
 

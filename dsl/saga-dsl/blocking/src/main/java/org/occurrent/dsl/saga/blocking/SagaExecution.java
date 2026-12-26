@@ -117,6 +117,9 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
     private final SagaStateStore<S> stateStore;
     // Every read of the store decodes and every write encodes through this
     private final SagaEnvelopes<S> envelopes;
+    // The saga an event before the start point is applied with, which updates the state and has no effects
+    private final Saga<E, S, C> withoutEffects;
+    private final SagaStartPoint startPoint;
     private final CommandDispatcher<C> dispatcher;
     private final CloudEventConverter<E> converter;
     private final SagaRunnerConfig config;
@@ -181,8 +184,15 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
 
     SagaExecution(String subscriptionId, Saga<E, S, C> saga, SagaStateStore<S> stateStore, CommandDispatcher<C> dispatcher,
                   CloudEventConverter<E> converter, SagaRunnerConfig config, Supplier<Instant> clock) {
+        this(subscriptionId, saga, stateStore, dispatcher, converter, config, clock, SagaStartPoint.alwaysLive(subscriptionId));
+    }
+
+    SagaExecution(String subscriptionId, Saga<E, S, C> saga, SagaStateStore<S> stateStore, CommandDispatcher<C> dispatcher,
+                  CloudEventConverter<E> converter, SagaRunnerConfig config, Supplier<Instant> clock, SagaStartPoint startPoint) {
         this.subscriptionId = subscriptionId;
         this.saga = saga;
+        this.withoutEffects = SagaStartPoint.withoutEffects(saga);
+        this.startPoint = startPoint;
         this.stateStore = stateStore;
         // A FlowState that is not the executor's own can't be stored, and a delivery dispatches its commands before the
         // save, so it is refused here, before the saga subscribes
@@ -207,10 +217,14 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
     }
 
     void onCloudEvent(CloudEvent cloudEvent) {
-        // The try opens on the first statement of the delivery and catches Throwable, so no step can fail outside it and
-        // no kind of failure goes unseen. What a failure costs is then decided in one place, by the conditions in
-        // letTheSubscriptionPast, rather than by where it was thrown or what type it was, bar the one exclusion those
-        // conditions name. A saga whose id extractor
+        // Outside the try, since a failure to record the saga live is no failure of the event, and the subscription
+        // offers the event again. The event of a held or skipped record keeps the mark, so it's applied as history
+        // later too. The converter and the saga's metadata see the event as delivered
+        CloudEvent delivered = startPoint.classify(cloudEvent);
+        // The try opens on the first statement of the delivery's processing and catches Throwable, so no step can fail
+        // outside it and no kind of failure goes unseen. What a failure costs is then decided in one place, by the
+        // conditions in letTheSubscriptionPast, rather than by where it was thrown or what type it was, bar the one
+        // exclusion those conditions name. A saga whose id extractor
         // throws on one event is the case that wrote this. It used to escape a try that opened after it, so nothing was
         // recorded, nothing was quarantined, and nothing bounded how long the event kept failing.
         EventMeta meta = EventMeta.NONE;
@@ -235,7 +249,7 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
             // input so reactions can read it. The separate EventMeta drives redelivery dedup and is derived
             // independently above, so its null-tolerant watermark behaviour is unchanged.
             SagaInput<E> input = SagaInput.event(event, EventMetadata.from(cloudEvent));
-            SagaEnvelope<S> before = process(sagaId, input, meta, cloudEvent);
+            SagaEnvelope<S> before = process(sagaId, input, meta, delivered);
             // A later event folds too while the instance it read lists a stream version as pending, the mark a held
             // record that hasn't applied leaves. So what a start event held doesn't wait on the start event's delivery,
             // which the broker can park and acknowledge once its retries run out. Only an event with a stream id and
@@ -246,7 +260,7 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
                 foldHeldOf = sagaId;
             }
         } catch (Throwable failure) {
-            if (!letTheSubscriptionPast(sagaId, cloudEvent, meta, failure)) {
+            if (!letTheSubscriptionPast(sagaId, delivered, meta, failure)) {
                 throw failure;
             }
         }
@@ -1092,9 +1106,10 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
             SagaEnvelope<S> tooLarge = null;
             boolean deleteTooLarge = false;
             try {
-                E event = converter.toDomainEvent(cloudEvent);
-                SagaInput<E> input = SagaInput.event(event, EventMetadata.from(cloudEvent));
-                Outcome<S, C> outcome = SagaExecutionSupport.replay(saga, sagaId, current, record, input, meta, now, config.reorderWindow());
+                CloudEvent asDelivered = SagaStartPoint.unmarked(cloudEvent);
+                E event = converter.toDomainEvent(asDelivered);
+                SagaInput<E> input = SagaInput.event(event, EventMetadata.from(asDelivered));
+                Outcome<S, C> outcome = SagaExecutionSupport.replay(applying(cloudEvent), sagaId, current, record, input, meta, now, config.reorderWindow());
                 if (outcome.processed()) {
                     SagaEnvelope<S> applied = Objects.requireNonNull(outcome.envelope());
                     // A release keeps every version it applies until it ends, so a long backlog can grow the instance
@@ -1556,6 +1571,12 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
         }
     }
 
+    // The saga cloudEvent is applied with, the one without effects for an event the start point classified as before
+    // it. A timer, which has no event, fires only past it, since nothing before it arms one
+    private Saga<E, S, C> applying(@Nullable CloudEvent cloudEvent) {
+        return startPoint.appliesWithoutEffects(cloudEvent) ? withoutEffects : saga;
+    }
+
     // Returns the instance as the attempt that decided read it, before the input, or null when the store held none
     private @Nullable SagaEnvelope<S> process(String sagaId, SagaInput<E> input, EventMeta meta, @Nullable CloudEvent cloudEvent) {
         return process(sagaId, input, meta, cloudEvent, null, () -> false);
@@ -1599,7 +1620,7 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
                     if (requireTimer != null && !hasDueTimer(current, requireTimer, now)) {
                         return null; // stale/superseded/rescheduled timer, or the instance completed: nothing to fire.
                     }
-                    Outcome<S, C> outcome = SagaExecutionSupport.process(saga, sagaId, current, input, meta, now, config.reorderWindow(),
+                    Outcome<S, C> outcome = SagaExecutionSupport.process(applying(cloudEvent), sagaId, current, input, meta, now, config.reorderWindow(),
                             config.keepEventsBeforeTheStart());
                     if (outcome.held()) {
                         // An event of an instance that has not started, held before the source may acknowledge it. A
@@ -1844,8 +1865,9 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
     // Folds record, an event the started instance current held, and deletes it in one write with the instance. False
     // when the write lost. Throws what the fold throws
     private boolean foldedHeld(SagaStateStoreSkippedInputs records, String sagaId, SagaEnvelope<S> current, SkippedInput record, EventMeta meta) {
-        E event = converter.toDomainEvent(record.event());
-        Outcome<S, C> outcome = SagaExecutionSupport.replayHeld(saga, sagaId, current, record, SagaInput.event(event, EventMetadata.from(record.event())),
+        CloudEvent asDelivered = SagaStartPoint.unmarked(record.event());
+        E event = converter.toDomainEvent(asDelivered);
+        Outcome<S, C> outcome = SagaExecutionSupport.replayHeld(applying(record.event()), sagaId, current, record, SagaInput.event(event, EventMetadata.from(asDelivered)),
                 meta, clock.get(), config.reorderWindow());
         SagaEnvelope<S> write = outcome.processed() ? Objects.requireNonNull(outcome.envelope()) : SagaExecutionSupport.oneVersionUp(current);
         if (outcome.processed() && !envelopes.fits(records, write)) {
@@ -1861,8 +1883,9 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
     // reads again. Throws what the fold throws
     private boolean foldedHeldInRelease(SagaStateStoreSkippedInputs records, String sagaId, SagaEnvelope<S> current, SkippedInput held, EventMeta meta, Instant now) {
         CloudEvent cloudEvent = held.event();
-        E event = converter.toDomainEvent(cloudEvent);
-        Outcome<S, C> outcome = SagaExecutionSupport.replayHeldInRelease(saga, sagaId, current, held, SagaInput.event(event, EventMetadata.from(cloudEvent)),
+        CloudEvent asDelivered = SagaStartPoint.unmarked(cloudEvent);
+        E event = converter.toDomainEvent(asDelivered);
+        Outcome<S, C> outcome = SagaExecutionSupport.replayHeldInRelease(applying(cloudEvent), sagaId, current, held, SagaInput.event(event, EventMetadata.from(asDelivered)),
                 meta, now, config.reorderWindow());
         SagaEnvelope<S> write = outcome.processed() ? Objects.requireNonNull(outcome.envelope()) : SagaExecutionSupport.oneVersionUp(current);
         if (!envelopes.fits(records, write)) {

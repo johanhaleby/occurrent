@@ -225,6 +225,7 @@ public @interface Saga {
      * which broker queue or consumer group it consumes, as
      * <a href="https://github.com/johanhaleby/occurrent/blob/main/doc/migration/upgrading-to-0.35.0.md#changing-a-checkpoint-or-marker-that-several-instances-share">the
      * upgrade guide</a> describes.
+     * {@link #historyWithoutEffects()} prevents them, at a cost it describes.
      */
     Catchup catchup() default Catchup.FROM_EVENT_STORE;
 
@@ -238,6 +239,31 @@ public @interface Saga {
      * there would be nothing for it to change.
      */
     RedeliveryDetection redeliveryDetection() default RedeliveryDetection.REQUIRED;
+
+    /**
+     * Whether the history the saga replays before it first goes live updates the state of each instance without
+     * dispatching a command or arming a timer. {@code false} (the default) dispatches the commands of every event a
+     * replay delivers, as in 0.34.0.
+     * <p>
+     * It's for a rebuild under a new {@link #id()}. The saga goes live as soon as that first catch-up has read the
+     * history, and every event after that runs {@code onStart} and the reactions as before, whatever extensions it
+     * has. The saga's state store records when that happened, so a restart before it goes on applying the history
+     * without effects, and a restart after it reacts to the events it hasn't applied, even when no live event arrived
+     * before the restart. The in-memory and MongoDB stores record it, and with a store that doesn't, every event is
+     * live. So is every event behind a subscription model that doesn't say when its catch-ups begin and end. The
+     * catch-up models that say so are {@code CatchupThenPushSubscriptionModel}, {@code StreamCatchupSubscriptionModel},
+     * {@code DcbCatchupSubscriptionModel} and {@code CatchupSubscriptionModel}.
+     * <p>
+     * A rebuild under it needs every writer of the events the saga handles stopped from when the old id stops until
+     * the new id is live. An event written in between is read by the new id's replay, so it updates the state and gets
+     * no reaction from either id, and the commands it should have caused are never dispatched.
+     * <p>
+     * The state store records that the saga is live a moment after the history read ends, on the saga's timer thread.
+     * If the process crashes before then, or closing the saga gives up after 10 seconds on a store that refuses the
+     * write, the store still says the saga is replaying. After a restart, an event the saga hadn't applied yet then
+     * updates the state of its instance, and its commands are never dispatched.
+     */
+    boolean historyWithoutEffects() default false;
 
     /**
      * The {@code PushSubscriptionModel} bean to feed this saga when {@link #source()} is {@link Source#PUSH}, given as

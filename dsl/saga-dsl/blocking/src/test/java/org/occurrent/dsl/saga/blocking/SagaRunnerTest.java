@@ -40,11 +40,24 @@ import org.occurrent.dsl.saga.codec.SagaCodec;
 import org.occurrent.dsl.saga.codec.SagaStateCodec;
 import org.occurrent.dsl.saga.codec.StoredSaga;
 import org.occurrent.dsl.saga.flow.*;
+import org.occurrent.dsl.saga.internal.SagaEnvelopes;
+import org.occurrent.eventstore.api.PositionRange;
+import org.occurrent.eventstore.api.blocking.PositionOrderedReader;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
+import org.occurrent.filter.Filter;
+import org.occurrent.subscription.CatchupListener;
+import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CompetingConsumerStrategy;
+import org.occurrent.subscription.api.blocking.ReplayAwareSubscriptions;
+import org.occurrent.subscription.api.blocking.Subscribable;
+import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
+import org.occurrent.subscription.push.blocking.CatchupThenPushSubscriptionModel;
 import org.occurrent.subscription.push.blocking.PushSubscriptionModel;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.net.URI;
 import java.time.Duration;
 import java.time.Instant;
@@ -55,11 +68,15 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.IntPredicate;
+import java.util.stream.Stream;
 
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -548,6 +565,520 @@ class SagaRunnerTest {
                     () -> assertThat(issued).isEmpty(),
                     () -> assertThat(SagaEnvelopes.of(stateStore, null).find("")).isEmpty()
             );
+        }
+    }
+
+    @Nested
+    @DisplayName("when a saga subscribed under a new id is delivered its history, which it applies without effects only if it opts in")
+    class BeforeTheStartPoint {
+
+        private static final String SAGA_ID = "before-the-start-point";
+
+        // Null while no runner is subscribed, so an event written then is only in the history
+        private final AtomicReference<PushSubscriptionModel> liveFeed = new AtomicReference<>();
+        private final InMemoryEventStore history = new InMemoryEventStore(events -> {
+            PushSubscriptionModel feed = liveFeed.get();
+            if (feed != null) {
+                feed.accept(events);
+            }
+        });
+        private final SagaStateStore<OrderState> store = SagaStateStore.inMemory();
+        private final List<String> issued = new CopyOnWriteArrayList<>();
+        private CatchupThenPushSubscriptionModel runningModel;
+
+        @Test
+        void replayed_history_folds_every_instance_without_dispatching_a_command_or_arming_a_timer() {
+            // Given
+            writeHistory("waiting", new OrderPlaced("e1", "waiting"));
+            writeHistory("paid", new OrderPlaced("e2", "paid"), new PaymentReserved("e3", "paid"));
+
+            // When
+            startOverCatchUp(history);
+
+            // Then
+            assertAll(
+                    () -> assertThat(instance("waiting").state()).as("state folded from history").isEqualTo(new AwaitingPayment("waiting")),
+                    () -> assertThat(instance("paid").state()).as("state folded from history").isEqualTo(new Completed("paid")),
+                    () -> assertThat(issued).as("no command is dispatched for an event before the start point").isEmpty(),
+                    () -> assertThat(instance("waiting").timers()).as("no timer is armed for an event before the start point").isEmpty(),
+                    () -> assertThat(instance("paid").timers()).as("no timer is armed for an event before the start point").isEmpty()
+            );
+        }
+
+        @Test
+        void live_events_after_the_handover_dispatch_their_commands_and_a_live_start_runs_onStart() {
+            // Given
+            writeHistory("waiting", new OrderPlaced("e1", "waiting"));
+            startOverCatchUp(history);
+
+            // When
+            writeHistory("waiting", new PaymentReserved("e2", "waiting"));
+            writeHistory("fresh", new OrderPlaced("e3", "fresh"));
+
+            // Then
+            awaitIssued("live events dispatch, and only live events", "paid waiting", "onStart fresh", "placed fresh");
+            await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
+                    assertThat(instance("fresh").timers()).as("a live start event arms its timer")
+                            .extracting(SagaEnvelope.TimerEntry::name).containsExactly(PAYMENT_TIMER));
+        }
+
+        @Test
+        void an_event_written_while_the_history_is_still_being_read_is_live_and_dispatches() throws Exception {
+            // Given
+            writeHistory("old", new OrderPlaced("e1", "old"));
+            CountDownLatch reading = new CountDownLatch(1);
+            CountDownLatch releaseRead = new CountDownLatch(1);
+            PositionOrderedReader gatedHistory = new PositionOrderedReader() {
+                @Override
+                public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
+                    return history.readInPositionOrder(filter, range).peek(event -> {
+                        reading.countDown();
+                        try {
+                            assertThat(releaseRead.await(10, TimeUnit.SECONDS)).as("the history read is released").isTrue();
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    });
+                }
+
+                @Override
+                public long currentPosition() {
+                    return history.currentPosition();
+                }
+
+                @Override
+                public boolean writesPosition() {
+                    return history.writesPosition();
+                }
+            };
+            FutureTask<SagaSubscription> starting = new FutureTask<>(() -> startOverCatchUp(gatedHistory));
+            Thread runner = new Thread(starting, "saga-runner-start");
+            runner.setDaemon(true);
+            runner.start();
+            assertThat(reading.await(5, TimeUnit.SECONDS)).as("control: the history is being read").isTrue();
+
+            // When
+            writeHistory("during", new OrderPlaced("e2", "during"));
+            releaseRead.countDown();
+            starting.get(10, TimeUnit.SECONDS);
+
+            // Then
+            awaitIssued("the event written after the replay began is not history", "onStart during", "placed during");
+        }
+
+        @Test
+        void a_restart_of_a_saga_that_went_live_dispatches_for_replayed_events_it_has_not_applied() {
+            // Given
+            writeHistory("old", new OrderPlaced("e1", "old"));
+            SagaSubscription first = startOverCatchUp(history);
+            writeHistory("live", new OrderPlaced("e2", "live"));
+            awaitIssued("control: the saga went live", "onStart live", "placed live");
+            stop(first);
+            writeHistory("offline", new OrderPlaced("e3", "offline"));
+
+            // When
+            startOverCatchUp(history);
+
+            // Then
+            awaitIssued("a live saga reacts to replayed events, and skips those it already applied", "onStart offline", "placed offline");
+        }
+
+        @Test
+        void a_store_already_holding_an_instance_dispatches_for_the_replayed_history_as_0_34_did() {
+            // Given an instance written under another id, so this id has a populated store and nothing recorded
+            SagaStateStoreActivations activations = (SagaStateStoreActivations) store;
+            SagaSubscription seed = startOverCatchUp("seed", history);
+            writeHistory("legacy", new OrderPlaced("e1", "legacy"));
+            awaitIssued("control: the store holds an instance", "onStart legacy", "placed legacy");
+            stop(seed);
+            writeHistory("missed", new OrderPlaced("e2", "missed"));
+
+            // When
+            startOverCatchUp(history);
+
+            // Then the legacy event is new to this id's subscription too, but the instance already applied it
+            awaitIssued("replayed events react for an adopted id", "onStart missed", "placed missed");
+            assertThat(activations.activate(SAGA_ID)).as("the adopted id is recorded live")
+                    .isEqualTo(SagaStateStoreActivations.SagaActivation.LIVE);
+        }
+
+        @Test
+        void an_event_held_until_a_start_event_also_in_history_dispatches_nothing() {
+            // Given a payment that precedes its start event
+            writeHistory("early", new PaymentReserved("e1", "early"), new OrderPlaced("e2", "early"));
+
+            // When
+            startOverCatchUp(history);
+
+            // Then
+            assertAll(
+                    () -> assertThat(instance("early").state()).as("the held event is folded").isEqualTo(new Completed("early")),
+                    () -> assertThat(issued).as("neither the held event nor the start dispatches").isEmpty(),
+                    () -> assertThat(instance("early").timers()).as("no timer is armed").isEmpty()
+            );
+        }
+
+        @Test
+        void an_event_held_from_history_stays_without_effects_when_a_live_start_event_folds_it() {
+            // Given
+            writeHistory("early", new PaymentReserved("e1", "early"));
+            startOverCatchUp(history);
+
+            // When
+            writeHistory("early", new OrderPlaced("e2", "early"));
+
+            // Then
+            awaitIssued("the live start dispatches, the event held from history does not", "onStart early", "placed early");
+            await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
+                    assertThat(instance("early").state()).as("the held event is folded").isEqualTo(new Completed("early")));
+            assertThat(issued).as("nothing more is dispatched once the held event is folded")
+                    .containsExactlyInAnyOrder("onStart early", "placed early");
+        }
+
+        @Test
+        void a_subscription_model_that_announces_no_catch_up_dispatches_from_the_first_event() {
+            // Given
+            subscriptionsToClose.add(SagaRunner.<OrderEvent, String>agnostic(subscriptionModel, converter)
+                    .run(SAGA_ID, saga(), store, issued::add, null, FAST_POLL_CONFIG.applyHistoryWithoutEffects()));
+
+            // When
+            write("plain", new OrderPlaced("e1", "plain"));
+
+            // Then
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
+                    assertThat(issued).containsExactlyInAnyOrder("onStart plain", "placed plain"));
+        }
+
+        @Test
+        void a_saga_that_does_not_apply_its_history_without_effects_dispatches_for_the_replayed_history() {
+            // Given
+            writeHistory("waiting", new OrderPlaced("e1", "waiting"));
+            writeHistory("paid", new OrderPlaced("e2", "paid"), new PaymentReserved("e3", "paid"));
+
+            // When
+            startOverCatchUp(SAGA_ID, history, FAST_POLL_CONFIG);
+
+            // Then
+            awaitIssued("the whole replayed history dispatches", "onStart waiting", "placed waiting", "onStart paid", "placed paid", "paid paid");
+            await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
+                    assertThat(instance("waiting").timers()).as("a replayed start event arms its timer")
+                            .extracting(SagaEnvelope.TimerEntry::name).containsExactly(PAYMENT_TIMER));
+        }
+
+        @Test
+        void a_restart_in_the_middle_of_the_history_read_applies_the_replayed_history_without_effects_again() {
+            // Given a run that is closed while its history is still being read
+            writeHistory("old", new OrderPlaced("e1", "old"));
+            writeHistory("live", new OrderPlaced("e2", "live"));
+            ManualCatchUpModel beforeCrash = new ManualCatchUpModel();
+            SagaSubscription first = startOverManualCatchUp(beforeCrash);
+            beforeCrash.readHistory(storedEvent("old"));
+            assertThat(issued).as("control: history dispatches nothing").isEmpty();
+            first.close();
+            // and retention deletes the instance the history started
+            store.delete("old");
+
+            // When the restarted catch-up reads the history again, as it does from an older checkpoint, and hands over
+            ManualCatchUpModel afterCrash = new ManualCatchUpModel();
+            startOverManualCatchUp(afterCrash);
+            afterCrash.replayHistory(storedEvent("old"));
+            afterCrash.handOver();
+            afterCrash.deliver(storedEvent("live"));
+
+            // Then
+            assertThat(issued).as("nothing is dispatched for old, whose start event is history again after the restart")
+                    .noneMatch(command -> command.endsWith(" old"));
+            assertThat(issued).as("the event delivered after the handover dispatches")
+                    .containsExactlyInAnyOrder("onStart live", "placed live");
+            assertThat(instance("old").timers()).as("no timer is armed for old").isEmpty();
+            assertThat(((SagaStateStoreActivations) store).activate(SAGA_ID)).as("the saga is recorded live after the handover")
+                    .isEqualTo(SagaStateStoreActivations.SagaActivation.LIVE);
+        }
+
+        @Test
+        void a_restart_after_the_history_read_dispatches_for_an_event_not_yet_applied_even_without_a_handover() {
+            // Given a run that gets past its history read, but is closed before the model hands over to live delivery
+            writeHistory("old", new OrderPlaced("e1", "old"));
+            ManualCatchUpModel beforeCrash = new ManualCatchUpModel();
+            SagaSubscription first = startOverManualCatchUp(beforeCrash);
+            beforeCrash.replayHistory(storedEvent("old"));
+            first.close();
+            writeHistory("missed", new OrderPlaced("e2", "missed"));
+
+            // When the restarted catch-up reads both events
+            ManualCatchUpModel afterCrash = new ManualCatchUpModel();
+            startOverManualCatchUp(afterCrash);
+            afterCrash.replayHistory(storedEvent("old"), storedEvent("missed"));
+
+            // Then
+            assertThat(issued).as("the saga was recorded live at the end of the history read, so only the unapplied event dispatches")
+                    .containsExactlyInAnyOrder("onStart missed", "placed missed");
+        }
+
+        @Test
+        void a_restart_after_the_handover_with_no_live_event_dispatches_for_an_event_written_while_it_was_down() {
+            // Given a run that reads its history and hands over, but is stopped before any live delivery
+            writeHistory("old", new OrderPlaced("e1", "old"));
+            SagaSubscription first = startOverCatchUp(history);
+            assertThat(issued).as("control: nothing was delivered live").isEmpty();
+            stop(first);
+            writeHistory("offline", new OrderPlaced("e2", "offline"));
+
+            // When
+            startOverCatchUp(history);
+
+            // Then
+            awaitIssued("an event written while the saga was down is not history", "onStart offline", "placed offline");
+        }
+
+        @Test
+        void a_catch_up_is_told_its_history_is_read_without_waiting_for_the_store_to_record_the_saga_live() throws InterruptedException {
+            // Given a store that doesn't finish recording the saga live until it is released
+            writeHistory("old", new OrderPlaced("e1", "old"));
+            CountDownLatch recordingLive = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            ManualCatchUpModel model = new ManualCatchUpModel();
+            SagaSubscription subscription = SagaRunner.<OrderEvent, String>agnostic(model, converter)
+                    .run(SAGA_ID, saga(), storeThatHoldsGoingLive(recordingLive, release), issued::add, null, FAST_POLL_CONFIG.applyHistoryWithoutEffects());
+            subscriptionsToClose.add(subscription);
+            CountDownLatch catchUpReturned = new CountDownLatch(1);
+            Thread catchUp = new Thread(() -> {
+                model.replayHistory(storedEvent("old"));
+                catchUpReturned.countDown();
+            });
+
+            try {
+                // When
+                catchUp.start();
+
+                // Then
+                assertThat(catchUpReturned.await(5, TimeUnit.SECONDS)).as("the catch-up is not held up by the store").isTrue();
+                model.handOver();
+                assertThat(recordingLive.await(5, TimeUnit.SECONDS)).as("control: the timer poll records the saga live, and the store is holding it").isTrue();
+            } finally {
+                release.countDown();
+                catchUp.join(Duration.ofSeconds(10));
+                subscription.close();
+            }
+        }
+
+        @Test
+        void a_close_while_the_saga_is_recording_that_it_went_live_waits_for_that_write() throws InterruptedException {
+            // Given a catch-up that has read its history, and a store holding the write that records the saga live
+            writeHistory("old", new OrderPlaced("e1", "old"));
+            CountDownLatch recordingLive = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            ManualCatchUpModel model = new ManualCatchUpModel();
+            // No timer poll comes due during the test, so no poll can be what records the saga live
+            SagaRunnerConfig noPoll = SagaRunnerConfig.defaults().withTimerPollInterval(Duration.ofHours(1)).applyHistoryWithoutEffects();
+            SagaSubscription subscription = SagaRunner.<OrderEvent, String>agnostic(model, converter)
+                    .run(SAGA_ID, saga(), storeThatHoldsGoingLive(recordingLive, release), issued::add, null, noPoll);
+            subscriptionsToClose.add(subscription);
+            model.replayHistory(storedEvent("old"));
+            boolean writeStarted = recordingLive.await(5, TimeUnit.SECONDS);
+            CountDownLatch closeReturned = new CountDownLatch(1);
+            Thread closing = new Thread(() -> {
+                subscription.close();
+                closeReturned.countDown();
+            });
+
+            // When close starts while the write is held, and the write is released within the time close waits
+            boolean returnedWhileHeld;
+            try {
+                closing.start();
+                returnedWhileHeld = closeReturned.await(500, TimeUnit.MILLISECONDS);
+            } finally {
+                release.countDown();
+            }
+            boolean returnedAfterRelease = closeReturned.await(10, TimeUnit.SECONDS);
+
+            // Then
+            assertAll(
+                    () -> assertThat(writeStarted).as("the write recording the saga live started without a timer poll").isTrue(),
+                    () -> assertThat(returnedWhileHeld).as("close waits for the write").isFalse(),
+                    () -> assertThat(returnedAfterRelease).as("close returns once the write is done").isTrue(),
+                    () -> assertThat(((SagaStateStoreActivations) store).activate(SAGA_ID)).as("the saga is recorded live when close has returned")
+                            .isEqualTo(SagaStateStoreActivations.SagaActivation.LIVE)
+            );
+        }
+
+        // The in-memory store with every capability it has, except that goLive waits until released
+        @SuppressWarnings("unchecked")
+        private SagaStateStore<OrderState> storeThatHoldsGoingLive(CountDownLatch entered, CountDownLatch release) {
+            return (SagaStateStore<OrderState>) Proxy.newProxyInstance(getClass().getClassLoader(),
+                    new Class<?>[]{SagaStateStore.class, SagaStateStoreQueries.class, SagaStateStoreActivations.class, SagaStateStoreSkippedInputs.class},
+                    (proxy, method, args) -> {
+                        if (method.getName().equals("goLive")) {
+                            entered.countDown();
+                            if (!release.await(30, TimeUnit.SECONDS)) {
+                                throw new IllegalStateException("goLive was never released");
+                            }
+                        }
+                        try {
+                            return method.invoke(store, args);
+                        } catch (InvocationTargetException e) {
+                            throw e.getCause();
+                        }
+                    });
+        }
+
+        @Test
+        void a_live_event_carrying_the_history_extension_dispatches_with_the_option_on() {
+            // Given
+            startOverCatchUp(history);
+
+            // When
+            writeCarryingTheHistoryExtension("marked", new OrderPlaced("e1", "marked"));
+
+            // Then
+            awaitIssued("an extension on an incoming event does not make it history", "onStart marked", "placed marked");
+        }
+
+        @Test
+        void a_live_event_carrying_the_history_extension_dispatches_with_the_option_off() {
+            // Given
+            startOverCatchUp(SAGA_ID, history, FAST_POLL_CONFIG);
+
+            // When
+            writeCarryingTheHistoryExtension("marked", new OrderPlaced("e1", "marked"));
+
+            // Then
+            awaitIssued("a saga without the option ignores the extension", "onStart marked", "placed marked");
+        }
+
+        private void writeCarryingTheHistoryExtension(String orderId, OrderEvent event) {
+            history.write(orderId, converter.toCloudEvents(List.of(event)).stream()
+                    .map(cloudEvent -> CloudEventBuilder.from(cloudEvent).withExtension("occurrentsagahistory", "true").build())
+                    .toList());
+        }
+
+        private SagaSubscription startOverManualCatchUp(ManualCatchUpModel model) {
+            SagaSubscription subscription = SagaRunner.<OrderEvent, String>agnostic(model, converter)
+                    .run(SAGA_ID, saga(), store, issued::add, null, FAST_POLL_CONFIG.applyHistoryWithoutEffects());
+            subscriptionsToClose.add(subscription);
+            return subscription;
+        }
+
+        // The event as the store holds it, with its stream id and stream version
+        private CloudEvent storedEvent(String orderId) {
+            return history.read(orderId).events().toList().get(0);
+        }
+
+        private Saga<OrderEvent, OrderState, String> saga() {
+            return Saga.<OrderEvent, OrderState, String>builder(null)
+                    .correlateAll(OrderEvent::orderId)
+                    .startsOn(OrderPlaced.class)
+                    .evolve(OrderPlaced.class, (state, e) -> new AwaitingPayment(e.orderId()))
+                    .evolve(PaymentReserved.class, (state, e) -> new Completed(e.orderId()))
+                    .onStart((OrderState state, OrderEvent e) -> List.of(SagaEffect.issue("onStart " + e.orderId())))
+                    .react(OrderPlaced.class, (state, e) -> List.of(
+                            SagaEffect.issue("placed " + e.orderId()),
+                            SagaEffect.startTimeout(PAYMENT_TIMER, LONG_PAYMENT_TIMEOUT)))
+                    .react(PaymentReserved.class, (state, e) -> List.of(SagaEffect.issue("paid " + e.orderId())))
+                    .build();
+        }
+
+        private void writeHistory(String orderId, OrderEvent... events) {
+            history.write(orderId, converter.toCloudEvents(List.of(events)));
+        }
+
+        private SagaSubscription startOverCatchUp(PositionOrderedReader reader) {
+            return startOverCatchUp(SAGA_ID, reader);
+        }
+
+        // Live events are delivered on the model's own thread, so what they dispatch is awaited
+        private void awaitIssued(String property, String... commands) {
+            await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
+                    assertThat(List.copyOf(issued)).as(property).containsExactlyInAnyOrder(commands));
+        }
+
+        private void stop(SagaSubscription subscription) {
+            subscription.close();
+            runningModel.shutdown();
+            liveFeed.set(null);
+            issued.clear();
+        }
+
+        private SagaSubscription startOverCatchUp(String subscriptionId, PositionOrderedReader reader) {
+            return startOverCatchUp(subscriptionId, reader, FAST_POLL_CONFIG.applyHistoryWithoutEffects());
+        }
+
+        // A new model without a checkpoint store replays the whole history, as a restart does
+        private SagaSubscription startOverCatchUp(String subscriptionId, PositionOrderedReader reader, SagaRunnerConfig config) {
+            PushSubscriptionModel feed = new PushSubscriptionModel();
+            feed.liveFeedReady();
+            liveFeed.set(feed);
+            CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, null);
+            runningModel = model;
+            SagaSubscription subscription = SagaRunner.<OrderEvent, String>agnostic(model, converter)
+                    .run(subscriptionId, saga(), store, issued::add, null, config);
+            subscriptionsToClose.add(subscription);
+            await().atMost(Duration.ofSeconds(10)).until(() -> model.isRunning(subscriptionId) && !model.isCatchingUp(subscriptionId));
+            return subscription;
+        }
+
+        private SagaEnvelope<OrderState> instance(String orderId) {
+            return SagaEnvelopes.of(store, null).find(orderId).orElseThrow();
+        }
+    }
+
+    // Delivers on the calling thread and hands over only when told to, so a test can close a saga between the end of the
+    // history read and the handover
+    private static final class ManualCatchUpModel implements Subscribable, ReplayAwareSubscriptions {
+        private final Object episode = new Object();
+        // Stays null when the saga doesn't listen, which is the case once it's recorded live
+        private CatchupListener listener;
+        private Consumer<CloudEvent> action;
+        private boolean catchingUp = true;
+
+        @Override
+        public Subscription subscribe(String subscriptionId, SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
+            this.action = action;
+            return new Subscription() {
+                @Override
+                public String id() {
+                    return subscriptionId;
+                }
+
+                @Override
+                public boolean waitUntilStarted(Duration timeout) {
+                    return true;
+                }
+            };
+        }
+
+        @Override
+        public boolean isCatchingUp(String subscriptionId) {
+            return catchingUp;
+        }
+
+        @Override
+        public boolean listenForCatchup(String subscriptionId, CatchupListener listener) {
+            this.listener = listener;
+            return true;
+        }
+
+        // Delivers history without ever saying the read ended
+        void readHistory(CloudEvent... events) {
+            if (listener != null) {
+                listener.catchupStarted(episode);
+            }
+            Stream.of(events).forEach(this::deliver);
+        }
+
+        void replayHistory(CloudEvent... events) {
+            readHistory(events);
+            if (listener != null) {
+                listener.historyRead(episode);
+            }
+        }
+
+        void deliver(CloudEvent event) {
+            action.accept(event);
+        }
+
+        void handOver() {
+            catchingUp = false;
         }
     }
 
