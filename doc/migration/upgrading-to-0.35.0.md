@@ -290,6 +290,9 @@ other sections compile fine and behave differently, so read them first.
 - [A reactor MongoDB subscription whose history is lost fails with `HistoryLostException`](#a-reactor-mongodb-subscription-whose-history-is-lost-fails-with-historylostexception).
   With restarts off, a plain `subscribe(..)` on `ReactorMongoSubscriptionModel` fails with `HistoryLostException`
   instead of MongoDB's error, and a subscription with an id fails its `waitUntilStarted()` with it. Compiles unchanged.
+- [A blocking MongoDB subscription refused for lost history throws `StartPositionLostException`](#a-blocking-mongodb-subscription-refused-for-lost-history-throws-startpositionlostexception).
+  The refusal is a new subclass of `UnsupportedStartAtException` whose `lostFrom()` names the lost checkpoint, so a
+  check for the exact class no longer matches it. Compiles unchanged.
 - [A MongoDB subscription refuses a checkpoint with a missing operation time](#a-mongodb-subscription-refuses-a-checkpoint-with-a-missing-operation-time).
   The earlier rewind stays pending if a replacement start supplies the refused checkpoint directly or by calling
   the rewind's `get(..)`. A plain resume can encounter the same refusal. Pass a start with a valid checkpoint to resume
@@ -5807,6 +5810,32 @@ Spring Boot starter turns restarts on by default, so this reaches it only with
 Catch `HistoryLostException` from `org.occurrent.subscription.api.reactor` instead, and read MongoDB's error from
 `getCause()` when you need it. Keep the MongoDB error handling as well for a subscription that can start without a
 position, such as at `StartAt.now()`. To rebuild from the event store, follow the
+[recovery runbook](../runbooks/mongodb-subscription-refused-rewind.md).
+
+## A blocking MongoDB subscription refused for lost history throws `StartPositionLostException`
+
+With `restartSubscriptionsOnChangeStreamHistoryLost` off, `NativeMongoSubscriptionModel` and
+`SpringMongoSubscriptionModel` refuse a subscription whose checkpoint the change stream history no longer has, and
+`waitUntilStarted(..)` and `start(true)` throw the refusal. That refusal is now a `StartPositionLostException`, a new
+subclass of `UnsupportedStartAtException` in `org.occurrent.subscription`. `lostFrom()` on it names the checkpoint the
+history no longer reaches back to, and is empty when the subscription had no checkpoint to name. MongoDB's error, code
+286 (`ChangeStreamHistoryLost`), is in its cause chain. The other refusals stay a plain `UnsupportedStartAtException`.
+
+In the Spring Boot starter, this reaches a subscription that runs without a catch-up. With the default store
+capabilities every annotated subscription runs through a catch-up, which refuses a lost stored position with
+`CatchupCannotResumeException` as before. What each startup mode does with the refusal is unchanged. Under
+`startupMode = BACKGROUND` the `competingConsumers` health indicator now names `StartPositionLostException` as the
+failure of the refused id.
+
+### Who is affected
+
+Code that checks for the exact class, such as `isExactlyInstanceOf(UnsupportedStartAtException.class)` or a
+comparison of `getClass()`. A `catch (UnsupportedStartAtException e)` still catches the refusal. Compiles unchanged.
+
+### What to do
+
+Match `StartPositionLostException` to tell a loss of history from the other refusals, instead of reading the message.
+To rebuild from the event store, follow the
 [recovery runbook](../runbooks/mongodb-subscription-refused-rewind.md).
 
 ## A subscription handle throws once the model gives the subscription up

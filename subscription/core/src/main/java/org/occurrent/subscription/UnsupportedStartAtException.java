@@ -25,9 +25,10 @@ package org.occurrent.subscription;
  * replays from the beginning, or on the reactor stack after its stored catch-up marker, so there is no position for a
  * caller to choose. {@code NativeMongoSubscriptionModel} and {@code SpringMongoSubscriptionModel} also throw it for a
  * subscription whose change stream history is lost while they are told not to restart such a subscription, at its
- * start or later, with MongoDB's error in its cause chain.
+ * start or later, with MongoDB's error in its cause chain. For that refusal they throw the subclass
+ * {@link StartPositionLostException}.
  */
-public final class UnsupportedStartAtException extends SubscriptionRefusedException {
+public sealed class UnsupportedStartAtException extends SubscriptionRefusedException permits StartPositionLostException {
 
     private final StartAt startAt;
 

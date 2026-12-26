@@ -334,7 +334,7 @@ public class SpringMongoSubscriptionModelTest {
 
     // What a handle of a subscription whose history was lost throws, a copy of the refusal the model made with the MongoDB error beneath it
     private static void assertRefusedBecauseTheHistoryWasLost(Throwable thrown, String subscriptionId) {
-        assertThat(thrown).isExactlyInstanceOf(UnsupportedStartAtException.class)
+        assertThat(thrown).isExactlyInstanceOf(StartPositionLostException.class)
                 .hasMessageStartingWith("There was not enough oplog to resume subscription \"" + subscriptionId + "\"")
                 .hasMessageContaining(SharedStorageMessages.CHECKPOINT_DELETE_WHEN_SEVERAL_INSTANCES_RUN_IT)
                 .hasMessageNotContaining(SharedStorageMessages.CHECKPOINT_WHEN_SEVERAL_INSTANCES_RUN_IT)
