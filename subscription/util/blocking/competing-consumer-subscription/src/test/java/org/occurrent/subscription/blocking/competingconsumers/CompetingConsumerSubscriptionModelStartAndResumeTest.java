@@ -664,7 +664,7 @@ class CompetingConsumerSubscriptionModelStartAndResumeTest {
         wrapped.stop();
         SynchronousLeaseStrategy grants = new SynchronousLeaseStrategy();
         grants.grantOnRegister = true;
-        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(wrapped, grants);
+        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped),grants);
         List<String> deliveredToNc = new CopyOnWriteArrayList<>();
         List<String> deliveredToX = new CopyOnWriteArrayList<>();
         try {
@@ -691,7 +691,7 @@ class CompetingConsumerSubscriptionModelStartAndResumeTest {
     void a_subscription_that_does_not_compete_made_on_a_model_started_before_it_had_any_subscription_runs() {
         InMemorySubscriptionModel wrapped = new InMemorySubscriptionModel();
         wrapped.stop();
-        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(wrapped, new SynchronousLeaseStrategy());
+        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped),new SynchronousLeaseStrategy());
         List<String> delivered = new CopyOnWriteArrayList<>();
         try {
             if (!overInMemory.isRunning()) {
@@ -712,7 +712,7 @@ class CompetingConsumerSubscriptionModelStartAndResumeTest {
     @Test
     void a_subscription_that_does_not_compete_made_after_a_stop_and_a_start_with_no_subscription_runs() {
         InMemorySubscriptionModel wrapped = new InMemorySubscriptionModel();
-        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(wrapped, new SynchronousLeaseStrategy());
+        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped),new SynchronousLeaseStrategy());
         List<String> delivered = new CopyOnWriteArrayList<>();
         try {
             overInMemory.stop();
@@ -730,7 +730,7 @@ class CompetingConsumerSubscriptionModelStartAndResumeTest {
     @Test
     void a_start_without_resuming_starts_the_wrapped_model_and_leaves_a_subscription_the_user_paused_paused() {
         InMemorySubscriptionModel wrapped = new InMemorySubscriptionModel();
-        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(wrapped, new SynchronousLeaseStrategy());
+        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped),new SynchronousLeaseStrategy());
         List<String> deliveredToTheOnePaused = new CopyOnWriteArrayList<>();
         List<String> deliveredToTheOneMade = new CopyOnWriteArrayList<>();
         try {
@@ -770,7 +770,7 @@ class CompetingConsumerSubscriptionModelStartAndResumeTest {
     void a_competing_subscription_whose_events_are_held_since_its_model_was_never_started_logs_one_warning() {
         InMemorySubscriptionModel wrapped = new InMemorySubscriptionModel();
         wrapped.stop();
-        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(wrapped, new SynchronousLeaseStrategy());
+        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped),new SynchronousLeaseStrategy());
         List<String> deliveredToX = new CopyOnWriteArrayList<>();
         List<String> warnings = new CopyOnWriteArrayList<>();
         List<String> held = new CopyOnWriteArrayList<>();
@@ -817,7 +817,7 @@ class CompetingConsumerSubscriptionModelStartAndResumeTest {
     void an_event_held_since_its_model_was_never_started_is_delivered_once_the_model_is(String endedBy) {
         InMemorySubscriptionModel wrapped = new InMemorySubscriptionModel();
         wrapped.stop();
-        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(wrapped, new SynchronousLeaseStrategy());
+        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped),new SynchronousLeaseStrategy());
         List<String> deliveredToX = new CopyOnWriteArrayList<>();
         List<String> held = new CopyOnWriteArrayList<>();
         AppenderBase<ILoggingEvent> appender = recording(new CopyOnWriteArrayList<>(), held);
@@ -856,7 +856,7 @@ class CompetingConsumerSubscriptionModelStartAndResumeTest {
         wrapped.stop();
         SynchronousLeaseStrategy grants = new SynchronousLeaseStrategy();
         grants.grantOnRegister = true;
-        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(wrapped, grants);
+        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped),grants);
         List<String> deliveredToThePaused = new CopyOnWriteArrayList<>();
         List<String> deliveredToTheUntouched = new CopyOnWriteArrayList<>();
         List<String> deliveredToX = new CopyOnWriteArrayList<>();
@@ -946,7 +946,7 @@ class CompetingConsumerSubscriptionModelStartAndResumeTest {
             wrapped.stop();
         }
         SynchronousLeaseStrategy grants = new SynchronousLeaseStrategy();
-        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(wrapped, grants);
+        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped),grants);
         List<String> deliveredToX = new CopyOnWriteArrayList<>();
         List<String> deliveredWithoutTheLease = new CopyOnWriteArrayList<>();
         Consumer<CloudEvent> actionOfX = cloudEvent -> {
@@ -995,7 +995,7 @@ class CompetingConsumerSubscriptionModelStartAndResumeTest {
         InMemorySubscriptionModel wrapped = new InMemorySubscriptionModel();
         SynchronousLeaseStrategy grants = new SynchronousLeaseStrategy();
         grants.grantOnRegister = true;
-        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(wrapped, grants);
+        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped),grants);
         List<String> deliveredToX = new CopyOnWriteArrayList<>();
         List<String> deliveredWithoutTheLease = new CopyOnWriteArrayList<>();
         try {
@@ -1030,7 +1030,7 @@ class CompetingConsumerSubscriptionModelStartAndResumeTest {
         wrapped.stop();
         SynchronousLeaseStrategy grants = new SynchronousLeaseStrategy();
         grants.grantOnRegister = true;
-        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(wrapped, grants);
+        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped),grants);
         List<String> deliveredToX = new CopyOnWriteArrayList<>();
         List<String> deliveredToY = new CopyOnWriteArrayList<>();
         try {
@@ -1061,7 +1061,7 @@ class CompetingConsumerSubscriptionModelStartAndResumeTest {
         InMemorySubscriptionModel wrapped = new InMemorySubscriptionModel();
         wrapped.stop();
         SynchronousLeaseStrategy grants = new SynchronousLeaseStrategy();
-        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(wrapped, grants);
+        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped),grants);
         try {
             overInMemory.subscribe(SUBSCRIBER_ID, "x", null, StartAt.now(), __ -> {
             });
@@ -1082,7 +1082,7 @@ class CompetingConsumerSubscriptionModelStartAndResumeTest {
     void a_start_that_resumes_what_the_user_paused_clears_the_pause_of_each_it_resumed_although_it_throws_for_another_so_a_later_start_without_resuming_runs_them() {
         FailingInMemory wrapped = new FailingInMemory();
         wrapped.stop();
-        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(wrapped, new SynchronousLeaseStrategy());
+        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped),new SynchronousLeaseStrategy());
         List<String> delivered = new CopyOnWriteArrayList<>();
         try {
             subscribeNonCompeting(overInMemory, "nc1", delivered);
@@ -1111,7 +1111,7 @@ class CompetingConsumerSubscriptionModelStartAndResumeTest {
         wrapped.stop();
         SynchronousLeaseStrategy grants = new SynchronousLeaseStrategy();
         grants.grantOnRegister = true;
-        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(wrapped, grants);
+        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped),grants);
         try {
             overInMemory.subscribe(SUBSCRIBER_ID, "x", null, StartAt.now(), __ -> {
             });
@@ -1141,7 +1141,7 @@ class CompetingConsumerSubscriptionModelStartAndResumeTest {
         wrapped.stop();
         SynchronousLeaseStrategy grants = new SynchronousLeaseStrategy();
         grants.grantOnRegister = true;
-        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(wrapped, grants);
+        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped),grants);
         List<String> warnings = new CopyOnWriteArrayList<>();
         AppenderBase<ILoggingEvent> appender = recording(warnings, new CopyOnWriteArrayList<>());
         try {
@@ -1166,7 +1166,7 @@ class CompetingConsumerSubscriptionModelStartAndResumeTest {
         FailingInMemory wrapped = new FailingInMemory();
         SynchronousLeaseStrategy grants = new SynchronousLeaseStrategy();
         grants.grantOnRegister = true;
-        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(wrapped, grants);
+        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped),grants);
         List<String> deliveredToX = new CopyOnWriteArrayList<>();
         try {
             overInMemory.subscribe(SUBSCRIBER_ID, "x", null, StartAt.now(), cloudEvent -> deliveredToX.add(cloudEvent.getId()));
@@ -1192,7 +1192,7 @@ class CompetingConsumerSubscriptionModelStartAndResumeTest {
         InMemorySubscriptionModel wrapped = new InMemorySubscriptionModel();
         SynchronousLeaseStrategy grants = new SynchronousLeaseStrategy();
         grants.grantOnRegister = true;
-        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(wrapped, grants);
+        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped),grants);
         List<String> deliveredToX = new CopyOnWriteArrayList<>();
         try {
             overInMemory.subscribe(SUBSCRIBER_ID, "x", null, StartAt.now(), cloudEvent -> deliveredToX.add(cloudEvent.getId()));
@@ -1228,7 +1228,7 @@ class CompetingConsumerSubscriptionModelStartAndResumeTest {
         InMemorySubscriptionModel wrapped = new InMemorySubscriptionModel();
         SynchronousLeaseStrategy grants = new SynchronousLeaseStrategy();
         grants.grantOnRegister = true;
-        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(wrapped, grants);
+        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped),grants);
         try {
             overInMemory.subscribe(SUBSCRIBER_ID, "x", null, StartAt.now(), __ -> {
             });
@@ -1256,7 +1256,7 @@ class CompetingConsumerSubscriptionModelStartAndResumeTest {
         InMemorySubscriptionModel wrapped = new InMemorySubscriptionModel();
         SynchronousLeaseStrategy grants = new SynchronousLeaseStrategy();
         grants.grantOnRegister = true;
-        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(wrapped, grants);
+        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped),grants);
         try {
             overInMemory.subscribe(SUBSCRIBER_ID, "x", null, StartAt.now(), __ -> {
             });
@@ -1365,7 +1365,7 @@ class CompetingConsumerSubscriptionModelStartAndResumeTest {
         InMemorySubscriptionModel wrapped = new InMemorySubscriptionModel();
         SynchronousLeaseStrategy grants = new SynchronousLeaseStrategy();
         grants.grantOnRegister = true;
-        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(wrapped, grants);
+        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped),grants);
         List<String> deliveredToX = new CopyOnWriteArrayList<>();
         try {
             overInMemory.subscribe(SUBSCRIBER_ID, "x", null, StartAt.now(), cloudEvent -> deliveredToX.add(cloudEvent.getId()));
@@ -1405,7 +1405,7 @@ class CompetingConsumerSubscriptionModelStartAndResumeTest {
         InMemorySubscriptionModel wrapped = new InMemorySubscriptionModel();
         SynchronousLeaseStrategy grants = new SynchronousLeaseStrategy();
         grants.grantOnRegister = true;
-        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(wrapped, grants);
+        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped),grants);
         List<String> deliveredToX = new CopyOnWriteArrayList<>();
         try {
             overInMemory.subscribe(SUBSCRIBER_ID, "x", null, StartAt.now(), cloudEvent -> deliveredToX.add(cloudEvent.getId()));
@@ -1431,7 +1431,7 @@ class CompetingConsumerSubscriptionModelStartAndResumeTest {
         FailingInMemory wrapped = new FailingInMemory();
         SynchronousLeaseStrategy grants = new SynchronousLeaseStrategy();
         grants.grantOnRegister = true;
-        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(wrapped, grants);
+        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped),grants);
         try {
             overInMemory.subscribe(SUBSCRIBER_ID, "x", null, StartAt.now(), __ -> {
             });
@@ -1455,7 +1455,7 @@ class CompetingConsumerSubscriptionModelStartAndResumeTest {
         ResumeBlocksInMemory wrapped = new ResumeBlocksInMemory();
         SynchronousLeaseStrategy grants = new SynchronousLeaseStrategy();
         grants.grantOnRegister = true;
-        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(wrapped, grants);
+        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped),grants);
         List<String> deliveredToX = new CopyOnWriteArrayList<>();
         try {
             overInMemory.subscribe(SUBSCRIBER_ID, "x", null, StartAt.now(), cloudEvent -> deliveredToX.add(cloudEvent.getId()));
@@ -1482,7 +1482,7 @@ class CompetingConsumerSubscriptionModelStartAndResumeTest {
         ResumeBlocksInMemory wrapped = new ResumeBlocksInMemory();
         SynchronousLeaseStrategy grants = new SynchronousLeaseStrategy();
         grants.grantOnRegister = true;
-        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(wrapped, grants);
+        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped),grants);
         List<String> deliveredToY = new CopyOnWriteArrayList<>();
         try {
             overInMemory.subscribe(SUBSCRIBER_ID, "x", null, StartAt.now(), __ -> {
@@ -1515,7 +1515,7 @@ class CompetingConsumerSubscriptionModelStartAndResumeTest {
         wrapped.stop();
         SynchronousLeaseStrategy grants = new SynchronousLeaseStrategy();
         grants.grantOnRegister = true;
-        CompetingConsumerSubscriptionModel builtStopped = new CompetingConsumerSubscriptionModel(wrapped, grants);
+        CompetingConsumerSubscriptionModel builtStopped = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped), grants);
         List<String> deliveredToX = new CopyOnWriteArrayList<>();
         try {
             builtStopped.subscribe(SUBSCRIBER_ID, "x", null, StartAt.now(), cloudEvent -> deliveredToX.add(cloudEvent.getId()));
@@ -1544,7 +1544,7 @@ class CompetingConsumerSubscriptionModelStartAndResumeTest {
         FailingInMemory wrapped = new FailingInMemory();
         SynchronousLeaseStrategy grants = new SynchronousLeaseStrategy();
         grants.grantOnRegister = true;
-        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(wrapped, grants);
+        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped),grants);
         List<String> warningsWithTheCause = new CopyOnWriteArrayList<>();
         AppenderBase<ILoggingEvent> appender = warningsCarrying("The wrapped model cannot resume x right now", warningsWithTheCause);
         try {
@@ -1569,7 +1569,7 @@ class CompetingConsumerSubscriptionModelStartAndResumeTest {
         FailingInMemory wrapped = new FailingInMemory();
         SynchronousLeaseStrategy grants = new SynchronousLeaseStrategy();
         grants.grantOnRegister = true;
-        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(wrapped, grants);
+        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped),grants);
         List<String> warningsWithTheCause = new CopyOnWriteArrayList<>();
         AppenderBase<ILoggingEvent> appender = warningsCarrying("The wrapped model cannot resume x right now", warningsWithTheCause);
         try {
@@ -1601,7 +1601,7 @@ class CompetingConsumerSubscriptionModelStartAndResumeTest {
         wrapped.stop();
         SynchronousLeaseStrategy grants = new SynchronousLeaseStrategy();
         grants.grantOnRegister = true;
-        CompetingConsumerSubscriptionModel builtStopped = new CompetingConsumerSubscriptionModel(wrapped, grants);
+        CompetingConsumerSubscriptionModel builtStopped = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped), grants);
         try {
             builtStopped.subscribe(SUBSCRIBER_ID, "x", null, StartAt.now(), __ -> {
             });
@@ -1643,7 +1643,7 @@ class CompetingConsumerSubscriptionModelStartAndResumeTest {
         FailingInMemory wrapped = new FailingInMemory();
         SynchronousLeaseStrategy grants = new SynchronousLeaseStrategy();
         grants.grantOnRegister = true;
-        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(wrapped, grants);
+        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped),grants);
         List<String> warnings = new CopyOnWriteArrayList<>();
         AppenderBase<ILoggingEvent> appender = warningsWithWhatTheyCarry(warnings);
         try {
@@ -1671,7 +1671,7 @@ class CompetingConsumerSubscriptionModelStartAndResumeTest {
     void a_waiting_competing_subscription_the_user_resumed_is_not_paused_by_a_later_stop(boolean aGrantFailedBeforeTheFirstStop) {
         FailingInMemory wrapped = new FailingInMemory();
         SynchronousLeaseStrategy grants = new SynchronousLeaseStrategy();
-        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(wrapped, grants);
+        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped),grants);
         try {
             overInMemory.subscribe(SUBSCRIBER_ID, "x", null, StartAt.now(), __ -> {
             });
@@ -1714,7 +1714,7 @@ class CompetingConsumerSubscriptionModelStartAndResumeTest {
         wrapped.throwsEveryTime = failsEveryTime;
         SynchronousLeaseStrategy grants = new SynchronousLeaseStrategy();
         grants.grantOnRegister = true;
-        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(wrapped, grants);
+        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped),grants);
         List<String> warningsWithTheCause = new CopyOnWriteArrayList<>();
         AppenderBase<ILoggingEvent> appender = warningsCarrying(failsEveryTime.getMessage(), warningsWithTheCause);
         try {
@@ -1751,7 +1751,7 @@ class CompetingConsumerSubscriptionModelStartAndResumeTest {
         if (anotherListenerToldFirstThrows) {
             grants.addListener(anotherListener);
         }
-        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(wrapped, grants);
+        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped),grants);
         try {
             overInMemory.subscribe(SUBSCRIBER_ID, "x", null, StartAt.now(), __ -> {
             });
@@ -1782,7 +1782,7 @@ class CompetingConsumerSubscriptionModelStartAndResumeTest {
         if (anotherListenerToldFirst) {
             grants.addListener(anotherListener);
         }
-        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(wrapped, grants);
+        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped),grants);
         if (!anotherListenerToldFirst) {
             grants.addListener(anotherListener);
         }
@@ -1819,7 +1819,7 @@ class CompetingConsumerSubscriptionModelStartAndResumeTest {
     void a_stop_while_a_resume_registers_a_competing_subscription_paused_while_it_waited_and_does_not_win_the_lease_keeps_it_paused_through_the_next_start_without_resuming(boolean aGrantFailedFirst) {
         FailingInMemory wrapped = new FailingInMemory();
         SynchronousLeaseStrategy grants = new SynchronousLeaseStrategy();
-        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(wrapped, grants);
+        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped),grants);
         try {
             overInMemory.subscribe(SUBSCRIBER_ID, "x", null, StartAt.now(), __ -> {
             });
@@ -1850,7 +1850,7 @@ class CompetingConsumerSubscriptionModelStartAndResumeTest {
     void a_competing_subscription_the_wrapped_model_cannot_make_paused_once_a_stop_overtook_its_start_is_warned_about() {
         FailingInMemory wrapped = new FailingInMemory();
         SynchronousLeaseStrategy grants = new SynchronousLeaseStrategy();
-        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(wrapped, grants);
+        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped),grants);
         List<String> warnings = new CopyOnWriteArrayList<>();
         AppenderBase<ILoggingEvent> appender = warningsWithWhatTheyCarry(warnings);
         try {
@@ -1876,7 +1876,7 @@ class CompetingConsumerSubscriptionModelStartAndResumeTest {
     void a_lease_that_could_not_be_given_back_once_a_stop_overtook_the_resume_that_won_it_is_warned_about_and_given_back_by_a_try() {
         FailingInMemory wrapped = new FailingInMemory();
         SynchronousLeaseStrategy grants = new SynchronousLeaseStrategy();
-        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(wrapped, grants);
+        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped),grants);
         List<String> warnings = new CopyOnWriteArrayList<>();
         AppenderBase<ILoggingEvent> appender = warningsWithWhatTheyCarry(warnings);
         try {
@@ -1913,7 +1913,7 @@ class CompetingConsumerSubscriptionModelStartAndResumeTest {
     void a_start_with_resuming_lets_a_competing_subscription_paused_while_it_waited_compete_for_its_lease_again(boolean aGrantFailedFirst) {
         FailingInMemory wrapped = new FailingInMemory();
         SynchronousLeaseStrategy grants = new SynchronousLeaseStrategy();
-        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(wrapped, grants);
+        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped),grants);
         try {
             overInMemory.subscribe(SUBSCRIBER_ID, "x", null, StartAt.now(), __ -> {
             });
@@ -1953,7 +1953,7 @@ class CompetingConsumerSubscriptionModelStartAndResumeTest {
         FailingInMemory wrapped = new FailingInMemory();
         SynchronousLeaseStrategy grants = new SynchronousLeaseStrategy();
         grants.grantOnRegister = true;
-        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(wrapped, grants);
+        CompetingConsumerSubscriptionModel overInMemory = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped),grants);
         List<String> warnings = new CopyOnWriteArrayList<>();
         AppenderBase<ILoggingEvent> appender = warningsWithWhatTheyCarry(warnings);
         try {

@@ -63,7 +63,9 @@ other sections compile fine and behave differently, so read them first.
   `DcbCriteria`. `UpgradeToOccurrent_0_35` rewrites the constructor.
 - [An in-memory subscription holds a failed event](#an-in-memory-subscription-holds-a-failed-event). The
   `InMemorySubscriptionModel` constructors that take an `ExecutorService` are removed. **Breaks the build** if you call
-  one, and `UpgradeToOccurrent_0_35` rewrites a call that passes `Executors.newCachedThreadPool()`.
+  one, and `UpgradeToOccurrent_0_35` rewrites a call that passes `Executors.newCachedThreadPool()`. A
+  `CompetingConsumerSubscriptionModel` built on an `InMemorySubscriptionModel` throws from a `subscribe(..)` that would
+  compete for its lease.
 
 ### Sagas
 
@@ -1406,6 +1408,26 @@ event. A failure then shows only in `InMemorySubscription.retryCause()` and in t
   gives up.
 
 See [ADR 199](../architecture/decisions/0199-an-in-memory-subscription-holds-an-event-whose-retries-gave-up.md).
+
+### A competing consumer refuses to compete over an in-memory model
+
+A `CompetingConsumerSubscriptionModel` built on an `InMemorySubscriptionModel` now throws an `IllegalStateException`
+from `subscribe(..)` when the subscription would compete for its lease. The same holds for one built on a
+`ManualStartSubscriptionModel` around an `InMemorySubscriptionModel`. It throws before it asks the lease strategy or the
+in-memory model for anything. The in-memory model keeps no history, so in 0.34.0 a consumer that took the lease
+over never got the events the previous owner had queued and not yet handled.
+
+A subscription whose `StartAt` returns `null` for the competing consumer model doesn't compete, and every node gets
+every event:
+
+```java
+StartAt doesNotCompete = StartAt.dynamic(context ->
+        context.subscriptionModelType() == CompetingConsumerSubscriptionModel.class ? null : StartAt.now());
+competingConsumerModel.subscribe("subscriberId", "subscriptionId", null, doesNotCompete, this::handle);
+```
+
+If only one node may handle each event, build the competing consumer model on a durable subscription model, such as
+the MongoDB one, instead.
 
 ## A saga applies a stream version that arrives after a higher one
 

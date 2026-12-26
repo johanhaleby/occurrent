@@ -73,7 +73,7 @@ class CompetingConsumerShutdownAfterAFailedShutdownTest {
                 super.shutdown();
             }
         };
-        CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(wrapped, strategy);
+        CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped), strategy);
         subscribeAndDeliverE1(model, wrapped);
 
         Throwable thrown = catchThrowable(model::shutdown);
@@ -109,7 +109,7 @@ class CompetingConsumerShutdownAfterAFailedShutdownTest {
                 super.shutdown();
             }
         };
-        CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(wrapped, strategy);
+        CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped), strategy);
         subscribeAndDeliverE1(model, wrapped);
         strategy.fenced = true;
 
@@ -153,7 +153,7 @@ class CompetingConsumerShutdownAfterAFailedShutdownTest {
     @Test
     void a_shutdown_called_while_another_shuts_the_lease_strategy_down_lets_no_event_through_without_the_lease() throws Exception {
         InMemorySubscriptionModel wrapped = new InMemorySubscriptionModel(RetryStrategy.none());
-        CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(wrapped, strategy);
+        CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(new CompetingOverInMemoryDelivery(wrapped), strategy);
         subscribeAndDeliverE1(model, wrapped);
         strategy.fenced = true;
         strategy.blocksInShutdown = true;
