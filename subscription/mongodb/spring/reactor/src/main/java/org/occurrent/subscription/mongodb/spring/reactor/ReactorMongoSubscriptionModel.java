@@ -284,8 +284,9 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
      * Does what {@link #subscribe(SubscriptionFilter, StartAt)} does, except when the oplog no longer reaches back to
      * the position {@code startAt} holds before the {@code Flux} has read a change stream document. The {@code Flux}
      * then fails with {@link HistoryLostException}, whatever {@code restartSubscriptionsOnChangeStreamHistoryLost} is
-     * configured to. A {@code startAt} that holds no position, such as {@link StartAt#now()} or a dynamic one, is
-     * handled as {@code subscribe} handles it.
+     * configured to. A dynamic {@code startAt} is checked against the position it resolves to as the {@code Flux}
+     * opens. A {@code startAt} that holds or resolves to no position, such as {@link StartAt#now()}, is handled as
+     * {@code subscribe} handles it.
      */
     @Override
     public Flux<CloudEvent> subscribeFailingIfStartLost(@Nullable SubscriptionFilter filter, StartAt startAt) {
@@ -323,7 +324,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         requireNonNull(startAtWithEvidence, StartAt.class.getSimpleName() + " cannot be null");
         // A Flux delivers whatever the change stream has from the native position, see ADR 192
         StartAt startAt = GoverningCheckpoint.decode(startAtWithEvidence, "").startAt();
-        Checkpoint start = failIfStartLost && !startAt.isDynamic() && startAt instanceof StartAt.StartAtCheckpoint position ? position.checkpoint : null;
+        Checkpoint fixedStart = failIfStartLost && !startAt.isDynamic() && startAt instanceof StartAt.StartAtCheckpoint position ? position.checkpoint : null;
         // currentStartAt tracks the last change-stream document read (even if it produced no delivered
         // CloudEvent), so a resubscribe from retryWhen resumes gap-free. Safe here since the caller consumes
         // the Flux directly. The named-subscription paths below advance only on action completion.
@@ -336,10 +337,19 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
             AtomicReference<StartAt> currentStartAt = new AtomicReference<>(subscribedAt);
             AtomicReference<Present> presentAt = new AtomicReference<>(presentNow());
             AtomicReference<@Nullable OpenedAt> openedAt = new AtomicReference<>();
-            // Only while the Flux hasn't moved off startAt, so a loss after it has read on is handled as subscribe handles it
+            // The position whose loss fails the Flux. A dynamic startAt has it from the opening that resolves it
+            AtomicReference<@Nullable Checkpoint> start = new AtomicReference<>(fixedStart);
+            Consumer<OpenedAt> openedAtStart = at -> {
+                openedAt.set(at);
+                // An opening at the present tracks a pinned position and not subscribedAt, so it sets nothing here
+                if (failIfStartLost && startAt.isDynamic() && at.tracked() == subscribedAt && at.openingPosition() instanceof StartAt.StartAtCheckpoint position) {
+                    start.set(position.checkpoint);
+                }
+            };
+            // Only until a document is read, so a later loss is handled as subscribe handles it
             Opening opening = new Opening();
-            Predicate<Throwable> startLost = throwable -> start != null && opening.lostItsHistory(throwable) && currentStartAt.get() == subscribedAt;
-            return changeStream(null, filter, currentStartAt, presentAt, new AtomicReference<>(), new RefusedResumeTokens(), Runnable::run, currentStartAt::compareAndSet, openedAt::set, readPosition -> {
+            Predicate<Throwable> startLost = throwable -> start.get() != null && opening.lostItsHistory(throwable) && !opened.get();
+            return changeStream(null, filter, currentStartAt, presentAt, new AtomicReference<>(), new RefusedResumeTokens(), Runnable::run, currentStartAt::compareAndSet, openedAtStart, readPosition -> {
                 opened.set(true);
                 currentStartAt.set(readPosition);
             }, () -> {
@@ -347,7 +357,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
                 // Set before currentStartAt, so an opening that reads StartAt.now() also reads this moment
                 presentAt.set(presentNow());
                 currentStartAt.set(StartAt.now());
-            }, opening))).onErrorMap(opening::lostItsHistory, throwable -> startLost.test(throwable) ? new HistoryLostException(requireNonNull(start), throwable)
+            }, opening))).onErrorMap(opening::lostItsHistory, throwable -> startLost.test(throwable) ? new HistoryLostException(requireNonNull(start.get()), throwable)
                             : historyLostOrItself(throwable, currentStartAt.get(), openedAt.get()))
                     .onErrorMap(StartPositionRefused.class, refused -> refused.refusal);
         });

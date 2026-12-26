@@ -251,6 +251,43 @@ class ReactorMongoSubscriptionModelHistoryLossTest {
     }
 
     @Test
+    void a_flux_that_fails_if_its_start_is_lost_fails_with_the_checkpoint_a_dynamic_start_answered_and_never_opens_a_second_change_stream_when_the_model_restarts_lost_subscriptions() {
+        subscriptionModel = modelOver(true);
+        Checkpoint start = requireNonNull(subscriptionModel.globalCheckpoint().block(Duration.ofSeconds(10)));
+        int openedBefore = commands.changeStreamsOpened().size();
+        FailPoint.failNext(mongoClient, SUBSCRIBER_APPLICATION_NAME, "aggregate", new Document("errorCode", HISTORY_LOST));
+
+        // Bounded, since a model that restarts the Flux from the present never ends it
+        StepVerifier.create(subscriptionModel.subscribeFailingIfStartLost(null, StartAt.dynamic(() -> StartAt.checkpoint(start))).take(Duration.ofSeconds(3)))
+                .expectErrorSatisfies(throwable -> assertThat(throwable).isInstanceOfSatisfying(HistoryLostException.class, lost -> {
+                    assertThat(lost.lostFrom().asString()).isEqualTo(start.asString());
+                    assertThat(lost).hasRootCauseInstanceOf(com.mongodb.MongoCommandException.class);
+                }))
+                .verify(Duration.ofSeconds(15));
+
+        assertThat(commands.changeStreamsOpened()).as("change streams opened by the Flux that lost its start").hasSize(openedBefore + 1);
+    }
+
+    @Test
+    void a_flux_that_fails_if_its_start_is_lost_is_restarted_when_a_dynamic_start_answered_now_and_the_model_restarts_lost_subscriptions() {
+        subscriptionModel = modelOver(true);
+        CopyOnWriteArrayList<String> delivered = new CopyOnWriteArrayList<>();
+        CopyOnWriteArrayList<Throwable> failures = new CopyOnWriteArrayList<>();
+        FailPoint.failNext(mongoClient, SUBSCRIBER_APPLICATION_NAME, "aggregate", new Document("errorCode", HISTORY_LOST));
+
+        subscriptionModel.subscribeFailingIfStartLost(null, StartAt.dynamic(() -> StartAt.now())).subscribe(event -> delivered.add(event.getId()), failures::add);
+
+        await().atMost(10, SECONDS).until(() -> commands.changeStreamsOpened().size() == 2);
+        // Written until one arrives, since the restarted change stream may not have opened on the server yet
+        await().atMost(10, SECONDS).untilAsserted(() -> {
+            write(nameDefined());
+            assertThat(delivered).as("delivered by the restarted change stream").isNotEmpty();
+        });
+        assertThat(failures).isEmpty();
+        assertThat(commands.changeStreamsOpened()).as("change streams opened, the lost one and the restarted one").hasSize(2);
+    }
+
+    @Test
     void a_flux_that_fails_on_history_loss_fails_when_the_oplog_loses_the_history_after_it_read_and_does_not_start_again_from_the_present_when_the_model_restarts_lost_subscriptions() {
         verifiesTheFluxThatFailsOnHistoryLossFailsAfterReading(true);
     }
