@@ -21,6 +21,9 @@ import io.cloudevents.core.builder.CloudEventBuilder;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.occurrent.eventstore.api.WriteCondition;
+import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import org.occurrent.filter.Filter;
 import org.occurrent.filtermatching.DataFieldReader;
 import org.occurrent.subscription.DuplicateSubscriptionIdException;
@@ -35,10 +38,13 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 import static org.occurrent.subscription.RoutingOutcome.DELIVERED;
@@ -48,6 +54,7 @@ import static org.occurrent.subscription.RoutingOutcome.UNAVAILABLE;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.occurrent.condition.Condition.eq;
 
 @DisplayNameGeneration(ReplaceUnderscores.class)
@@ -884,6 +891,58 @@ class PushSubscriptionModelTest {
         assertThat(thrown).isExactlyInstanceOf(IllegalStateException.class).hasMessage("payload unreadable");
         assertThat(outcomes).containsExactly(NOT_DELIVERABLE);
         assertThat(received).isEmpty();
+    }
+
+    @Test
+    @Timeout(30)
+    void an_event_written_while_the_handler_is_busy_with_an_earlier_one_is_handled_after_it_and_never_alongside_it() throws Exception {
+        // Given
+        CountDownLatch handlingFirst = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger insideHandler = new AtomicInteger();
+        AtomicInteger mostInsideHandlerAtOnce = new AtomicInteger();
+        List<String> handled = new CopyOnWriteArrayList<>();
+        PushSubscriptionModel model = new PushSubscriptionModel();
+        model.subscribe("sub", cloudEvent -> {
+            mostInsideHandlerAtOnce.accumulateAndGet(insideHandler.incrementAndGet(), Math::max);
+            if (cloudEvent.getId().equals("e1")) {
+                handlingFirst.countDown();
+                awaitAtMostTenSeconds(release);
+            }
+            handled.add(cloudEvent.getId());
+            insideHandler.decrementAndGet();
+        });
+        InMemoryEventStore eventStore = new InMemoryEventStore(model::accept);
+        ExecutorService writers = Executors.newFixedThreadPool(2);
+        try {
+            Future<?> first = writers.submit(() -> eventStore.write("stream", WriteCondition.anyStreamVersion(), List.of(cloudEvent("e1", "NameDefined"))));
+            assertThat(handlingFirst.await(5, TimeUnit.SECONDS)).as("the handler was given e1").isTrue();
+
+            // When
+            Future<?> second = writers.submit(() -> eventStore.write("stream", WriteCondition.anyStreamVersion(), List.of(cloudEvent("e2", "NameWasChanged"))));
+            second.get(5, TimeUnit.SECONDS);
+            release.countDown();
+            first.get(5, TimeUnit.SECONDS);
+
+            // Then
+            assertAll(
+                    () -> assertThat(handled).containsExactly("e1", "e2"),
+                    () -> assertThat(mostInsideHandlerAtOnce).hasValue(1));
+        } finally {
+            release.countDown();
+            writers.shutdownNow();
+        }
+    }
+
+    private static void awaitAtMostTenSeconds(CountDownLatch latch) {
+        try {
+            if (!latch.await(10, TimeUnit.SECONDS)) {
+                throw new AssertionError("The latch was not released within 10 seconds");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException(e);
+        }
     }
 
     @SuppressWarnings("unchecked")

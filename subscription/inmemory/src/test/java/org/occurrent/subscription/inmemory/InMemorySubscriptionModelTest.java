@@ -302,7 +302,7 @@ public class InMemorySubscriptionModelTest {
         }
 
         @Test
-        void only_the_events_its_filter_accepts_queue_up_behind_the_held_one_and_are_handled_in_order_after_recovery() {
+        void the_events_behind_the_held_one_wait_unfiltered_and_only_those_its_filter_accepts_are_handled_after_recovery() {
             // Given
             List<String> invocations = new CopyOnWriteArrayList<>();
             model = new InMemorySubscriptionModel(RetryStrategy.none());
@@ -325,7 +325,7 @@ public class InMemorySubscriptionModelTest {
 
             // Then
             assertAll(
-                    () -> assertThat(queuedWhileHeld).isEqualTo(3),
+                    () -> assertThat(queuedWhileHeld).as("the held event plus the 1004 events offered meanwhile").isEqualTo(1005),
                     () -> assertThat(invocations).containsExactly("1", "1", "2", "3")
             );
         }
@@ -424,7 +424,7 @@ public class InMemorySubscriptionModelTest {
                     () -> assertThat(hold.event().getId()).isEqualTo("1"),
                     () -> assertThat(hold.subscriptionId()).isEqualTo("unmatchable"),
                     () -> assertThat(hold.cause()).isSameAs(unreadable),
-                    () -> assertThat(reads).as("one read on the publishing thread, then maxAttempts reads on the subscription's thread").hasValue(4),
+                    () -> assertThat(reads).as("maxAttempts reads on the subscription's thread").hasValue(3),
                     () -> assertThat(invocations).isEmpty()
             );
         }
@@ -549,6 +549,84 @@ public class InMemorySubscriptionModelTest {
 
         // Then
         assertThat(handled).containsExactlyElementsOf(ids);
+    }
+
+    @Test
+    @Timeout(value = 20, unit = SECONDS)
+    void a_write_committed_while_the_filter_is_matching_the_previous_one_is_handled_after_it() throws InterruptedException {
+        // Given
+        CountDownLatch parked = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        InMemorySubscriptionModel model = new InMemorySubscriptionModel(RetryStrategy.none(), parkingOn("e1", parked, release));
+        InMemoryEventStore eventStore = new InMemoryEventStore(model);
+        List<String> handled = new CopyOnWriteArrayList<>();
+        try {
+            model.subscribe("parking", StreamSubscriptionFilter.filter(Filter.data("amount", eq(42))), cloudEvent -> handled.add(cloudEvent.getId())).waitUntilStarted();
+            Thread writerOfE1 = new Thread(() -> eventStore.write("stream", List.of(eventWithAmount("e1"))));
+            writerOfE1.start();
+            assertThat(parked.await(5, SECONDS)).as("the filter is matching e1").isTrue();
+
+            // When
+            Thread writerOfE2 = new Thread(() -> eventStore.write("stream", List.of(eventWithAmount("e2"))));
+            writerOfE2.start();
+            writerOfE2.join(5_000);
+            boolean e2WrittenWhileE1Parked = !writerOfE2.isAlive();
+            release.countDown();
+            writerOfE1.join(5_000);
+            model.waitUntilAllEventsProcessed(Duration.ofSeconds(5));
+
+            // Then
+            assertAll(
+                    () -> assertThat(e2WrittenWhileE1Parked).as("the write of e2 returns while the filter is matching e1").isTrue(),
+                    () -> assertThat(handled).containsExactly("e1", "e2")
+            );
+        } finally {
+            release.countDown();
+            model.shutdown();
+        }
+    }
+
+    @Test
+    @Timeout(value = 20, unit = SECONDS)
+    void a_filter_that_hangs_holds_up_only_its_own_subscription() throws InterruptedException {
+        // Given
+        CountDownLatch parked = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        InMemorySubscriptionModel model = new InMemorySubscriptionModel(RetryStrategy.none(), parkingOn("e1", parked, release));
+        InMemoryEventStore eventStore = new InMemoryEventStore(model);
+        List<String> handledByX = new CopyOnWriteArrayList<>();
+        List<String> handledByY = new CopyOnWriteArrayList<>();
+        try {
+            model.subscribe("x", StreamSubscriptionFilter.filter(Filter.data("amount", eq(42))), cloudEvent -> handledByX.add(cloudEvent.getId())).waitUntilStarted();
+            model.subscribe("y", cloudEvent -> handledByY.add(cloudEvent.getId())).waitUntilStarted();
+
+            // When
+            new Thread(() -> eventStore.write("stream", List.of(eventWithAmount("e1")))).start();
+            assertThat(parked.await(5, SECONDS)).as("x's filter is matching e1").isTrue();
+            new Thread(() -> eventStore.write("stream", List.of(eventWithAmount("e2")))).start();
+
+            // Then
+            Awaitility.await().atMost(5, SECONDS).untilAsserted(() -> assertThat(handledByY).containsExactly("e1", "e2"));
+            assertAll(
+                    () -> assertThat(release.getCount()).as("x's filter still hangs on e1").isEqualTo(1),
+                    () -> assertThat(handledByX).isEmpty()
+            );
+        } finally {
+            release.countDown();
+            model.shutdown();
+        }
+    }
+
+    // Reads data fields with Jackson, but parks the read of the event with the given id until release
+    private static DataFieldReader parkingOn(String id, CountDownLatch parked, CountDownLatch release) {
+        DataFieldReader jackson = new JacksonDataFieldReader();
+        return (cloudEvent, path) -> {
+            if (cloudEvent.getId().equals(id)) {
+                parked.countDown();
+                awaitRelease(release);
+            }
+            return jackson.read(cloudEvent, path);
+        };
     }
 
     // Records what each worker it runs throws, and when one ends

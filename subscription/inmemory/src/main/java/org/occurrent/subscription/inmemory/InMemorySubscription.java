@@ -47,10 +47,10 @@ import static org.occurrent.retry.internal.RetryExecution.executeReportingOutcom
 /**
  * An in-memory subscription, run by its own worker thread.
  * <p>
- * The subscription is admitted the events its matcher accepts on the publishing thread, and those whose matcher threw
- * there. It keeps them in order, and an event stays first in line until its matcher answers {@code false}, its action
- * returns, or its action throws {@link AttemptNotMade}. The subscription's thread matches an event whose matcher threw
- * again, and both that matcher and the action are retried by the subscription's {@link RetryStrategy}.
+ * The subscription is admitted every event it is offered, and its own thread runs the matcher on each one once it is
+ * first in line. It keeps them in order, and an event stays first in line until its matcher answers {@code false}, its
+ * action returns, or its action throws {@link AttemptNotMade}. Both the matcher and the action are retried by the
+ * subscription's {@link RetryStrategy}.
  * <p>
  * When those retries give up, the subscription holds the event. It calls nothing more and keeps the events admitted
  * after it, in order, until {@link Hold#recover()} is called. {@link #hold()} returns the held event and the failure.
@@ -71,7 +71,7 @@ public class InMemorySubscription implements Subscription, UnsettledWorkSubscrip
 
     /** Lock for the fields below it. The worker never holds it while it calls the matcher, the action or a retry callback. */
     private final Object lock = new Object();
-    private final ArrayDeque<Admitted> admitted = new ArrayDeque<>();
+    private final ArrayDeque<CloudEvent> admitted = new ArrayDeque<>();
     private long admittedCount;
     private long settledCount;
     /** Whether the matcher accepted the first event in line, so a retry or a recovery goes straight to the action. */
@@ -176,25 +176,15 @@ public class InMemorySubscription implements Subscription, UnsettledWorkSubscrip
     }
 
     /**
-     * Admits {@code event} if this subscription's matcher accepts it, or if the matcher throws, in which case its thread
-     * matches the event again under the retry strategy. Called on the publishing thread, outside every lock, so the
-     * event can reach the action before the matcher runs on the next one.
+     * Admits {@code event}, which this subscription's thread matches once it is first in line. Called on the publishing
+     * thread, which runs no matcher, so a matcher that blocks holds up only this subscription.
      */
     void offer(CloudEvent event) {
-        boolean matched;
-        try {
-            if (!matcher.test(event)) {
-                return;
-            }
-            matched = true;
-        } catch (Throwable e) {
-            matched = false;
-        }
         synchronized (lock) {
             if (cancelled) {
                 return;
             }
-            admitted.add(new Admitted(event, matched));
+            admitted.add(event);
             admittedCount++;
             lock.notifyAll();
         }
@@ -282,9 +272,8 @@ public class InMemorySubscription implements Subscription, UnsettledWorkSubscrip
                 if (cancelled) {
                     return;
                 }
-                Admitted first = admitted.getFirst();
-                head = first.event();
-                matched = headMatched || first.matched();
+                head = admitted.getFirst();
+                matched = headMatched;
             }
             if (matched || matches(head)) {
                 handle(head);
@@ -418,12 +407,6 @@ public class InMemorySubscription implements Subscription, UnsettledWorkSubscrip
     private static String heldMessage(Hold hold) {
         return "Subscription " + hold.subscription.id + " holds event " + hold.event.getId() + " because the retries of its "
                 + hold.stage.description + " gave up. Call recover() on the subscription's hold() once the cause is fixed.";
-    }
-
-    /**
-     * An event admitted to this subscription, and whether its matcher already accepted it.
-     */
-    record Admitted(CloudEvent event, boolean matched) {
     }
 
     /**

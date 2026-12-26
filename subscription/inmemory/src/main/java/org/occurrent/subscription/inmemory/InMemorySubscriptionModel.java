@@ -247,10 +247,10 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
      * batch, even if it is paused while the batch is offered. A subscription subscribed or resumed meanwhile is offered
      * none of it.
      * <p>
-     * The subscription's filter is applied on the calling thread, one event at a time, and an event it accepts is
-     * admitted before the filter runs on the next one. A subscription keeps only the events its filter accepts. An
-     * event whose matcher throws is kept too, and the subscription's thread matches it again under the subscription's
-     * retry strategy.
+     * The calling thread runs no filter. Each subscription's own thread applies its filter to an event once that event
+     * is first in line, under the subscription's retry strategy, so a filter that blocks holds up only its own
+     * subscription. An event the filter rejects settles there and never reaches the action. The events behind a held
+     * one wait unfiltered until the hold is recovered.
      */
     @Override
     public void accept(List<CloudEvent> cloudEvents) {
@@ -269,8 +269,7 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
             // Under the lock, so a pause that returns before this sees the subscription as offered to
             takingPart.forEach(InMemorySubscription::offeringBegins);
         }
-        // Matched outside the lifecycle lock, since a matcher can run caller code, and a cancelled subscription drops
-        // what it is offered
+        // Offered outside the lifecycle lock, and a cancelled subscription drops what it is offered
         int ended = 0;
         try {
             for (InMemorySubscription subscription : takingPart) {
