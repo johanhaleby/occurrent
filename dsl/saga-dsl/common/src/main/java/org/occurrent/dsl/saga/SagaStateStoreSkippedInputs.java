@@ -108,7 +108,8 @@ public interface SagaStateStoreSkippedInputs {
      * connected to. The runner calls it when it starts a saga, before the saga receives its first input. With quarantine
      * on, or with the saga keeping the events that reach an instance before its start event, a throw refuses the saga,
      * so a store that cannot write them fails at startup rather than when an instance is first quarantined or first
-     * holds an event, see {@link #HOLD_ID}. With both off the saga starts anyway, and the delivery of an input that an
+     * holds an event, see {@link #HOLD_ID}. With both off the saga starts anyway, unless
+     * {@link #holdsEventsBeforeTheStart()} answers {@code true}, and the delivery of an input that an
      * instance quarantined earlier has to record as skipped fails, so the input is delivered again. An input it needs no record
      * for, such as a redelivery of one it applied before it was quarantined, is skipped and acknowledged.
      * {@code SagaSubscription.release(sagaId)}
@@ -119,6 +120,21 @@ public interface SagaStateStoreSkippedInputs {
      *                               to run the saga anyway
      */
     void requireAtomicTransitions();
+
+    /**
+     * Whether the store holds a record under {@link #HOLD_ID} of any instance, started, not started or quarantined.
+     * The runner asks only a store whose {@link #requireAtomicTransitions()} throws, when it starts a saga with
+     * quarantine and keeping both off, and refuses the saga when the answer is {@code true}. Such a store never applies
+     * a held event, and the event was acknowledged when its record was written, so the instance would go on without
+     * it. A store that cannot write atomically writes no such record, so one it holds came from a store that can, such
+     * as data restored from a MongoDB replica set onto a standalone server.
+     * <p>
+     * The default answers {@code false}, which suits a store that writes atomically, since the runner never asks it.
+     * A store that cannot write atomically answers from what it holds, and a decorator passes the call on.
+     */
+    default boolean holdsEventsBeforeTheStart() {
+        return false;
+    }
 
     /**
      * The ids of instances that are releasing, in ascending id order, strictly after {@code after} and at most

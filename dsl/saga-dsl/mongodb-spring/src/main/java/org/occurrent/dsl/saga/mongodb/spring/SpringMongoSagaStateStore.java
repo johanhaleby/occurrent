@@ -517,6 +517,18 @@ public final class SpringMongoSagaStateStore<S extends @Nullable Object> impleme
         }
     }
 
+    // Asked once when a saga starts on a standalone server, where the collection holds only records restored from a
+    // replica set, so a read without an index on the quarantine id alone stays small
+    @Override
+    public boolean holdsEventsBeforeTheStart() {
+        return joiningCallersTransaction(() -> {
+            Query query = Query.query(where(SKIPPED_QUARANTINE_ID).is(HOLD_ID)).limit(1);
+            query.fields().include(ID);
+            Supplier<List<Document>> read = () -> mongoOperations.find(majorityRead(query), Document.class, skippedInputsCollectionName);
+            return !retried(read).isEmpty();
+        });
+    }
+
     @Override
     public SagaActivation activate(String subscriptionId) {
         Document id = activationId(subscriptionId);

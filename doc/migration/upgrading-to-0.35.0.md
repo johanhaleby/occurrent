@@ -2385,6 +2385,9 @@ On the replica set, an instance that has not started applies the events it holds
 one that has started applies what is left at its next event. Wait for that before you move the data, or delete the instance by
 hand, which loses the events it holds.
 
+A saga with quarantine and keeping both off refuses to start on the standalone server while this query finds a record,
+with an `IllegalStateException` that says to apply the events on the replica set first.
+
 `SagaSubscription.release(sagaId)` throws an `IllegalStateException` on the standalone server before it reads or writes
 anything, so it dispatches none of the held inputs' commands there. The timer poller doesn't replay an instance marked
 releasing there either, and the first poll that lists one logs an `ERROR` that names it. A `delete` of such an instance

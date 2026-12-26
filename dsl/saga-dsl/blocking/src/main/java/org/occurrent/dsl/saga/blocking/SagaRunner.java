@@ -188,7 +188,8 @@ import static java.util.Objects.requireNonNull;
  * refuses a store that can't write a record atomically, such as {@code SpringMongoSagaStateStore} on a standalone
  * server, unless {@link SagaRunnerConfig#disableQuarantine()} and {@link SagaRunnerConfig#dropEventsBeforeTheStart()}
  * turn off both quarantine and keeping. With keeping off, an event that reaches an instance before its start event is
- * acknowledged and never applied, so it is lost.
+ * acknowledged and never applied, so it is lost. With both off it still refuses such a store while it holds an event an
+ * instance held before its start event, as data restored from a replica set can, since the store never applies it.
  *
  * @param <E> the domain event type
  * @param <C> the command type
@@ -304,8 +305,12 @@ public final class SagaRunner<E, C> {
         requireNonNull(timersEnabled, "timersEnabled cannot be null");
 
         refuseWithoutSkippedInputs(subscriptionId, stateStore);
-        if ((config.quarantineAfter().isPresent() || config.keepEventsBeforeTheStart()) && stateStore instanceof SagaStateStoreSkippedInputs skippedInputs) {
-            skippedInputs.requireAtomicTransitions();
+        if (stateStore instanceof SagaStateStoreSkippedInputs skippedInputs) {
+            if (config.quarantineAfter().isPresent() || config.keepEventsBeforeTheStart()) {
+                skippedInputs.requireAtomicTransitions();
+            } else {
+                refuseHeldEventsWithoutAtomicTransitions(subscriptionId, skippedInputs);
+            }
         }
         // Before the subscribe, since a catch-up tells the start point it began before it delivers anything
         SagaStartPoint startPoint = config.historyWithoutEffects() ? SagaStartPoint.open(subscriptionId, stateStore, subscriptionModel) : SagaStartPoint.alwaysLive(subscriptionId);
@@ -373,6 +378,30 @@ public final class SagaRunner<E, C> {
                                             + "nor record the inputs it skips while quarantined. Implement SagaStateStoreSkippedInputs on the store, as the in-memory and MongoDB stores do. "
                                             + "A decorator around such a store has to implement it too and pass each call on.");
         }
+    }
+
+    /**
+     * A store that cannot write atomically never applies an event an instance held before its start event, and the
+     * event was acknowledged when its record was written. Such records come from a store that can, such as data restored
+     * from a MongoDB replica set onto a standalone server, so with quarantine and keeping both off this throws while the
+     * store holds one, because the saga would otherwise go on without the event.
+     */
+    private static void refuseHeldEventsWithoutAtomicTransitions(String subscriptionId, SagaStateStoreSkippedInputs skippedInputs) {
+        try {
+            skippedInputs.requireAtomicTransitions();
+            return;
+        } catch (IllegalStateException cannotWriteAtomically) {
+            if (!skippedInputs.holdsEventsBeforeTheStart()) {
+                return;
+            }
+        }
+        throw new IllegalStateException("Saga subscription '" + subscriptionId + "' has a state store " + skippedInputs.getClass().getName()
+                                        + " that cannot write atomically and holds events that instances held before their start event, which the store never applies. "
+                                        + "The events came from a store that writes atomically, such as a MongoDB replica set, which acknowledged them already, so the instances would go on without them. "
+                                        + "On MongoDB each one is a record with quarantineId \"held\" in <sagaCollection>_skipped_inputs. "
+                                        + "Move the data back to the replica set and let the instances that hold events apply them there, until no such record is left, "
+                                        + "or delete those instances by hand, which loses the events they hold. "
+                                        + "See https://github.com/johanhaleby/occurrent/blob/main/doc/runbooks/quarantined-saga-instance.md#preventing-the-next-one");
     }
 
     /**

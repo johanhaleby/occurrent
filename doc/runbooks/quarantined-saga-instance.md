@@ -711,6 +711,9 @@ db.getCollection("saga-order-fulfilment_skipped_inputs").find({ quarantineId: "h
 An instance that has not started applies the events it holds once its start event applies, and one that has started
 applies what is left at its next event. Deleting the instance by hand instead loses the events it holds.
 
+A saga with quarantine and keeping both off refuses to start on the standalone server while this query finds a record,
+with an `IllegalStateException` that says to apply the events on the replica set first.
+
 Lower it when you would rather find out sooner and are willing to quarantine an instance whose downstream service was
 only briefly unavailable. Raise it when your dispatcher talks to something that is routinely down for longer than five
 minutes, so an instance is not quarantined for an outage that would have resolved.

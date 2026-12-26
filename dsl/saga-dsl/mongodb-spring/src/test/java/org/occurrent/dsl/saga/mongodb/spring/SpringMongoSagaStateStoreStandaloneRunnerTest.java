@@ -386,6 +386,31 @@ class SpringMongoSagaStateStoreStandaloneRunnerTest {
     }
 
     @Test
+    void a_saga_with_quarantine_and_keeping_off_refuses_to_start_on_a_standalone_server_holding_events_from_before_the_start() {
+        // Data restored from a replica set, an instance that has not started and holds one event from before its start
+        write(new ItemAdded(ORDER, "book"));
+        CloudEvent held = eventStore.read(ORDER).eventList().getLast();
+        Instant now = Instant.parse("2026-03-04T05:06:07Z");
+        assertThat(envelopes().compareAndSave(ORDER, new SagaEnvelope<>(ORDER, saga().initialState(), SagaStatus.ACTIVE, 1L, List.of(), Map.of(), null,
+                now, now, null, null, false, null, Map.of(), null), 0)).as("control: the instance is written").isTrue();
+        EventFormat json = requireNonNull(EventFormatProvider.getInstance().resolveFormat(JsonFormat.CONTENT_TYPE));
+        mongoTemplate.getCollection(COLLECTION + "_skipped_inputs").insertOne(new Document("sagaId", ORDER).append("quarantineId", "held").append("seq", 0L)
+                .append("key", ORDER + "@" + held.getExtension("streamversion")).append("event", new String(json.serialize(held), StandardCharsets.UTF_8)));
+        List<Document> recordsBefore = heldRecords();
+
+        assertThatThrownBy(this::runWithQuarantineAndKeepingOff)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("'" + STREAM + "'")
+                .hasMessageContaining("quarantineId \"held\"")
+                .hasMessageContaining("https://github.com/johanhaleby/occurrent/blob/main/doc/runbooks/quarantined-saga-instance.md#preventing-the-next-one");
+
+        assertAll(
+                () -> assertThat(dispatched).as("nothing is dispatched").isEmpty(),
+                () -> assertThat(heldRecords()).as("the held record is left as it was").isEqualTo(recordsBefore).hasSize(1)
+        );
+    }
+
+    @Test
     void a_release_of_a_quarantined_instance_on_a_standalone_server_throws_dispatches_nothing_and_leaves_the_instance_and_its_record_as_they_were() {
         restoredQuarantinedOnItemAdded(null);
         Document instanceBefore = requireNonNull(mongoTemplate.findById(ORDER, Document.class, COLLECTION));
