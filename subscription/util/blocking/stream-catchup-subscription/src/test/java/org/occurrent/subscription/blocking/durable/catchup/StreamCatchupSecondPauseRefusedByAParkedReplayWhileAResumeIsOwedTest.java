@@ -134,7 +134,10 @@ class StreamCatchupSecondPauseRefusedByAParkedReplayWhileAResumeIsOwedTest {
 
     // The turn of a start lists them after it relaunched the parked replays and before it publishes the resumes it owes
     private static boolean listsTheSubscriptionsTheLiveDelegateHoldsPaused() {
-        return StackWalker.getInstance().walk(frames -> frames.anyMatch(frame -> frame.getMethodName().equals("subscriptionsTheLiveDelegateHoldsPaused")));
+        return StackWalker.getInstance().walk(frames -> {
+            List<String> methods = frames.map(StackWalker.StackFrame::getMethodName).toList();
+            return methods.contains("subscriptionsTheLiveDelegateHoldsPaused") && !methods.contains("readBeforeTheTurn");
+        });
     }
 
     private void holdTheReplayInTheAction(CloudEvent event) {

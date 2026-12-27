@@ -1504,8 +1504,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     /**
      * The resumes a {@code start(true)} makes one at a time, of {@code models}, all of them children of {@code model}
      * when {@code model} is a dispatcher. Before its turn, outside the model lock, it reads what each resume reads from
-     * storage, as {@link ResumeRead} describes, for each subscription the live delegate lists or one of {@code models}
-     * made that has no parked replay. It waits for those reads up to {@link #LIFECYCLE_WAIT} and stops waiting for a
+     * storage, as {@link ResumeRead} describes, for each subscription that {@link #subscriptionsTheLiveDelegateHoldsPaused()}
+     * lists when the reads begin and that has no parked replay. It waits for those reads up to {@link #LIFECYCLE_WAIT} and stops waiting for a
      * subscription's read when its replay parks. In its turn it resumes each one
      * whose read is in time and still current and whose claim is available. It resumes every other one once its turn is over, also
      * when the turn threw, as {@link #resumeReadingFirst} does, unless a {@link #stop()} or a shutdown came since the
@@ -1563,13 +1563,13 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             }
             readsBegan = System.nanoTime();
             SubscriptionModel liveDelegate = getWrappedSubscriptionModel();
-            Set<String> ids = new LinkedHashSet<>(IntrospectableSubscriptions.findIn(liveDelegate).map(IntrospectableSubscriptions::subscriptionIds).orElse(Set.of()));
-            for (AbstractCatchupSubscriptionModel child : models) {
-                child.subscribed.forEach((id, made) -> {
-                    if (made.owner() == child) {
-                        ids.add(id);
-                    }
-                });
+            // Only those the turn resumes, so a checkpoint read of a running subscription that doesn't answer holds up no resume
+            Set<String> ids;
+            try {
+                ids = subscriptionsTheLiveDelegateHoldsPaused();
+            } catch (Throwable e) {
+                // Every Throwable, and nothing is read before the turn. The turn lists them again and reports the failure.
+                return;
             }
             Map<String, CompletableFuture<@Nullable ResumeRead>> reading = new LinkedHashMap<>();
             for (String id : ids) {
