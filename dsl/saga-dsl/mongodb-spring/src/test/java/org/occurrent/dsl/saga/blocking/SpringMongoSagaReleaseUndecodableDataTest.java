@@ -205,7 +205,7 @@ class SpringMongoSagaReleaseUndecodableDataTest {
 
     private void pollAfterTheInterval() {
         now.set(now.get().plus(CONFIG.timerPollInterval()).plusMillis(1));
-        execution.pollTimers();
+        execution.pollReleases();
     }
 
     private String evidence(@Nullable ReleaseResult result, @Nullable Throwable thrown) {
@@ -326,7 +326,7 @@ class SpringMongoSagaReleaseUndecodableDataTest {
         SagaEnvelope<String> insideTheBudget = instance();
         String insideEvidence = evidence(null, null);
         now.set(firstCharge.plus(BUDGET));
-        Throwable thrown = catchThrowable(execution::pollTimers);
+        Throwable thrown = catchThrowable(execution::pollReleases);
 
         SagaEnvelope<String> after = instance();
         String evidence = evidence(null, thrown);
