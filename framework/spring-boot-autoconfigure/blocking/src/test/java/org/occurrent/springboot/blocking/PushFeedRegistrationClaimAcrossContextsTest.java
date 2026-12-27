@@ -23,6 +23,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.occurrent.annotation.Catchup;
 import org.occurrent.annotation.Projection;
 import org.occurrent.annotation.Saga;
@@ -55,18 +58,23 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
+import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.BDDMockito.then;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 
 /**
  * A {@code PushSubscriptionModel} delivers to one subscription only, also when the feed bean lives in a parent
  * application context and the registrations are made in child contexts of it. These tests declare the feed in the
  * parent only and check that the child registering a second {@code @Projection} or {@code @Saga} on it fails its own
  * refresh, that a child giving its registration back by closing frees the feed again, and that the parent is
- * unaffected.
+ * unaffected. They also check that closing a child cancels its own subscription and leaves the parent's feed running.
  * <p>
  * They start no containers. They use an empty in-memory reader, a mocked checkpoint storage and the real
  * {@code PushSubscriptionModel}.
@@ -167,6 +175,90 @@ class PushFeedRegistrationClaimAcrossContextsTest {
                             .as("the first child's saga issues the command for an event pushed to the parent's feed after the second child was refused and closed")
                             .containsExactly(new ShipOrder("order-1")));
         });
+    }
+
+    @ParameterizedTest
+    @MethodSource("pushRegistrations")
+    void closing_a_child_cancels_its_subscription_and_leaves_the_parents_feed_running(Class<?> registration, String id) {
+        PushSubscriptionModel feed = parent.getBean(PushSubscriptionModel.class);
+        feed.liveFeedReady();
+        AtomicReference<CheckpointStorage> markers = new AtomicReference<>();
+
+        childRunner(registration).run(child -> {
+            startAndAwaitRunning(child, feed, id);
+            markers.set(child.getBean(CheckpointStorage.class));
+        });
+
+        assertAll(
+                () -> assertThat(feed.isRunning()).as("the parent's feed is running after the child closed").isTrue(),
+                () -> assertThat(feed.subscriptionIds()).as("subscriptions left on the parent's feed").isEmpty(),
+                () -> then(markers.get()).should(never()).delete(anyString()));
+    }
+
+    @ParameterizedTest
+    @MethodSource("pushRegistrations")
+    void a_new_child_takes_the_same_id_on_the_parents_feed_and_is_the_only_one_to_receive_events(Class<?> registration, String id) {
+        PushSubscriptionModel feed = parent.getBean(PushSubscriptionModel.class);
+        feed.liveFeedReady();
+        AtomicReference<ViewStateRepository<Integer, String>> closedViews = new AtomicReference<>();
+        AtomicReference<RecordingDispatcher> closedDispatcher = new AtomicReference<>();
+        childRunner(registration).run(first -> {
+            startAndAwaitRunning(first, feed, id);
+            closedViews.set(viewsOf(first));
+            closedDispatcher.set(first.getBean(RecordingDispatcher.class));
+        });
+        assertAll(
+                () -> assertThat(feed.isRunning()).as("the parent's feed is running after the child closed").isTrue(),
+                () -> assertThat(feed.subscriptionIds()).as("subscriptions left on the parent's feed").isEmpty());
+
+        childRunner(registration).run(second -> {
+            startAndAwaitRunning(second, feed, id);
+
+            feed.accept(orderPlaced("e1", "order-1", 1L));
+
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
+                    assertThat(effectsOf(viewsOf(second), second.getBean(RecordingDispatcher.class))).as("effects in the new child").hasSize(1));
+            assertThat(effectsOf(closedViews.get(), closedDispatcher.get())).as("effects in the closed child").isEmpty();
+        });
+    }
+
+    @ParameterizedTest
+    @MethodSource("pushRegistrations")
+    void a_start_requested_after_the_child_closed_leaves_the_parents_feed_running_and_without_the_subscription(Class<?> registration, String id) {
+        PushSubscriptionModel feed = parent.getBean(PushSubscriptionModel.class);
+        feed.liveFeedReady();
+        AtomicReference<ManualStartPushSources> sources = new AtomicReference<>();
+        childRunner(registration).run(child -> sources.set(child.getBean(ManualStartPushSources.class)));
+
+        sources.get().start(id);
+
+        assertAll(
+                () -> assertThat(feed.isRunning()).as("the parent's feed is running after the late start").isTrue(),
+                () -> assertThat(feed.subscriptionIds()).as("subscriptions left on the parent's feed").isEmpty());
+    }
+
+    private static Stream<Arguments> pushRegistrations() {
+        return Stream.of(
+                Arguments.of(FirstProjection.class, "first"),
+                Arguments.of(NoCatchupProjection.class, "live-only"),
+                Arguments.of(CatchupSaga.class, "catchup-saga"),
+                Arguments.of(NoCatchupSaga.class, "the-saga"));
+    }
+
+    private static void startAndAwaitRunning(AssertableApplicationContext child, PushSubscriptionModel feed, String id) {
+        child.getBean(ManualStartPushSources.class).start(id);
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
+                assertThat(feed.isRunning(id)).as("'%s' is running on the parent's feed", id).isTrue());
+    }
+
+    @SuppressWarnings("unchecked")
+    private static ViewStateRepository<Integer, String> viewsOf(AssertableApplicationContext child) {
+        return child.getBean(ViewStateRepository.class);
+    }
+
+    // A projection leaves a view and a saga a command, so one of them is empty for every registration
+    private static List<Object> effectsOf(ViewStateRepository<Integer, String> views, RecordingDispatcher dispatcher) {
+        return Stream.concat(views.findById("order-1").stream(), dispatcher.issued.stream()).map(Object.class::cast).toList();
     }
 
     private ApplicationContextRunner childRunner(Class<?>... configurations) {
@@ -355,6 +447,21 @@ class PushFeedRegistrationClaimAcrossContextsTest {
     static class FirstProjectionHolder {
         @Projection(id = "first", source = Source.PUSH, subscriptionModelName = "pushModel")
         org.occurrent.dsl.projection.Projection<Integer, OrderEvent, String> first() {
+            return countingProjection();
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class NoCatchupProjection {
+        @Bean
+        NoCatchupProjectionHolder noCatchupProjection() {
+            return new NoCatchupProjectionHolder();
+        }
+    }
+
+    static class NoCatchupProjectionHolder {
+        @Projection(id = "live-only", source = Source.PUSH, subscriptionModelName = "pushModel", catchup = Catchup.NONE)
+        org.occurrent.dsl.projection.Projection<Integer, OrderEvent, String> liveOnly() {
             return countingProjection();
         }
     }

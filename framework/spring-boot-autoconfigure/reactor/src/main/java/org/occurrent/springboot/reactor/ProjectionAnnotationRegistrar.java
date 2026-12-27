@@ -111,6 +111,9 @@ class ProjectionAnnotationRegistrar {
     private final Queue<DomainFeedCatchUp> domainFeedsToCatchUp = new ConcurrentLinkedQueue<>();
     // Push catch-up models created here, kept so the context can stop their replays on the way down.
     private final Queue<CatchupThenPushSubscriptionModel> pushModels = new ConcurrentLinkedQueue<>();
+    // One cancel per catchup = NONE subscription made on a push feed bean, run by close(). That bean can belong to a
+    // parent context, where it keeps running after this context has closed.
+    private final Queue<Runnable> bareFeedCancellations = new ConcurrentLinkedQueue<>();
     // Domain feeds whose catch-up was started in the background, kept so the context can stop those too, each with
     // the signal close() waits on afterwards.
     private final Queue<DomainEventFeed<?>> backgroundFeeds = new ConcurrentLinkedQueue<>();
@@ -146,7 +149,11 @@ class ProjectionAnnotationRegistrar {
         CatchupThenPushSubscriptionModel pushModel;
         // Poll until empty, never iterate then clear, since an entry added between those two is dropped.
         while ((pushModel = pushModels.poll()) != null) {
-            pushModel.shutdown();
+            pushModel.shutdownKeepingLiveFeed();
+        }
+        Runnable cancellation;
+        while ((cancellation = bareFeedCancellations.poll()) != null) {
+            cancellation.run();
         }
         DomainEventFeed<?> backgroundFeed;
         // Poll until empty, never iterate then clear, since an entry added between those two is dropped.
@@ -355,9 +362,9 @@ class ProjectionAnnotationRegistrar {
         }).thenReturn(true);
     }
 
-    // Whether close() has begun, undoing what this registration built on the way out when it has. A catch-up model
-    // is this registrar's own, so it is shut down whole. Under catchup = NONE the feed is a bean the application
-    // supplied and may keep running past the context, so only the subscription this registration added is cancelled.
+    // Whether close() has begun, undoing what this registration built on the way out when it has. The feed is a bean
+    // the application supplied and may keep running past the context, so a catch-up model is shut down without it,
+    // and under catchup = NONE only the subscription this registration added is cancelled.
     // Cancelling rather than leaving it is what keeps the refusal honest, since a registration left on a feed that
     // outlives the context goes on handling pushed events while startAll() reports the id as never started.
     private boolean stopIfClosing(@Nullable CatchupThenPushSubscriptionModel model, Subscribable subscribable, String id) {
@@ -365,7 +372,7 @@ class ProjectionAnnotationRegistrar {
             return false;
         }
         if (model != null) {
-            removeThenStop(pushModels, model, CatchupThenPushSubscriptionModel::shutdown);
+            removeThenStop(pushModels, model, CatchupThenPushSubscriptionModel::shutdownKeepingLiveFeed);
         } else if (subscribable instanceof CancellableSubscriptions cancellable) {
             cancellable.cancelSubscription(id);
         }
@@ -672,6 +679,9 @@ class ProjectionAnnotationRegistrar {
                 // Registration happens here, on the refresh thread, which is what captures an event committing
                 // mid-replay. Only the replay is elsewhere.
                 var subscription = projectAgnosticOrStream(runner, id, annotation, projection, store, null, resolution);
+                if (pushCatchupModel == null) {
+                    bareFeedCancellations.add(() -> pushModel.cancelSubscription(id));
+                }
                 // Checked after the call that subscribes, because the model does not refuse a subscribe once close()
                 // has shut it down. It starts a replay instead, and by then the model is out of the queue and close()
                 // cannot stop it a second time.
@@ -692,6 +702,9 @@ class ProjectionAnnotationRegistrar {
             // is not read here: start(id) hands the caller the Mono, so waiting or not is already their choice.
             applicationContext.getBean(ManualStartPushSources.class).register(id, () -> {
                 var deferred = projectAgnosticOrStream(runner, id, annotation, projection, store, null, resolution);
+                if (pushCatchupModel == null) {
+                    bareFeedCancellations.add(() -> pushModel.cancelSubscription(id));
+                }
                 // Runs on whichever thread called ManualStartPushSources.start, so close() may have gone past long ago.
                 // Checked after the call that subscribes, so a refusal here is taken with the subscribe already
                 // done.

@@ -40,6 +40,7 @@ import org.occurrent.subscription.api.reactor.internal.ReactiveHandover;
 import org.occurrent.subscription.CatchupListener;
 import org.occurrent.subscription.internal.CatchupMarkers;
 import org.occurrent.subscription.internal.HandoverMessages;
+import org.occurrent.subscription.internal.LiveFeedKeepingShutdown;
 import org.occurrent.subscription.internal.ReplayFilters;
 import org.occurrent.subscription.internal.SharedStorageMessages;
 import org.slf4j.Logger;
@@ -210,7 +211,8 @@ import java.util.function.Supplier;
  * a replay is in flight, which the live feed cannot give because it is buffering rather than delivering.
  */
 @NullMarked
-public class CatchupThenPushSubscriptionModel implements SubscriptionModel, IntrospectableSubscriptions, ReplayAwareSubscriptions {
+public class CatchupThenPushSubscriptionModel implements SubscriptionModel, IntrospectableSubscriptions, ReplayAwareSubscriptions,
+        LiveFeedKeepingShutdown {
 
     private static final Logger log = LoggerFactory.getLogger(CatchupThenPushSubscriptionModel.class);
 
@@ -260,6 +262,8 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     // catch-up completes, and for a non-empty one after, so the completion below would be guarded by an entry that
     // is sometimes already gone. Written only under this model's monitor, or removed by identity.
     private final ConcurrentMap<String, Sinks.One<Boolean>> catchupOwners = new ConcurrentHashMap<>();
+    // The ids this model has registered on the live feed, for shutdownKeepingLiveFeed to cancel
+    private final Set<String> registeredOnLiveFeed = ConcurrentHashMap.newKeySet();
     // The last marker write or delete for each id, until it ends. The next one starts after it and a marker read
     // waits for it, so a cancel's delete comes after a write already running, and a subscribe after a cancel reads the
     // marker only once the cancel's delete has ended. Written only under this model's monitor, or removed by identity.
@@ -347,6 +351,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         // left the handover, the launcher and the replay itself behind for a subscription that is already gone.
         synchronized (this) {
             liveFeed.subscribeCatchupThenPush(subscriptionId, filter, StartAt.subscriptionModelDefault(), routingAction);
+            registeredOnLiveFeed.add(subscriptionId);
             interruptibleReplays.put(subscriptionId, launch);
             replay = launch.get();
         }
@@ -880,6 +885,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         // A cancel is not a stop, so nothing is kept to launch again. This is also the recovery from a failed
         // catch-up, freeing the id and releasing the registration that was refusing (ADR 104).
         interruptibleReplays.remove(subscriptionId);
+        registeredOnLiveFeed.remove(subscriptionId);
         Mono<Void> liveFeedCancelled = liveFeed.cancelSubscription(subscriptionId);
         if (catchupMarker == null) {
             return liveFeedCancelled;
@@ -904,6 +910,24 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
      */
     @Override
     public void shutdown() {
+        stopReplaysThen(() -> {
+            registeredOnLiveFeed.clear();
+            liveFeed.shutdown();
+        });
+    }
+
+    @Override
+    public void shutdownKeepingLiveFeed() {
+        stopReplaysThen(() -> {
+            // Under the monitor, so a subscribe has either added its id here or has not registered on the feed yet
+            synchronized (this) {
+                registeredOnLiveFeed.forEach(liveFeed::cancelSubscription);
+                registeredOnLiveFeed.clear();
+            }
+        });
+    }
+
+    private void stopReplaysThen(Runnable releaseLiveFeed) {
         shuttingDown = true;
         awaitReplays(SHUTDOWN_REPLAY_TIMEOUT);
         replayingSubscriptions.clear();
@@ -913,7 +937,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         pauseRequestedDuringReplay.clear();
         // Unlike stop(), a shutdown keeps nothing to launch again: it drops the registrations too.
         interruptibleReplays.clear();
-        liveFeed.shutdown();
+        releaseLiveFeed.run();
     }
 
     private void awaitReplays(Duration timeout) {
