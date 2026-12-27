@@ -41,7 +41,9 @@ it. So is an event that a write between the count and one of those reads pushes 
 live start. The position catch-up already works this way, reconciling once up to the head it reads when reconcile starts.
 
 A catch-up whose start resolves to nothing for the live model works the same way. The model that wraps another stores
-nothing, and the innermost model still goes live from the live start, so it delivers what the catch-up did not.
+nothing, and the innermost model still goes live from the live start, so it delivers what the catch-up did not. ADR 14's
+statement that such a catch-up never starts the wrapped subscription doesn't match the code, which subscribes the
+wrapped model in this case too.
 
 ## Consequences
 
@@ -62,5 +64,3 @@ Negative:
 - Events committed after the count reach the action after the handover instead of before it. Delivery stays at least
   once and the handover cache still removes most duplicates, but code that looks at what arrived before the handover sees
   fewer of the events written during the replay.
-</content>
-</invoke>

@@ -24,6 +24,7 @@ import io.cloudevents.CloudEvent;
 import org.awaitility.core.ConditionTimeoutException;
 import org.bson.BsonTimestamp;
 import org.bson.Document;
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.extension.RegisterExtension;
@@ -39,6 +40,7 @@ import org.occurrent.subscription.CatchupTimeCheckpoint;
 import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.mongodb.spring.blocking.SpringMongoCheckpointStorage;
 import org.occurrent.subscription.mongodb.spring.blocking.SpringMongoSubscriptionModel;
@@ -62,6 +64,8 @@ import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -343,19 +347,28 @@ class StreamTimeCatchupLateCommitMongoTest {
     void a_catch_up_hands_over_while_a_writer_keeps_appending_a_matching_event_for_every_event_it_receives() throws Exception {
         // Given
         appendToStream("stream-history", named("history"));
-        SpringMongoSubscriptionModel live = new SpringMongoSubscriptionModel(mongoTemplate, "events", TimeRepresentation.RFC_3339_STRING);
-        StreamCatchupSubscriptionModel model = new StreamCatchupSubscriptionModel(live, eventStore, new CatchupSubscriptionModelConfig(100));
         WriterAppendingForEveryEventItReceives writer = new WriterAppendingForEveryEventItReceives();
+        AtomicInteger appendedWhenLiveSubscriptionOpened = new AtomicInteger(-1);
+        // Counts before the live model subscribes, since live delivery keeps the writer appending
+        SpringMongoSubscriptionModel live = new SpringMongoSubscriptionModel(mongoTemplate, "events", TimeRepresentation.RFC_3339_STRING) {
+            @Override
+            public Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
+                appendedWhenLiveSubscriptionOpened.set(writer.appended.size());
+                return super.subscribe(subscriptionId, filter, startAt, action);
+            }
+        };
+        StreamCatchupSubscriptionModel model = new StreamCatchupSubscriptionModel(live, eventStore, new CatchupSubscriptionModelConfig(100));
         try {
             // When
             Subscription subscription = model.subscribe("sub", StartAt.checkpoint(TimeBasedCheckpoint.beginningOfTime()), writer::receive);
             boolean handedOver = subscription.waitUntilStarted(Duration.ofSeconds(10));
-            int appendedAtHandover = writer.appended.size();
 
             // Then
             assertAll(
                     () -> assertThat(handedOver).as("handed over to live delivery").isTrue(),
-                    () -> assertThat(appendedAtHandover).as("events the writer had appended when the catch-up handed over").isLessThan(WRITER_CAP));
+                    () -> assertThat(appendedWhenLiveSubscriptionOpened.get()).as("events the writer had appended when the live subscription opened")
+                            .isNotNegative()
+                            .isLessThan(WRITER_CAP));
             await().atMost(Duration.ofSeconds(10)).untilAsserted(writer::receivedEverythingItAppended);
         } finally {
             model.shutdown();
