@@ -60,13 +60,8 @@ class ReactorMongoSubscriptionModelStartPositionTest {
         StartAt dynamic = StartAt.dynamic(ctx -> asked.incrementAndGet() == 1 ? answered : refusedOnRetry);
 
         try {
-            Duration retryWindow = Duration.ofMillis(10);
-            StepVerifier.withVirtualTime(() -> {
-                        Mono<?> outcome = named ? model.subscribe("test", dynamic, event -> Mono.empty()).waitUntilStarted() : model.subscribe(dynamic).next();
-                        return outcome.take(retryWindow);
-                    })
-                    .expectSubscription()
-                    .thenAwait(retryWindow)
+            Mono<?> outcome = named ? model.subscribe("test", dynamic, event -> Mono.empty()).waitUntilStarted() : model.subscribe(dynamic).next();
+            StepVerifier.create(outcome)
                     .expectErrorSatisfies(throwable -> {
                         assertThat(asked).as("times the position was resolved").hasValue(1);
                         assertThat(throwable).isExactlyInstanceOf(UnsupportedStartAtException.class);

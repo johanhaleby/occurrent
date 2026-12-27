@@ -50,6 +50,11 @@ import java.util.function.Consumer;
  * handler if its {@link SubscriptionFilter} matches, on the calling thread. A handler exception propagates to the
  * caller.
  * <p>
+ * Fed by an {@code InMemoryEventStore}, the handler gets the commits one at a time in the order they were stored, but
+ * not always on the thread that wrote them. A write made while the handler runs for another write, or made by the
+ * handler itself, returns before the handler gets its events. The handler then gets them on the thread that is already
+ * calling it, and the store logs an exception the handler throws for them, so the write doesn't get it.
+ * <p>
  * Feeding this model from an event store's write path, through {@link #accept(Iterable)}, is supported only for the
  * in-memory event store. This model keeps no record of what it has delivered and holds nothing back, so an event it
  * did not hand to the handler when the event arrived, whatever the reason, is never handed over later. A crash before

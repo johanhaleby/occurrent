@@ -25,7 +25,12 @@ drain polled a count every millisecond, and an event admitted while a test waite
 **Each subscription keeps its events in order and holds the first one until it settles.** An event settles when the
 matcher answers `false`, when the action returns, or when the action throws `AttemptNotMade`. When the retry strategy
 gives up on the matcher or the action, or one of its listeners throws, the subscription holds the event. It logs once at
-`ERROR`, calls nothing more, and the events admitted after it wait behind it in order.
+`ERROR` and calls the action no more. A hold on the action (`HANDLING`) stops only the action, so the matcher keeps
+running on the events behind the held one, in order. An event it rejects settles at once, and an event it accepts waits
+behind the held one until the hold is recovered or the subscription is cancelled. A hold on the matcher (`MATCHING`)
+stops the matcher too, and the events behind the held one wait unmatched, in order. If the matcher gives up on an event
+behind a hold on the action, the subscription doesn't enter a second hold. It logs that at `ERROR` and stops matching
+until the hold is recovered, and then matches that event again with a new round of retries.
 
 `InMemorySubscription.hold()` returns the `Hold`, with the stage that failed (`MATCHING` or `HANDLING`), the event and
 the cause. `Hold.recover()` starts a new round of the retry strategy at that stage. It answers `ACCEPTED` the first time,
@@ -33,10 +38,9 @@ the cause. `Hold.recover()` starts a new round of the retry strategy at that sta
 is bound to the `Hold` it was called on, not to the subscription id, so a caller that recovers a hold it read earlier
 can't start a round for a later hold it never saw.
 
-**The matcher still runs inside `accept(..)` on the caller's thread, and a subscription keeps only the events it
-matches.** When the matcher throws there, the subscription keeps the event too, and its own thread calls the matcher
-again under the retry strategy. A match is remembered for the event at the head, so a recovery at `HANDLING` doesn't
-call the matcher again.
+**The matcher runs on the subscription's own thread, never on the publishing thread.** `accept(..)` admits events
+without filtering them, and the subscription's thread calls the matcher under the retry strategy. A match is remembered
+for the event at the head, so a recovery at `HANDLING` doesn't call the matcher again.
 
 **`isRunning(id)` answers `false` while the subscription holds an event.** `isPaused(id)` still means that someone paused
 it, and `accept(..)` still admits events to a held subscription that isn't paused.
@@ -67,8 +71,9 @@ That keeps the subscription going, and the event is lost. It's the 0.34.0 behavi
 
 - The default retry strategy, `RetryStrategy.fixed(200)`, retries forever, so a failing event never holds under it. The
   failure shows only in `InMemorySubscription.retryCause()` and in the timeout message of the wait.
-- A held subscription keeps every event admitted behind it in memory until it's recovered or cancelled. Those are the
-  events its filter accepted and the ones whose matcher threw. An event the filter rejects is never kept.
+- A held subscription keeps events admitted behind the held one in memory until it's recovered or cancelled. Under a
+  hold on the action, those are the events its filter accepted and the ones not matched yet, and an event the filter
+  rejects is dropped once matched. Under a hold on the matcher, it keeps all of them.
 - The worker threads aren't daemon threads, like the cached pool before them. `shutdown()` waits 5 seconds for them and
   then interrupts the ones still running.
 - A matcher that throws now holds its event at `MATCHING` once the retries give up, where 0.34.0 threw out of

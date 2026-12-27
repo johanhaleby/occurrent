@@ -49,6 +49,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.temporal.ChronoUnit;
+import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.Callable;
@@ -58,6 +59,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.IntStream;
 
 import static java.time.ZoneOffset.UTC;
@@ -302,8 +304,9 @@ public class InMemorySubscriptionModelTest {
         }
 
         @Test
-        void only_the_events_its_filter_accepts_queue_up_behind_the_held_one_and_are_handled_in_order_after_recovery() {
-            // Given
+        @Timeout(value = 30, unit = SECONDS)
+        void events_its_filter_rejects_settle_while_the_hold_lasts_and_the_accepted_ones_are_handled_in_order_after_the_held_one() {
+            // Given a subscription that accepts one type only and holds the first event of that type
             List<String> invocations = new CopyOnWriteArrayList<>();
             model = new InMemorySubscriptionModel(RetryStrategy.none());
             InMemorySubscription subscription = (InMemorySubscription) model.subscribe("filtering",
@@ -319,13 +322,15 @@ public class InMemorySubscriptionModelTest {
             // When
             IntStream.range(0, 1_000).forEach(i -> model.accept(List.of(eventOfOtherType("other-" + i))));
             model.accept(List.of(eventOfOtherType("other-before"), cloudEvent("2"), eventOfOtherType("other-between"), cloudEvent("3")));
+            // The wait only gives the worker time, the assertion below is what decides
+            catchThrowable(() -> Awaitility.await().atMost(5, SECONDS).until(() -> subscription.queued() == 3));
             int queuedWhileHeld = subscription.queued();
             hold.recover();
             model.waitUntilAllEventsProcessed(Duration.ofSeconds(5));
 
             // Then
             assertAll(
-                    () -> assertThat(queuedWhileHeld).isEqualTo(3),
+                    () -> assertThat(queuedWhileHeld).as("only the held event and the two accepted ones behind it are unsettled").isEqualTo(3),
                     () -> assertThat(invocations).containsExactly("1", "1", "2", "3")
             );
         }
@@ -424,9 +429,187 @@ public class InMemorySubscriptionModelTest {
                     () -> assertThat(hold.event().getId()).isEqualTo("1"),
                     () -> assertThat(hold.subscriptionId()).isEqualTo("unmatchable"),
                     () -> assertThat(hold.cause()).isSameAs(unreadable),
-                    () -> assertThat(reads).as("one read on the publishing thread, then maxAttempts reads on the subscription's thread").hasValue(4),
+                    () -> assertThat(reads).as("maxAttempts reads on the subscription's thread").hasValue(3),
                     () -> assertThat(invocations).isEmpty()
             );
+        }
+
+        @Test
+        @Timeout(value = 30, unit = SECONDS)
+        void a_matcher_that_gives_up_behind_an_action_hold_keeps_that_hold_and_the_commit_order_until_recovery() {
+            // Given an action that fails until recovery, and a filter that can't read the second event until then
+            AtomicBoolean actionFails = new AtomicBoolean(true);
+            AtomicBoolean secondEventUnreadable = new AtomicBoolean(true);
+            IllegalStateException actionFailure = new IllegalStateException("boom");
+            List<String> reads = new CopyOnWriteArrayList<>();
+            List<String> invocations = new CopyOnWriteArrayList<>();
+            DataFieldReader jackson = new JacksonDataFieldReader();
+            ObservableWorkerThreads workerThreads = new ObservableWorkerThreads();
+            model = new InMemorySubscriptionModel(RetryStrategy.retry().maxAttempts(3).backoff(Backoff.none()), (cloudEvent, path) -> {
+                reads.add(cloudEvent.getId());
+                if (cloudEvent.getId().equals("2") && secondEventUnreadable.get()) {
+                    throw new IllegalStateException("unreadable");
+                }
+                return jackson.read(cloudEvent, path);
+            }, workerThreads);
+            InMemorySubscription subscription = (InMemorySubscription) model.subscribe("behind-a-hold",
+                    StreamSubscriptionFilter.filter(Filter.data("amount", eq(42))), cloudEvent -> {
+                        invocations.add(cloudEvent.getId());
+                        if (actionFails.get()) {
+                            throw actionFailure;
+                        }
+                    });
+            model.accept(List.of(eventWithAmount("1")));
+            InMemorySubscription.Hold hold = awaitHold(subscription);
+
+            // When the matcher gives up on the second event, and a third one arrives after that
+            model.accept(List.of(eventWithAmount("2")));
+            // The worker only parks once it has dealt with the matcher giving up
+            Awaitility.await().atMost(5, SECONDS).until(() -> Collections.frequency(reads, "2") == 3
+                    && workerThreads.workers.get(0).getState() == Thread.State.WAITING);
+            model.accept(List.of(eventWithAmount("3")));
+            InMemorySubscription.Hold holdAfterMatcherGaveUp = subscription.hold().orElseThrow();
+            int queuedWhileHeld = subscription.queued();
+            List<String> invocationsWhileHeld = List.copyOf(invocations);
+            actionFails.set(false);
+            secondEventUnreadable.set(false);
+            hold.recover();
+            model.waitUntilAllEventsProcessed(Duration.ofSeconds(5));
+
+            // Then
+            assertAll(
+                    () -> assertThat(holdAfterMatcherGaveUp).isSameAs(hold),
+                    () -> assertThat(hold.event().getId()).isEqualTo("1"),
+                    () -> assertThat(hold.stage()).isEqualTo(InMemorySubscription.Stage.HANDLING),
+                    () -> assertThat(hold.cause()).isSameAs(actionFailure),
+                    () -> assertThat(queuedWhileHeld).as("the held event and the two behind it are unsettled").isEqualTo(3),
+                    () -> assertThat(invocationsWhileHeld).containsExactly("1", "1", "1"),
+                    () -> assertThat(invocations).containsExactly("1", "1", "1", "1", "2", "3"),
+                    () -> assertThat(reads).containsExactly("1", "2", "2", "2", "2", "3")
+            );
+        }
+
+        @Test
+        @Timeout(value = 30, unit = SECONDS)
+        void a_recovery_while_the_matcher_retries_an_event_behind_the_hold_calls_the_held_action_before_that_event_can_be_held() {
+            // Given an action that fails until recovery, and a filter that can't read the third event and blocks on its first try
+            AtomicBoolean actionFails = new AtomicBoolean(true);
+            AtomicBoolean firstReadOfThirdEvent = new AtomicBoolean(true);
+            CountDownLatch entered = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            AtomicReference<InMemorySubscription> subscriptionRef = new AtomicReference<>();
+            List<String> reads = new CopyOnWriteArrayList<>();
+            List<String> invocations = new CopyOnWriteArrayList<>();
+            List<Boolean> holdPresentAtInvocation = new CopyOnWriteArrayList<>();
+            DataFieldReader jackson = new JacksonDataFieldReader();
+            model = new InMemorySubscriptionModel(RetryStrategy.retry().maxAttempts(3).backoff(Backoff.none()), (cloudEvent, path) -> {
+                reads.add(cloudEvent.getId());
+                if (cloudEvent.getId().equals("3")) {
+                    if (firstReadOfThirdEvent.getAndSet(false)) {
+                        entered.countDown();
+                        awaitLatch(release);
+                    }
+                    throw new IllegalStateException("unreadable");
+                }
+                return jackson.read(cloudEvent, path);
+            }, new ObservableWorkerThreads());
+            InMemorySubscription subscription = (InMemorySubscription) model.subscribe("recovery-during-matcher-retries",
+                    StreamSubscriptionFilter.filter(Filter.data("amount", eq(42))), cloudEvent -> {
+                        invocations.add(cloudEvent.getId());
+                        holdPresentAtInvocation.add(subscriptionRef.get().hold().isPresent());
+                        if (cloudEvent.getId().equals("1") && actionFails.get()) {
+                            throw new IllegalStateException("boom");
+                        }
+                    });
+            subscriptionRef.set(subscription);
+            model.accept(List.of(eventWithAmount("1")));
+            InMemorySubscription.Hold hold = awaitHold(subscription);
+            model.accept(List.of(eventWithAmount("2")));
+            model.accept(List.of(eventWithAmount("3")));
+            awaitLatch(entered);
+
+            // When the hold is recovered while the matcher is inside its first attempt on the third event
+            actionFails.set(false);
+            hold.recover();
+            release.countDown();
+            Awaitility.await().atMost(5, SECONDS).until(() -> subscription.hold().map(h -> h.event().getId().equals("3")).orElse(false));
+            InMemorySubscription.Hold holdOnThirdEvent = subscription.hold().orElseThrow();
+
+            // Then
+            assertAll(
+                    () -> assertThat(invocations).containsExactly("1", "1", "1", "1", "2"),
+                    () -> assertThat(holdPresentAtInvocation).containsExactly(false, false, false, false, false),
+                    () -> assertThat(holdOnThirdEvent).isNotSameAs(hold),
+                    () -> assertThat(holdOnThirdEvent.stage()).isEqualTo(InMemorySubscription.Stage.MATCHING),
+                    // One read in the round that the recovery stopped, then a fresh round of three attempts
+                    () -> assertThat(Collections.frequency(reads, "3")).isEqualTo(4)
+            );
+        }
+
+        @Test
+        @Timeout(value = 30, unit = SECONDS)
+        void a_recovery_during_the_last_matcher_attempt_on_an_event_behind_the_hold_calls_the_held_action_before_that_event_can_be_held() {
+            // Given no retries, an action that fails until recovery, and a filter that can't read the third event and blocks on its first try
+            AtomicBoolean actionFails = new AtomicBoolean(true);
+            AtomicBoolean firstReadOfThirdEvent = new AtomicBoolean(true);
+            CountDownLatch entered = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            AtomicReference<InMemorySubscription> subscriptionRef = new AtomicReference<>();
+            List<String> reads = new CopyOnWriteArrayList<>();
+            List<String> invocations = new CopyOnWriteArrayList<>();
+            List<Boolean> holdPresentAtInvocation = new CopyOnWriteArrayList<>();
+            DataFieldReader jackson = new JacksonDataFieldReader();
+            model = new InMemorySubscriptionModel(RetryStrategy.none(), (cloudEvent, path) -> {
+                reads.add(cloudEvent.getId());
+                if (cloudEvent.getId().equals("3")) {
+                    if (firstReadOfThirdEvent.getAndSet(false)) {
+                        entered.countDown();
+                        awaitLatch(release);
+                    }
+                    throw new IllegalStateException("unreadable");
+                }
+                return jackson.read(cloudEvent, path);
+            }, new ObservableWorkerThreads());
+            InMemorySubscription subscription = (InMemorySubscription) model.subscribe("recovery-during-last-matcher-attempt",
+                    StreamSubscriptionFilter.filter(Filter.data("amount", eq(42))), cloudEvent -> {
+                        invocations.add(cloudEvent.getId());
+                        holdPresentAtInvocation.add(subscriptionRef.get().hold().isPresent());
+                        if (cloudEvent.getId().equals("1") && actionFails.get()) {
+                            throw new IllegalStateException("boom");
+                        }
+                    });
+            subscriptionRef.set(subscription);
+            model.accept(List.of(eventWithAmount("1")));
+            InMemorySubscription.Hold hold = awaitHold(subscription);
+            model.accept(List.of(eventWithAmount("2")));
+            model.accept(List.of(eventWithAmount("3")));
+            awaitLatch(entered);
+
+            // When the hold is recovered while the matcher is inside its only attempt on the third event
+            actionFails.set(false);
+            hold.recover();
+            release.countDown();
+            Awaitility.await().atMost(5, SECONDS).until(() -> subscription.hold().map(h -> h.event().getId().equals("3")).orElse(false));
+            InMemorySubscription.Hold holdOnThirdEvent = subscription.hold().orElseThrow();
+
+            // Then
+            assertAll(
+                    () -> assertThat(invocations).containsExactly("1", "1", "2"),
+                    () -> assertThat(holdPresentAtInvocation).containsExactly(false, false, false),
+                    () -> assertThat(holdOnThirdEvent).isNotSameAs(hold),
+                    () -> assertThat(holdOnThirdEvent.stage()).isEqualTo(InMemorySubscription.Stage.MATCHING),
+                    // The attempt under way at the recovery holds nothing, and the fresh round makes its one attempt
+                    () -> assertThat(Collections.frequency(reads, "3")).isEqualTo(2)
+            );
+        }
+
+        private void awaitLatch(CountDownLatch latch) {
+            try {
+                assertThat(latch.await(5, SECONDS)).isTrue();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
+            }
         }
 
         @Test
@@ -549,6 +732,84 @@ public class InMemorySubscriptionModelTest {
 
         // Then
         assertThat(handled).containsExactlyElementsOf(ids);
+    }
+
+    @Test
+    @Timeout(value = 20, unit = SECONDS)
+    void a_write_committed_while_the_filter_is_matching_the_previous_one_is_handled_after_it() throws InterruptedException {
+        // Given
+        CountDownLatch parked = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        InMemorySubscriptionModel model = new InMemorySubscriptionModel(RetryStrategy.none(), parkingOn("e1", parked, release));
+        InMemoryEventStore eventStore = new InMemoryEventStore(model);
+        List<String> handled = new CopyOnWriteArrayList<>();
+        try {
+            model.subscribe("parking", StreamSubscriptionFilter.filter(Filter.data("amount", eq(42))), cloudEvent -> handled.add(cloudEvent.getId())).waitUntilStarted();
+            Thread writerOfE1 = new Thread(() -> eventStore.write("stream", List.of(eventWithAmount("e1"))));
+            writerOfE1.start();
+            assertThat(parked.await(5, SECONDS)).as("the filter is matching e1").isTrue();
+
+            // When
+            Thread writerOfE2 = new Thread(() -> eventStore.write("stream", List.of(eventWithAmount("e2"))));
+            writerOfE2.start();
+            writerOfE2.join(5_000);
+            boolean e2WrittenWhileE1Parked = !writerOfE2.isAlive();
+            release.countDown();
+            writerOfE1.join(5_000);
+            model.waitUntilAllEventsProcessed(Duration.ofSeconds(5));
+
+            // Then
+            assertAll(
+                    () -> assertThat(e2WrittenWhileE1Parked).as("the write of e2 returns while the filter is matching e1").isTrue(),
+                    () -> assertThat(handled).containsExactly("e1", "e2")
+            );
+        } finally {
+            release.countDown();
+            model.shutdown();
+        }
+    }
+
+    @Test
+    @Timeout(value = 20, unit = SECONDS)
+    void a_filter_that_hangs_holds_up_only_its_own_subscription() throws InterruptedException {
+        // Given
+        CountDownLatch parked = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        InMemorySubscriptionModel model = new InMemorySubscriptionModel(RetryStrategy.none(), parkingOn("e1", parked, release));
+        InMemoryEventStore eventStore = new InMemoryEventStore(model);
+        List<String> handledByX = new CopyOnWriteArrayList<>();
+        List<String> handledByY = new CopyOnWriteArrayList<>();
+        try {
+            model.subscribe("x", StreamSubscriptionFilter.filter(Filter.data("amount", eq(42))), cloudEvent -> handledByX.add(cloudEvent.getId())).waitUntilStarted();
+            model.subscribe("y", cloudEvent -> handledByY.add(cloudEvent.getId())).waitUntilStarted();
+
+            // When
+            new Thread(() -> eventStore.write("stream", List.of(eventWithAmount("e1")))).start();
+            assertThat(parked.await(5, SECONDS)).as("x's filter is matching e1").isTrue();
+            new Thread(() -> eventStore.write("stream", List.of(eventWithAmount("e2")))).start();
+
+            // Then
+            Awaitility.await().atMost(5, SECONDS).untilAsserted(() -> assertThat(handledByY).containsExactly("e1", "e2"));
+            assertAll(
+                    () -> assertThat(release.getCount()).as("x's filter still hangs on e1").isEqualTo(1),
+                    () -> assertThat(handledByX).isEmpty()
+            );
+        } finally {
+            release.countDown();
+            model.shutdown();
+        }
+    }
+
+    // Reads data fields with Jackson, but parks the read of the event with the given id until release
+    private static DataFieldReader parkingOn(String id, CountDownLatch parked, CountDownLatch release) {
+        DataFieldReader jackson = new JacksonDataFieldReader();
+        return (cloudEvent, path) -> {
+            if (cloudEvent.getId().equals(id)) {
+                parked.countDown();
+                awaitRelease(release);
+            }
+            return jackson.read(cloudEvent, path);
+        };
     }
 
     // Records what each worker it runs throws, and when one ends

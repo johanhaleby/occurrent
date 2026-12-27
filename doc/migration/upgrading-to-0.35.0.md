@@ -221,6 +221,9 @@ other sections compile fine and behave differently, so read them first.
   `InMemorySubscriptionModel` subscription whose retries give up keeps the event until you recover it, `isRunning(id)`
   answers `false` meanwhile, and `waitUntilAllEventsProcessed` throws. **Breaks the build** if you pass an
   `ExecutorService` to the constructor.
+- [An `InMemoryEventStore` listener gets the commits in the order they were stored](#an-inmemoryeventstore-listener-gets-the-commits-in-the-order-they-were-stored).
+  A write made while another thread runs the listener, or made by the listener, returns before the listener gets its
+  events, and the store logs an exception the listener throws for them. Compiles unchanged.
 - [The deprecated `accept(..)` on the projection feeds is removed](#the-deprecated-accept-on-the-projection-feeds-is-removed). Call `acceptAndWait(..)` instead, which
   `accept(..)` already forwarded to. `UpgradeToOccurrent_0_34` renames the calls, but only while the project still
   depends on 0.33.0 or 0.34.0. Breaks the build.
@@ -1361,8 +1364,10 @@ queueing events nobody handled, and `waitUntilAllEventsProcessed` returned norma
 
 ### What changes
 
-* When the retries give up, the subscription holds the event. It logs the failure once at `ERROR`, calls nothing more,
-  and the events admitted after the held one wait behind it in order. An event whose action throws `AttemptNotMade` is
+* When the retries give up, the subscription holds the event and logs the failure once at `ERROR`. A hold on the action
+  calls no action until it's recovered, but the filter still runs on the events admitted after the held one. Those the
+  filter rejects are dropped at once, and those it accepts wait behind the held one in order. A hold on the filter calls
+  nothing more, and every event admitted after it waits behind it. An event whose action throws `AttemptNotMade` is
   still dropped and logged at `DEBUG`.
 * `InMemorySubscription.hold()` returns the `Hold`, with `stage()` (`MATCHING` or `HANDLING`), `event()` and `cause()`.
   `subscribe(..)` is still declared to return `Subscription`, so cast it to `InMemorySubscription`.
@@ -6578,6 +6583,26 @@ What to do:
 5. Keep a `DataFieldReader` given to the store or to the push feed from calling the store or a subscription model. A call from the store's reader can deadlock, and a write to the store from the push feed's reader can make the write it runs inside throw.
 
 `InMemorySubscriptionModel`, and a subscription made directly on a `PushSubscriptionModel`, still handle only the events written while they run. See [#1599](https://github.com/johanhaleby/occurrent/issues/1599).
+
+## An `InMemoryEventStore` listener gets the commits in the order they were stored
+
+In 0.34.0 the listener given to `InMemoryEventStore` ran on the writing thread after the write had released the store's lock. Two threads that wrote at the same time could reach the listener in the opposite order of their positions, and could both be inside it at once. A `PushSubscriptionModel` fed with `new InMemoryEventStore(feed::accept)` could then hand stream version 2 to its handler before version 1. See [#1378](https://github.com/johanhaleby/occurrent/issues/1378).
+
+In 0.35.0 the listener gets one commit at a time, in the order the commits were stored, whether a stream write or a DCB append made them. A write that finds no other call of the listener running calls the listener on its own thread before it returns, as in 0.34.0. Two other writes behave differently:
+
+| Write | 0.34.0 | 0.35.0 |
+|---|---|---|
+| Made while another thread calls the listener | Calls the listener itself, at the same time | Returns at once. The thread already calling the listener calls it with this write's events after the commits stored before them |
+| Made by the listener, on the same store | Calls the listener again before the outer call returns | Returns at once. The listener gets its events after the outer call has returned |
+| One of the two above, with a listener that throws for its events | The write throws | The write returns. The store logs the exception at `ERROR` and goes on with the next commit |
+
+`InMemorySubscriptionModel` now runs each subscription's filter on that subscription's own thread, so a filter that blocks holds up only its own subscription. While a subscription holds an event whose action failed, the filter still runs on the events written meanwhile, and only those it accepts wait behind the held event. A filter that keeps throwing is called once less than in 0.34.0, since the writing thread no longer makes the first call.
+
+What to do:
+
+1. Replace a check that expects a handler's effect as soon as a write returns with a wait, for example with Awaitility, when other threads write at the same time or the write comes from a handler.
+2. Look for a handler exception of such a write in the log. The write that made the commit doesn't throw it.
+3. Make a handler that depends on the writing thread, for example through a `ThreadLocal` or a transaction bound to that thread, get what it needs from the event.
 
 ## A blocking catch-up waits for its live feed before it replays
 

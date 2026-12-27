@@ -30,19 +30,29 @@ import org.occurrent.eventstore.api.WriteCondition;
 import org.occurrent.eventstore.api.WriteConditionNotFulfilledException;
 import org.occurrent.eventstore.api.WriteResult;
 import org.occurrent.eventstore.api.blocking.EventStore;
+import org.occurrent.eventstore.api.blocking.internal.CommitNotification;
+import org.occurrent.eventstore.api.dcb.DcbAppendCondition;
+import org.occurrent.eventstore.api.dcb.DcbCriteria;
 import org.occurrent.filter.Filter;
 
+import java.io.IOException;
 import java.net.URI;
 import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.time.ZoneOffset.UTC;
+import static java.util.concurrent.TimeUnit.SECONDS;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.occurrent.condition.Condition.eq;
@@ -185,6 +195,304 @@ public class InMemoryEventStoreTest {
     }
 
     @Nested
+    @Timeout(30)
+    @DisplayName("listener delivery when commits contend")
+    class ListenerDeliveryWhenCommitsContend {
+        private ExecutorService executor;
+
+        @BeforeEach
+        void create_executor() {
+            executor = Executors.newCachedThreadPool();
+        }
+
+        @AfterEach
+        void shutdown_executor() {
+            executor.shutdownNow();
+        }
+
+        @Test
+        void a_write_to_the_same_stream_returns_while_the_listener_is_still_busy_with_the_earlier_commit() throws Exception {
+            // When
+            GatedRun run = commitWhileTheFirstDeliveryIsParked(STREAM_WRITE, STREAM_WRITE_ON_ANY_VERSION);
+
+            // Then
+            assertThat(run.secondCommitOutcome()).isNull();
+        }
+
+        @Test
+        void a_write_to_the_same_stream_is_delivered_after_the_earlier_commit_even_though_it_returned_first() throws Exception {
+            // When
+            GatedRun run = commitWhileTheFirstDeliveryIsParked(STREAM_WRITE, STREAM_WRITE_ON_ANY_VERSION);
+
+            // Then
+            assertThat(run.listener().delivered).containsExactly("e1", "e2");
+        }
+
+        @Test
+        void a_write_to_another_stream_is_delivered_after_the_earlier_stream_write_even_though_it_returned_first() throws Exception {
+            // When
+            GatedRun run = commitWhileTheFirstDeliveryIsParked(STREAM_WRITE, STREAM_WRITE_TO_ANOTHER_STREAM);
+
+            // Then
+            assertReturnedFirstAndWasDeliveredSecond(run);
+        }
+
+        @Test
+        void an_unconditional_dcb_append_is_delivered_after_the_earlier_unconditional_dcb_append_even_though_it_returned_first() throws Exception {
+            // When
+            GatedRun run = commitWhileTheFirstDeliveryIsParked(DCB_APPEND, DCB_APPEND);
+
+            // Then
+            assertReturnedFirstAndWasDeliveredSecond(run);
+        }
+
+        @Test
+        void a_conditional_dcb_append_is_delivered_after_the_earlier_conditional_dcb_append_even_though_it_returned_first() throws Exception {
+            // When
+            GatedRun run = commitWhileTheFirstDeliveryIsParked(DCB_CONDITIONAL_APPEND, DCB_CONDITIONAL_APPEND);
+
+            // Then
+            assertReturnedFirstAndWasDeliveredSecond(run);
+        }
+
+        @Test
+        void a_dcb_append_is_delivered_after_the_earlier_stream_write_even_though_it_returned_first() throws Exception {
+            // When
+            GatedRun run = commitWhileTheFirstDeliveryIsParked(STREAM_WRITE, DCB_APPEND);
+
+            // Then
+            assertReturnedFirstAndWasDeliveredSecond(run);
+        }
+
+        @Test
+        void a_stream_write_is_delivered_after_the_earlier_dcb_append_even_though_it_returned_first() throws Exception {
+            // When
+            GatedRun run = commitWhileTheFirstDeliveryIsParked(DCB_APPEND, STREAM_WRITE);
+
+            // Then
+            assertReturnedFirstAndWasDeliveredSecond(run);
+        }
+
+        private static void assertReturnedFirstAndWasDeliveredSecond(GatedRun run) {
+            assertAll(
+                    () -> assertThat(run.secondCommitOutcome()).isNull(),
+                    () -> assertThat(run.listener().delivered).containsExactly("e1", "e2")
+            );
+        }
+
+        @Test
+        void the_listener_is_never_called_by_two_threads_at_once() throws Exception {
+            // When
+            GatedRun run = commitWhileTheFirstDeliveryIsParked(STREAM_WRITE, STREAM_WRITE_ON_ANY_VERSION);
+
+            // Then
+            assertThat(run.listener().mostCallsInsideAtOnce.get()).isEqualTo(1);
+        }
+
+        @Test
+        void an_announcement_reaches_the_listener_at_once_on_the_announcing_thread_while_a_delivery_is_parked() throws Exception {
+            // Given
+            GatedListener listener = new GatedListener("e1");
+            InMemoryEventStore store = new InMemoryEventStore(listener);
+            CloudEvent e1 = event("e1");
+            Future<?> firstCommit = executor.submit(() -> STREAM_WRITE.commit(store, e1));
+            List<Thread> announcingThreads;
+            try {
+                assertThat(listener.parked.await(10, SECONDS)).as("the first delivery parks").isTrue();
+
+                // When
+                store.announceToListener();
+                announcingThreads = List.copyOf(listener.announcementThreads);
+            } finally {
+                listener.release();
+                firstCommit.get(10, SECONDS);
+            }
+
+            // Then
+            assertThat(announcingThreads).containsExactly(Thread.currentThread());
+        }
+
+        private GatedRun commitWhileTheFirstDeliveryIsParked(StoreCommit first, StoreCommit second) throws Exception {
+            GatedListener listener = new GatedListener("e1");
+            InMemoryEventStore store = new InMemoryEventStore(listener);
+            CloudEvent e1 = event("e1");
+            CloudEvent e2 = event("e2");
+            Future<?> firstCommit = executor.submit(() -> first.commit(store, e1));
+            Throwable secondCommitOutcome;
+            try {
+                assertThat(listener.parked.await(10, SECONDS)).as("the first delivery parks").isTrue();
+                Future<?> secondCommit = executor.submit(() -> second.commit(store, e2));
+                secondCommitOutcome = catchThrowable(() -> secondCommit.get(10, SECONDS));
+            } finally {
+                listener.release();
+                firstCommit.get(10, SECONDS);
+            }
+            return new GatedRun(listener, secondCommitOutcome);
+        }
+    }
+
+    @Nested
+    @Timeout(30)
+    @DisplayName("listener writing to the store it listens to")
+    class ListenerWritingToTheStoreItListensTo {
+
+        @Test
+        void a_dcb_append_the_listener_makes_is_delivered_once_after_the_call_that_made_it_has_returned() {
+            // Given
+            List<String> markers = new CopyOnWriteArrayList<>();
+            InMemoryEventStore store = storeWhoseListenerCommitsE2WhenGivenE1(DCB_APPEND, markers);
+
+            // When
+            STREAM_WRITE.commit(store, event("e1"));
+
+            // Then
+            assertThat(markers).containsExactly("start e1", "end e1", "start e2", "end e2");
+        }
+
+        @Test
+        void a_stream_write_the_listener_makes_is_delivered_once_after_the_call_that_made_it_has_returned() {
+            // Given
+            List<String> markers = new CopyOnWriteArrayList<>();
+            InMemoryEventStore store = storeWhoseListenerCommitsE2WhenGivenE1(STREAM_WRITE, markers);
+
+            // When
+            STREAM_WRITE.commit(store, event("e1"));
+
+            // Then
+            assertThat(markers).containsExactly("start e1", "end e1", "start e2", "end e2");
+        }
+
+        @Test
+        void a_dcb_append_the_listener_makes_is_stored() {
+            // Given
+            InMemoryEventStore store = storeWhoseListenerCommitsE2WhenGivenE1(DCB_APPEND, new CopyOnWriteArrayList<>());
+
+            // When
+            STREAM_WRITE.commit(store, event("e1"));
+
+            // Then
+            assertThat(store.query(Filter.all()).map(CloudEvent::getId)).containsExactlyInAnyOrder("e1", "e2");
+        }
+
+        @Test
+        void a_stream_write_the_listener_makes_is_stored() {
+            // Given
+            InMemoryEventStore store = storeWhoseListenerCommitsE2WhenGivenE1(STREAM_WRITE, new CopyOnWriteArrayList<>());
+
+            // When
+            STREAM_WRITE.commit(store, event("e1"));
+
+            // Then
+            assertThat(store.query(Filter.all()).map(CloudEvent::getId)).containsExactlyInAnyOrder("e1", "e2");
+        }
+
+        private InMemoryEventStore storeWhoseListenerCommitsE2WhenGivenE1(StoreCommit reentrantCommit, List<String> markers) {
+            CloudEvent e2 = event("e2");
+            AtomicReference<InMemoryEventStore> store = new AtomicReference<>();
+            store.set(new InMemoryEventStore(events -> {
+                String ids = events.stream().map(CloudEvent::getId).collect(Collectors.joining(","));
+                markers.add("start " + ids);
+                if (ids.equals("e1")) {
+                    reentrantCommit.commit(store.get(), e2);
+                }
+                markers.add("end " + ids);
+            }));
+            return store.get();
+        }
+    }
+
+    @Nested
+    @Timeout(30)
+    @DisplayName("listener on an uncontended store")
+    class ListenerOnAnUncontendedStore {
+
+        @Test
+        void a_stream_write_whose_listener_throws_throws_the_listeners_exception() {
+            assertCommitThrowsTheListenersException(STREAM_WRITE);
+        }
+
+        @Test
+        void a_dcb_append_whose_listener_throws_throws_the_listeners_exception() {
+            assertCommitThrowsTheListenersException(DCB_APPEND);
+        }
+
+        @Test
+        void a_stream_write_whose_condition_fails_calls_the_listener_for_nothing() {
+            assertRejectedCommitCallsTheListenerForNothing(store -> store.write("s", WriteCondition.streamVersionEq(0), List.of(event("e3"))));
+        }
+
+        @Test
+        void a_dcb_append_whose_condition_fails_calls_the_listener_for_nothing() {
+            assertRejectedCommitCallsTheListenerForNothing(store -> store.append(List.of(event("e3")), DcbAppendCondition.failIfEventsMatch(DcbCriteria.types(EVENT_TYPE))));
+        }
+
+        @Test
+        void an_empty_dcb_append_calls_the_listener_for_nothing() {
+            assertRejectedCommitCallsTheListenerForNothing(store -> store.append(List.of()));
+        }
+
+        @Test
+        void a_commit_made_after_the_listener_threw_an_undeclared_checked_exception_is_still_delivered() {
+            // Given a listener that throws a checked exception, without declaring it, on the first commit
+            List<String> delivered = new CopyOnWriteArrayList<>();
+            InMemoryEventStore store = new InMemoryEventStore(events -> events.forEach(e -> {
+                if (e.getId().equals("e1")) {
+                    throw sneakyThrow(new IOException("listener boom"));
+                }
+                delivered.add(e.getId());
+            }));
+            // Whether the first write passes the exception on is not what this test is about
+            catchThrowable(() -> STREAM_WRITE.commit(store, event("e1")));
+
+            // When
+            Throwable thrownByLaterWrite = catchThrowable(() -> STREAM_WRITE.commit(store, event("e2")));
+
+            // Then
+            assertAll(
+                    () -> assertThat(thrownByLaterWrite).as("the later write returns normally").isNull(),
+                    () -> assertThat(delivered).as("events delivered to the listener after it threw").containsExactly("e2")
+            );
+        }
+
+        @SuppressWarnings("unchecked")
+        private static <T extends Throwable> RuntimeException sneakyThrow(Throwable throwable) throws T {
+            throw (T) throwable;
+        }
+
+        private static void assertCommitThrowsTheListenersException(StoreCommit commit) {
+            // Given
+            RuntimeException listenerFailure = new IllegalStateException("listener boom");
+            InMemoryEventStore store = new InMemoryEventStore(events -> {
+                throw listenerFailure;
+            });
+
+            // When
+            Throwable thrown = catchThrowable(() -> commit.commit(store, event("e1")));
+
+            // Then
+            assertThat(thrown).isSameAs(listenerFailure);
+        }
+
+        private static void assertRejectedCommitCallsTheListenerForNothing(Consumer<InMemoryEventStore> rejectedCommit) {
+            // Given
+            List<String> delivered = new CopyOnWriteArrayList<>();
+            InMemoryEventStore store = new InMemoryEventStore(events -> events.forEach(e -> delivered.add(e.getId())));
+            STREAM_WRITE.commit(store, event("e1"));
+            DCB_APPEND.commit(store, event("e2"));
+            delivered.clear();
+
+            // When
+            Throwable thrown = catchThrowable(() -> rejectedCommit.accept(store));
+
+            // Then
+            assertAll(
+                    () -> assertThat(thrown).isNotNull(),
+                    () -> assertThat(delivered).isEmpty()
+            );
+        }
+    }
+
+    @Nested
     @DisplayName("write condition")
     class WriteConditionTest {
 
@@ -278,6 +586,77 @@ public class InMemoryEventStoreTest {
             List<CloudEvent> finalResult = inMemoryEventStore.query(Filter.all(), 0, Integer.MAX_VALUE, SortBy.natural(DESCENDING)).collect(Collectors.toList());
             assertThat(finalResult).hasSize(numberOfWrites);
         }
+    }
+
+    @FunctionalInterface
+    interface StoreCommit {
+        void commit(InMemoryEventStore store, CloudEvent event);
+    }
+
+    private static final String EVENT_TYPE = "name-defined";
+
+    private static final StoreCommit STREAM_WRITE = (store, event) -> store.write("s", List.of(event));
+    private static final StoreCommit STREAM_WRITE_ON_ANY_VERSION = (store, event) -> store.write("s", WriteCondition.anyStreamVersion(), List.of(event));
+    private static final StoreCommit STREAM_WRITE_TO_ANOTHER_STREAM = (store, event) -> store.write("t", WriteCondition.anyStreamVersion(), List.of(event));
+    private static final StoreCommit DCB_APPEND = (store, event) -> store.append(List.of(event));
+    private static final StoreCommit DCB_CONDITIONAL_APPEND = (store, event) -> store.append(List.of(event), DcbAppendCondition.failIfEventsMatch(DcbCriteria.types("never-written")));
+
+    private static CloudEvent event(String id) {
+        return CloudEventBuilder.v1()
+                .withId(id)
+                .withSource(NAME_SOURCE)
+                .withType(EVENT_TYPE)
+                .withTime(OffsetDateTime.of(2026, 1, 1, 0, 0, 0, 0, UTC))
+                .withData("{}".getBytes(UTF_8))
+                .build();
+    }
+
+    // Parks the call that delivers the gated event until released, and records each event once its call goes on
+    private static final class GatedListener implements Consumer<List<CloudEvent>> {
+        private final String gatedEventId;
+        private final CountDownLatch parked = new CountDownLatch(1);
+        private final CountDownLatch released = new CountDownLatch(1);
+        private final List<String> delivered = new CopyOnWriteArrayList<>();
+        private final List<Thread> announcementThreads = new CopyOnWriteArrayList<>();
+        private final AtomicInteger callsInside = new AtomicInteger();
+        private final AtomicInteger mostCallsInsideAtOnce = new AtomicInteger();
+
+        private GatedListener(String gatedEventId) {
+            this.gatedEventId = gatedEventId;
+        }
+
+        @Override
+        public void accept(List<CloudEvent> events) {
+            mostCallsInsideAtOnce.accumulateAndGet(callsInside.incrementAndGet(), Math::max);
+            try {
+                if (events instanceof CommitNotification notification && notification.isAnnouncement()) {
+                    announcementThreads.add(Thread.currentThread());
+                    return;
+                }
+                if (events.stream().anyMatch(e -> e.getId().equals(gatedEventId))) {
+                    parked.countDown();
+                    awaitRelease();
+                }
+                events.forEach(e -> delivered.add(e.getId()));
+            } finally {
+                callsInside.decrementAndGet();
+            }
+        }
+
+        private void awaitRelease() {
+            try {
+                released.await(10, SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        private void release() {
+            released.countDown();
+        }
+    }
+
+    private record GatedRun(GatedListener listener, Throwable secondCommitOutcome) {
     }
 
     private void unconditionallyPersist(EventStore inMemoryEventStore, String eventStreamId, DomainEvent event) {
