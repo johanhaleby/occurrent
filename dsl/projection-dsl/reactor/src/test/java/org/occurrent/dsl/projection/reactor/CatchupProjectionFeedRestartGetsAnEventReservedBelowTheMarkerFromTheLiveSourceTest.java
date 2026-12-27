@@ -63,8 +63,9 @@ import static org.occurrent.mongodb.timerepresentation.TimeRepresentation.RFC_33
 /**
  * Checks the restart contract that the {@link CatchupProjectionFeed} class javadoc states, on MongoDB. An append
  * reserves a position before the previous catch-up reads the head of the store and commits after that catch-up has
- * stored its marker, so the marker covers the position. The restart gets the event because the feeder delivers it
- * again. Every start is a fresh feed over the same store and marker storage, which is what a restart is.
+ * stored its marker, so the marker covers the position. The restarted catch-up doesn't apply the event. The restart
+ * gets it because the feeder delivers it again. Every start is a fresh feed over the same store and marker storage,
+ * which is what a restart is.
  */
 @Testcontainers
 @Timeout(60)
@@ -117,9 +118,11 @@ class CatchupProjectionFeedRestartGetsAnEventReservedBelowTheMarkerFromTheLiveSo
 
         List<String> folded = new CopyOnWriteArrayList<>();
         CatchupProjectionFeed<Counted> restarted = feed(folded);
+        restarted.catchUp().block(TIMEOUT);
+        assertThat(folded).as("the events applied by the restarted catch-up, before the live copy").doesNotContain("held");
+
         // A broker that keeps the backlog of a consumer that was offline delivers the held event again
         CompletableFuture<Void> redelivery = restarted.acceptAndWait(new Counted("held")).toFuture();
-        restarted.catchUp().block(TIMEOUT);
 
         assertThat(redelivery).succeedsWithin(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         assertThat(folded).containsExactly("held");
