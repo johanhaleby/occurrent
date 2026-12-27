@@ -222,18 +222,20 @@ class OccurrentPropertiesTest {
     class Resolving_restart_on_change_stream_history_lost {
 
         @Test
-        void defaults_to_true_when_neither_is_set() {
-            assertThat(resolveRestartOnChangeStreamHistoryLost(null, null)).isTrue();
+        void defaults_to_false_when_neither_is_set() {
+            assertThat(resolveRestartOnChangeStreamHistoryLost(null, null)).isFalse();
         }
 
         @Test
         void uses_the_new_key_when_only_it_is_set() {
             assertThat(resolveRestartOnChangeStreamHistoryLost(null, false)).isFalse();
+            assertThat(resolveRestartOnChangeStreamHistoryLost(null, true)).isTrue();
         }
 
         @Test
         void uses_the_deprecated_key_when_only_it_is_set() {
             assertThat(resolveRestartOnChangeStreamHistoryLost(false, null)).isFalse();
+            assertThat(resolveRestartOnChangeStreamHistoryLost(true, null)).isTrue();
         }
 
         @Test
@@ -324,7 +326,7 @@ class OccurrentPropertiesTest {
             assertThat(eventStore.getCollection()).isEqualTo("events");
             assertThat(eventStore.getTimeRepresentation()).isEqualTo(TimeRepresentation.DATE);
             assertThat(subscription.getCollection()).isEqualTo("subscriptions");
-            assertThat(subscription.isRestartOnChangeStreamHistoryLost()).isTrue();
+            assertThat(subscription.isRestartOnChangeStreamHistoryLost()).isFalse();
         }
     }
 

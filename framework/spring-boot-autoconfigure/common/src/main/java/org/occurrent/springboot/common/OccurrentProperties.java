@@ -369,7 +369,7 @@ public class OccurrentProperties {
          * If there’s not enough history available in the MongoDB oplog to resume a subscription created from a SpringMongoSubscriptionModel, you can configure it to restart the subscription from the current time automatically.
          * This matters whenever a subscription opens its change stream from a position the oplog no longer holds. That happens when an application is restarted with subscriptions configured to start from such a position,
          * and when a subscription is resumed, or its change stream is restarted, after it has been paused or disconnected for longer than the oplog keeps history.
-         * It’s enabled by default even though it might not be 100% safe
+         * It’s disabled by default because it might not be 100% safe
          * (meaning that you can miss some events when the subscription is restarted). It’s not 100% safe if you run subscriptions in a different process than the event store, and you have lots of writes happening to the event store.
          * It’s safe if you run the subscription in the same process as the writes to the event store if you make sure that the subscription is started before you accept writes to the event store on startup.
          * <p>
@@ -541,13 +541,13 @@ public class OccurrentProperties {
          * <p>
          * A subscription that a catch-up subscription runs doesn't read this property. When its resume token is gone, a running subscription is paused and resuming it throws {@code CatchupCannotResumeException}, and on the blocking stack a subscribe from that token throws it straight away. Both starters run every subscription through a catch-up subscription unless they compose none. The blocking starter composes none when {@code occurrent.event-store.capabilities} contains neither {@code STREAM} nor {@code DCB} with a {@code DcbEventStore} in the context. The reactive starter composes none when it has no DCB store to use and no stream store to use. It uses a DCB store when the capabilities contain {@code DCB} and the context has one, and a stream store when the capabilities contain {@code STREAM} and the store writes positions. This property applies only to the subscriptions those two compositions run.
          *
-         * @return The resolved value, {@code true} when neither property is set.
+         * @return The resolved value, {@code false} when neither property is set.
          * @throws IllegalStateException if both properties are set and contradict each other
          */
         public boolean resolveRestartOnChangeStreamHistoryLost() {
             Boolean mongodbValue = mongodb.getRestartOnChangeStreamHistoryLost();
             if (restartOnChangeStreamHistoryLost == null) {
-                return mongodbValue == null || mongodbValue;
+                return mongodbValue != null && mongodbValue;
             } else if (mongodbValue != null && !mongodbValue.equals(restartOnChangeStreamHistoryLost)) {
                 throw new IllegalStateException(
                         "occurrent.subscription.mongodb.restart-on-change-stream-history-lost is " + mongodbValue + " but the deprecated "
@@ -618,10 +618,10 @@ public class OccurrentProperties {
             /**
              * If there’s not enough history available in the MongoDB oplog to resume a subscription created from a
              * SpringMongoSubscriptionModel, you can configure it to restart the subscription from the current time
-             * automatically. Defaults to {@code true}. In the blocking starter, a {@code DurableSubscriptionModel}
-             * stores that time before the restart, so while MongoDB's reply to {@code ping} has no operation time a
-             * subscription it stores checkpoints for is not restarted, and the restart is tried again as the
-             * {@code RetryStrategy} says. See
+             * automatically. Defaults to {@code false}, so such a subscription fails instead. When it's {@code true},
+             * the blocking starter's {@code DurableSubscriptionModel} stores that time before the restart, so while
+             * MongoDB's reply to {@code ping} has no operation time a subscription it stores checkpoints for is not
+             * restarted, and the restart is tried again as the {@code RetryStrategy} says. See
              * {@link SubscriptionProperties#resolveRestartOnChangeStreamHistoryLost()}.
              * <p>
              * A subscription that a catch-up subscription runs doesn't read this property. When its resume token is gone, a running subscription is paused and resuming it throws {@code CatchupCannotResumeException}, and on the blocking stack a subscribe from that token throws it straight away. Both starters run every subscription through a catch-up subscription unless they compose none. The blocking starter composes none when {@code occurrent.event-store.capabilities} contains neither {@code STREAM} nor {@code DCB} with a {@code DcbEventStore} in the context. The reactive starter composes none when it has no DCB store to use and no stream store to use. It uses a DCB store when the capabilities contain {@code DCB} and the context has one, and a stream store when the capabilities contain {@code STREAM} and the store writes positions. This property applies only to the subscriptions those two compositions run.

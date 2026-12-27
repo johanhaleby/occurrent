@@ -157,7 +157,7 @@ class OccurrentMongoAutoConfigurationCharacterizationTest {
                         "occurrent.event-store.mongodb.collection=events-v3",
                         "occurrent.event-store.mongodb.time-representation=RFC_3339_STRING",
                         "occurrent.subscription.mongodb.collection=subscriptions-v3",
-                        "occurrent.subscription.mongodb.restart-on-change-stream-history-lost=false")
+                        "occurrent.subscription.mongodb.restart-on-change-stream-history-lost=true")
                 .run(context -> {
                     assertThat(context).hasNotFailed();
                     OccurrentProperties properties = context.getBean(OccurrentProperties.class);
@@ -165,7 +165,7 @@ class OccurrentMongoAutoConfigurationCharacterizationTest {
                     assertThat(properties.getEventStore().resolveCollection()).isEqualTo("events-v3");
                     assertThat(properties.getEventStore().resolveTimeRepresentation()).isEqualTo(TimeRepresentation.RFC_3339_STRING);
                     assertThat(properties.getSubscription().resolveCollection()).isEqualTo("subscriptions-v3");
-                    assertThat(properties.getSubscription().resolveRestartOnChangeStreamHistoryLost()).isFalse();
+                    assertThat(properties.getSubscription().resolveRestartOnChangeStreamHistoryLost()).isTrue();
                 });
     }
 
