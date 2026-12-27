@@ -72,6 +72,13 @@ import java.util.function.LongConsumer;
  * live, a call errors when the live events taken in and not yet folded, the one being folded included, reach
  * {@link CatchupThenLiveOptions#maxBufferedEvents()}.
  * <p>
+ * A catch-up that resumes after a stored marker replays only the events at positions above it. When an earlier catch-up
+ * reads the head of the store, an append that has reserved a position at or below that head can still be in flight. If
+ * that append commits after the earlier catch-up's replay has read the store, no restart that resumes after the marker
+ * returns its events, and they reach the feed only through the feeder. So the feeder must deliver again what was published while the feed was down,
+ * as a broker queue that keeps an offline consumer's backlog does. See the "Why H is safe to resume after" section of
+ * <a href="https://github.com/johanhaleby/occurrent/blob/main/doc/architecture/decisions/0179-a-catch-up-marker-means-done-on-blocking-and-a-resume-position-on-reactor.md">ADR 179</a>.
+ * <p>
  * A listener whose {@link Mono} errors, or completes with {@link RoutingOutcome#DEFERRED}, does not acknowledge the
  * message and has the broker deliver it again, as {@link RoutingOutcome.Disposition#HOLD} describes. Not acknowledging
  * is not enough on its own.
@@ -638,7 +645,8 @@ public final class CatchupProjectionFeed<E> {
     /**
      * Records that whatever feeds this feed is in place, so every event published from now on reaches it. A feeder you
      * write yourself, such as a broker listener or an HTTP endpoint, calls it once, as soon as it is ready to receive
-     * events. Calling it again does nothing, until a {@link #catchUp()} has been let through to read the store. From
+     * events. It must also deliver again what was published while the feed was down, as the class javadoc explains.
+     * Calling this method again does nothing, until a {@link #catchUp()} has been let through to read the store. From
      * then on every call throws an {@link IllegalStateException}, because an event stored after that read and fed only
      * by the feeder making the call would reach neither the catch-up nor this feed. So every feeder makes its call
      * before the catch-up starts. A feed that a {@link DomainEventFeed} registers shares that
