@@ -268,6 +268,7 @@ public class InMemorySubscription implements Subscription, UnsettledWorkSubscrip
         while (true) {
             CloudEvent next;
             boolean actionDue;
+            @Nullable Hold behind;
             synchronized (lock) {
                 while (!cancelled && !isActionDue() && !isMatcherDue()) {
                     try {
@@ -282,11 +283,12 @@ public class InMemorySubscription implements Subscription, UnsettledWorkSubscrip
                 // The action goes first, so with no hold the matcher runs only once every accepted event was handled
                 actionDue = isActionDue();
                 next = actionDue ? matched.getFirst() : admitted.getFirst();
+                behind = hold;
             }
             if (actionDue) {
                 handle(next);
             } else {
-                match(next);
+                match(next, behind);
             }
         }
     }
@@ -302,8 +304,10 @@ public class InMemorySubscription implements Subscription, UnsettledWorkSubscrip
         return !admitted.isEmpty() && !matcherGaveUpWhileHeld && (hold == null || hold.stage == Stage.HANDLING);
     }
 
-    private void match(CloudEvent next) {
-        Outcome<Boolean> outcome = executeReportingOutcome(__ -> recordingFailure(() -> matcher.test(next)), this::stillWanted, retryStrategy);
+    // "behind" is the hold on the action this match started behind, or null. Once that hold is recovered the match
+    // stops at its next retry, so the held event's action runs before this event can be held.
+    private void match(CloudEvent next, @Nullable Hold behind) {
+        Outcome<Boolean> outcome = executeReportingOutcome(__ -> recordingFailure(() -> matcher.test(next)), () -> stillBehind(behind), retryStrategy);
         switch (outcome) {
             case Outcome.Returned<Boolean> returned -> {
                 warnIfHookFailed(next, returned.afterRetryHookFailure());
@@ -313,16 +317,35 @@ public class InMemorySubscription implements Subscription, UnsettledWorkSubscrip
                     settle(admitted);
                 }
             }
-            case Outcome.Withdrawn<Boolean> withdrawn -> matcherGaveUp(next, withdrawn.withdrawal());
-            case Outcome.GaveUp<Boolean> gaveUp -> matcherGaveUp(next, gaveUp.cause());
-            case Outcome.Stopped<Boolean> stopped -> {
+            case Outcome.Withdrawn<Boolean> withdrawn -> matcherGaveUp(next, behind, withdrawn.withdrawal());
+            case Outcome.GaveUp<Boolean> gaveUp -> matcherGaveUp(next, behind, gaveUp.cause());
+            case Outcome.Stopped<Boolean> stopped -> matchAgainLater();
+        }
+    }
+
+    private boolean stillBehind(@Nullable Hold behind) {
+        synchronized (lock) {
+            return !cancelled && hold == behind;
+        }
+    }
+
+    // The event stays first among those the matcher has not answered, so it is matched again in its place
+    private void matchAgainLater() {
+        synchronized (lock) {
+            if (!cancelled) {
+                retryCause = null;
             }
         }
     }
 
-    private void matcherGaveUp(CloudEvent next, Throwable cause) {
+    private void matcherGaveUp(CloudEvent next, @Nullable Hold behind, Throwable cause) {
         synchronized (lock) {
             if (cancelled) {
+                return;
+            }
+            if (hold != behind) {
+                // The hold this match started behind was recovered during its last attempt, so the event is matched again instead
+                retryCause = null;
                 return;
             }
             if (hold != null) {
