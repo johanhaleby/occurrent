@@ -284,6 +284,10 @@ other sections compile fine and behave differently, so read them first.
   On a server that sends no operation time, a `NativeMongoSubscriptionModel` or `SpringMongoSubscriptionModel`
   subscription at the present reads the change stream once to record its position, and `waitUntilStarted(..)` and
   `start(true)` throw `UnsupportedStartAtException` when that read gives none. Compiles unchanged.
+- [The Spring Boot starters stop restarting a subscription whose history is lost](#the-spring-boot-starters-stop-restarting-a-subscription-whose-history-is-lost).
+  `occurrent.subscription.mongodb.restart-on-change-stream-history-lost` now defaults to `false`, so a subscription
+  whose history MongoDB no longer has fails instead of restarting from the current time. Set it to `true` for the
+  0.34.0 default. Compiles unchanged.
 - [A MongoDB subscription whose history is lost is refused when restarts are off](#a-mongodb-subscription-whose-history-is-lost-is-refused-when-restarts-are-off).
   When MongoDB reports lost history and all listeners asked about the loss return normally without taking over,
   or none is asked, the blocking models use `restartSubscriptionsOnChangeStreamHistoryLost`. With it off,
@@ -3954,7 +3958,7 @@ but they are not owed.
 A MongoDB subscription continues from a resume token, a position in the oplog, which is MongoDB's log of recent writes.
 When a subscription has been stopped or paused for longer than the oplog keeps its writes, the token is older than the
 oldest entry and MongoDB can't resume from it. Before 0.35.0 the Spring Boot starters then restarted the subscription
-from now, since `restart-on-change-stream-history-lost` defaults to `true`, and every event committed between the
+from now, since `restart-on-change-stream-history-lost` defaulted to `true`, and every event committed between the
 token and the restart was never delivered. A subscription that a catch-up subscription runs now stops instead.
 
 ### Who is affected
@@ -4698,11 +4702,11 @@ application doesn't start. With `startupMode = BACKGROUND`, and on the reactor s
 error in the log that names it. See the [recovery runbook](../runbooks/mongodb-subscription-refused-rewind.md).
 A handler at `NOW` with `resumeBehavior = SAME_AS_START_AT` stores no checkpoint on the blocking starter, and doesn't
 read the one it stores on the reactive starter, so it is paused with an error in the log, and the next start of the
-application reads a new position. Without a catch-up subscription, the
-MongoDB subscription model restarts the handler from now when
-`occurrent.subscription.mongodb.restart-on-change-stream-history-lost` is `true`, its default, and the events written
-between that position and the restart are never delivered. With it set to `false` the subscription ends with an error
-in the log.
+application reads a new position. Without a catch-up subscription,
+`occurrent.subscription.mongodb.restart-on-change-stream-history-lost` decides what happens. With `false`, its default,
+[the subscription fails](#the-spring-boot-starters-stop-restarting-a-subscription-whose-history-is-lost). With `true`
+the MongoDB subscription model restarts the handler from now, and the events written between that position and the
+restart are never delivered.
 
 The starter reads where the event store is from the event store bean as soon as that bean is created. A Mockito mock
 returns `null` from `openCatchupReadScope`, so a context with one fails to start with an `IllegalStateException` that
@@ -5726,6 +5730,49 @@ A start at the present can skip events the subscription still needs to handle.
 If you need to replay from the beginning, follow the
 [recovery runbook](../runbooks/mongodb-subscription-refused-rewind.md).
 
+## The Spring Boot starters stop restarting a subscription whose history is lost
+
+`occurrent.subscription.mongodb.restart-on-change-stream-history-lost` now defaults to `false` in the blocking and the
+reactive Spring Boot starter. In 0.34.0 it defaulted to `true`, so a subscription whose position had fallen out of the
+oplog restarted from the current time, and the events committed in between were never delivered. With the new default
+the subscription fails instead. A subscription model you build yourself keeps the default it had.
+
+### Who is affected
+
+Applications that don't set the property, or its deprecated form
+`occurrent.subscription.restart-on-change-stream-history-lost`, and have a subscription that the starter runs without a
+catch-up subscription. With the default store capabilities every annotated subscription runs through a catch-up, which
+doesn't read the property, see
+[A subscription whose resume token is gone stops instead of restarting from now](#a-subscription-whose-resume-token-is-gone-stops-instead-of-restarting-from-now).
+
+### What changes
+
+| Starter | Exception |
+|---|---|
+| Blocking | [`StartPositionLostException`](#a-blocking-mongodb-subscription-refused-for-lost-history-throws-startpositionlostexception) |
+| Reactive | [`HistoryLostException`](#a-reactor-mongodb-subscription-whose-history-is-lost-fails-with-historylostexception) |
+
+When the history is already gone as the application starts, the outcome depends on `startupMode`:
+
+* With `startupMode = WAIT_UNTIL_STARTED`, or with `startupMode` unset on a subscription that starts at `NOW` or
+  `DEFAULT`, the application fails to start.
+* With `startupMode = BACKGROUND`, the application starts and that subscription doesn't run. On the blocking starter
+  the `competingConsumers` health indicator names `StartPositionLostException` as the failure of its id.
+
+When the history is lost while the application runs, the subscription ends and the model frees its id.
+
+### What to do
+
+To get the 0.34.0 behaviour back, set the property to `true`, which accepts that the events between the lost position
+and the restart are never delivered:
+
+```properties
+occurrent.subscription.mongodb.restart-on-change-stream-history-lost=true
+```
+
+To recover a subscription that failed, follow the
+[recovery runbook](../runbooks/mongodb-subscription-refused-rewind.md).
+
 ## A MongoDB subscription whose history is lost is refused when restarts are off
 
 `NativeMongoSubscriptionModel` and `SpringMongoSubscriptionModel` ask their history-loss listeners before
@@ -5772,10 +5819,10 @@ for the first reply, as through a mongos, and asks again at the next start.
 ### Who is affected
 
 Code that waits for one of these subscriptions to start with restarts after a loss of history off. The blocking Spring
-Boot starter turns restarts on by default, so this reaches it only with
-`occurrent.subscription.mongodb.restart-on-change-stream-history-lost=false`. It then waits for a subscription at
-`NOW` or `DEFAULT` to start by default, so an application whose stored checkpoint for one is older than the oplog's
-history can fail to start with the `UnsupportedStartAtException`. Set
+Boot starter turns restarts off by default, so this reaches it unless it sets
+`occurrent.subscription.mongodb.restart-on-change-stream-history-lost=true`. It waits for a subscription at
+`NOW` or `DEFAULT` to start by default, so an application that runs one without a catch-up subscription, and whose
+stored checkpoint is older than the oplog's history, can fail to start with the `UnsupportedStartAtException`. Set
 `startupMode = BACKGROUND` on the annotation, or pass `waitUntilStarted = false` to the Kotlin DSL's `subscribe(..)`,
 to start it in the background.
 
@@ -5807,8 +5854,8 @@ had reached, and its cause is MongoDB's error, code 286 (`ChangeStreamHistoryLos
 
 Code that uses `ReactorMongoSubscriptionModel` with restarts off and handles MongoDB's error from a plain
 `subscribe(..)` `Flux`, such as an `onErrorResume` that matches a `MongoCommandException` with code 286. The reactive
-Spring Boot starter turns restarts on by default, so this reaches it only with
-`occurrent.subscription.mongodb.restart-on-change-stream-history-lost=false`.
+Spring Boot starter turns restarts off by default, so this reaches it unless it sets
+`occurrent.subscription.mongodb.restart-on-change-stream-history-lost=true`.
 
 ### What to do
 
