@@ -263,6 +263,9 @@ public class ReactorCatchupSubscriptionModel implements CheckpointAwareSubscript
             subscriptionOwners.remove(subscriptionId, route);
             throw e;
         }
+        // listenForCatchup registers on every inner model, so every one of them takes the listeners, not only the one
+        // routed to
+        namedSupports().forEach(support -> support.catchupSubscriptionAcceptedBySibling(subscriptionId));
         return subscription;
     }
 
@@ -327,6 +330,13 @@ public class ReactorCatchupSubscriptionModel implements CheckpointAwareSubscript
             all = agnosticCatchupSubscriptionModel.listenForCatchup(subscriptionId, listener) && all;
         }
         return all;
+    }
+
+    @Override
+    public void stopListeningForCatchup(String subscriptionId, CatchupListener listener) {
+        Objects.requireNonNull(subscriptionId, "subscriptionId cannot be null");
+        Objects.requireNonNull(listener, "listener cannot be null");
+        namedSupports().forEach(support -> support.stopListeningForCatchup(subscriptionId, listener));
     }
 
     private @Nullable SubscriptionModel innerModelCatchingUp(String subscriptionId) {

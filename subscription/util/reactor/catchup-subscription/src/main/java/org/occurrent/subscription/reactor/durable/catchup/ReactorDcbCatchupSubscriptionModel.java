@@ -339,6 +339,13 @@ class ReactorDcbCatchupSubscriptionModel implements CheckpointAwareSubscriptionM
     }
 
     @Override
+    public void stopListeningForCatchup(String subscriptionId, CatchupListener listener) {
+        Objects.requireNonNull(subscriptionId, "subscriptionId cannot be null");
+        Objects.requireNonNull(listener, "listener cannot be null");
+        namedSubscriptions.stopListeningForCatchup(subscriptionId, listener);
+    }
+
+    @Override
     public void shutdown() {
         namedSubscriptions.shutdown();
     }

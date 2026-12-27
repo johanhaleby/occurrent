@@ -1,0 +1,164 @@
+/*
+ * Copyright 2026 Johan Haleby
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *        http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.occurrent.subscription.internal;
+
+import io.cloudevents.CloudEvent;
+import org.jspecify.annotations.NullMarked;
+import org.jspecify.annotations.Nullable;
+import org.occurrent.subscription.CatchupListener;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import java.util.function.Consumer;
+
+/**
+ * The catch-up listeners a subscription model holds, per subscription id.
+ * <p>
+ * A listener added for an id waits, and hears nothing until the id's next accepted subscribe or next catch-up start.
+ * An accepted subscribe makes the waiting listeners the ones told, and drops those told before, since they were told
+ * for a subscription of the id that's gone. A subscribe accepted with no listener waiting keeps the ones told before,
+ * so a listener added once keeps hearing its id across a cancel and a new subscribe. Any other catch-up start, of a
+ * start, a resume or a takeover, adds the waiting listeners after the ones told and drops none. Once removed, a
+ * listener is never told anything.
+ * <p>
+ * Thread-safe, and every method is atomic for its id.
+ */
+@NullMarked
+public final class CatchupListeners {
+
+    private final ConcurrentMap<String, Registered> byId = new ConcurrentHashMap<>();
+
+    /**
+     * Adds {@code listener} to wait for the next subscribe of {@code subscriptionId} the model accepts. Does nothing
+     * for a listener already waiting, compared by identity.
+     */
+    public void add(String subscriptionId, CatchupListener listener) {
+        byId.compute(subscriptionId, (id, registered) -> {
+            Registered current = registered == null ? Registered.NONE : registered;
+            return contains(current.waiting, listener) ? current : new Registered(with(current.waiting, listener), current.told);
+        });
+    }
+
+    /**
+     * Removes {@code listener}, compared by identity, whether it waits or is told.
+     */
+    public void remove(String subscriptionId, CatchupListener listener) {
+        byId.computeIfPresent(subscriptionId, (id, registered) -> new Registered(without(registered.waiting, listener), without(registered.told, listener)).orNull());
+    }
+
+    /**
+     * Call where the model accepts a subscribe for {@code subscriptionId}, before its first catch-up starts. The
+     * listeners waiting for it are told its catch-ups from now on instead of those told before, unless none is waiting.
+     */
+    public void subscriptionAccepted(String subscriptionId) {
+        byId.computeIfPresent(subscriptionId, (id, registered) -> registered.waiting.isEmpty() ? registered : new Registered(List.of(), registered.waiting));
+    }
+
+    /**
+     * Call where the model starts a catch-up for {@code subscriptionId}, whether a subscribe, a start, a resume or a
+     * takeover runs it, before it tells the catch-up's start. The listeners waiting for the id are told from now on
+     * too, after those told before, and none of those is dropped. A listener already told is told once.
+     */
+    public void catchupStarting(String subscriptionId) {
+        byId.computeIfPresent(subscriptionId, (id, registered) -> {
+            List<CatchupListener> told = registered.told;
+            for (CatchupListener waiting : registered.waiting) {
+                told = contains(told, waiting) ? told : with(told, waiting);
+            }
+            return new Registered(List.of(), told);
+        });
+    }
+
+    /**
+     * The listener to tell {@code subscriptionId}'s catch-up boundaries, or {@code null} when none is told. With
+     * several, each is told in the order it was added, and a failure of one is thrown once the others have been told.
+     */
+    public @Nullable CatchupListener get(String subscriptionId) {
+        Registered registered = byId.get(subscriptionId);
+        if (registered == null || registered.told.isEmpty()) {
+            return null;
+        }
+        return registered.told.size() == 1 ? registered.told.get(0) : new AllOf(registered.told);
+    }
+
+    public void clear() {
+        byId.clear();
+    }
+
+    private static boolean contains(List<CatchupListener> listeners, CatchupListener listener) {
+        return listeners.stream().anyMatch(registered -> registered == listener);
+    }
+
+    private static List<CatchupListener> with(List<CatchupListener> listeners, CatchupListener listener) {
+        List<CatchupListener> added = new ArrayList<>(listeners);
+        added.add(listener);
+        return List.copyOf(added);
+    }
+
+    private static List<CatchupListener> without(List<CatchupListener> listeners, CatchupListener listener) {
+        return listeners.stream().filter(registered -> registered != listener).toList();
+    }
+
+    private record Registered(List<CatchupListener> waiting, List<CatchupListener> told) {
+        private static final Registered NONE = new Registered(List.of(), List.of());
+
+        private @Nullable Registered orNull() {
+            return waiting.isEmpty() && told.isEmpty() ? null : this;
+        }
+    }
+
+    private record AllOf(List<CatchupListener> listeners) implements CatchupListener {
+
+        @Override
+        public void catchupStarted(Object episode) {
+            tellEach(listener -> listener.catchupStarted(episode));
+        }
+
+        @Override
+        public void historyRead(Object episode) {
+            tellEach(listener -> listener.historyRead(episode));
+        }
+
+        @Override
+        public void alreadyDeliveredByReplay(CloudEvent event) {
+            tellEach(listener -> listener.alreadyDeliveredByReplay(event));
+        }
+
+        private void tellEach(Consumer<CatchupListener> call) {
+            Throwable failure = null;
+            for (CatchupListener listener : listeners) {
+                try {
+                    call.accept(listener);
+                } catch (RuntimeException | Error e) {
+                    if (failure == null) {
+                        failure = e;
+                    } else {
+                        failure.addSuppressed(e);
+                    }
+                }
+            }
+            if (failure instanceof RuntimeException e) {
+                throw e;
+            }
+            if (failure instanceof Error e) {
+                throw e;
+            }
+        }
+    }
+}

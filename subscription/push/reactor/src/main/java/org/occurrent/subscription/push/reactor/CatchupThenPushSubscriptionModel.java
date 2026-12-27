@@ -33,6 +33,7 @@ import org.occurrent.subscription.api.reactor.CheckpointStorage;
 import org.occurrent.subscription.api.reactor.IntrospectableSubscriptions;
 import org.occurrent.subscription.api.reactor.RegisteringSubscribable;
 import org.occurrent.subscription.api.reactor.ReplayAwareSubscriptions;
+import org.occurrent.subscription.internal.CatchupListeners;
 import org.occurrent.subscription.api.reactor.Subscription;
 import org.occurrent.subscription.api.reactor.SubscriptionModel;
 import org.occurrent.subscription.api.reactor.internal.LiveFeedFence;
@@ -238,10 +239,11 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     // buffering rather than delivering, so it would report a subscription that is not yet folding anything as running.
     private final ConcurrentMap<String, Sinks.One<Boolean>> replayingSubscriptions = new ConcurrentHashMap<>();
     // Who to tell about each id's catch-up boundaries, registered before the subscription that produces them. Kept
-    // until this model shuts down, since the registration outlives any one catch-up: a stop and start, a resume, or
-    // a cancel and re-subscribe all run another catch-up for the same id, and a recorder that stopped being told
-    // would record that catch-up's history as though it were live.
-    private final ConcurrentMap<String, CatchupListener> catchupListeners = new ConcurrentHashMap<>();
+    // until this model shuts down, removed or replaced by a listener registered for a later subscribe, since the
+    // registration outlives any one catch-up: a stop and start, a resume, or a cancel and re-subscribe all run another
+    // catch-up for the same id, and a recorder that stopped being told would record that catch-up's history as though
+    // it were live.
+    private final CatchupListeners catchupListeners = new CatchupListeners();
     // The episode each id's listener heard catchupStarted for and not yet historyRead. The episode of a stopped or
     // failed attempt stays here, and the next attempt of the id ends it before it replays, whether it announces an
     // episode of its own or resumes after a marker and announces nothing. Otherwise the listener would stay reading
@@ -351,6 +353,8 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         // left the handover, the launcher and the replay itself behind for a subscription that is already gone.
         synchronized (this) {
             liveFeed.subscribeCatchupThenPush(subscriptionId, filter, StartAt.subscriptionModelDefault(), routingAction);
+            // The id is this subscription's from here, and its catch-up has not started yet
+            catchupListeners.subscriptionAccepted(subscriptionId);
             registeredOnLiveFeed.add(subscriptionId);
             interruptibleReplays.put(subscriptionId, launch);
             replay = launch.get();
@@ -762,8 +766,15 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     public boolean listenForCatchup(String subscriptionId, CatchupListener listener) {
         Objects.requireNonNull(subscriptionId, "subscriptionId cannot be null");
         Objects.requireNonNull(listener, "listener cannot be null");
-        catchupListeners.put(subscriptionId, listener);
+        catchupListeners.add(subscriptionId, listener);
         return true;
+    }
+
+    @Override
+    public void stopListeningForCatchup(String subscriptionId, CatchupListener listener) {
+        Objects.requireNonNull(subscriptionId, "subscriptionId cannot be null");
+        Objects.requireNonNull(listener, "listener cannot be null");
+        catchupListeners.remove(subscriptionId, listener);
     }
 
     /**
@@ -986,6 +997,9 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
             return false;
         }
         endUnfinishedEpisode(subscriptionId);
+        // After the unfinished episode ends, so a listener told from this catch-up on isn't told the end of a history
+        // read whose start it never heard
+        catchupListeners.catchupStarting(subscriptionId);
         CatchupListener startListener = catchupListeners.get(subscriptionId);
         if (startListener == null) {
             return false;

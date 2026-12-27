@@ -318,7 +318,15 @@ public final class SagaRunner<E, C> {
         SubscriptionFilter filter = toSubscriptionFilter.apply(SagaFilters.filterFor(cloudEventConverter, saga));
         Consumer<CloudEvent> action = execution::onCloudEvent;
         StartAt effectiveStartAt = startAt != null ? startAt : StartAt.subscriptionModelDefault();
-        Subscription subscription = subscriptionModel.subscribe(subscriptionId, filter, effectiveStartAt, action);
+        Subscription subscription;
+        try {
+            subscription = subscriptionModel.subscribe(subscriptionId, filter, effectiveStartAt, action);
+        } catch (RuntimeException | Error e) {
+            // A refused run's start point would otherwise hear the catch-ups of the saga that holds the id, or of the
+            // next one
+            startPoint.stopListening(subscriptionModel);
+            throw e;
+        }
         // Deliberately above the lease registration and the poller's executor below. A replay failure thrown here
         // aborts before either is allocated, so nothing leaks and the caller never receives a SagaSubscription it
         // would have to close. Skipping the wait skips that protection too, which is what timersEnabled is for.
