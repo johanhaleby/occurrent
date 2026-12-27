@@ -173,9 +173,9 @@ public class ReactorMongoSubscriptionModelTest {
             // Given
             LocalDateTime now = LocalDateTime.now();
             CopyOnWriteArrayList<CloudEvent> state = new CopyOnWriteArrayList<>();
-            subscription.subscribe(MongoFilterSpecification.MongoBsonFilterSpecification.filter().type(Filters::eq, NameDefined.class.getSimpleName()))
+            disposeAfterTest(subscription.subscribe(MongoFilterSpecification.MongoBsonFilterSpecification.filter().type(Filters::eq, NameDefined.class.getSimpleName()))
                     .flatMap(cloudEvent -> Mono.fromRunnable(() -> state.add(cloudEvent)))
-                    .subscribe();
+                    .subscribe());
             Thread.sleep(200);
             NameDefined nameDefined1 = new NameDefined(UUID.randomUUID().toString(), now, "name", "name1");
             NameDefined nameDefined2 = new NameDefined(UUID.randomUUID().toString(), now.plusSeconds(2), "name", "name2");
@@ -203,9 +203,9 @@ public class ReactorMongoSubscriptionModelTest {
             NameWasChanged nameWasChanged1 = new NameWasChanged(UUID.randomUUID().toString(), now.plusSeconds(3), "name", "name3");
             NameWasChanged nameWasChanged2 = new NameWasChanged(UUID.randomUUID().toString(), now.plusSeconds(4), "name", "name4");
 
-            subscription.subscribe(MongoFilterSpecification.MongoBsonFilterSpecification.filter().id(Filters::eq, nameDefined2.eventId()).and().type(Filters::eq, NameDefined.class.getSimpleName()))
+            disposeAfterTest(subscription.subscribe(MongoFilterSpecification.MongoBsonFilterSpecification.filter().id(Filters::eq, nameDefined2.eventId()).and().type(Filters::eq, NameDefined.class.getSimpleName()))
                     .flatMap(cloudEvent -> Mono.fromRunnable(() -> state.add(cloudEvent)))
-                    .subscribe();
+                    .subscribe());
 
             Thread.sleep(200);
 
@@ -230,9 +230,9 @@ public class ReactorMongoSubscriptionModelTest {
             NameWasChanged nameWasChanged1 = new NameWasChanged(UUID.randomUUID().toString(), now.plusSeconds(3), "name", "name3");
             NameWasChanged nameWasChanged2 = new NameWasChanged(UUID.randomUUID().toString(), now.plusSeconds(4), "name", "name4");
 
-            subscription.subscribe(MongoFilterSpecification.MongoBsonFilterSpecification.filter(match(and(eq("fullDocument.id", nameDefined2.eventId()), eq("fullDocument.type", NameDefined.class.getSimpleName())))))
+            disposeAfterTest(subscription.subscribe(MongoFilterSpecification.MongoBsonFilterSpecification.filter(match(and(eq("fullDocument.id", nameDefined2.eventId()), eq("fullDocument.type", NameDefined.class.getSimpleName())))))
                     .flatMap(cloudEvent -> Mono.fromRunnable(() -> state.add(cloudEvent)))
-                    .subscribe();
+                    .subscribe());
 
             Thread.sleep(200);
 
@@ -256,9 +256,9 @@ public class ReactorMongoSubscriptionModelTest {
             // Given
             LocalDateTime now = LocalDateTime.now();
             CopyOnWriteArrayList<CloudEvent> state = new CopyOnWriteArrayList<>();
-            subscription.subscribe(MongoFilterSpecification.MongoJsonFilterSpecification.filter("{ $match : { \"" + MongoFilterSpecification.FULL_DOCUMENT + ".type\" : \"" + NameDefined.class.getSimpleName() + "\" } }"))
+            disposeAfterTest(subscription.subscribe(MongoFilterSpecification.MongoJsonFilterSpecification.filter("{ $match : { \"" + MongoFilterSpecification.FULL_DOCUMENT + ".type\" : \"" + NameDefined.class.getSimpleName() + "\" } }"))
                     .flatMap(cloudEvent -> Mono.fromRunnable(() -> state.add(cloudEvent)))
-                    .subscribe();
+                    .subscribe());
             NameDefined nameDefined1 = new NameDefined(UUID.randomUUID().toString(), now, "name", "name1");
             NameDefined nameDefined2 = new NameDefined(UUID.randomUUID().toString(), now.plusSeconds(2), "name", "name2");
             NameWasChanged nameWasChanged1 = new NameWasChanged(UUID.randomUUID().toString(), now.plusSeconds(3), "name", "name3");
@@ -288,9 +288,9 @@ public class ReactorMongoSubscriptionModelTest {
             LocalDateTime now = LocalDateTime.now();
             CopyOnWriteArrayList<CloudEvent> state = new CopyOnWriteArrayList<>();
 
-            subscription.subscribe(StreamSubscriptionFilter.filter(Filter.type(NameDefined.class.getSimpleName())))
+            disposeAfterTest(subscription.subscribe(StreamSubscriptionFilter.filter(Filter.type(NameDefined.class.getSimpleName())))
                     .flatMap(cloudEvent -> Mono.fromRunnable(() -> state.add(cloudEvent)))
-                    .subscribe();
+                    .subscribe());
 
             NameDefined nameDefined1 = new NameDefined(UUID.randomUUID().toString(), now, "name", "name1");
             NameDefined nameDefined2 = new NameDefined(UUID.randomUUID().toString(), now.plusSeconds(2), "name", "name2");
@@ -321,9 +321,9 @@ public class ReactorMongoSubscriptionModelTest {
             NameWasChanged nameWasChanged2 = new NameWasChanged(UUID.randomUUID().toString(), now.plusSeconds(4), "name", "name4");
 
             Filter filter = Filter.id(nameDefined2.eventId()).and(Filter.type(NameDefined.class.getSimpleName()));
-            subscription.subscribe(StreamSubscriptionFilter.filter(filter))
+            disposeAfterTest(subscription.subscribe(StreamSubscriptionFilter.filter(filter))
                     .flatMap(cloudEvent -> Mono.fromRunnable(() -> state.add(cloudEvent)))
-                    .subscribe();
+                    .subscribe());
 
             Thread.sleep(200);
 
