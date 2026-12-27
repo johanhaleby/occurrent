@@ -4305,7 +4305,7 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
                 if (stoppedByUser.get() && !mayRunWhileStopped.contains(key)) {
                     giveUpTheRegistration(beingMade);
                 } else if (beingMade.registered && hasLock(subscriptionId, key.subscriberId())) {
-                    competingConsumerStrategy.releaseCompetingConsumer(subscriptionId, key.subscriberId());
+                    giveUpOnceDrained(key, () -> competingConsumerStrategy.releaseCompetingConsumer(subscriptionId, key.subscriberId()), () -> competeAgainOnceDrained(key));
                 }
             } catch (Exception e) {
                 // Exception, since a lease strategy written in Kotlin can throw a checked exception
@@ -6447,6 +6447,10 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
     // its own, since the drain ends on the thread delivering, and only if the consumer still does not compete then. A
     // pending give-up keeps the lease however long the delivery runs, with a warning every giveUpOverdueAfter.
     private void giveUpOnceDrained(SubscriptionIdAndSubscriberId key, Runnable giveUp) {
+        giveUpOnceDrained(key, giveUp, () -> reconcileLater(key, true));
+    }
+
+    private void giveUpOnceDrained(SubscriptionIdAndSubscriberId key, Runnable giveUp, Runnable onceDrained) {
         @Nullable CompletableFuture<Void> drained = delegate instanceof DrainingSubscriptions draining ? draining.drained(key.subscriptionId()).orElse(null) : null;
         if (drained == null || drained.isDone() || !holdsTheLeaseAsFarAsKnown(key)) {
             pendingGiveUps.remove(key);
@@ -6462,9 +6466,21 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
         warnOnceOverdue(key, pending);
         drained.whenComplete((__, ___) -> {
             if (pendingGiveUps.remove(key, pending) && !shutDown) {
-                startAThreadOfItsOwn("occurrent-competing-consumer-give-up-" + key.subscriptionId(), () -> reconcileLater(key, true));
+                startAThreadOfItsOwn("occurrent-competing-consumer-give-up-" + key.subscriptionId(), onceDrained);
             }
         });
+    }
+
+    // Runs once the deliveries that held back the release of a waiting consumer have ended. While the consumer still
+    // competes the strategy may take its lease again, and the try starts the consumer if this node still holds the lease.
+    // A give-up that a later pause left pending keeps the lease acquisition stopped
+    private void competeAgainOnceDrained(SubscriptionIdAndSubscriberId key) {
+        synchronized (this) {
+            if (!shutDown && !pendingGiveUps.containsKey(key) && competesNow(key)) {
+                resumeAcquiringTheLease(key);
+            }
+        }
+        reconcileLater(key, true);
     }
 
     // With a strategy that can stop taking the lease of one consumer, the registration a pending give-up keeps renews a
