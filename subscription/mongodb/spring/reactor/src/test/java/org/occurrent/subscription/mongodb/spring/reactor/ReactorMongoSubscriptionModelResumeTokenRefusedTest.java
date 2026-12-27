@@ -487,7 +487,7 @@ class ReactorMongoSubscriptionModelResumeTokenRefusedTest {
     }
 
     @Test
-    void a_dynamic_start_of_an_ended_resume_that_answers_while_a_later_resume_handles_a_refused_resume_token_does_not_make_that_resume_skip_the_event_written_after_the_token() throws InterruptedException {
+    void a_dynamic_start_of_an_ended_resume_that_answers_while_a_later_resume_waits_for_it_does_not_make_that_resume_skip_the_event_written_after_the_refused_resume_token() throws InterruptedException {
         // Given
         String otherCollection = "other-" + UUID.randomUUID();
         ReactorMongoEventStore otherStore = eventStoreOn(otherCollection);
@@ -509,7 +509,7 @@ class ReactorMongoSubscriptionModelResumeTokenRefusedTest {
         CountDownLatch letTheFirstRefusalGo = new CountDownLatch(1);
         CountDownLatch secondRefusalLogged = new CountDownLatch(1);
         CountDownLatch letTheSecondRefusalGo = new CountDownLatch(1);
-        // Holds the thread that logs a refusal, so the subscription is paused, or the other run is still answering, before the retry asks again
+        // Holds the thread that logs a refusal, so the subscription is paused, or the run that ended has had half a second to act on its answer, before the retry asks again
         ListAppender<ILoggingEvent> holdingTheRefusals = new ListAppender<>() {
             @Override
             protected void append(ILoggingEvent entry) {
@@ -558,11 +558,12 @@ class ReactorMongoSubscriptionModelResumeTokenRefusedTest {
             CompletableFuture<Subscription> endedResume = CompletableFuture.supplyAsync(() -> subscriptionModel.resumeSubscription(SUBSCRIPTION_ID, resumeAtThatEnds));
             assertThat(supplierEntered.await(20, TimeUnit.SECONDS)).as("the dynamic start of the resume was asked").isTrue();
             subscriptionModel.pauseSubscription(SUBSCRIPTION_ID);
+            // The run of this resume asks its position only once the call of the run that ended returns
             subscriptionModel.resumeSubscription(SUBSCRIPTION_ID, resumeAtThatIsRefused);
-            assertThat(secondRefusalLogged.await(20, TimeUnit.SECONDS)).as("the model logged that MongoDB refused the later token").isTrue();
             letTheSupplierAnswer.countDown();
             await().atMost(Duration.ofSeconds(10)).untilTrue(supplierAnswered);
-            // The answer of the run that ended gets the time to reach whatever it can still change
+            assertThat(secondRefusalLogged.await(20, TimeUnit.SECONDS)).as("the model logged that MongoDB refused the later token").isTrue();
+            // The answer of the run that ended gets the time to reach whatever it can still change while the refusal is held
             Thread.sleep(500);
             endedResume.cancel(true);
         } finally {

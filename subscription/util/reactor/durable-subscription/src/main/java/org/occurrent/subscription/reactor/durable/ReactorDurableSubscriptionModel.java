@@ -259,6 +259,9 @@ import static org.occurrent.subscription.CheckpointAwareCloudEvent.getCheckpoint
  * Where this model drives the subscription itself, the function of a dynamic start position runs on a thread of this
  * model's own, and {@code subscribe(..)}, {@link #resumeSubscription(String)} and {@link #start(boolean)} return before
  * the function answers. So a function that blocks holds up neither the caller nor the model's other subscriptions.
+ * A pause cannot stop a function that blocks, so each subscription has at most one call of its function running. A
+ * subscribe, a resume or a start of the id while an earlier call has not returned asks the function once that call
+ * returns, unless the subscription was paused, stopped or cancelled meanwhile, and logs a {@code WARN} while it waits.
  * {@link Subscription#waitUntilStarted()} completes once the subscription has started at the position it answered, and
  * fails with what the function throws, which is logged at {@code ERROR}. After a subscribe the id is then free to
  * subscribe again, and after a resume or a start the subscription stays paused and can be resumed again. The function
@@ -330,7 +333,8 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
     // running, however long it takes.
     private static final Duration STILL_WAITING_FOR_A_POSITION_READ_EVERY = Duration.ofSeconds(10);
     // A new daemon thread for each dynamic start position asked, so a function that blocks holds up no other, however
-    // many block. A shared pool such as boundedElastic would queue later answers behind them once its cap is reached
+    // many block. A shared pool such as boundedElastic would queue later answers behind them once its cap is reached. A
+    // subscription has at most one such call at a time, see startPositionCalls.
     private static final Scheduler DYNAMIC_START_POSITIONS = Schedulers.fromExecutor(task -> {
         Thread thread = new Thread(task, "occurrent-reactor-durable-dynamic-start-position");
         thread.setDaemon(true);
@@ -347,6 +351,10 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
     // reactor model that carries a subscription id in this repository is also introspectable, so this is the answer for
     // an out-of-tree one that is not.
     private final Set<String> delegatedSubscriptionIds = ConcurrentHashMap.newKeySet();
+    // The call of each subscription's dynamic start position that has not returned yet, by subscription id. A pause
+    // cannot stop a function that blocks and ignores interruption, so a later start waits for that call to return
+    // instead of asking the function again on another thread, see askOnItsOwnThread.
+    private final ConcurrentMap<String, Sinks.Empty<Void>> startPositionCalls = new ConcurrentHashMap<>();
     // Both changed under this model's monitor, which is never held while calling the storage, the wrapped model or a
     // function the caller supplies, or while disposing a subscription to the wrapped model's feed
     private final ConcurrentMap<String, InternalSubscription> runningSubscriptions = new ConcurrentHashMap<>();
@@ -2753,24 +2761,11 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
             // throws fails the handle, see startReserved, and an answer of StartAt.now() begins from where the feed was
             // at the call, see present. A dynamic StartAt can read storage to choose where to start, so during a
             // takeover whose write back has not ended it is asked only once storage holds again what each try of the
-            // deletes taken over read, see TakeOver.restoredInStorage. A cancel, a pause, a stop or a shutdown cancels
-            // the wait, and Reactor checks for that before the task runs and again before then() subscribes to the step
-            // that calls the function. The check of retired right before the call catches an end that comes after
-            // Reactor's last check.
+            // deletes taken over read, see TakeOver.restoredInStorage.
             TakeOver readAfter = storedAtTheCall != null ? storedAtTheCall.takeOver() : writer.takeOver;
             Mono<Void> restored = readAfter.restoringEnded ? Mono.empty() : readAfter.restoredInStorage;
-            return restored.then(Mono.defer(() -> {
-                        if (retired(writer)) {
-                            return Mono.<StartAt>never();
-                        }
-                        try {
-                            return askStartAt(subscriptionId, startAt, positionNow, positionAtRegistration, present, writer, storedAtTheCall);
-                        } catch (Throwable e) {
-                            writer.startPositionThrew = true;
-                            return Mono.error(e);
-                        }
-                    })
-                    .subscribeOn(DYNAMIC_START_POSITIONS));
+            return restored.then(askOnItsOwnThread(subscriptionId, writer,
+                    () -> askStartAt(subscriptionId, startAt, positionNow, positionAtRegistration, present, writer, storedAtTheCall)));
         } else if (startAt.isNow() && present != null) {
             // An empty answer means the wrapped model cannot tell where its feed was, and the feed then opens where it
             // is, as it did before this model read the moment at the call
@@ -2813,6 +2808,50 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
                             subscriptionId, e);
                     return Mono.empty();
                 });
+    }
+
+    // Asks on a new thread once no earlier call of this subscription's start position runs, and tracks the call from
+    // when the function is called until it returns or throws. A start that finds an earlier call waits for it with a
+    // WARN, and then a WARN every STILL_WAITING_FOR_A_POSITION_READ_EVERY. A cancel, a pause, a stop or a shutdown
+    // cancels the wait, and Reactor checks for that before the task runs. The check of retired right before the call
+    // catches an end that comes after that check.
+    private Mono<StartAt> askOnItsOwnThread(String subscriptionId, PositionWriter writer, Supplier<Mono<StartAt>> ask) {
+        return Mono.defer(() -> {
+            Sinks.Empty<Void> earlier = startPositionCalls.get(subscriptionId);
+            if (earlier != null) {
+                return warnWhileAnEarlierCallRuns(subscriptionId, earlier.asMono()).then(askOnItsOwnThread(subscriptionId, writer, ask));
+            }
+            return Mono.defer(() -> {
+                        if (retired(writer)) {
+                            return Mono.<StartAt>never();
+                        }
+                        Sinks.Empty<Void> call = Sinks.empty();
+                        if (startPositionCalls.putIfAbsent(subscriptionId, call) != null) {
+                            // Another start of the same subscription put its call in startPositionCalls after the read above
+                            return askOnItsOwnThread(subscriptionId, writer, ask);
+                        }
+                        try {
+                            return ask.get();
+                        } catch (Throwable e) {
+                            writer.startPositionThrew = true;
+                            return Mono.error(e);
+                        } finally {
+                            startPositionCalls.remove(subscriptionId, call);
+                            call.tryEmitEmpty();
+                        }
+                    })
+                    .subscribeOn(DYNAMIC_START_POSITIONS);
+        });
+    }
+
+    private static Mono<Void> warnWhileAnEarlierCallRuns(String subscriptionId, Mono<Void> earlierCallReturned) {
+        return Mono.defer(() -> {
+            log.warn("Subscription {} waits for an earlier call of its start position to return. The start position is asked again once that call returns.", subscriptionId);
+            Disposable warnings = Flux.interval(STILL_WAITING_FOR_A_POSITION_READ_EVERY, STILL_WAITING_FOR_A_POSITION_READ_EVERY)
+                    .subscribe(tick -> log.warn("Subscription {} is still waiting for an earlier call of its start position to return, after {} seconds. The start position is asked again once that call returns.",
+                            subscriptionId, (tick + 1) * STILL_WAITING_FOR_A_POSITION_READ_EVERY.toSeconds()));
+            return earlierCallReturned.doFinally(__ -> warnings.dispose());
+        });
     }
 
     // The function of a dynamic StartAt, and the position it answers resolved in turn. Not asked for a generation

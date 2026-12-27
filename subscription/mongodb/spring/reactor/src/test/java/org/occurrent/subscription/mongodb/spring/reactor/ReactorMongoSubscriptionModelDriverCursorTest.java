@@ -455,8 +455,8 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
         // Given a model that has fallen back to the change stream of Spring
         useTheChangeStreamOfSpring();
 
-        // When it is paused and resumed while the first answer waits, so the resumed run opens at the token of the other
-        // collection, and the first answer is let go on the run the pause closed
+        // When it is paused and resumed while the first answer waits, and the first answer is let go on the run the pause
+        // closed, so the resumed run asks after it and opens at the token of the other collection
         PausedWhileItAnswered paused = pauseWhileTheFirstAnswerWaits(() -> {
         }, () -> {
         });
@@ -469,8 +469,8 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
 
     @Test
     void a_run_a_pause_closed_while_its_dynamic_position_answered_opens_no_change_stream_once_it_answers() throws InterruptedException {
-        // Given a model that has fallen back to the change stream of Spring, with a change stream waiting for the next run
-        // that opens once the resumed run has opened
+        // Given a model that has fallen back to the change stream of Spring, with a change stream waiting for the next
+        // opening from when the first answer is let go until the resumed run asks
         AtomicReference<Flux<ChangeStreamEvent<Document>>> nextChangeStream = new AtomicReference<>();
         useTheChangeStreamOfSpring(nextChangeStream);
         Flux<ChangeStreamEvent<Document>> waiting = Flux.never();
@@ -1516,8 +1516,9 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
     // Subscribes at a dynamic position whose first answer waits until the subscription has been paused and resumed and is
     // then a live checkpoint, whose second answer, the resumed run's, is a token of another collection, which the server
     // accepts as the stream opens and can't find once it reads an event, and whose answers after that are the live
-    // checkpoint. beforeTheFirstAnswerIsLetGo runs after the resume, onceTheFirstAnswerIsGiven once the thread that gave
-    // the first answer has ended, and an event is written after that
+    // checkpoint. The resumed run asks only once the first call has returned. beforeTheFirstAnswerIsLetGo runs after the
+    // resume, onceTheFirstAnswerIsGiven at the second answer once the thread that gave the first answer has ended, and an
+    // event is written once the resumed run has started
     private PausedWhileItAnswered pauseWhileTheFirstAnswerWaits(Runnable beforeTheFirstAnswerIsLetGo, Runnable onceTheFirstAnswerIsGiven) throws InterruptedException {
         Checkpoint live = liveCheckpoint();
         Checkpoint ofAnotherCollection = tokenOfAnotherCollection();
@@ -1525,6 +1526,7 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
         CountDownLatch firstAnswerAsked = new CountDownLatch(1);
         CountDownLatch letFirstAnswerGo = new CountDownLatch(1);
         AtomicReference<Thread> firstAnswerThread = new AtomicReference<>();
+        AtomicReference<Boolean> firstAnswerThreadEndedAtTheSecondAnswer = new AtomicReference<>();
         StartAt startAt = StartAt.dynamic(ctx -> {
             int answer = answers.incrementAndGet();
             if (answer == 1) {
@@ -1536,6 +1538,14 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
                 } catch (InterruptedException e) {
                     throw new IllegalStateException(e);
                 }
+            } else if (answer == 2) {
+                try {
+                    firstAnswerThread.get().join(SECONDS.toMillis(2));
+                } catch (InterruptedException e) {
+                    throw new IllegalStateException(e);
+                }
+                firstAnswerThreadEndedAtTheSecondAnswer.set(!firstAnswerThread.get().isAlive());
+                onceTheFirstAnswerIsGiven.run();
             }
             return answer == 2 ? StartAt.checkpoint(ofAnotherCollection) : StartAt.checkpoint(live);
         });
@@ -1550,15 +1560,14 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
         subscriber.start();
         assertThat(firstAnswerAsked.await(10, SECONDS)).isTrue();
         subscriptionModel.pauseSubscription("paused-while-it-answered");
-        waitUntilStarted(subscriptionModel.resumeSubscription("paused-while-it-answered"));
+        Subscription resumed = subscriptionModel.resumeSubscription("paused-while-it-answered");
         beforeTheFirstAnswerIsLetGo.run();
         letFirstAnswerGo.countDown();
+        waitUntilStarted(resumed);
         subscriber.join(SECONDS.toMillis(10));
         assertThat(subscriber.isAlive()).isFalse();
         assertThat(subscribeFailure).hasNullValue();
-        firstAnswerThread.get().join(SECONDS.toMillis(2));
-        assertThat(firstAnswerThread.get().isAlive()).as("the thread that gave the first answer is alive").isFalse();
-        onceTheFirstAnswerIsGiven.run();
+        assertThat(firstAnswerThreadEndedAtTheSecondAnswer).as("the thread that gave the first answer had ended when the resumed run asked").hasValue(true);
         NameDefined written = nameDefined();
         write(written);
         // The wait doesn't fail on its own, so the assertions of the test say what went wrong

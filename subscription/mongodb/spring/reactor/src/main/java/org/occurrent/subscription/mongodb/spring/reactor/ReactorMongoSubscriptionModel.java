@@ -200,12 +200,16 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
     private static final Duration RESUME_PROBE_TIMEOUT = Duration.ofSeconds(5);
 
     // A new daemon thread for each dynamic position asked, so a function that blocks holds up no other, however many
-    // block. A shared pool such as boundedElastic would queue later answers behind them once its cap is reached
+    // block. A shared pool such as boundedElastic would queue later answers behind them once its cap is reached. A
+    // subscription has at most one such call at a time, see startPositionCalls.
     private static final Scheduler DYNAMIC_START_POSITIONS = Schedulers.fromExecutor(task -> {
         Thread thread = new Thread(task, "occurrent-reactor-mongodb-dynamic-start-position");
         thread.setDaemon(true);
         thread.start();
     });
+
+    // How often a run that waits for an earlier call of its subscription's start position logs that it still waits
+    private static final Duration STILL_WAITING_FOR_AN_EARLIER_START_POSITION_CALL_EVERY = Duration.ofSeconds(10);
 
     private final ReactiveMongoOperations mongo;
     private final KnownClusterTime knownClusterTime;
@@ -217,6 +221,10 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
     private final ConcurrentMap<String, InternalSubscription> pausedSubscriptions = new ConcurrentHashMap<>();
     // Completes once every run started so far for the id has ended, kept until then, so the next run for the id waits for all of them
     private final ConcurrentMap<String, Mono<Void>> runsEnded = new ConcurrentHashMap<>();
+    // The call of each subscription's dynamic start position that has not returned yet, by subscription id. Ending a run
+    // cannot stop a function that blocks and ignores interruption, so a later run waits for that call to return instead
+    // of asking the function again on another thread, see askOnItsOwnThread.
+    private final ConcurrentMap<String, Sinks.Empty<Void>> startPositionCalls = new ConcurrentHashMap<>();
     private final List<QuietPositionListener> quietPositionListeners = new CopyOnWriteArrayList<>();
     private final List<HistoryLossListener> historyLossListeners = new CopyOnWriteArrayList<>();
     private final List<ReadGate> readGates = new CopyOnWriteArrayList<>();
@@ -672,7 +680,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
     private Flux<Void> readsWithQuietPositions(InternalSubscription internalSubscription, Run run, Opening opening) {
         AtomicReference<StartAt> currentStartAt = internalSubscription.currentStartAt;
         AtomicBoolean openedAtThePresent = new AtomicBoolean();
-        return openingPosition(currentStartAt, internalSubscription.presentAt, internalSubscription.refusedResumeTokens, (expected, pinned) -> run.compareAndMove(currentStartAt, expected, pinned), (openedAt, atThePresent) -> {
+        return openingPosition(internalSubscription.subscriptionId, currentStartAt, internalSubscription.presentAt, internalSubscription.refusedResumeTokens, (expected, pinned) -> run.compareAndMove(currentStartAt, expected, pinned), (openedAt, atThePresent) -> {
                     run.openedAt(openedAt);
                     opening.opened(openedAt);
                     openedAtThePresent.set(atThePresent);
@@ -931,7 +939,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
                                           Consumer<OpenedAt> opened, Consumer<StartAt> onDocumentRead, Runnable onSubscribe, Opening opening,
                                           RestartStore storeRestart) {
         SubscriptionModelContext subscriptionModelContext = new SubscriptionModelContext(ReactorMongoSubscriptionModel.class);
-        return openingPosition(currentStartAt, presentAt, refusedResumeTokens, recordOpeningPosition, (openedAt, atThePresent) -> {
+        return openingPosition(subscriptionId, currentStartAt, presentAt, refusedResumeTokens, recordOpeningPosition, (openedAt, atThePresent) -> {
             opened.accept(openedAt);
             opening.opened(openedAt);
             opening.startedFrom(openedAt, atThePresent);
@@ -1018,11 +1026,11 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
     // awaited with the position opened from and the present once the present is recorded, and before the position is
     // emitted. When it fails, the position goes back to the one it replaced, so the next opening asks for the same moment
     // again. An opening from a checkpoint first finishes a store that checkpoint still owes
-    private Mono<StartAt> openingPosition(AtomicReference<StartAt> currentStartAt, AtomicReference<Present> presentAt, RefusedResumeTokens refusedResumeTokens, BiPredicate<StartAt, StartAt> record,
+    private Mono<StartAt> openingPosition(@Nullable String subscriptionId, AtomicReference<StartAt> currentStartAt, AtomicReference<Present> presentAt, RefusedResumeTokens refusedResumeTokens, BiPredicate<StartAt, StartAt> record,
                                           BiConsumer<OpenedAt, Boolean> opened, RestartStore storeRestart) {
         return Mono.defer(() -> {
             StartAt tracked = currentStartAt.get();
-            return answerOf(tracked).flatMap(answer -> {
+            return answerOf(subscriptionId, tracked).flatMap(answer -> {
                 @Nullable StartAt resolved = answer.orElse(null);
                 final @Nullable OpenedAt openedAt;
                 try {
@@ -1050,7 +1058,7 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
                                         .then(Mono.fromRunnable(() -> opened.accept(new OpenedAt(openingPosition, pinned), true)))
                                         .thenReturn(openingPosition);
                             }
-                            return openingPosition(currentStartAt, presentAt, refusedResumeTokens, record, opened, storeRestart);
+                            return openingPosition(subscriptionId, currentStartAt, presentAt, refusedResumeTokens, record, opened, storeRestart);
                         });
             });
         });
@@ -1059,11 +1067,59 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
     // A dynamic position is the caller's function, which can block, so it's asked on a thread of its own. Neither the
     // thread that launched the run nor a subscription launched after it waits for the answer. A run that ends while the
     // function runs cancels this, so a late answer opens nothing. Optional, since a function that answers null opens at
-    // the present
-    private static Mono<Optional<StartAt>> answerOf(StartAt tracked) {
-        Mono<Optional<StartAt>> answer = Mono.fromCallable(() -> Optional.ofNullable(tracked.get(new SubscriptionModelContext(ReactorMongoSubscriptionModel.class))));
-        return (tracked.isDynamic() ? answer.subscribeOn(DYNAMIC_START_POSITIONS) : answer)
-                .onErrorMap(UnsupportedStartAtException.class, ReactorMongoSubscriptionModel::refusedOrItself);
+    // the present. A subscription with an id has at most one call of its function at a time, see askOnItsOwnThread
+    private Mono<Optional<StartAt>> answerOf(@Nullable String subscriptionId, StartAt tracked) {
+        final Mono<Optional<StartAt>> answer;
+        if (!tracked.isDynamic()) {
+            answer = Mono.fromCallable(() -> ask(tracked));
+        } else if (subscriptionId == null) {
+            answer = Mono.fromCallable(() -> ask(tracked)).subscribeOn(DYNAMIC_START_POSITIONS);
+        } else {
+            answer = askOnItsOwnThread(subscriptionId, tracked);
+        }
+        return answer.onErrorMap(UnsupportedStartAtException.class, ReactorMongoSubscriptionModel::refusedOrItself);
+    }
+
+    // Asks on a new thread once no earlier call of this subscription's start position runs, and tracks the call from
+    // when the function is called until it returns or throws. A run that finds an earlier call waits for it with a WARN,
+    // and then a WARN every STILL_WAITING_FOR_AN_EARLIER_START_POSITION_CALL_EVERY. Ending the run cancels the wait, and
+    // fromCallable checks for a cancel right before it calls. The callable answers null only when another run of the id
+    // took the call first, and the empty answer then starts the wait over.
+    private Mono<Optional<StartAt>> askOnItsOwnThread(String subscriptionId, StartAt tracked) {
+        return Mono.defer(() -> {
+            Sinks.Empty<Void> earlier = startPositionCalls.get(subscriptionId);
+            if (earlier != null) {
+                return warnWhileAnEarlierCallRuns(subscriptionId, earlier.asMono()).then(askOnItsOwnThread(subscriptionId, tracked));
+            }
+            return Mono.<Optional<StartAt>>fromCallable(() -> {
+                        Sinks.Empty<Void> call = Sinks.empty();
+                        if (startPositionCalls.putIfAbsent(subscriptionId, call) != null) {
+                            return null;
+                        }
+                        try {
+                            return ask(tracked);
+                        } finally {
+                            startPositionCalls.remove(subscriptionId, call);
+                            call.tryEmitEmpty();
+                        }
+                    })
+                    .subscribeOn(DYNAMIC_START_POSITIONS)
+                    .switchIfEmpty(Mono.defer(() -> askOnItsOwnThread(subscriptionId, tracked)));
+        });
+    }
+
+    private static Mono<Void> warnWhileAnEarlierCallRuns(String subscriptionId, Mono<Void> earlierCallReturned) {
+        return Mono.defer(() -> {
+            log.warn("Subscription {} waits for an earlier call of its start position to return. The start position is asked again once that call returns.", subscriptionId);
+            Disposable warnings = Flux.interval(STILL_WAITING_FOR_AN_EARLIER_START_POSITION_CALL_EVERY, STILL_WAITING_FOR_AN_EARLIER_START_POSITION_CALL_EVERY)
+                    .subscribe(tick -> log.warn("Subscription {} is still waiting for an earlier call of its start position to return, after {} seconds. The start position is asked again once that call returns.",
+                            subscriptionId, (tick + 1) * STILL_WAITING_FOR_AN_EARLIER_START_POSITION_CALL_EVERY.toSeconds()));
+            return earlierCallReturned.doFinally(__ -> warnings.dispose());
+        });
+    }
+
+    private static Optional<StartAt> ask(StartAt tracked) {
+        return Optional.ofNullable(tracked.get(new SubscriptionModelContext(ReactorMongoSubscriptionModel.class)));
     }
 
     // Where a change stream that starts at the present opens, see MongoCommons.startOf. Asks the server only when

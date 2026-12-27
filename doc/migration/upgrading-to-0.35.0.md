@@ -5540,6 +5540,10 @@ Where `ReactorDurableSubscriptionModel` drives a subscription itself, over a wra
 `subscribe(..)`, `resumeSubscription(..)` or `start(boolean)` has returned. So what the function throws no longer comes
 out of those calls. It fails `waitUntilStarted()` of the subscription, and an `ERROR` is logged. After a subscribe the
 id is free to subscribe again, and after a resume or a start the subscription stays paused and can be resumed again.
+A resume of a subscription whose function has not returned since an earlier start waits for that call to return
+before it asks the function again, so `waitUntilStarted()` stays pending until then. `ReactorMongoSubscriptionModel`
+waits the same way for a subscription with an id. Both models log a `WARN` when a subscription starts to wait, and
+again every 10 seconds while it waits.
 
 ### Who is affected
 
