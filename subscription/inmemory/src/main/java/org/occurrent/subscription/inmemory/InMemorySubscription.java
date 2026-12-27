@@ -52,8 +52,10 @@ import static org.occurrent.retry.internal.RetryExecution.executeReportingOutcom
  * action returns, or its action throws {@link AttemptNotMade}. Both the matcher and the action are retried by the
  * subscription's {@link RetryStrategy}.
  * <p>
- * When those retries give up, the subscription holds the event. It calls nothing more and keeps the events admitted
- * after it, in order, until {@link Hold#recover()} is called. {@link #hold()} returns the held event and the failure.
+ * When those retries give up, the subscription holds the event until {@link Hold#recover()} is called, and
+ * {@link #hold()} returns the held event and the failure. A hold on the action calls no action, but the matcher still
+ * runs on the events admitted after the held one. Those it rejects are dropped at once, and those it accepts wait, in
+ * order, behind the held one. A hold on the matcher calls nothing more and keeps the events admitted after it.
  * <p>
  * An event whose action throws {@link AttemptNotMade} is dropped, logged at debug, and the subscription goes on to the
  * next one, since this model keeps no position and delivers no event again. A catch-up model wrapping this one withdraws
@@ -71,12 +73,15 @@ public class InMemorySubscription implements Subscription, UnsettledWorkSubscrip
 
     /** Lock for the fields below it. The worker never holds it while it calls the matcher, the action or a retry callback. */
     private final Object lock = new Object();
+    /** Events the matcher has not answered yet, in the order they were admitted. */
     private final ArrayDeque<CloudEvent> admitted = new ArrayDeque<>();
+    /** Events the matcher accepted, in order, waiting for the action. All of them were admitted before those in {@link #admitted}. */
+    private final ArrayDeque<CloudEvent> matched = new ArrayDeque<>();
     private long admittedCount;
     private long settledCount;
-    /** Whether the matcher accepted the first event in line, so a retry or a recovery goes straight to the action. */
-    private boolean headMatched;
     private @Nullable Hold hold;
+    /** Whether the matcher's retries gave up on the first event in {@link #admitted} while another event was held. */
+    private boolean matcherGaveUpWhileHeld;
     /** Each wait for this subscription, with the settled count that ends it. */
     private final Map<DrainWait, Long> drains = new HashMap<>();
     private volatile boolean cancelled;
@@ -114,7 +119,8 @@ public class InMemorySubscription implements Subscription, UnsettledWorkSubscrip
 
     /**
      * The event this subscription holds because its retries gave up, or empty when it holds none. A held subscription
-     * calls no matcher or action until {@link Hold#recover()} is called. A cancelled one holds nothing.
+     * calls no action until {@link Hold#recover()} is called, and no matcher either when the hold is on the matcher. A
+     * cancelled one holds nothing.
      */
     public Optional<Hold> hold() {
         synchronized (lock) {
@@ -195,7 +201,7 @@ public class InMemorySubscription implements Subscription, UnsettledWorkSubscrip
      */
     int queued() {
         synchronized (lock) {
-            return admitted.size();
+            return admitted.size() + matched.size();
         }
     }
 
@@ -241,6 +247,7 @@ public class InMemorySubscription implements Subscription, UnsettledWorkSubscrip
             drains.keySet().forEach(drain -> drain.fail(message, null));
             drains.clear();
             admitted.clear();
+            matched.clear();
             hold = null;
             retryCause = null;
             lock.notifyAll();
@@ -259,10 +266,10 @@ public class InMemorySubscription implements Subscription, UnsettledWorkSubscrip
             startSettled.countDown();
         }
         while (true) {
-            CloudEvent head;
-            boolean matched;
+            CloudEvent next;
+            boolean actionDue;
             synchronized (lock) {
-                while (!cancelled && (hold != null || admitted.isEmpty())) {
+                while (!cancelled && !isActionDue() && !isMatcherDue()) {
                     try {
                         lock.wait();
                     } catch (InterruptedException ignored) {
@@ -272,35 +279,61 @@ public class InMemorySubscription implements Subscription, UnsettledWorkSubscrip
                 if (cancelled) {
                     return;
                 }
-                head = admitted.getFirst();
-                matched = headMatched;
+                // The action goes first, so with no hold the matcher runs only once every accepted event was handled
+                actionDue = isActionDue();
+                next = actionDue ? matched.getFirst() : admitted.getFirst();
             }
-            if (matched || matches(head)) {
-                handle(head);
+            if (actionDue) {
+                handle(next);
+            } else {
+                match(next);
             }
         }
     }
 
-    /**
-     * @return Whether the action is due next. {@code false} when the event was filtered out, is now held, or the
-     * subscription was cancelled.
-     */
-    private boolean matches(CloudEvent head) {
-        Outcome<Boolean> outcome = executeReportingOutcome(__ -> recordingFailure(() -> matcher.test(head)), this::stillWanted, retryStrategy);
+    // Called under "lock"
+    private boolean isActionDue() {
+        return hold == null && !matched.isEmpty();
+    }
+
+    // Called under "lock". A hold on the action stops only the action, so the events behind the held one are still
+    // filtered and those the matcher rejects settle at once. A hold on the matcher stops the matcher too.
+    private boolean isMatcherDue() {
+        return !admitted.isEmpty() && !matcherGaveUpWhileHeld && (hold == null || hold.stage == Stage.HANDLING);
+    }
+
+    private void match(CloudEvent next) {
+        Outcome<Boolean> outcome = executeReportingOutcome(__ -> recordingFailure(() -> matcher.test(next)), this::stillWanted, retryStrategy);
         switch (outcome) {
             case Outcome.Returned<Boolean> returned -> {
-                warnIfHookFailed(head, returned.afterRetryHookFailure());
+                warnIfHookFailed(next, returned.afterRetryHookFailure());
                 if (returned.value()) {
-                    return markMatched();
+                    markMatched();
+                } else {
+                    settle(admitted);
                 }
-                settle();
             }
-            case Outcome.Withdrawn<Boolean> withdrawn -> enterHold(head, Stage.MATCHING, withdrawn.withdrawal());
-            case Outcome.GaveUp<Boolean> gaveUp -> enterHold(head, Stage.MATCHING, gaveUp.cause());
+            case Outcome.Withdrawn<Boolean> withdrawn -> matcherGaveUp(next, withdrawn.withdrawal());
+            case Outcome.GaveUp<Boolean> gaveUp -> matcherGaveUp(next, gaveUp.cause());
             case Outcome.Stopped<Boolean> stopped -> {
             }
         }
-        return false;
+    }
+
+    private void matcherGaveUp(CloudEvent next, Throwable cause) {
+        synchronized (lock) {
+            if (cancelled) {
+                return;
+            }
+            if (hold != null) {
+                // The hold stays on the held event, and this event is matched again after the hold is recovered
+                matcherGaveUpWhileHeld = true;
+                retryCause = null;
+                log.error("The retries of the matcher of subscription {} gave up on event {} while it holds event {}. The event is matched again once the hold is recovered.", id, next.getId(), hold.event.getId(), cause);
+                return;
+            }
+        }
+        enterHold(next, Stage.MATCHING, cause);
     }
 
     private void handle(CloudEvent head) {
@@ -310,13 +343,13 @@ public class InMemorySubscription implements Subscription, UnsettledWorkSubscrip
         }), this::stillWanted, retryStrategy);
         switch (outcome) {
             case Outcome.Returned<@Nullable Object> returned -> {
-                settle();
+                settle(matched);
                 warnIfHookFailed(head, returned.afterRetryHookFailure());
             }
             case Outcome.Withdrawn<@Nullable Object> withdrawn -> {
                 // A wrapping model withdrew the event, as a catch-up model does once a cancel or shutdown has
                 // forgotten the subscription. Nothing here stores a position or delivers it again.
-                settle();
+                settle(matched);
                 log.debug("Event {} of subscription {} was withdrawn before its action was called: {}", head.getId(), id, withdrawn.withdrawal().getMessage());
             }
             case Outcome.GaveUp<@Nullable Object> gaveUp -> enterHold(head, Stage.HANDLING, gaveUp.cause());
@@ -338,24 +371,21 @@ public class InMemorySubscription implements Subscription, UnsettledWorkSubscrip
         return !cancelled;
     }
 
-    private boolean markMatched() {
+    private void markMatched() {
         synchronized (lock) {
-            if (cancelled) {
-                return false;
+            if (!cancelled) {
+                matched.add(admitted.removeFirst());
             }
-            headMatched = true;
-            return true;
         }
     }
 
-    private void settle() {
+    private void settle(ArrayDeque<CloudEvent> line) {
         synchronized (lock) {
             // A cancel discards whatever the claimed call returned
             if (cancelled) {
                 return;
             }
-            admitted.removeFirst();
-            headMatched = false;
+            line.removeFirst();
             settledCount++;
             retryCause = null;
             drains.entrySet().removeIf(entry -> {
@@ -380,7 +410,7 @@ public class InMemorySubscription implements Subscription, UnsettledWorkSubscrip
             drains.keySet().forEach(drain -> drain.fail(message, cause));
             drains.clear();
         }
-        log.error("Subscription {} holds event {} because the retries of its {} gave up. It calls nothing more until the hold is recovered.", id, head.getId(), stage.description, cause);
+        log.error("Subscription {} holds event {} because the retries of its {} gave up. It handles no more events until the hold is recovered.", id, head.getId(), stage.description, cause);
     }
 
     private void warnIfHookFailed(CloudEvent head, @Nullable Throwable hookFailure) {
@@ -399,6 +429,7 @@ public class InMemorySubscription implements Subscription, UnsettledWorkSubscrip
                 return Recovery.ALREADY_REQUESTED;
             }
             hold = null;
+            matcherGaveUpWhileHeld = false;
             lock.notifyAll();
             return Recovery.ACCEPTED;
         }

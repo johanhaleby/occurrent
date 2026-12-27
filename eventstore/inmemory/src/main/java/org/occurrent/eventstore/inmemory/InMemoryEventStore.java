@@ -613,34 +613,50 @@ public class InMemoryEventStore implements EventStore, EventStoreOperations, Eve
         }
 
         Throwable ownFailure = null;
-        while (true) {
-            CommitNotification next = undelivered.poll();
-            if (next == null) {
-                synchronized (drainLock) {
-                    if (undelivered.isEmpty()) {
-                        draining = false;
-                        break;
+        boolean released = false;
+        try {
+            while (true) {
+                CommitNotification next = undelivered.poll();
+                if (next == null) {
+                    // Checked and released under one lock, so a writer that queues after the check finds the drain free
+                    synchronized (drainLock) {
+                        if (undelivered.isEmpty()) {
+                            draining = false;
+                            released = true;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                try {
+                    listener.accept(next);
+                } catch (Throwable e) {
+                    // Throwable, since a Kotlin listener can throw a checked exception that Consumer does not declare
+                    if (next == own) {
+                        ownFailure = e;
+                    } else {
+                        CloudEvent first = next.getFirst();
+                        log.log(System.Logger.Level.ERROR, () -> "The listener of " + InMemoryEventStore.class.getSimpleName() + " threw for the commit whose first event is "
+                                + first.getId() + " in stream " + OccurrentExtensionGetter.getStreamId(first) + ". Another write delivered it, so the failure is only logged and later commits are still delivered.", e);
                     }
                 }
-                continue;
             }
-            try {
-                listener.accept(next);
-            } catch (RuntimeException | Error e) {
-                if (next == own) {
-                    ownFailure = e;
-                } else {
-                    CloudEvent first = next.getFirst();
-                    log.log(System.Logger.Level.ERROR, () -> "The listener of " + InMemoryEventStore.class.getSimpleName() + " threw for the commit whose first event is "
-                            + first.getId() + " in stream " + OccurrentExtensionGetter.getStreamId(first) + ". Another write delivered it, so the failure is only logged and later commits are still delivered.", e);
+        } finally {
+            // Whatever ends the drain early, the next write must be able to take it
+            if (!released) {
+                synchronized (drainLock) {
+                    draining = false;
                 }
             }
         }
-        if (ownFailure instanceof Error error) {
-            throw error;
-        } else if (ownFailure != null) {
-            throw (RuntimeException) ownFailure;
+        if (ownFailure != null) {
+            throwUnchecked(ownFailure);
         }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T extends Throwable> void throwUnchecked(Throwable failure) throws T {
+        throw (T) failure;
     }
 
     /**

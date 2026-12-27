@@ -49,6 +49,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.temporal.ChronoUnit;
+import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.Callable;
@@ -302,8 +303,9 @@ public class InMemorySubscriptionModelTest {
         }
 
         @Test
-        void the_events_behind_the_held_one_wait_unfiltered_and_only_those_its_filter_accepts_are_handled_after_recovery() {
-            // Given
+        @Timeout(value = 30, unit = SECONDS)
+        void events_its_filter_rejects_settle_while_the_hold_lasts_and_the_accepted_ones_are_handled_in_order_after_the_held_one() {
+            // Given a subscription that accepts one type only and holds the first event of that type
             List<String> invocations = new CopyOnWriteArrayList<>();
             model = new InMemorySubscriptionModel(RetryStrategy.none());
             InMemorySubscription subscription = (InMemorySubscription) model.subscribe("filtering",
@@ -319,13 +321,15 @@ public class InMemorySubscriptionModelTest {
             // When
             IntStream.range(0, 1_000).forEach(i -> model.accept(List.of(eventOfOtherType("other-" + i))));
             model.accept(List.of(eventOfOtherType("other-before"), cloudEvent("2"), eventOfOtherType("other-between"), cloudEvent("3")));
+            // The wait only gives the worker time, the assertion below is what decides
+            catchThrowable(() -> Awaitility.await().atMost(5, SECONDS).until(() -> subscription.queued() == 3));
             int queuedWhileHeld = subscription.queued();
             hold.recover();
             model.waitUntilAllEventsProcessed(Duration.ofSeconds(5));
 
             // Then
             assertAll(
-                    () -> assertThat(queuedWhileHeld).as("the held event plus the 1004 events offered meanwhile").isEqualTo(1005),
+                    () -> assertThat(queuedWhileHeld).as("only the held event and the two accepted ones behind it are unsettled").isEqualTo(3),
                     () -> assertThat(invocations).containsExactly("1", "1", "2", "3")
             );
         }
@@ -426,6 +430,61 @@ public class InMemorySubscriptionModelTest {
                     () -> assertThat(hold.cause()).isSameAs(unreadable),
                     () -> assertThat(reads).as("maxAttempts reads on the subscription's thread").hasValue(3),
                     () -> assertThat(invocations).isEmpty()
+            );
+        }
+
+        @Test
+        @Timeout(value = 30, unit = SECONDS)
+        void a_matcher_that_gives_up_behind_an_action_hold_keeps_that_hold_and_the_commit_order_until_recovery() {
+            // Given an action that fails until recovery, and a filter that can't read the second event until then
+            AtomicBoolean actionFails = new AtomicBoolean(true);
+            AtomicBoolean secondEventUnreadable = new AtomicBoolean(true);
+            IllegalStateException actionFailure = new IllegalStateException("boom");
+            List<String> reads = new CopyOnWriteArrayList<>();
+            List<String> invocations = new CopyOnWriteArrayList<>();
+            DataFieldReader jackson = new JacksonDataFieldReader();
+            ObservableWorkerThreads workerThreads = new ObservableWorkerThreads();
+            model = new InMemorySubscriptionModel(RetryStrategy.retry().maxAttempts(3).backoff(Backoff.none()), (cloudEvent, path) -> {
+                reads.add(cloudEvent.getId());
+                if (cloudEvent.getId().equals("2") && secondEventUnreadable.get()) {
+                    throw new IllegalStateException("unreadable");
+                }
+                return jackson.read(cloudEvent, path);
+            }, workerThreads);
+            InMemorySubscription subscription = (InMemorySubscription) model.subscribe("behind-a-hold",
+                    StreamSubscriptionFilter.filter(Filter.data("amount", eq(42))), cloudEvent -> {
+                        invocations.add(cloudEvent.getId());
+                        if (actionFails.get()) {
+                            throw actionFailure;
+                        }
+                    });
+            model.accept(List.of(eventWithAmount("1")));
+            InMemorySubscription.Hold hold = awaitHold(subscription);
+
+            // When the matcher gives up on the second event, and a third one arrives after that
+            model.accept(List.of(eventWithAmount("2")));
+            // The worker only parks once it has dealt with the matcher giving up
+            Awaitility.await().atMost(5, SECONDS).until(() -> Collections.frequency(reads, "2") == 3
+                    && workerThreads.workers.get(0).getState() == Thread.State.WAITING);
+            model.accept(List.of(eventWithAmount("3")));
+            InMemorySubscription.Hold holdAfterMatcherGaveUp = subscription.hold().orElseThrow();
+            int queuedWhileHeld = subscription.queued();
+            List<String> invocationsWhileHeld = List.copyOf(invocations);
+            actionFails.set(false);
+            secondEventUnreadable.set(false);
+            hold.recover();
+            model.waitUntilAllEventsProcessed(Duration.ofSeconds(5));
+
+            // Then
+            assertAll(
+                    () -> assertThat(holdAfterMatcherGaveUp).isSameAs(hold),
+                    () -> assertThat(hold.event().getId()).isEqualTo("1"),
+                    () -> assertThat(hold.stage()).isEqualTo(InMemorySubscription.Stage.HANDLING),
+                    () -> assertThat(hold.cause()).isSameAs(actionFailure),
+                    () -> assertThat(queuedWhileHeld).as("the held event and the two behind it are unsettled").isEqualTo(3),
+                    () -> assertThat(invocationsWhileHeld).containsExactly("1", "1", "1"),
+                    () -> assertThat(invocations).containsExactly("1", "1", "1", "1", "2", "3"),
+                    () -> assertThat(reads).containsExactly("1", "2", "2", "2", "2", "3")
             );
         }
 

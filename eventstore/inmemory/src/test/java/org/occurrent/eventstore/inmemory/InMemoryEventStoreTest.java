@@ -35,6 +35,7 @@ import org.occurrent.eventstore.api.dcb.DcbAppendCondition;
 import org.occurrent.eventstore.api.dcb.DcbCriteria;
 import org.occurrent.filter.Filter;
 
+import java.io.IOException;
 import java.net.URI;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
@@ -428,6 +429,34 @@ public class InMemoryEventStoreTest {
         @Test
         void an_empty_dcb_append_calls_the_listener_for_nothing() {
             assertRejectedCommitCallsTheListenerForNothing(store -> store.append(List.of()));
+        }
+
+        @Test
+        void a_commit_made_after_the_listener_threw_an_undeclared_checked_exception_is_still_delivered() {
+            // Given a listener that throws a checked exception, without declaring it, on the first commit
+            List<String> delivered = new CopyOnWriteArrayList<>();
+            InMemoryEventStore store = new InMemoryEventStore(events -> events.forEach(e -> {
+                if (e.getId().equals("e1")) {
+                    throw sneakyThrow(new IOException("listener boom"));
+                }
+                delivered.add(e.getId());
+            }));
+            // Whether the first write passes the exception on is not what this test is about
+            catchThrowable(() -> STREAM_WRITE.commit(store, event("e1")));
+
+            // When
+            Throwable thrownByLaterWrite = catchThrowable(() -> STREAM_WRITE.commit(store, event("e2")));
+
+            // Then
+            assertAll(
+                    () -> assertThat(thrownByLaterWrite).as("the later write returns normally").isNull(),
+                    () -> assertThat(delivered).as("events delivered to the listener after it threw").containsExactly("e2")
+            );
+        }
+
+        @SuppressWarnings("unchecked")
+        private static <T extends Throwable> RuntimeException sneakyThrow(Throwable throwable) throws T {
+            throw (T) throwable;
         }
 
         private static void assertCommitThrowsTheListenersException(StoreCommit commit) {

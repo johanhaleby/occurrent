@@ -1364,8 +1364,10 @@ queueing events nobody handled, and `waitUntilAllEventsProcessed` returned norma
 
 ### What changes
 
-* When the retries give up, the subscription holds the event. It logs the failure once at `ERROR`, calls nothing more,
-  and the events admitted after the held one wait behind it in order. An event whose action throws `AttemptNotMade` is
+* When the retries give up, the subscription holds the event and logs the failure once at `ERROR`. A hold on the action
+  calls no action until it's recovered, but the filter still runs on the events admitted after the held one. Those the
+  filter rejects are dropped at once, and those it accepts wait behind the held one in order. A hold on the filter calls
+  nothing more, and every event admitted after it waits behind it. An event whose action throws `AttemptNotMade` is
   still dropped and logged at `DEBUG`.
 * `InMemorySubscription.hold()` returns the `Hold`, with `stage()` (`MATCHING` or `HANDLING`), `event()` and `cause()`.
   `subscribe(..)` is still declared to return `Subscription`, so cast it to `InMemorySubscription`.
@@ -6594,7 +6596,7 @@ In 0.35.0 the listener gets one commit at a time, in the order the commits were 
 | Made by the listener, on the same store | Calls the listener again before the outer call returns | Returns at once. The listener gets its events after the outer call has returned |
 | One of the two above, with a listener that throws for its events | The write throws | The write returns. The store logs the exception at `ERROR` and goes on with the next commit |
 
-`InMemorySubscriptionModel` now runs each subscription's filter on that subscription's own thread, so a filter that blocks holds up only its own subscription. While a subscription holds a failed event, the events written meanwhile wait behind it unfiltered until the hold is recovered. A filter that keeps throwing is called once less than in 0.34.0, since the writing thread no longer makes the first call.
+`InMemorySubscriptionModel` now runs each subscription's filter on that subscription's own thread, so a filter that blocks holds up only its own subscription. While a subscription holds an event whose action failed, the filter still runs on the events written meanwhile, and only those it accepts wait behind the held event. A filter that keeps throwing is called once less than in 0.34.0, since the writing thread no longer makes the first call.
 
 What to do:
 
