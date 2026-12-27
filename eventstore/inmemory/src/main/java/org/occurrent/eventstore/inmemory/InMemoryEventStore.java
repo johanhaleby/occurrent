@@ -108,7 +108,7 @@ public class InMemoryEventStore implements EventStore, EventStoreOperations, Eve
     private final Consumer<List<CloudEvent>> listener;
     // Commits the listener has not been called with yet, added under "state" so they queue in commit order. One
     // thread at a time drains them, the one that set "draining" under "drainLock", which is never held with "state".
-    // An AdmitsUnderCommitLock listener is called under "state" instead, so nothing is queued for it
+    // A commit an AdmitsUnderCommitLock listener admits under "state" is not queued
     private final Queue<CommitNotification> undelivered = new ConcurrentLinkedQueue<>();
     private final Object drainLock = new Object();
     private boolean draining;
@@ -156,8 +156,8 @@ public class InMemoryEventStore implements EventStore, EventStoreOperations, Eve
      * <p>
      * Pass an {@code InMemorySubscriptionModel} itself, as in {@code new InMemoryEventStore(model)}. The store then calls
      * it on the writing thread while it commits, in commit order, so a write returns only once the model has admitted
-     * its events, and the writer gets what the model throws. A method reference such as {@code model::accept}, or a
-     * lambda that calls the model, is called as described above instead.
+     * its events, and the writer gets what the model throws. A subclass of it that overrides {@code accept}, a method
+     * reference such as {@code model::accept}, or a lambda that calls the model, is called as described above instead.
      * <p>
      * The listener is also called with an empty list when a
      * {@code CatchupThenPushSubscriptionModel} is built on this store, which is how that model learns whether the
@@ -602,8 +602,7 @@ public class InMemoryEventStore implements EventStore, EventStoreOperations, Eve
             return null;
         }
         CommitNotification notification = CommitNotification.of(this, addedEvents);
-        if (listener instanceof AdmitsUnderCommitLock) {
-            listener.accept(notification);
+        if (listener instanceof AdmitsUnderCommitLock admitting && admitting.admitUnderCommitLock(notification)) {
             return null;
         }
         undelivered.add(notification);

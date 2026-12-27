@@ -23,13 +23,20 @@ import java.util.List;
 import java.util.function.Consumer;
 
 /**
- * Internal, not part of the public API. A store listener whose {@code accept} runs no user code and never waits on
- * another thread, so a store may call it while it still holds the lock it commits under. The store then calls it for
- * each commit before the write returns, and the writer gets what it throws.
+ * Internal, not part of the public API. A store listener that can take a commit while the store still holds the lock
+ * it commits under, through {@link #admitUnderCommitLock(List)} and not through {@code accept}.
  * <p>
  * The store recognizes only an instance of this type. A method reference or a lambda that wraps one is an ordinary
  * listener to the store.
  */
 @NullMarked
 public interface AdmitsUnderCommitLock extends Consumer<List<CloudEvent>> {
+
+    /**
+     * Called by the store for each commit while it holds the lock it commits under, so before the write returns, and
+     * the writer gets what this throws. It runs no user code and never waits on another thread. It returns
+     * {@code false} and does nothing when the store is to call {@code accept} with the commit once the lock is
+     * released, as for any other listener.
+     */
+    boolean admitUnderCommitLock(List<CloudEvent> cloudEvents);
 }

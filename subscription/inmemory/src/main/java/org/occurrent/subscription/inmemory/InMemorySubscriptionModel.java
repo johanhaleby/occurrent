@@ -64,7 +64,8 @@ import java.util.stream.Collectors;
  * Pass the model itself to the store, as in {@code new InMemoryEventStore(model)}. The store then admits a write's
  * events to the subscriptions before the write returns, so pausing a subscription after the write returned doesn't
  * keep them from it. Passing {@code model::accept}, or a lambda that calls the model, makes it an ordinary listener to
- * the store, and a write can then return before its events are admitted.
+ * the store, and a write can then return before its events are admitted. A subclass that overrides
+ * {@link #accept(List)} is an ordinary listener to the store too.
  * <p>
  * Each subscription runs on its own platform thread and keeps the events admitted to it, however many, until each one
  * settles. A subscription whose retries give up on an event holds it, as {@link InMemorySubscription} describes, and the
@@ -82,8 +83,8 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
     private static final long WORKER_SHUTDOWN_GRACE_NANOS = TimeUnit.SECONDS.toNanos(5);
 
     /**
-     * Lock for every change to which subscriptions exist or are paused, and for {@link #accept(List)}'s choice of the
-     * subscriptions a batch is offered to, so a batch reaches each subscription wholly before or wholly after such a
+     * Lock for every change to which subscriptions exist or are paused, and for the choice of the subscriptions a
+     * batch is offered to, so a batch reaches each subscription wholly before or wholly after such a
      * change.
      */
     private final Object lifecycle = new Object();
@@ -96,6 +97,8 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
     private volatile boolean shutdown = false;
     private volatile boolean running = true;
     private final DataFieldReader dataFieldReader;
+    // Whether a subclass overrides accept, whose code must not run under the store's commit lock
+    private final boolean acceptOverridden;
 
 
     /**
@@ -152,6 +155,15 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
         this.workerThreads = workerThreads;
         this.subscriptions = new ConcurrentHashMap<>();
         this.pausedSubscriptions = new ConcurrentHashMap<>();
+        this.acceptOverridden = overridesAccept(getClass());
+    }
+
+    private static boolean overridesAccept(Class<?> modelType) {
+        try {
+            return modelType.getMethod("accept", List.class).getDeclaringClass() != InMemorySubscriptionModel.class;
+        } catch (NoSuchMethodException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     @Override
@@ -264,8 +276,12 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
      * <p>
      * The subscriptions that take part are those not paused when this is called, and each of them is offered the whole
      * batch, even if it is paused while the batch is offered. A subscription subscribed or resumed meanwhile is offered
-     * none of it. An {@code InMemoryEventStore} given this model as its listener calls this while it commits a write,
-     * so for a write to that store they are the subscriptions not paused when the write was committed.
+     * none of it. An {@code InMemoryEventStore} given this model as its listener admits a write's events in the same
+     * way while it commits the write, without calling this method, so for a write to that store they are the
+     * subscriptions not paused when the write was committed.
+     * <p>
+     * An override of this method gets its commits from that store after the write returns, in commit order. For such a
+     * subclass a pause right after a write can still keep that write's events from the subscription.
      * <p>
      * The calling thread runs no filter. Each subscription's own thread applies its filter to an event once that event
      * is first in line, under the subscription's retry strategy, so a filter that blocks holds up only its own
@@ -274,6 +290,25 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
      */
     @Override
     public void accept(List<CloudEvent> cloudEvents) {
+        admit(cloudEvents);
+    }
+
+    /**
+     * Internal, not part of the public API. Admits {@code cloudEvents} as {@link #accept(List)} does, for an
+     * {@code InMemoryEventStore} that still holds its commit lock, and returns {@code true}. When a subclass overrides
+     * {@link #accept(List)} it admits nothing and returns {@code false}, so the store calls the override once the lock
+     * is released.
+     */
+    @Override
+    public final boolean admitUnderCommitLock(List<CloudEvent> cloudEvents) {
+        if (acceptOverridden) {
+            return false;
+        }
+        admit(cloudEvents);
+        return true;
+    }
+
+    private void admit(List<CloudEvent> cloudEvents) {
         List<CloudEvent> batch = List.copyOf(cloudEvents);
         if (batch.isEmpty()) {
             return;

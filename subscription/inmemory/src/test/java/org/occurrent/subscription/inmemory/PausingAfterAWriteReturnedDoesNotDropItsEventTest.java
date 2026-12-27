@@ -28,6 +28,7 @@ import org.junit.jupiter.api.Test;
 import org.occurrent.eventstore.api.WriteCondition;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 
+import java.lang.reflect.Field;
 import java.net.URI;
 import java.time.Duration;
 import java.time.OffsetDateTime;
@@ -47,23 +48,28 @@ import static org.assertj.core.api.Assertions.assertThat;
 class PausingAfterAWriteReturnedDoesNotDropItsEventTest {
 
     private static final Duration WAIT = Duration.ofSeconds(2);
-    private static final long PARK_GUARD_SECONDS = 10;
+    private static final long GATE_GUARD_SECONDS = 10;
 
-    private ParkingSubscriptionModel subscriptionModel;
+    private InMemorySubscriptionModel subscriptionModel;
     private InMemoryEventStore eventStore;
     private List<String> received;
+    private Gate gate;
 
     @BeforeEach
-    void create() {
-        subscriptionModel = new ParkingSubscriptionModel("e1");
+    void create() throws ReflectiveOperationException {
+        subscriptionModel = new InMemorySubscriptionModel();
         eventStore = new InMemoryEventStore(subscriptionModel);
         received = new CopyOnWriteArrayList<>();
         subscriptionModel.subscribe("s", event -> received.add(event.getId())).waitUntilStarted();
+        InMemorySubscription gateSubscription = (InMemorySubscription) subscriptionModel.subscribe("gate", __ -> {
+        });
+        gateSubscription.waitUntilStarted();
+        gate = new Gate(gateSubscription);
     }
 
     @AfterEach
     void shutdown() {
-        subscriptionModel.release();
+        gate.open();
         subscriptionModel.shutdown();
     }
 
@@ -91,9 +97,11 @@ class PausingAfterAWriteReturnedDoesNotDropItsEventTest {
     }
 
     private List<String> pauseOnceTheSecondWriteReturns(Consumer<InMemoryEventStore> secondWrite) throws Exception {
+        gate.close();
         FutureTask<Void> first = new FutureTask<>(() -> eventStore.write("a", List.of(event("e1"))), null);
-        new Thread(first, "first-writer").start();
-        assertThat(subscriptionModel.parked.await(WAIT.toSeconds(), SECONDS)).as("the first commit is admitted and its call parks").isTrue();
+        Thread firstWriter = new Thread(first, "first-writer");
+        firstWriter.start();
+        assertThat(awaitReturnedOrBlocked(first, firstWriter)).as("the first commit's admission waits at the gate").isFalse();
 
         FutureTask<Void> second = new FutureTask<>(() -> secondWrite.accept(eventStore), null);
         Thread secondWriter = new Thread(second, "second-writer");
@@ -104,10 +112,10 @@ class PausingAfterAWriteReturnedDoesNotDropItsEventTest {
             // The write has returned, so pausing now must not take its event from the subscription
             second.get(WAIT.toSeconds(), SECONDS);
             subscriptionModel.pauseSubscription("s");
-            subscriptionModel.release();
+            gate.open();
         } else {
-            // A store that makes the second write wait for its admission gets the parked call released first
-            subscriptionModel.release();
+            // A store that makes the second write wait for its admission gets the gate opened first
+            gate.open();
             second.get(WAIT.toSeconds(), SECONDS);
             subscriptionModel.pauseSubscription("s");
         }
@@ -131,7 +139,7 @@ class PausingAfterAWriteReturnedDoesNotDropItsEventTest {
             }
             Thread.onSpinWait();
         }
-        throw new AssertionError("The second write neither returned nor waited within " + WAIT);
+        throw new AssertionError("The " + writer.getName() + " neither returned nor waited within " + WAIT);
     }
 
     private static CloudEvent event(String id) {
@@ -144,35 +152,39 @@ class PausingAfterAWriteReturnedDoesNotDropItsEventTest {
                 .build();
     }
 
-    // Parks once it has admitted the gated event, standing in for the thread calling the listener being descheduled
-    // between two commits
-    private static final class ParkingSubscriptionModel extends InMemorySubscriptionModel {
-        private final String gatedEventId;
-        private final CountDownLatch parked = new CountDownLatch(1);
-        private final CountDownLatch released = new CountDownLatch(1);
+    // Holds the lock of the gate subscription, so admitting a commit to it waits, standing in for the thread admitting a
+    // commit being descheduled before the next commit is admitted. The model is a plain one, since the store calls a
+    // subclass that overrides accept only after the write returns.
+    private static final class Gate {
+        private final Object gateLock;
+        private final CountDownLatch closed = new CountDownLatch(1);
+        private final CountDownLatch opened = new CountDownLatch(1);
 
-        private ParkingSubscriptionModel(String gatedEventId) {
-            this.gatedEventId = gatedEventId;
+        private Gate(InMemorySubscription gateSubscription) throws ReflectiveOperationException {
+            Field lock = InMemorySubscription.class.getDeclaredField("lock");
+            lock.setAccessible(true);
+            this.gateLock = lock.get(gateSubscription);
         }
 
-        @Override
-        public void accept(List<CloudEvent> cloudEvents) {
-            super.accept(cloudEvents);
-            if (cloudEvents.stream().anyMatch(event -> event.getId().equals(gatedEventId))) {
-                parked.countDown();
-                try {
-                    // Longer than any wait in the test, so the parked call cannot end before the pause it waits for
-                    if (!released.await(PARK_GUARD_SECONDS, SECONDS)) {
-                        throw new IllegalStateException("The parked call was not released within " + WAIT);
+        private void close() throws InterruptedException {
+            new Thread(() -> {
+                synchronized (gateLock) {
+                    closed.countDown();
+                    try {
+                        // Longer than any wait in the test, so the gate cannot open before the pause it waits for
+                        if (!opened.await(GATE_GUARD_SECONDS, SECONDS)) {
+                            throw new IllegalStateException("The gate was not opened within " + GATE_GUARD_SECONDS + " seconds");
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
                     }
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
                 }
-            }
+            }, "gate-holder").start();
+            assertThat(closed.await(WAIT.toSeconds(), SECONDS)).as("the gate is closed").isTrue();
         }
 
-        private void release() {
-            released.countDown();
+        private void open() {
+            opened.countDown();
         }
     }
 }
