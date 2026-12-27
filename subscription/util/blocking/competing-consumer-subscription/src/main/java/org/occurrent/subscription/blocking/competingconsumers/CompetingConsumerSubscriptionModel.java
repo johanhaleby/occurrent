@@ -1792,10 +1792,11 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
         }
         // A subscribe on another thread gives up its registration at its next step too, but that step can take as long
         // as the wrapped model takes to make the subscription. One the wrapped model already runs, or cannot say
-        // whether it does, is left to that step, which pauses it first and keeps the lease when it cannot.
+        // whether it does, is left to that step, which pauses it first and keeps the lease when it cannot. So is one
+        // whose deliveries have not ended, and that step gives up once they have.
         if (beingMade != null) {
             try {
-                if (beingMade.registrationReturned && !isRunningInTheWrappedModel(subscriptionId)) {
+                if (beingMade.registrationReturned && !isRunningInTheWrappedModel(subscriptionId) && unfinishedDeliveries(subscriptionId) == null) {
                     // Forgotten too, so its next step registers again once this model has been started
                     giveUpTheRegistration(beingMade);
                 }
@@ -4303,7 +4304,7 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
             recordWaiting(beingMade);
             try {
                 if (stoppedByUser.get() && !mayRunWhileStopped.contains(key)) {
-                    giveUpTheRegistration(beingMade);
+                    giveUpOnceDrained(key, () -> giveUpTheRegistration(beingMade));
                 } else if (beingMade.registered && hasLock(subscriptionId, key.subscriberId())) {
                     giveUpOnceDrained(key, () -> competingConsumerStrategy.releaseCompetingConsumer(subscriptionId, key.subscriberId()), () -> competeAgainOnceDrained(key));
                 }
@@ -6451,8 +6452,8 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
     }
 
     private void giveUpOnceDrained(SubscriptionIdAndSubscriberId key, Runnable giveUp, Runnable onceDrained) {
-        @Nullable CompletableFuture<Void> drained = delegate instanceof DrainingSubscriptions draining ? draining.drained(key.subscriptionId()).orElse(null) : null;
-        if (drained == null || drained.isDone() || !holdsTheLeaseAsFarAsKnown(key)) {
+        @Nullable CompletableFuture<Void> drained = unfinishedDeliveries(key.subscriptionId());
+        if (drained == null || !holdsTheLeaseAsFarAsKnown(key)) {
             pendingGiveUps.remove(key);
             giveUp.run();
             return;
@@ -6469,6 +6470,13 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
                 startAThreadOfItsOwn("occurrent-competing-consumer-give-up-" + key.subscriptionId(), onceDrained);
             }
         });
+    }
+
+    // Completes once the deliveries the wrapped model runs for the subscription have ended. Null when none runs, or when
+    // the wrapped model cannot tell
+    private @Nullable CompletableFuture<Void> unfinishedDeliveries(String subscriptionId) {
+        @Nullable CompletableFuture<Void> drained = delegate instanceof DrainingSubscriptions draining ? draining.drained(subscriptionId).orElse(null) : null;
+        return drained == null || drained.isDone() ? null : drained;
     }
 
     // Runs once the deliveries that held back the release of a waiting consumer have ended. While the consumer still

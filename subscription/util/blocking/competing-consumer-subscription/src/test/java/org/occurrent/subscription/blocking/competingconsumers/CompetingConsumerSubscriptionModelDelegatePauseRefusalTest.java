@@ -693,6 +693,70 @@ class CompetingConsumerSubscriptionModelDelegatePauseRefusalTest {
             );
         }
 
+        @Test
+        void a_stop_after_a_resume_threw_while_its_delivery_still_runs_keeps_the_lease_until_the_delivery_ends() throws InterruptedException {
+            // Given a resume that threw, with the subscribe held in the pause that comes before it decides what to give up
+            StoppableRecordingStrategy stoppable = new StoppableRecordingStrategy(recording);
+            CompletableFuture<Void> replay = draining.startAReplayAndThrowOnTheNextResume(SUBSCRIPTION_ID);
+            CountDownLatch pauseEntered = new CountDownLatch(1);
+            CountDownLatch pauseMayReturn = draining.blockPause(pauseEntered);
+            CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(draining, stoppable);
+            models.add(model);
+            CompletableFuture<Void> subscribing = onItsOwnThread(() -> model.subscribe(SUBSCRIBER_ID, SUBSCRIPTION_ID, null, StartAt.subscriptionModelDefault(), event -> {
+            }));
+            assertThat(pauseEntered.await(5, TimeUnit.SECONDS)).as("the pause after the failed resume").isTrue();
+
+            // When
+            returnsInTime(model::stop);
+            pauseMayReturn.countDown();
+            assertThat(subscribing).succeedsWithin(Duration.ofSeconds(5));
+
+            // Then the lease is kept for as long as the replay runs
+            assertThat(replay).isNotDone();
+            staysHeld(SUBSCRIPTION_ID);
+            assertThat(replay).isNotDone();
+
+            // When the replay ends
+            replay.complete(null);
+
+            // Then
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(givenUp(SUBSCRIPTION_ID))
+                    .as("given up after the replay ended, after %s", recording.calls)
+                    .contains("unregister:" + SUBSCRIPTION_ID + ":" + SUBSCRIBER_ID));
+        }
+
+        @Test
+        void a_stop_while_the_wrapped_model_subscribes_and_delivers_keeps_the_lease_until_the_delivery_ends() throws InterruptedException {
+            // Given a subscribe still inside the wrapped model, which already delivers
+            StoppableRecordingStrategy stoppable = new StoppableRecordingStrategy(recording);
+            CountDownLatch subscribeEntered = new CountDownLatch(1);
+            CountDownLatch subscribeMayReturn = draining.blockSubscribe(subscribeEntered);
+            CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(draining, stoppable);
+            models.add(model);
+            CompletableFuture<Void> subscribing = onItsOwnThread(() -> model.subscribe(SUBSCRIBER_ID, SUBSCRIPTION_ID, null, StartAt.subscriptionModelDefault(), event -> {
+            }));
+            assertThat(subscribeEntered.await(5, TimeUnit.SECONDS)).as("the subscribe in the wrapped model").isTrue();
+            CompletableFuture<Void> delivery = draining.startDelivery(SUBSCRIPTION_ID);
+
+            // When
+            returnsInTime(model::stop);
+
+            // Then the lease is kept while the subscribe is under way, and after it has returned
+            staysHeld(SUBSCRIPTION_ID);
+            subscribeMayReturn.countDown();
+            assertThat(subscribing).succeedsWithin(Duration.ofSeconds(5));
+            staysHeld(SUBSCRIPTION_ID);
+            assertThat(delivery).isNotDone();
+
+            // When the delivery ends
+            delivery.complete(null);
+
+            // Then
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(givenUp(SUBSCRIPTION_ID))
+                    .as("given up after the delivery ended, after %s", recording.calls)
+                    .contains("unregister:" + SUBSCRIPTION_ID + ":" + SUBSCRIBER_ID));
+        }
+
         private CompetingConsumerSubscriptionModel subscribedModelWith(CompetingConsumerStrategy strategy) {
             CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(draining, strategy);
             models.add(model);
@@ -808,6 +872,8 @@ class CompetingConsumerSubscriptionModelDelegatePauseRefusalTest {
         private volatile @Nullable CountDownLatch resumeGate;
         private volatile @Nullable CountDownLatch pauseGate;
         private volatile @Nullable CountDownLatch pauseEntered;
+        private volatile @Nullable CountDownLatch subscribeGate;
+        private volatile @Nullable CountDownLatch subscribeEntered;
         private volatile boolean started = true;
 
         private final Map<String, Consumer<CloudEvent>> actions = new ConcurrentHashMap<>();
@@ -868,10 +934,22 @@ class CompetingConsumerSubscriptionModelDelegatePauseRefusalTest {
             return mayReturn;
         }
 
+        // Holds the subscribe inside the wrapped model, which already has the subscription running
+        CountDownLatch blockSubscribe(CountDownLatch entered) {
+            CountDownLatch mayReturn = new CountDownLatch(1);
+            subscribeEntered = entered;
+            subscribeGate = mayReturn;
+            return mayReturn;
+        }
+
         void releaseEverything() {
             CountDownLatch gate = resumeGate;
             if (gate != null) {
                 gate.countDown();
+            }
+            CountDownLatch heldSubscribe = subscribeGate;
+            if (heldSubscribe != null) {
+                heldSubscribe.countDown();
             }
             CountDownLatch heldPause = pauseGate;
             if (heldPause != null) {
@@ -889,6 +967,18 @@ class CompetingConsumerSubscriptionModelDelegatePauseRefusalTest {
         public Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
             running.add(subscriptionId);
             actions.put(subscriptionId, action);
+            CountDownLatch gate = subscribeGate;
+            if (gate != null) {
+                subscribeEntered.countDown();
+                try {
+                    if (!gate.await(10, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("The test never let the subscribe return");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(e);
+                }
+            }
             return new FakeSubscription(subscriptionId);
         }
 
