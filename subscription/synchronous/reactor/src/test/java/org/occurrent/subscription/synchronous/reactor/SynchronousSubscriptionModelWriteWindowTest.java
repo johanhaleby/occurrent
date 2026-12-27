@@ -483,6 +483,35 @@ class SynchronousSubscriptionModelWriteWindowTest {
     }
 
     @Test
+    void a_stop_called_off_by_a_start_does_not_wait_for_a_later_stop() throws Exception {
+        model.subscribe("s", event -> Mono.empty());
+        WriteCheck first = model.beforeWrite();
+        Thread calledOff = start(() -> model.stop());
+        awaitWaiting(calledOff);
+
+        WriteCheck second;
+        // Holding this monitor keeps the called off stop from returning before the later stop is held back
+        synchronized (writeWindowsOf(model)) {
+            model.start(true);
+            first.close();
+            second = model.beforeWrite();
+            // A thread with a write open doesn't wait, so this returns with the stop still held back
+            model.stop();
+        }
+        Thread later = start(() -> model.stop());
+        awaitWaiting(later);
+        boolean calledOffReturned = joinedOrInterrupted(calledOff, SHORT_WAIT_SECONDS);
+        boolean laterStillWaited = later.isAlive();
+        second.close();
+        boolean laterReturned = joinedOrInterrupted(later, SHORT_WAIT_SECONDS);
+
+        assertThat(calledOffReturned).as("the called off stop returned, with the later stop's window still open").isTrue();
+        assertThat(laterStillWaited).as("the later stop waited for its own window").isTrue();
+        assertThat(laterReturned).as("the later stop returned after its window closed").isTrue();
+        assertThat(model.isRunning()).as("the model runs after the later stop").isFalse();
+    }
+
+    @Test
     void a_resume_while_a_stop_waits_calls_the_stop_off_and_pauses_the_other_subscriptions() {
         model.subscribe("p", event -> Mono.empty());
         model.subscribe("other", event -> Mono.empty());
@@ -513,7 +542,7 @@ class SynchronousSubscriptionModelWriteWindowTest {
         assertThat(model.isPaused("other")).as("other is paused after the window closed").isTrue();
     }
 
-    // Reflection, since no public call holds this monitor across a cancel and a later pause
+    // Reflection, since no public call holds this monitor across several calls
     private static Object writeWindowsOf(SynchronousSubscriptionModel model) throws ReflectiveOperationException {
         Field field = RegisteringSubscribable.class.getDeclaredField("writeWindows");
         field.setAccessible(true);
