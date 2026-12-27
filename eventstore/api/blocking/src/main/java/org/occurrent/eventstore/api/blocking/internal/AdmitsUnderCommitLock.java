@@ -18,6 +18,7 @@ package org.occurrent.eventstore.api.blocking.internal;
 
 import io.cloudevents.CloudEvent;
 import org.jspecify.annotations.NullMarked;
+import org.jspecify.annotations.Nullable;
 
 import java.util.List;
 import java.util.function.Consumer;
@@ -35,8 +36,8 @@ public interface AdmitsUnderCommitLock extends Consumer<List<CloudEvent>> {
     /**
      * Called by the store for each commit while it holds the lock it commits under, so before the write returns, and
      * the writer gets what this throws. It runs no user code and never waits on another thread. It returns
-     * {@code false} and does nothing when the store is to call {@code accept} with the commit once the lock is
-     * released, as for any other listener.
+     * {@code null} once it has admitted the commit. Otherwise it returns the delivery of the commit, which the store
+     * runs once the lock is released, in commit order, in place of calling {@code accept} with the commit.
      */
-    boolean admitUnderCommitLock(List<CloudEvent> cloudEvents);
+    @Nullable Runnable admitUnderCommitLock(List<CloudEvent> cloudEvents);
 }

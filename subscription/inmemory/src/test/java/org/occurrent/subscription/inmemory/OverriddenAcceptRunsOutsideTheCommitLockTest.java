@@ -120,6 +120,104 @@ class OverriddenAcceptRunsOutsideTheCommitLockTest {
         }
     }
 
+    @Nested
+    @DisplayName("when a write returns while the accept override is still running for an earlier write")
+    class When_a_write_returns_before_the_override_gets_it {
+
+        private BlockingSubscriptionModel subscriptionModel;
+        private InMemoryEventStore eventStore;
+        private List<String> receivedEventIds;
+        private CountDownLatch e2Received;
+
+        @BeforeEach
+        void create() {
+            subscriptionModel = new BlockingSubscriptionModel();
+            eventStore = new InMemoryEventStore(subscriptionModel);
+            receivedEventIds = new CopyOnWriteArrayList<>();
+            e2Received = new CountDownLatch(1);
+            subscriptionModel.subscribe("s", event -> {
+                receivedEventIds.add(event.getId());
+                if (event.getId().equals("e2")) {
+                    e2Received.countDown();
+                }
+            }).waitUntilStarted();
+        }
+
+        @AfterEach
+        void shutdown() {
+            subscriptionModel.release.countDown();
+            subscriptionModel.shutdown();
+        }
+
+        @Test
+        void a_subscription_paused_and_resumed_before_the_override_gets_the_write_still_gets_its_event() throws Exception {
+            // Given
+            writeE2WhileTheOverrideBlocksOnE1();
+            subscriptionModel.pauseSubscription("s");
+
+            // When
+            subscriptionModel.release.countDown();
+            assertThat(subscriptionModel.e2Delegated.await(WAIT.toSeconds(), SECONDS)).as("the override delegates e2").isTrue();
+            subscriptionModel.resumeSubscription("s");
+
+            // Then
+            assertThat(e2Received.await(WAIT.toSeconds(), SECONDS)).as("the subscription gets e2").isTrue();
+        }
+
+        @Test
+        void a_subscription_cancelled_before_the_override_gets_the_write_does_not_get_its_event() throws Exception {
+            // Given
+            writeE2WhileTheOverrideBlocksOnE1();
+            subscriptionModel.cancelSubscription("s");
+
+            // When
+            subscriptionModel.release.countDown();
+            assertThat(subscriptionModel.e2Delegated.await(WAIT.toSeconds(), SECONDS)).as("the override delegates e2").isTrue();
+
+            // Then
+            assertThat(receivedEventIds).doesNotContain("e2");
+        }
+
+        private void writeE2WhileTheOverrideBlocksOnE1() throws InterruptedException {
+            new Thread(() -> eventStore.write("a", List.of(event("e1"))), "first-writer").start();
+            assertThat(subscriptionModel.blocking.await(WAIT.toSeconds(), SECONDS)).as("the override blocks on e1").isTrue();
+            // Returns before the override gets e2, since the first writer's thread calls the override for it
+            eventStore.write("b", List.of(event("e2")));
+        }
+    }
+
+    @Nested
+    @DisplayName("when an accept override calls super.accept from another thread")
+    class When_the_override_delegates_from_another_thread {
+
+        private OtherThreadSubscriptionModel subscriptionModel;
+        private InMemoryEventStore eventStore;
+        private List<String> receivedEventIds;
+
+        @BeforeEach
+        void create() {
+            subscriptionModel = new OtherThreadSubscriptionModel();
+            eventStore = new InMemoryEventStore(subscriptionModel);
+            receivedEventIds = new CopyOnWriteArrayList<>();
+            subscriptionModel.subscribe("s", event -> receivedEventIds.add(event.getId())).waitUntilStarted();
+        }
+
+        @AfterEach
+        void shutdown() {
+            subscriptionModel.shutdown();
+        }
+
+        @Test
+        void a_subscription_paused_before_that_call_does_not_get_the_events() {
+            // When
+            eventStore.write("a", List.of(event("e1")));
+            subscriptionModel.waitUntilAllEventsProcessed(WAIT);
+
+            // Then
+            assertThat(receivedEventIds).isEmpty();
+        }
+    }
+
     private static boolean contains(List<CloudEvent> cloudEvents, String eventId) {
         return cloudEvents.stream().anyMatch(event -> event.getId().equals(eventId));
     }
@@ -166,6 +264,53 @@ class OverriddenAcceptRunsOutsideTheCommitLockTest {
                 store.write("a", List.of(event("e2")));
             }
             super.accept(cloudEvents);
+        }
+    }
+
+    // Blocks, once it has delegated e1, until the test releases it, and counts down once it has delegated e2
+    private static final class BlockingSubscriptionModel extends InMemorySubscriptionModel {
+        private final CountDownLatch blocking = new CountDownLatch(1);
+        private final CountDownLatch release = new CountDownLatch(1);
+        private final CountDownLatch e2Delegated = new CountDownLatch(1);
+
+        @Override
+        public void accept(List<CloudEvent> cloudEvents) {
+            super.accept(cloudEvents);
+            if (contains(cloudEvents, "e1")) {
+                blocking.countDown();
+                await(release);
+            } else if (contains(cloudEvents, "e2")) {
+                e2Delegated.countDown();
+            }
+        }
+    }
+
+    // Pauses subscription s, then delegates e1 from another thread and waits for that call to return
+    private static final class OtherThreadSubscriptionModel extends InMemorySubscriptionModel {
+
+        @Override
+        public void accept(List<CloudEvent> cloudEvents) {
+            if (!contains(cloudEvents, "e1")) {
+                super.accept(cloudEvents);
+                return;
+            }
+            pauseSubscription("s");
+            CountDownLatch delegated = new CountDownLatch(1);
+            new Thread(() -> {
+                super.accept(cloudEvents);
+                delegated.countDown();
+            }, "delegating").start();
+            await(delegated);
+        }
+    }
+
+    private static void await(CountDownLatch latch) {
+        try {
+            if (!latch.await(WAIT_GUARD_SECONDS, SECONDS)) {
+                throw new IllegalStateException("Not counted down within " + WAIT_GUARD_SECONDS + " seconds");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 }
