@@ -5766,8 +5766,7 @@ occurrent.subscription.mongodb.restart-on-change-stream-history-lost=true
 ```
 
 To recover a subscription that failed, follow the
-[recovery runbook](../runbooks/mongodb-subscription-refused-rewind.md). It covers both replaying from the event store
-and starting at the present.
+[recovery runbook](../runbooks/mongodb-subscription-refused-rewind.md).
 
 ## A MongoDB subscription whose history is lost is refused when restarts are off
 

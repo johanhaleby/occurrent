@@ -33,28 +33,6 @@ from its own event history if you can recreate that history.
    matching append through each producer path and verify its event was applied. Switch readers, then resume normal appends.
    If a check fails, leave readers on the old model and keep its records.
 
-## Starting at the present instead of replaying
-
-This applies to a subscription that runs without a catch-up subscription and whose stored checkpoint is older than the
-oplog.
-
-1. Decide that the subscription can do without every matching event after the stored checkpoint's position up to the
-   new start, because a start at the present delivers none of them. That range includes any events the subscription
-   hadn't processed before it stopped, as well as the ones committed while it was down. Skipping them can be acceptable
-   for a handler that only reacts to what happens now, such as a live notification, or when you can repair its effects
-   another way. If it keeps a read model or has to handle every event, or if you can't establish or accept that range,
-   use the replay procedure above.
-2. For an annotated subscription, check that the application has no `SubscriptionResumePoints` bean, or that the bean
-   returns `null` for the subscription id when the application restarts. A non-null answer replaces the annotation's
-   start, so the subscription doesn't start at the present. In that case use the replay procedure above.
-3. Stop every process that writes the checkpoint, let pending writes drain, and save the record with its write version.
-4. Delete the checkpoint with `CheckpointStorage.delete(subscriptionId)`.
-5. Start at `StartAt.now()`. For a subscription you subscribe in code, call
-   `subscribe(subscriptionId, filter, StartAt.now(), action)`. For an annotated subscription with
-   `startAt = DEFAULT`, restart the application, which starts it at the present when no checkpoint is stored.
-6. Write an event and check that the subscription receives it. This shows that the subscription runs, and the events
-   in the skipped range are still undelivered.
-
 ## Outcomes when the checkpoint has expired
 
 If no listener takes over and none throws, `restartSubscriptionsOnChangeStreamHistoryLost` decides what happens.
