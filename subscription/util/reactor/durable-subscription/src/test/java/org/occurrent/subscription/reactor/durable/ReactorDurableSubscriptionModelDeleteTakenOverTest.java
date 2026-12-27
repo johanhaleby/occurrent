@@ -44,6 +44,7 @@ import org.occurrent.subscription.api.reactor.SubscriptionModel;
 import org.occurrent.subscription.inmemory.reactor.InMemoryCheckpointStorage;
 import org.occurrent.subscription.internal.SharedStorageMessages;
 import reactor.core.Disposable;
+import reactor.core.Exceptions;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
@@ -574,9 +575,9 @@ class ReactorDurableSubscriptionModelDeleteTakenOverTest {
     /**
      * A cancel's delete waits for a position write of the cancelled subscription, and a subscribe takes that delete
      * over. The function of its dynamic start position throws a checked exception, which Kotlin code throws without
-     * declaring it. The subscribe throws it as it is and gives back the id and the delete, so the delete removes the
-     * checkpoint that write stores, and a later subscribe from the model default starts at its call. That holds on the
-     * path that drives the feed, and on the one that hands the subscription to a wrapped model.
+     * declaring it. The subscribe throws it as it is on the path that hands the subscription to a wrapped model, and
+     * fails its wait with it on the path that drives the feed. Either way it gives back the id and the delete, so the
+     * delete removes the checkpoint that write stores, and a later subscribe from the model default starts at its call.
      */
     @ParameterizedTest
     @ValueSource(strings = {"drives-the-feed", "handed-over"})
@@ -596,13 +597,22 @@ class ReactorDurableSubscriptionModelDeleteTakenOverTest {
             assertThat(heldWrite.entered().await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)).as("position write held").isTrue();
 
             // When
-            Throwable atTheCall = catchThrowable(() -> model.subscribe(SUBSCRIPTION_ID, null, throwing, action(new CopyOnWriteArrayList<>())));
-            boolean heldOnceItThrew = model.isRunning(SUBSCRIPTION_ID) || model.isPaused(SUBSCRIPTION_ID);
-            release.countDown();
+            final Throwable failure;
+            final boolean heldOnceItThrew;
+            if (path.equals("handed-over")) {
+                failure = catchThrowable(() -> model.subscribe(SUBSCRIPTION_ID, null, throwing, action(new CopyOnWriteArrayList<>())));
+                heldOnceItThrew = model.isRunning(SUBSCRIPTION_ID) || model.isPaused(SUBSCRIPTION_ID);
+                release.countDown();
+            } else {
+                Subscription subscription = model.subscribe(SUBSCRIPTION_ID, null, throwing, action(new CopyOnWriteArrayList<>()));
+                release.countDown();
+                failure = Exceptions.unwrap(catchThrowable(() -> subscription.waitUntilStarted().block(TIMEOUT)));
+                heldOnceItThrew = model.isRunning(SUBSCRIPTION_ID) || model.isPaused(SUBSCRIPTION_ID);
+            }
             String storedOnceTheWriteArrived = untilNothingStored(storage);
 
             // Then
-            assertThat(atTheCall).as("what the subscribe threw").isSameAs(threw);
+            assertThat(failure).as("what the subscribe threw, or its wait failed with").isSameAs(threw);
             assertThat(heldOnceItThrew).as("whether the model held the id once the subscribe threw").isFalse();
             assertThat(storedOnceTheWriteArrived).as("checkpoint stored once the position write the delete waited for arrived").isEqualTo("-");
             Later later = subscribeAgain(model, feed, caller);
@@ -645,7 +655,7 @@ class ReactorDurableSubscriptionModelDeleteTakenOverTest {
             Throwable notStarted = catchThrowable(() -> resumed.waitUntilStarted().toFuture().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS));
             assertThat(notStarted).as("how waiting for the start of the resume ended").hasCauseReference(threw);
             assertThat(logged.at(Level.ERROR)).as("errors logged").containsExactly("The start position of subscription " + SUBSCRIPTION_ID
-                    + " threw once the checkpoint a cancel of it deleted was written back, so the subscription stays paused");
+                    + " threw, so the subscription stays paused");
             await().atMost(TIMEOUT).untilAsserted(() -> assertThat(model.isPaused(SUBSCRIPTION_ID)).as("whether the subscription is paused").isTrue());
         } finally {
             release.countDown();
@@ -2547,11 +2557,11 @@ class ReactorDurableSubscriptionModelDeleteTakenOverTest {
 
     /**
      * A cancel of the id is held before its delete is retired, and a subscribe of the id takes the delete over. Its
-     * start position is a function that is asked on the caller's thread and held, and then throws. A pause retires the
-     * generation while the function is held, the delete is retired, and a resume hands the takeover on to the next
-     * generation, which asks the function again and holds it. The first function then throws, so the subscribe fails to
-     * its caller. That generation was replaced, so it gives nothing back, and the cancel keeps waiting for the resumed
-     * generation, which holds the takeover. The cancel completes once the resumed generation subscribes.
+     * start position is a function that is asked on a thread of the model's own and held, and then throws. A pause
+     * retires the generation while the function is held, which ends the wait of the subscribe, the delete is retired,
+     * and a resume hands the takeover on to the next generation, which asks the function again and holds it. The first
+     * function then throws. That generation was replaced, so it gives nothing back, and the cancel keeps waiting for
+     * the resumed generation, which holds the takeover. The cancel completes once the resumed generation subscribes.
      */
     @Test
     void a_start_position_that_throws_after_a_pause_and_a_resume_handed_the_takeovers_on_gives_none_back_so_the_cancel_waits_for_the_resumed_generation() throws Exception {
@@ -2587,7 +2597,8 @@ class ReactorDurableSubscriptionModelDeleteTakenOverTest {
             CompletableFuture<Void> cancelled = cancelWithCheckpointStored(model, storage, feed, release).toFuture();
             release.countDown();
             assertThat(beforeRetired.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)).as("delete of the cancel held before it is retired").isTrue();
-            // Takes the delete over at the call and again once reserved, and a start position that does not wait for the write back is asked at the call
+            // Takes the delete over at the call and again once reserved, and a start position that does not wait for
+            // the write back is asked once the call returned
             CompletableFuture<Subscription> subscribed = CompletableFuture.supplyAsync(() -> model.subscribe(SUBSCRIPTION_ID, null, throwsFirstAndThenAnswersNow, action(new CopyOnWriteArrayList<>())), subscribingCaller);
             assertThat(firstAsked.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)).as("start position of the subscribe asked").isTrue();
             model.pauseSubscription(SUBSCRIPTION_ID);
@@ -2598,7 +2609,7 @@ class ReactorDurableSubscriptionModelDeleteTakenOverTest {
             CompletableFuture<Subscription> resumed = CompletableFuture.supplyAsync(() -> model.resumeSubscription(SUBSCRIPTION_ID), resumingCaller);
             assertThat(secondAsked.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)).as("start position of the resume asked").isTrue();
             releaseFirst.countDown();
-            Throwable subscribeEnded = catchThrowable(() -> subscribed.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS));
+            Throwable subscribeEnded = catchThrowable(() -> subscribed.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS).waitUntilStarted().block(TIMEOUT));
             Throwable notCompletedWhileTheResumedGenerationIsHeld = catchThrowable(() -> cancelled.get(1, TimeUnit.SECONDS));
             releaseSecond.countDown();
             Throwable resumeEnded = catchThrowable(() -> resumed.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS).waitUntilStarted(TIMEOUT).block());
@@ -2606,7 +2617,8 @@ class ReactorDurableSubscriptionModelDeleteTakenOverTest {
 
             // Then
             SoftAssertions.assertSoftly(softly -> {
-                softly.assertThat(subscribeEnded).as("how the subscribe whose start position threw ended").hasCauseInstanceOf(IllegalStateException.class).hasRootCauseMessage(START_POSITION_FAILED);
+                softly.assertThat(subscribeEnded).as("how waiting for the start of the subscribe whose start position threw ended")
+                        .isInstanceOf(CancellationException.class).hasMessageContaining("was paused before it started");
                 softly.assertThat(notCompletedWhileTheResumedGenerationIsHeld).as("how waiting a second for the cancel to complete ended, while the resumed generation that held the takeovers had not subscribed")
                         .isInstanceOf(TimeoutException.class);
                 softly.assertThat(resumeEnded).as("how the resumed generation ended").isNull();

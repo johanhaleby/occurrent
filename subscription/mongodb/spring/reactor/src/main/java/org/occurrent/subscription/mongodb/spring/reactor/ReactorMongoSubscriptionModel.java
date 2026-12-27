@@ -79,6 +79,7 @@ import reactor.core.Disposables;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
+import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
 import reactor.util.retry.Retry;
 import reactor.util.retry.RetryBackoffSpec;
@@ -198,6 +199,14 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
     // The longest the start of a run waits to hear whether it can resume before the cursor reads anyway
     private static final Duration RESUME_PROBE_TIMEOUT = Duration.ofSeconds(5);
 
+    // A new daemon thread for each dynamic position asked, so a function that blocks holds up no other, however many
+    // block. A shared pool such as boundedElastic would queue later answers behind them once its cap is reached
+    private static final Scheduler DYNAMIC_START_POSITIONS = Schedulers.fromExecutor(task -> {
+        Thread thread = new Thread(task, "occurrent-reactor-mongodb-dynamic-start-position");
+        thread.setDaemon(true);
+        thread.start();
+    });
+
     private final ReactiveMongoOperations mongo;
     private final KnownClusterTime knownClusterTime;
     private final LongSupplier nanoTime;
@@ -280,6 +289,9 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
      * {@link HistoryLostException}, whose {@link HistoryLostException#lostFrom()} is the position of the last document
      * read, or the position the {@code Flux} opened at when it has read none. When the model knows no position to name,
      * the {@code Flux} fails with what MongoDB raised.
+     * <p>
+     * The function of a dynamic {@code startAt} runs on a thread of this model's own each time the {@code Flux} opens a
+     * change stream, so it doesn't see the thread-locals of the thread that subscribes, such as the MDC.
      */
     @Override
     public Flux<CloudEvent> subscribe(@Nullable SubscriptionFilter filter, StartAt startAt) {
@@ -379,6 +391,11 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
      * Its {@link Subscription#waitUntilStarted()} then fails with {@link HistoryLostException}, also when it had
      * already started, and {@link HistoryLostException#lostFrom()} is the position the subscription had reached. A
      * subscription that was paused or cancelled before the loss ended it doesn't fail this way.
+     * <p>
+     * The function of a dynamic {@code startAt} runs on a thread of this model's own, and this method returns before the
+     * function answers, so a function that blocks holds up neither the caller nor the model's other subscriptions.
+     * {@link Subscription#waitUntilStarted()} completes once the change stream has opened at the position it answered.
+     * The function doesn't see the caller's thread-locals, such as the MDC.
      */
     @Override
     public Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Function<CloudEvent, Mono<Void>> action) {
@@ -526,12 +543,13 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
         runsEnded.put(subscriptionId, allRunsEnded);
         allRunsEnded.doOnTerminate(() -> runsEnded.remove(subscriptionId, allRunsEnded)).subscribe();
         // An earlier run ends on the thread that closes it or ends its last step, such as a pause, a cancel or the
-        // failure of a run, which fails its handle after it closed it. The next run reads, and asks a dynamic position,
-        // on another thread, so that call isn't held up by the caller's function or made to wait for it.
+        // failure of a run, which fails its handle after it closed it. The next run reads on another thread, so that call
+        // isn't held up by the caller's code or made to wait for it. A dynamic position is asked on a thread of its own
+        // either way, see answerOf.
         return new RunStart(internalSubscription, run, earlierRunsEnded == null ? Mono.empty() : earlierRunsEnded.publishOn(Schedulers.boundedElastic()));
     }
 
-    // Runs without the monitor, since subscribing a first run resolves the start position, which can call the caller's function
+    // Runs without the monitor, since subscribing a first run can call the caller's code, such as a read gate or a filter
     private Subscription launch(RunStart runStart) {
         InternalSubscription internalSubscription = runStart.internalSubscription();
         Run run = runStart.run();
@@ -1003,38 +1021,49 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
     private Mono<StartAt> openingPosition(AtomicReference<StartAt> currentStartAt, AtomicReference<Present> presentAt, RefusedResumeTokens refusedResumeTokens, BiPredicate<StartAt, StartAt> record,
                                           BiConsumer<OpenedAt, Boolean> opened, RestartStore storeRestart) {
         return Mono.defer(() -> {
-            SubscriptionModelContext subscriptionModelContext = new SubscriptionModelContext(ReactorMongoSubscriptionModel.class);
             StartAt tracked = currentStartAt.get();
-            final StartAt resolved;
-            final @Nullable OpenedAt openedAt;
-            try {
-                resolved = tracked.get(subscriptionModelContext);
-                openedAt = MongoCommons.opensAtThePresent(resolved) ? null : OpenedAt.of(requireNonNull(resolved), tracked, refusedResumeTokens);
-            } catch (UnsupportedStartAtException e) {
-                throw refusedOrItself(e);
-            }
-            if (openedAt != null) {
-                // A pause during the store below leaves the pinned position in place with its store still owed
-                Mono<Void> owedStore = resolved instanceof StartAt.StartAtCheckpoint position ? storeRestart.store(tracked, tracked, position.checkpoint) : Mono.empty();
-                return owedStore
-                        .then(Mono.fromRunnable(() -> opened.accept(openedAt, false)))
-                        .thenReturn(openedAt.changeStreamPosition());
-            }
-            return operationTimeAsOf(presentAt.get())
-                    .flatMap(operationTime -> {
-                        // One instance in both positions, so a reopening from the recorded one is known by it
-                        Checkpoint present = new MongoOperationTimeCheckpoint(operationTime);
-                        StartAt pinned = MongoCommons.pinnedTo(tracked, present);
-                        if (record.test(tracked, pinned)) {
-                            StartAt openingPosition = StartAt.checkpoint(present);
-                            return storeRestart.store(tracked, pinned, present)
-                                    .doOnError(__ -> record.test(pinned, tracked))
-                                    .then(Mono.fromRunnable(() -> opened.accept(new OpenedAt(openingPosition, pinned), true)))
-                                    .thenReturn(openingPosition);
-                        }
-                        return openingPosition(currentStartAt, presentAt, refusedResumeTokens, record, opened, storeRestart);
-                    });
+            return answerOf(tracked).flatMap(answer -> {
+                @Nullable StartAt resolved = answer.orElse(null);
+                final @Nullable OpenedAt openedAt;
+                try {
+                    openedAt = MongoCommons.opensAtThePresent(resolved) ? null : OpenedAt.of(requireNonNull(resolved), tracked, refusedResumeTokens);
+                } catch (UnsupportedStartAtException e) {
+                    throw refusedOrItself(e);
+                }
+                if (openedAt != null) {
+                    // A pause during the store below leaves the pinned position in place with its store still owed
+                    Mono<Void> owedStore = resolved instanceof StartAt.StartAtCheckpoint position ? storeRestart.store(tracked, tracked, position.checkpoint) : Mono.empty();
+                    return owedStore
+                            .then(Mono.fromRunnable(() -> opened.accept(openedAt, false)))
+                            .thenReturn(openedAt.changeStreamPosition());
+                }
+                // presentAt holds a moment taken before the function was asked, so a late answer opens no later than it
+                return operationTimeAsOf(presentAt.get())
+                        .flatMap(operationTime -> {
+                            // One instance in both positions, so a reopening from the recorded one is known by it
+                            Checkpoint present = new MongoOperationTimeCheckpoint(operationTime);
+                            StartAt pinned = MongoCommons.pinnedTo(tracked, present);
+                            if (record.test(tracked, pinned)) {
+                                StartAt openingPosition = StartAt.checkpoint(present);
+                                return storeRestart.store(tracked, pinned, present)
+                                        .doOnError(__ -> record.test(pinned, tracked))
+                                        .then(Mono.fromRunnable(() -> opened.accept(new OpenedAt(openingPosition, pinned), true)))
+                                        .thenReturn(openingPosition);
+                            }
+                            return openingPosition(currentStartAt, presentAt, refusedResumeTokens, record, opened, storeRestart);
+                        });
+            });
         });
+    }
+
+    // A dynamic position is the caller's function, which can block, so it's asked on a thread of its own. Neither the
+    // thread that launched the run nor a subscription launched after it waits for the answer. A run that ends while the
+    // function runs cancels this, so a late answer opens nothing. Optional, since a function that answers null opens at
+    // the present
+    private static Mono<Optional<StartAt>> answerOf(StartAt tracked) {
+        Mono<Optional<StartAt>> answer = Mono.fromCallable(() -> Optional.ofNullable(tracked.get(new SubscriptionModelContext(ReactorMongoSubscriptionModel.class))));
+        return (tracked.isDynamic() ? answer.subscribeOn(DYNAMIC_START_POSITIONS) : answer)
+                .onErrorMap(UnsupportedStartAtException.class, ReactorMongoSubscriptionModel::refusedOrItself);
     }
 
     // Where a change stream that starts at the present opens, see MongoCommons.startOf. Asks the server only when
@@ -1426,6 +1455,11 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
      * resumes from the position the subscription had read to as well, since the change stream can't open at either and
      * opening it at the present would skip what was written while the subscription was paused. So does a dynamic
      * {@code startAt} each time it answers one of them.
+     * <p>
+     * The function of a dynamic {@code startAt} runs on a thread of this model's own, and this method returns before the
+     * function answers, so a function that blocks holds up neither the caller nor the model's other subscriptions.
+     * {@link Subscription#waitUntilStarted()} completes once the change stream has opened at the position it answered.
+     * The function doesn't see the caller's thread-locals, such as the MDC.
      *
      * @throws IllegalArgumentException If this model can't open a change stream at {@code startAt}.
      */

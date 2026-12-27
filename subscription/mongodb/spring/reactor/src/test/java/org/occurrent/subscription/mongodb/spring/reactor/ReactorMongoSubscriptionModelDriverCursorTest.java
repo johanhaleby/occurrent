@@ -35,12 +35,10 @@ import com.mongodb.reactivestreams.client.MongoCollection;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
 import org.bson.BsonDocument;
-import org.bson.BsonDocumentReader;
 import org.bson.BsonInt32;
 import org.bson.BsonString;
 import org.bson.BsonTimestamp;
 import org.bson.Document;
-import org.bson.codecs.DecoderContext;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
@@ -460,6 +458,7 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
         // When it is paused and resumed while the first answer waits, so the resumed run opens at the token of the other
         // collection, and the first answer is let go on the run the pause closed
         PausedWhileItAnswered paused = pauseWhileTheFirstAnswerWaits(() -> {
+        }, () -> {
         });
 
         // Then the resumed run's reopen once the server can't find the token asks the position again, and the event is
@@ -469,40 +468,20 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
     }
 
     @Test
-    void a_run_a_pause_closed_before_its_change_stream_failed_leaves_the_resumed_run_to_ask_its_dynamic_position_again_once_the_server_cannot_find_its_answer() throws InterruptedException {
-        // Given a run a pause closes while its dynamic position answers, whose change stream then fails with code 280 as
-        // it opens, before the subscribe that started the run has returned
+    void a_run_a_pause_closed_while_its_dynamic_position_answered_opens_no_change_stream_once_it_answers() throws InterruptedException {
+        // Given a model that has fallen back to the change stream of Spring, with a change stream waiting for the next run
+        // that opens once the resumed run has opened
         AtomicReference<Flux<ChangeStreamEvent<Document>>> nextChangeStream = new AtomicReference<>();
         useTheChangeStreamOfSpring(nextChangeStream);
+        Flux<ChangeStreamEvent<Document>> waiting = Flux.never();
+        AtomicReference<Flux<ChangeStreamEvent<Document>>> leftOnceTheFirstAnswerWasGiven = new AtomicReference<>();
 
-        // When the resumed run has opened at a token the server can't find once it reads an event
-        Flux<ChangeStreamEvent<Document>> failing = Flux.error(mongoCommandException(280, "cannot open"));
-        PausedWhileItAnswered paused = pauseWhileTheFirstAnswerWaits(() -> nextChangeStream.set(failing));
-        assertThat(nextChangeStream).as("the paused run opened its change stream").hasNullValue();
+        // When the first answer is let go on the run the pause closed
+        PausedWhileItAnswered paused = pauseWhileTheFirstAnswerWaits(() -> nextChangeStream.set(waiting), () -> leftOnceTheFirstAnswerWasGiven.set(nextChangeStream.getAndSet(null)));
 
-        // Then the failure of the paused run doesn't move the resumed run's position, so the resumed run's reopen once the
-        // server can't find the token asks the position again, and the event is delivered
-        assertThat(paused.delivered()).as("events delivered after reopening where the position answered").containsExactly(paused.written().eventId());
-        assertThat(paused.answers()).as("times the dynamic position was asked, by the paused run, the resumed run and its reopen").hasValue(3);
-    }
-
-    @Test
-    void a_run_a_pause_closed_before_its_change_stream_read_a_document_leaves_the_resumed_run_to_ask_its_dynamic_position_again_once_the_server_cannot_find_its_answer() throws InterruptedException {
-        // Given a run a pause closes while its dynamic position answers, whose change stream then reads a document as it
-        // opens, before the subscribe that started the run has returned
-        AtomicReference<Flux<ChangeStreamEvent<Document>>> nextChangeStream = new AtomicReference<>();
-        useTheChangeStreamOfSpring(nextChangeStream);
-        BsonDocument drop = new BsonDocument("_id", resumeTokenOf(tokenOfAnotherCollection())).append("operationType", new BsonString("drop"));
-        ChangeStreamDocument<Document> dropped = ChangeStreamDocument.createCodec(Document.class, MongoClientSettings.getDefaultCodecRegistry())
-                .decode(new BsonDocumentReader(drop), DecoderContext.builder().build());
-        ChangeStreamEvent<Document> read = new ChangeStreamEvent<>(dropped, Document.class, new ReactiveMongoTemplate(mongoClient, databaseName).getConverter());
-
-        // When the resumed run has opened at a token the server can't find once it reads an event
-        PausedWhileItAnswered paused = pauseWhileTheFirstAnswerWaits(() -> nextChangeStream.set(Flux.concat(Flux.just(read), Flux.never())));
-        assertThat(nextChangeStream).as("the paused run opened its change stream").hasNullValue();
-
-        // Then the document the paused run read doesn't move the resumed run's position, so the resumed run's reopen once
-        // the server can't find the token asks the position again, and the event is delivered
+        // Then that run opens no change stream at its answer, and the resumed run's reopen once the server can't find the
+        // token asks the position again, so the event is delivered
+        assertThat(leftOnceTheFirstAnswerWasGiven).as("the change stream still waiting once the first answer was given").hasValue(waiting);
         assertThat(paused.delivered()).as("events delivered after reopening where the position answered").containsExactly(paused.written().eventId());
         assertThat(paused.answers()).as("times the dynamic position was asked, by the paused run, the resumed run and its reopen").hasValue(3);
     }
@@ -1537,20 +1516,22 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
     // Subscribes at a dynamic position whose first answer waits until the subscription has been paused and resumed and is
     // then a live checkpoint, whose second answer, the resumed run's, is a token of another collection, which the server
     // accepts as the stream opens and can't find once it reads an event, and whose answers after that are the live
-    // checkpoint. beforeTheFirstAnswerIsLetGo runs after the resume, and an event is written once the subscribe that
-    // started the run the pause closed has returned
-    private PausedWhileItAnswered pauseWhileTheFirstAnswerWaits(Runnable beforeTheFirstAnswerIsLetGo) throws InterruptedException {
+    // checkpoint. beforeTheFirstAnswerIsLetGo runs after the resume, onceTheFirstAnswerIsGiven once the thread that gave
+    // the first answer has ended, and an event is written after that
+    private PausedWhileItAnswered pauseWhileTheFirstAnswerWaits(Runnable beforeTheFirstAnswerIsLetGo, Runnable onceTheFirstAnswerIsGiven) throws InterruptedException {
         Checkpoint live = liveCheckpoint();
         Checkpoint ofAnotherCollection = tokenOfAnotherCollection();
         AtomicInteger answers = new AtomicInteger();
         CountDownLatch firstAnswerAsked = new CountDownLatch(1);
         CountDownLatch letFirstAnswerGo = new CountDownLatch(1);
+        AtomicReference<Thread> firstAnswerThread = new AtomicReference<>();
         StartAt startAt = StartAt.dynamic(ctx -> {
             int answer = answers.incrementAndGet();
             if (answer == 1) {
+                firstAnswerThread.set(Thread.currentThread());
                 firstAnswerAsked.countDown();
                 try {
-                    // Bounded, so a failure before the test lets it go doesn't leave the subscriber thread blocked
+                    // Bounded, so a failure before the test lets it go doesn't leave the answering thread blocked
                     letFirstAnswerGo.await(30, SECONDS);
                 } catch (InterruptedException e) {
                     throw new IllegalStateException(e);
@@ -1575,6 +1556,9 @@ class ReactorMongoSubscriptionModelDriverCursorTest {
         subscriber.join(SECONDS.toMillis(10));
         assertThat(subscriber.isAlive()).isFalse();
         assertThat(subscribeFailure).hasNullValue();
+        firstAnswerThread.get().join(SECONDS.toMillis(2));
+        assertThat(firstAnswerThread.get().isAlive()).as("the thread that gave the first answer is alive").isFalse();
+        onceTheFirstAnswerIsGiven.run();
         NameDefined written = nameDefined();
         write(written);
         // The wait doesn't fail on its own, so the assertions of the test say what went wrong
