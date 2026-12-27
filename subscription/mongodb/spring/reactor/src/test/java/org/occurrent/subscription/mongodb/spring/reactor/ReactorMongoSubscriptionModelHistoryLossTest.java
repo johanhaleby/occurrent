@@ -70,6 +70,8 @@ import org.springframework.transaction.ReactiveTransactionManager;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.mongodb.MongoDBContainer;
+import reactor.core.Disposable;
+import reactor.core.Disposables;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.MonoSink;
@@ -130,6 +132,7 @@ class ReactorMongoSubscriptionModelHistoryLossTest {
     private CommandLog commands;
     private ReactorMongoEventStore mongoEventStore;
     private ReactorMongoSubscriptionModel subscriptionModel;
+    private final Disposable.Composite unnamedSubscriptions = Disposables.composite();
     private final HistoryLossOnCue loss = new HistoryLossOnCue();
     private final CopyOnWriteArrayList<String> asked = new CopyOnWriteArrayList<>();
     private final ListAppender<ILoggingEvent> modelLog = new ListAppender<>();
@@ -162,6 +165,8 @@ class ReactorMongoSubscriptionModelHistoryLossTest {
         logger.detachAppender(modelLog);
         logger.setLevel(originalLogLevel);
         modelLog.stop();
+        // shutdown() leaves an unnamed Flux subscription running, and one that outlives its test retries forever
+        unnamedSubscriptions.dispose();
         if (subscriptionModel != null) {
             subscriptionModel.shutdown();
         }
@@ -190,9 +195,9 @@ class ReactorMongoSubscriptionModelHistoryLossTest {
         subscriptionModel = modelOver(false);
         FailPoint.failNext(mongoClient, SUBSCRIBER_APPLICATION_NAME, "aggregate", new Document("errorCode", HISTORY_LOST));
 
-        subscriptionModel.subscribe(null, StartAt.now()).subscribe(event -> {
+        unnamedSubscriptions.add(subscriptionModel.subscribe(null, StartAt.now()).subscribe(event -> {
         }, error -> {
-        });
+        }));
 
         await().atMost(10, SECONDS).untilAsserted(() -> assertThat(modelLog.list).as("what the model logged about the lost history")
                 .filteredOn(event -> event.getLevel() == Level.ERROR && event.getFormattedMessage().contains("will not restart subscription"))
@@ -330,7 +335,7 @@ class ReactorMongoSubscriptionModelHistoryLossTest {
         // An error the driver doesn't retry by itself and that leaves the recorded position in place
         FailPoint.failNext(mongoClient, SUBSCRIBER_APPLICATION_NAME, "aggregate", new Document("errorCode", UNKNOWN_ERROR));
 
-        subscriptionModel.subscribeFailingIfStartLost(null, startAt).subscribe(event -> delivered.add(event.getId()), failures::add);
+        unnamedSubscriptions.add(subscriptionModel.subscribeFailingIfStartLost(null, startAt).subscribe(event -> delivered.add(event.getId()), failures::add));
 
         await().atMost(10, SECONDS).until(() -> commands.changeStreamsOpened().size() >= 3 || !failures.isEmpty());
         assertThat(failures).isEmpty();
@@ -383,7 +388,7 @@ class ReactorMongoSubscriptionModelHistoryLossTest {
         CopyOnWriteArrayList<Throwable> failures = new CopyOnWriteArrayList<>();
         FailPoint.failNext(mongoClient, SUBSCRIBER_APPLICATION_NAME, "aggregate", new Document("errorCode", HISTORY_LOST));
 
-        subscriptionModel.subscribeFailingIfStartLost(null, StartAt.dynamic(() -> StartAt.now())).subscribe(event -> delivered.add(event.getId()), failures::add);
+        unnamedSubscriptions.add(subscriptionModel.subscribeFailingIfStartLost(null, StartAt.dynamic(() -> StartAt.now())).subscribe(event -> delivered.add(event.getId()), failures::add));
 
         await().atMost(10, SECONDS).until(() -> commands.changeStreamsOpened().size() == 2);
         // Written until one arrives, since the restarted change stream may not have opened on the server yet
@@ -409,7 +414,7 @@ class ReactorMongoSubscriptionModelHistoryLossTest {
         subscriptionModel = modelOver(restartLostSubscriptions);
         CopyOnWriteArrayList<String> delivered = new CopyOnWriteArrayList<>();
         CopyOnWriteArrayList<Throwable> failures = new CopyOnWriteArrayList<>();
-        subscriptionModel.subscribeFailingOnHistoryLoss(null, StartAt.now()).subscribe(event -> delivered.add(event.getId()), failures::add);
+        unnamedSubscriptions.add(subscriptionModel.subscribeFailingOnHistoryLoss(null, StartAt.now()).subscribe(event -> delivered.add(event.getId()), failures::add));
         await().atMost(10, SECONDS).until(() -> commands.changeStreamsOpened().size() == 1);
         NameDefined first = nameDefined();
         write(first);
