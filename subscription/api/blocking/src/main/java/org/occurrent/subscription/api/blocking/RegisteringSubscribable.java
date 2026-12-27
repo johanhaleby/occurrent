@@ -437,7 +437,9 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
                 return;
             }
             pauseAfterOpenWrites(List.of(subscriptionId));
-            awaitWriteWindowsClosed(() -> pausing.containsKey(subscriptionId));
+            // Waits for the pause held back now. A later one of the same id has a later epoch.
+            Long heldBackAt = pausing.get(subscriptionId);
+            awaitWriteWindowsClosed(() -> Objects.equals(pausing.get(subscriptionId), heldBackAt));
         }
     }
 

@@ -44,12 +44,14 @@ import org.occurrent.eventstore.api.reactor.EventStore;
 import org.occurrent.eventstore.api.reactor.EventStream;
 import org.occurrent.filter.Filter;
 import org.occurrent.subscription.StreamSubscriptionFilter;
+import org.occurrent.subscription.api.reactor.RegisteringSubscribable;
 import reactor.core.Disposable;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 import reactor.test.StepVerifier;
 
+import java.lang.reflect.Field;
 import java.net.URI;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -449,6 +451,38 @@ class SynchronousSubscriptionModelWriteWindowTest {
     }
 
     @Test
+    void a_pause_called_off_by_a_cancel_does_not_wait_for_a_pause_of_the_replacement_subscription() throws Exception {
+        model.subscribe("s", event -> Mono.empty());
+        WriteCheck first = model.beforeWrite();
+        Thread calledOff = start(() -> model.pauseSubscription("s"));
+        awaitWaiting(calledOff);
+
+        WriteCheck second;
+        // Holding this monitor keeps the called off pause from returning before the replacement's pause is held back
+        synchronized (writeWindowsOf(model)) {
+            model.cancelSubscription("s");
+            model.subscribe("s", event -> Mono.fromRunnable(() -> handled.add(event.getType())));
+            second = model.beforeWrite();
+            // A thread with a write open doesn't wait, so this returns with the pause still held back
+            model.pauseSubscription("s");
+        }
+        Thread replacement = start(() -> model.pauseSubscription("s"));
+        awaitWaiting(replacement);
+        first.close();
+        boolean calledOffReturned = joinedOrInterrupted(calledOff, SHORT_WAIT_SECONDS);
+        boolean replacementStillWaited = replacement.isAlive();
+        second.close();
+        boolean replacementReturned = joinedOrInterrupted(replacement, SHORT_WAIT_SECONDS);
+        model.dispatch(List.of(new TestEventConverter().toCloudEvent(new NameDefined()))).block(Duration.ofSeconds(SHORT_WAIT_SECONDS));
+
+        assertThat(calledOffReturned).as("the called off pause returned, with the replacement's window still open").isTrue();
+        assertThat(replacementStillWaited).as("the replacement's pause waited for its own window").isTrue();
+        assertThat(replacementReturned).as("the replacement's pause returned after its window closed").isTrue();
+        assertThat(model.isPaused("s")).as("the replacement is paused").isTrue();
+        assertThat(handled).as("the events the replacement got").isEmpty();
+    }
+
+    @Test
     void a_resume_while_a_stop_waits_calls_the_stop_off_and_pauses_the_other_subscriptions() {
         model.subscribe("p", event -> Mono.empty());
         model.subscribe("other", event -> Mono.empty());
@@ -477,6 +511,13 @@ class SynchronousSubscriptionModelWriteWindowTest {
         assertThat(model.isRunning()).as("the model runs after the window closed").isTrue();
         assertThat(model.isPaused("p")).as("p is paused after the window closed").isTrue();
         assertThat(model.isPaused("other")).as("other is paused after the window closed").isTrue();
+    }
+
+    // Reflection, since no public call holds this monitor across a cancel and a later pause
+    private static Object writeWindowsOf(SynchronousSubscriptionModel model) throws ReflectiveOperationException {
+        Field field = RegisteringSubscribable.class.getDeclaredField("writeWindows");
+        field.setAccessible(true);
+        return field.get(model);
     }
 
     private void subscribeHandler(String subscriptionId, Filter filter) {
