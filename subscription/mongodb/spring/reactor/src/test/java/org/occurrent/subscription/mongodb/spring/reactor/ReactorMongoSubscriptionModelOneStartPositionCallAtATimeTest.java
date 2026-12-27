@@ -57,7 +57,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -66,6 +69,7 @@ import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 
 /**
  * A dynamic {@link StartAt} is asked on a thread of the model's own, and ending a run cannot stop a function that blocks
@@ -194,6 +198,44 @@ class ReactorMongoSubscriptionModelOneStartPositionCallAtATimeTest {
         assertThat(calls.get()).as("calls of the start position").isEqualTo(1);
     }
 
+    @Test
+    void a_subscribe_after_a_cancel_asks_its_own_start_position_at_once_while_the_cancelled_one_is_still_stuck() throws InterruptedException {
+        // Given
+        List<String> deliveredToCancelled = new CopyOnWriteArrayList<>();
+        BlockingQueue<String> deliveredToResubscribed = new LinkedBlockingQueue<>();
+        AtomicInteger healthyCalls = new AtomicInteger();
+        StartAt healthy = StartAt.dynamic(() -> {
+            healthyCalls.incrementAndGet();
+            return StartAt.now();
+        });
+        subscriptionModel.subscribe("a", stuckUntilReleased(), event -> Mono.fromRunnable(() -> deliveredToCancelled.add(event.getId())));
+        awaitAskedOrWaiting();
+        List<Thread> stuckThreads = newStartPositionThreads();
+
+        // When
+        subscriptionModel.cancelSubscription("a").block(TIMEOUT);
+        Subscription resubscribed = subscriptionModel.subscribe("a", healthy, event -> Mono.fromRunnable(() -> deliveredToResubscribed.add(event.getId())));
+
+        // Then
+        assertThatCode(() -> resubscribed.waitUntilStarted().block(TIMEOUT)).as("start of the new subscription while the cancelled call is stuck").doesNotThrowAnyException();
+        assertThat(stuckThreads).as("threads still in the cancelled call").hasSize(1).allMatch(Thread::isAlive);
+        String eventId = writeEvent();
+        assertThat(deliveredToResubscribed.poll(TIMEOUT.toMillis(), MILLISECONDS)).as("event delivered to the new action").isEqualTo(eventId);
+        assertThat(healthyCalls.get()).as("calls of the new start position").isEqualTo(1);
+
+        release.countDown();
+        for (Thread thread : stuckThreads) {
+            thread.join(TIMEOUT.toMillis());
+        }
+
+        assertThat(stuckThreads).as("threads of the cancelled call after it returned").noneMatch(Thread::isAlive);
+        String secondEventId = writeEvent();
+        assertThat(deliveredToResubscribed.poll(TIMEOUT.toMillis(), MILLISECONDS)).as("event delivered to the new action after the cancelled call returned").isEqualTo(secondEventId);
+        assertThat(deliveredToResubscribed.poll(500, MILLISECONDS)).as("further event delivered to the new action").isNull();
+        assertThat(deliveredToCancelled).as("events delivered to the cancelled action").isEmpty();
+        assertThat(healthyCalls.get()).as("calls of the new start position after the cancelled call returned").isEqualTo(1);
+    }
+
     private void awaitAskedOrWaiting() throws InterruptedException {
         assertThat(askedOrWaiting.tryAcquire(TIMEOUT.toMillis(), MILLISECONDS)).as("whether the start position was asked or a run waits for an earlier call").isTrue();
     }
@@ -250,14 +292,15 @@ class ReactorMongoSubscriptionModelOneStartPositionCallAtATimeTest {
                 .toList());
     }
 
-    private void writeEvent() {
+    private String writeEvent() {
         CloudEvent event = CloudEventBuilder.v1()
                 .withId(UUID.randomUUID().toString())
                 .withSource(URI.create("urn:occurrent:test"))
                 .withType("NameDefined")
                 .withTime(OffsetDateTime.now(UTC))
                 .build();
-        eventStore.write("stream", 0, Flux.just(event)).block(TIMEOUT);
+        eventStore.write(event.getId(), 0, Flux.just(event)).block(TIMEOUT);
+        return event.getId();
     }
 
     // Gives a permit for each WARN that a run waits for an earlier call of its start position

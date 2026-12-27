@@ -334,7 +334,7 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
     private static final Duration STILL_WAITING_FOR_A_POSITION_READ_EVERY = Duration.ofSeconds(10);
     // A new daemon thread for each dynamic start position asked, so a function that blocks holds up no other, however
     // many block. A shared pool such as boundedElastic would queue later answers behind them once its cap is reached. A
-    // subscription has at most one such call at a time, see startPositionCalls.
+    // subscribe has at most one such call at a time, see startPositionCalls.
     private static final Scheduler DYNAMIC_START_POSITIONS = Schedulers.fromExecutor(task -> {
         Thread thread = new Thread(task, "occurrent-reactor-durable-dynamic-start-position");
         thread.setDaemon(true);
@@ -351,10 +351,11 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
     // reactor model that carries a subscription id in this repository is also introspectable, so this is the answer for
     // an out-of-tree one that is not.
     private final Set<String> delegatedSubscriptionIds = ConcurrentHashMap.newKeySet();
-    // The call of each subscription's dynamic start position that has not returned yet, by subscription id. A pause
-    // cannot stop a function that blocks and ignores interruption, so a later start waits for that call to return
-    // instead of asking the function again on another thread, see askOnItsOwnThread.
-    private final ConcurrentMap<String, Sinks.Empty<Void>> startPositionCalls = new ConcurrentHashMap<>();
+    // The call of each subscribe's dynamic start position that has not returned yet, by PositionWriter.subscribe. A
+    // pause cannot stop a function that blocks and ignores interruption, so a later start of the same subscribe waits
+    // for that call to return instead of asking the function again on another thread, see askOnItsOwnThread. A cancel
+    // removes the entry of the subscribe it ends, and a subscribe of the id after it asks its own function at once.
+    private final ConcurrentMap<Object, Sinks.Empty<Void>> startPositionCalls = new ConcurrentHashMap<>();
     // Both changed under this model's monitor, which is never held while calling the storage, the wrapped model or a
     // function the caller supplies, or while disposing a subscription to the wrapped model's feed
     private final ConcurrentMap<String, InternalSubscription> runningSubscriptions = new ConcurrentHashMap<>();
@@ -2430,17 +2431,25 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
                     : signal.asMono();
             InternalSubscription internalSubscription = new InternalSubscription(disposable, currentStartAt, filter, action, signal, started,
                     replaced == null ? signal : replaced.heldSignal, positionNow, positionNow, present, readsAbandoned, takenOverBefore);
+            sameSubscribeAs(replaced, internalSubscription);
             pausedSubscriptions.put(subscriptionId, internalSubscription);
             return new Reservation(subscriptionId, internalSubscription, replaced, false);
         }
         Sinks.Empty<Void> signal = Sinks.empty();
         InternalSubscription internalSubscription = new InternalSubscription(disposable, currentStartAt, filter, action, signal, signal.asMono(),
                 replaced == null ? signal : replaced.heldSignal, positionNow, positionAtRegistration, present, readsAbandoned, takenOverBefore);
+        sameSubscribeAs(replaced, internalSubscription);
         synchronized (positionLock) {
             registerWriter(subscriptionId, internalSubscription.writer);
         }
         runningSubscriptions.put(subscriptionId, internalSubscription);
         return new Reservation(subscriptionId, internalSubscription, replaced, true);
+    }
+
+    private static void sameSubscribeAs(@Nullable InternalSubscription replaced, InternalSubscription generation) {
+        if (replaced != null) {
+            generation.writer.subscribe = replaced.writer.subscribe;
+        }
     }
 
     // Run after the monitor is released. Subscribes to the storage read and the wrapped model's feed, and has a dynamic
@@ -2810,14 +2819,14 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
                 });
     }
 
-    // Asks on a new thread once no earlier call of this subscription's start position runs, and tracks the call from
+    // Asks on a new thread once no earlier call of this subscribe's start position runs, and tracks the call from
     // when the function is called until it returns or throws. A start that finds an earlier call waits for it with a
     // WARN, and then a WARN every STILL_WAITING_FOR_A_POSITION_READ_EVERY. A cancel, a pause, a stop or a shutdown
     // cancels the wait, and Reactor checks for that before the task runs. The check of retired right before the call
     // catches an end that comes after that check.
     private Mono<StartAt> askOnItsOwnThread(String subscriptionId, PositionWriter writer, Supplier<Mono<StartAt>> ask) {
         return Mono.defer(() -> {
-            Sinks.Empty<Void> earlier = startPositionCalls.get(subscriptionId);
+            Sinks.Empty<Void> earlier = startPositionCalls.get(writer.subscribe);
             if (earlier != null) {
                 return warnWhileAnEarlierCallRuns(subscriptionId, earlier.asMono()).then(askOnItsOwnThread(subscriptionId, writer, ask));
             }
@@ -2826,8 +2835,8 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
                             return Mono.<StartAt>never();
                         }
                         Sinks.Empty<Void> call = Sinks.empty();
-                        if (startPositionCalls.putIfAbsent(subscriptionId, call) != null) {
-                            // Another start of the same subscription put its call in startPositionCalls after the read above
+                        if (startPositionCalls.putIfAbsent(writer.subscribe, call) != null) {
+                            // Another start of the same subscribe put its call in startPositionCalls after the read above
                             return askOnItsOwnThread(subscriptionId, writer, ask);
                         }
                         try {
@@ -2836,7 +2845,7 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
                             writer.startPositionThrew = true;
                             return Mono.error(e);
                         } finally {
-                            startPositionCalls.remove(subscriptionId, call);
+                            startPositionCalls.remove(writer.subscribe, call);
                             call.tryEmitEmpty();
                         }
                     })
@@ -3042,6 +3051,7 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
             }
             handedOverWith = refusedWith;
             writer = new PositionWriter();
+            writer.subscribe = refused.subscribe;
             writer.takeOver = refused.takeOver;
             writer.takenOverBefore = refused.takenOverBefore;
             writer.handedOverWith = handedOverWith;
@@ -3876,6 +3886,7 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
                 for (InternalSubscription cancelled : Arrays.asList(runningSubscription, pausedSubscription)) {
                     if (cancelled != null) {
                         try {
+                            startPositionCalls.remove(cancelled.writer.subscribe);
                             cancelled.disposable.dispose();
                             endBeforeItStarted(cancelled, cancelledBeforeItStarted(subscriptionId));
                             // After the dispose, so the generation it cancelled does not hear of the read ending
@@ -3918,6 +3929,7 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
             cancelled = positionWriters.remove(subscriptionId);
             if (cancelled != null) {
                 cancelled.retired = true;
+                startPositionCalls.remove(cancelled.subscribe);
                 // Ends a read of the checkpoint to start again from after a refusal, see startAgainAfterRefusal. A
                 // subscribe that is still starting is overtaken below as well, and its second emit fails quietly.
                 cancelled.overtakenByCancel = true;
@@ -3932,6 +3944,7 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
             // A subscribe still reading where to start or being handed over is ended at its next check
             positionWritersStarting.getOrDefault(subscriptionId, Set.of()).forEach(writer -> {
                 writer.overtakenByCancel = true;
+                startPositionCalls.remove(writer.subscribe);
                 overtaken.add(writer);
                 Sinks.@Nullable Empty<Void> handingOver = writer.handingOver;
                 if (handingOver != null) {
@@ -4918,6 +4931,10 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
         // The takeovers of the generations before it in its run, see InternalSubscription.takenOverBefore, which it
         // keeps with its own, see keepTakeOvers
         private List<TakeOver> takenOverBefore = List.of();
+        // Stands for the subscribe this generation belongs to, and is shared by every generation that a pause, a resume,
+        // a retry or a start of the model begins for it, so each asks a dynamic start position only once the call of the
+        // one before has returned, see startPositionCalls. A subscribe of the id after a cancel gets a new one.
+        private volatile Object subscribe = new Object();
         // Set under positionLock once this model retires the writer, and never cleared. Each reader treats the writer
         // as ended at its own check. The flag itself stops no step already past a check, or one with no check of its
         // own.
