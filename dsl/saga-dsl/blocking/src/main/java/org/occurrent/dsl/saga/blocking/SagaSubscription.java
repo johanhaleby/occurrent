@@ -49,6 +49,7 @@ public final class SagaSubscription implements AutoCloseable {
     private final @Nullable String leaseKey;
     private final @Nullable String holderId;
     private final Function<String, ReleaseResult> release;
+    private final SagaStartPoint startPoint;
 
     /** What {@link #release(String)} did. */
     public enum ReleaseResult {
@@ -89,6 +90,15 @@ public final class SagaSubscription implements AutoCloseable {
     SagaSubscription(Subscription subscription, ExecutorService timerPoller, SagaInstances instances,
                      @Nullable CompetingConsumerStrategy competingConsumerStrategy,
                      @Nullable String leaseKey, @Nullable String holderId, Function<String, ReleaseResult> release) {
+        this(subscription, timerPoller, instances, competingConsumerStrategy, leaseKey, holderId, release,
+                SagaStartPoint.alwaysLive(requireNonNull(subscription, "subscription cannot be null").id()));
+    }
+
+    SagaSubscription(Subscription subscription, ExecutorService timerPoller, SagaInstances instances,
+                     @Nullable CompetingConsumerStrategy competingConsumerStrategy,
+                     @Nullable String leaseKey, @Nullable String holderId, Function<String, ReleaseResult> release,
+                     SagaStartPoint startPoint) {
+        this.startPoint = requireNonNull(startPoint, "startPoint cannot be null");
         this.release = requireNonNull(release, "release cannot be null");
         this.subscription = requireNonNull(subscription, "subscription cannot be null");
         this.timerPoller = requireNonNull(timerPoller, "timerPoller cannot be null");
@@ -209,6 +219,28 @@ public final class SagaSubscription implements AutoCloseable {
     /** Block until the underlying subscription has started, up to {@code timeout}. */
     public boolean waitUntilStarted(Duration timeout) {
         return subscription.waitUntilStarted(timeout);
+    }
+
+    /**
+     * Whether the saga applies every event it receives with its effects, on this run and after a restart. It's
+     * {@code true} from the start unless the saga applies its history without effects and its state store and
+     * subscription model support that, see {@link SagaRunnerConfig#applyHistoryWithoutEffects()}. Such a saga is live
+     * once its state store has recorded it live, a moment after its first catch-up has read the history. Until then an
+     * event the saga reads can update its instance without dispatching any command, on this run or after a restart, so
+     * keep every writer of the saga's events stopped until this returns {@code true}.
+     */
+    public boolean isLive() {
+        return startPoint.isLive();
+    }
+
+    /**
+     * Block until {@link #isLive()} returns {@code true}, up to {@code timeout}.
+     *
+     * @return whether the saga is live
+     * @throws InterruptedException if the calling thread is interrupted while it waits
+     */
+    public boolean awaitLive(Duration timeout) throws InterruptedException {
+        return startPoint.awaitLive(requireNonNull(timeout, "timeout cannot be null"));
     }
 
     /**

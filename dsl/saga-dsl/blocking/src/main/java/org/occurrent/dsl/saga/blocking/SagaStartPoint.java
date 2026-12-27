@@ -27,6 +27,8 @@ import org.occurrent.dsl.saga.SagaInput;
 import org.occurrent.dsl.saga.SagaStateStore;
 import org.occurrent.dsl.saga.SagaStateStoreActivations;
 import org.occurrent.dsl.saga.SagaStateStoreActivations.SagaActivation;
+import org.occurrent.dsl.saga.SagaStateStoreQueries;
+import org.occurrent.dsl.saga.SagaStatus;
 import org.occurrent.filter.Filter;
 import org.occurrent.subscription.CatchupListener;
 import org.occurrent.subscription.api.blocking.ReplayAwareSubscriptions;
@@ -34,10 +36,15 @@ import org.occurrent.subscription.api.blocking.SubscriptionModelCapability;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 
 /**
  * Tells the events a saga's subscription delivers before the saga's start point from the live ones, as
@@ -67,6 +74,9 @@ final class SagaStartPoint implements CatchupListener {
     // False for a saga that doesn't apply its history without effects, which then ignores the mark on any event
     private final boolean appliesHistory;
     private volatile boolean live;
+    private final CountDownLatch wentLive = new CountDownLatch(1);
+    // False behind a subscription model that never says when a catch-up begins, since no delivery is history then
+    private volatile boolean catchupsDeliverHistory = true;
     // The catch-up whose history read is still delivering, null outside one
     private volatile @Nullable Object replayingHistory;
     private volatile boolean historyWasRead;
@@ -78,6 +88,9 @@ final class SagaStartPoint implements CatchupListener {
         this.activations = activations;
         this.appliesHistory = appliesHistory;
         this.live = live;
+        if (live) {
+            wentLive.countDown();
+        }
     }
 
     /**
@@ -103,8 +116,36 @@ final class SagaStartPoint implements CatchupListener {
         SagaStartPoint startPoint = new SagaStartPoint(subscriptionId, activations, true, false);
         // A model that doesn't say when its catch-ups begin and end never marks a delivery as history, so the first
         // delivery records the saga live, as in 0.34.0
-        ReplayAwareSubscriptions.findIn(subscriptionModel).ifPresent(model -> model.listenForCatchup(subscriptionId, startPoint));
+        startPoint.catchupsDeliverHistory = ReplayAwareSubscriptions.findIn(subscriptionModel).map(model -> model.listenForCatchup(subscriptionId, startPoint)).orElse(false);
+        if (startPoint.catchupsDeliverHistory && holdsInstances(stateStore)) {
+            log.warn("Saga '{}' holds instances but its state store hasn't recorded it live, so its catch-up applies the events it reads without effects until the store records it. "
+                     + "An event written before then gets no commands, so keep every writer of the saga's events stopped until SagaSubscription.isLive() returns true.", subscriptionId);
+        }
         return startPoint;
+    }
+
+    // An empty store is a saga's first start, so only a saga that applied something before warns
+    private static boolean holdsInstances(SagaStateStore<?> stateStore) {
+        if (!(stateStore instanceof SagaStateStoreQueries<?> queries)) {
+            return false;
+        }
+        Instant now = Instant.now();
+        return Stream.of(SagaStatus.values()).anyMatch(status -> !queries.findByStatus(status, now, 1).isEmpty());
+    }
+
+    /**
+     * Whether the state store records the saga live, or no delivery can be history because the subscription model never
+     * says when a catch-up begins.
+     */
+    boolean isLive() {
+        return live || !catchupsDeliverHistory;
+    }
+
+    /**
+     * Blocks until {@link #isLive()} returns {@code true}, up to {@code timeout}, and returns whether it does.
+     */
+    boolean awaitLive(Duration timeout) throws InterruptedException {
+        return isLive() || wentLive.await(timeout.toNanos(), TimeUnit.NANOSECONDS);
     }
 
     @Override
@@ -189,6 +230,7 @@ final class SagaStartPoint implements CatchupListener {
                 activations.goLive(subscriptionId);
             }
             live = true;
+            wentLive.countDown();
         }
     }
 

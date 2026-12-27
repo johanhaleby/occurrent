@@ -236,13 +236,15 @@ public record SagaRunnerConfig(Duration timerPollInterval, int timerBatchLimit, 
      * and {@code CatchupSubscriptionModel} do, and without them every event is live.
      * <p>
      * A rebuild under it needs every writer of the events the saga handles stopped from when the old id stops until
-     * the new id is live. An event written in between is read by the new id's replay, so it updates the state and gets
-     * no reaction from either id, and the commands it should have caused are never dispatched.
+     * {@link SagaSubscription#isLive()} returns {@code true} for the new id. An event written in between can be read
+     * by the new id's replay, so it updates the state and gets no reaction from either id, and the commands it should
+     * have caused are never dispatched.
      * <p>
-     * The state store records that the saga is live a moment after the history read ends, on the saga's timer thread.
-     * If the process crashes before then, or closing the saga gives up after 10 seconds on a store that refuses the
-     * write, the store still says the saga is replaying. After a restart, an event the saga hadn't applied yet then
-     * updates the state of its instance, and its commands are never dispatched.
+     * The state store records that the saga is live a moment after the history read ends, on the saga's timer thread,
+     * and {@code isLive()} returns {@code true} once it has. If the process crashes before then, or closing the saga
+     * gives up after 10 seconds on a store that refuses the write, the store still says the saga is replaying. The
+     * restarted saga then applies its catch-up without effects again and logs a WARN, so the writers stay stopped
+     * until the restarted saga's {@code isLive()} returns {@code true}.
      */
     public SagaRunnerConfig applyHistoryWithoutEffects() {
         return new SagaRunnerConfig(timerPollInterval, timerBatchLimit, maxCasAttempts, redeliveryDetection, quarantineAfter, reorderWindow, keepEventsBeforeTheStart,

@@ -31,8 +31,11 @@ package org.occurrent.dsl.saga;
  * The store records which side of the start point the saga is on, so a restart in the middle of the first replay goes
  * on applying it as history, and a restart after it never treats a replayed event as history again. The runner records
  * the saga live as soon as the history read of its first catch-up ends, on the saga's timer thread, so the catch-up goes
- * on without waiting for the store. A saga closed after the history read waits for that write, and on restart applies an
- * event written while it was down with its effects. A restart from a checkpoint
+ * on without waiting for the store. The blocking {@code SagaSubscription.isLive()} returns {@code true} once that write
+ * has returned. A restart before the write reached the store, after a crash for example, applies its catch-up as
+ * history again, so every writer of the saga's events stays stopped until {@code isLive()} returns {@code true}. A saga
+ * closed after the history read waits for that write, and on restart applies an event written while it was down with
+ * its effects. A restart from a checkpoint
  * the subscription model stored before the end of that history read replays the rest of it as live, as every replay
  * was in 0.34.0. It records it with the
  * instances, so a new subscription id, or a store emptied of its instances and its activation together, starts from
