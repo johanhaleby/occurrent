@@ -66,6 +66,7 @@ class SynchronousSubscriptionModelWriteWindowTest {
 
     private static final Tag TAG = Tag.parse("name:1");
     private static final long WAIT_SECONDS = 10;
+    private static final long SHORT_WAIT_SECONDS = 2;
 
     private SynchronousSubscriptionModel model;
     private List<String> handled;
@@ -329,6 +330,25 @@ class SynchronousSubscriptionModelWriteWindowTest {
     }
 
     @Test
+    void a_pause_waiting_for_writes_does_not_reach_a_subscription_registered_after_a_cancel() throws InterruptedException {
+        model.subscribe("s", event -> {
+        });
+        WriteCheck open = model.beforeWrite();
+        Thread pauser = start(() -> model.pauseSubscription("s"));
+        awaitWaiting(pauser);
+
+        model.cancelSubscription("s");
+        boolean pauseReturned = joinedOrInterrupted(pauser, SHORT_WAIT_SECONDS);
+        model.subscribe("s", event -> handled.add(event.getType()));
+        open.close();
+        model.dispatch(List.of(new TestEventConverter().toCloudEvent(new NameDefined())));
+
+        assertThat(handled).as("the events the new subscription got").containsExactly("NameDefined");
+        assertThat(model.isRunning("s")).as("running after the window closed").isTrue();
+        assertThat(pauseReturned).as("the pause returned after the cancel, with the window still open").isTrue();
+    }
+
+    @Test
     void a_resume_while_a_stop_waits_calls_the_stop_off_and_pauses_the_other_subscriptions() {
         model.subscribe("p", event -> {
         });
@@ -386,13 +406,27 @@ class SynchronousSubscriptionModelWriteWindowTest {
     }
 
     private static boolean joinedOrInterrupted(Thread thread) throws InterruptedException {
-        thread.join(TimeUnit.SECONDS.toMillis(WAIT_SECONDS));
+        return joinedOrInterrupted(thread, WAIT_SECONDS);
+    }
+
+    private static boolean joinedOrInterrupted(Thread thread, long seconds) throws InterruptedException {
+        thread.join(TimeUnit.SECONDS.toMillis(seconds));
         if (thread.isAlive()) {
             thread.interrupt();
-            thread.join(TimeUnit.SECONDS.toMillis(WAIT_SECONDS));
+            thread.join(TimeUnit.SECONDS.toMillis(seconds));
             return false;
         }
         return true;
+    }
+
+    private static void awaitWaiting(Thread thread) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(SHORT_WAIT_SECONDS);
+        while (thread.getState() != Thread.State.WAITING) {
+            if (System.nanoTime() > deadline) {
+                fail("the thread never waited for the open window");
+            }
+            Thread.onSpinWait();
+        }
     }
 
     private interface TestEvent {
