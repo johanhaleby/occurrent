@@ -238,7 +238,7 @@ class StreamCatchupHeldEventOverADurableModelTest {
     }
 
     @Test
-    void a_resume_at_a_position_is_refused_while_a_publisher_is_still_matching_an_event_for_the_subscription() throws InterruptedException {
+    void a_resume_at_a_position_is_refused_while_a_worker_is_still_matching_an_event_for_the_subscription() throws InterruptedException {
         // Given
         Subscription handle = subscribeAndHandOver(StreamSubscriptionFilter.filter(Filter.type("type")));
         CountDownLatch matching = new CountDownLatch(1);
@@ -250,11 +250,11 @@ class StreamCatchupHeldEventOverADurableModelTest {
         Thread resumer = new Thread(() -> thrown.set(catchThrowable(() -> catchup.resumeSubscription(ID, StartAt.now()))), "resumer");
         try {
             publisher.get().start();
-            assertThat(matching.await(10, TimeUnit.SECONDS)).as("whether the publisher reached the matcher").isTrue();
+            assertThat(matching.await(10, TimeUnit.SECONDS)).as("whether the worker reached the matcher").isTrue();
             catchup.pauseSubscription(ID);
             assertThat(catchup.isPaused(ID)).as("whether the subscription is paused").isTrue();
-            assertThat(delivered).as("events delivered since the handover while the publisher is matching").isEmpty();
-            assertThat(InMemorySubscription.holdOf(handle)).as("the hold while the publisher is matching").isEmpty();
+            assertThat(delivered).as("events delivered since the handover while the worker is matching").isEmpty();
+            assertThat(InMemorySubscription.holdOf(handle)).as("the hold while the worker is matching").isEmpty();
             storage.poisonEverything();
 
             // When
@@ -274,7 +274,7 @@ class StreamCatchupHeldEventOverADurableModelTest {
     }
 
     @Test
-    void a_resume_at_a_position_is_refused_when_a_publisher_starts_matching_before_the_resume_claims_the_paused_subscription() throws InterruptedException {
+    void a_resume_at_a_position_is_refused_when_a_worker_starts_matching_before_the_resume_claims_the_paused_subscription() throws InterruptedException {
         // Given
         subscribeAndHandOver(StreamSubscriptionFilter.filter(Filter.type("type")));
         CountDownLatch reachedTheClaim = new CountDownLatch(1);
@@ -300,7 +300,7 @@ class StreamCatchupHeldEventOverADurableModelTest {
             resumer.start();
             assertThat(reachedTheClaim.await(10, TimeUnit.SECONDS)).as("whether the resume reached its claim").isTrue();
             publisher.get().start();
-            assertThat(matching.await(10, TimeUnit.SECONDS)).as("whether the publisher reached the matcher").isTrue();
+            assertThat(matching.await(10, TimeUnit.SECONDS)).as("whether the worker reached the matcher").isTrue();
             catchup.pauseSubscription(ID);
             assertThat(catchup.isPaused(ID)).as("whether the subscription is paused").isTrue();
             storage.poisonEverything();
@@ -326,10 +326,10 @@ class StreamCatchupHeldEventOverADurableModelTest {
         assertThat(delivered).as("events delivered since the refused resume").isSubsetOf("stalled");
     }
 
-    // The filter's matcher reads the type on the publishing thread, so a stall there is a stall inside the matcher
+    // Stalls the first attribute read on a thread other than the publisher, which is the filter's matcher on the subscription's own thread
     private static CloudEvent stallingInTheMatcher(CloudEvent event, AtomicReference<Thread> publisher, CountDownLatch matching, CountDownLatch release) {
         return (CloudEvent) Proxy.newProxyInstance(CloudEvent.class.getClassLoader(), new Class<?>[]{CloudEvent.class}, (proxy, method, args) -> {
-            if (method.getName().equals("getAttribute") &&Thread.currentThread() == publisher.get() && matching.getCount() > 0) {
+            if (method.getName().equals("getAttribute") && Thread.currentThread() != publisher.get() && matching.getCount() > 0) {
                 matching.countDown();
                 release.await(30, TimeUnit.SECONDS);
             }

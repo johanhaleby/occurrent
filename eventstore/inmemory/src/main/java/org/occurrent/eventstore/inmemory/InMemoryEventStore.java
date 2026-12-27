@@ -49,6 +49,7 @@ import java.time.OffsetDateTime;
 import java.util.*;
 import java.util.Map.Entry;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -99,7 +100,16 @@ public class InMemoryEventStore implements EventStore, EventStoreOperations, Eve
     private final CatchupReads catchupReads = CatchupReads.unscoped(this, this);
     private final DcbCatchupReads dcbCatchupReads = DcbCatchupReads.unscoped(this);
 
+    private static final System.Logger log = System.getLogger(InMemoryEventStore.class.getName());
+    private static final Consumer<List<CloudEvent>> NO_LISTENER = __ -> {
+    };
+
     private final Consumer<List<CloudEvent>> listener;
+    // Commits the listener has not been called with yet, added under "state" so they queue in commit order. One
+    // thread at a time drains them, the one that set "draining" under "drainLock", which is never held with "state"
+    private final Queue<CommitNotification> undelivered = new ConcurrentLinkedQueue<>();
+    private final Object drainLock = new Object();
+    private boolean draining;
     private final DcbStreamIdGenerator dcbStreamIdGenerator;
     // Whether stream-written events get a global position from the same counter DCB uses, so stream and DCB events
     // share one sequence. Turn it off with withoutStreamPosition() for a STREAM-only store that wants no position.
@@ -125,7 +135,7 @@ public class InMemoryEventStore implements EventStore, EventStoreOperations, Eve
      */
     public InMemoryEventStore() {
         // @formatter:off
-        this(__ -> {});
+        this(NO_LISTENER);
         // @formatter:on
     }
 
@@ -135,14 +145,18 @@ public class InMemoryEventStore implements EventStore, EventStoreOperations, Eve
      * yourself, it's mainly here to allow the in-memory repository to work with "subscriptions". See the
      * in-memory subscription model implementation.
      * <p>
-     * The listener runs on the writing thread once the events are stored, so an exception it throws reaches the
-     * caller of the write although the events are kept. It is also called with an empty list when a
+     * The listener gets the commits one call at a time, in the order they were stored, whichever thread wrote them.
+     * A write that finds no other call running calls the listener on its own thread before it returns, so an
+     * exception the listener throws for its events reaches the caller of the write although the events are kept.
+     * A write made while another thread is calling the listener, or made by the listener itself, returns before the
+     * listener gets its events. The thread already calling the listener calls it with them later, and an exception the
+     * listener throws for them is logged, and the write doesn't get it. The listener is also called with an empty list when a
      * {@code CatchupThenPushSubscriptionModel} is built on this store, which is how that model learns whether the
      * listener feeds its push feed. While a subscription of such a model reads this store, {@link #deleteAll()},
      * {@link #deleteEventStream(String)}, {@link #deleteEvent(String, URI)}, {@link #delete(Filter)} and
      * {@link #updateEvent(String, URI, Function)} throw an {@link IllegalStateException} before they change anything.
      *
-     * @param listener A listener that will be invoked after events have been written to the datastore (synchronously!)
+     * @param listener A listener that will be invoked after events have been written to the datastore, one commit at a time in commit order
      */
     public InMemoryEventStore(Consumer<List<CloudEvent>> listener) {
         this(listener, new PartitionedDcbStreamIdGenerator());
@@ -152,7 +166,7 @@ public class InMemoryEventStore implements EventStore, EventStoreOperations, Eve
      * Create an instance of {@link InMemoryEventStore} with a <code>listener</code> and a custom
      * {@link DcbStreamIdGenerator} that decides which Occurrent storage stream DCB-written events are placed in.
      *
-     * @param listener             A listener that will be invoked after events have been written to the datastore (synchronously!)
+     * @param listener             A listener that will be invoked after events have been written to the datastore, one commit at a time in commit order, see {@link #InMemoryEventStore(Consumer)}
      * @param dcbStreamIdGenerator Derives the storage stream id for DCB appends from the events' DCB tags
      */
     public InMemoryEventStore(Consumer<List<CloudEvent>> listener, DcbStreamIdGenerator dcbStreamIdGenerator) {
@@ -228,6 +242,7 @@ public class InMemoryEventStore implements EventStore, EventStoreOperations, Eve
 
         final AtomicReference<@Nullable List<CloudEvent>> newCloudEvents = new AtomicReference<>();
         final AtomicLong currentStreamVersionContainer = new AtomicLong();
+        final @Nullable CommitNotification notification;
         synchronized (state) {
             state.compute(streamId, (__, currentEvents) -> {
                 long currentStreamVersion = calculateStreamVersion(currentEvents);
@@ -251,13 +266,14 @@ public class InMemoryEventStore implements EventStore, EventStoreOperations, Eve
                     throw new WriteConditionNotFulfilledException(streamId, currentStreamVersion, writeCondition);
                 }
             });
+            notification = enqueueForListener(newCloudEvents.get());
         }
 
         final WriteResult writeResult;
         List<CloudEvent> addedEvents = newCloudEvents.get();
         final long oldStreamVersion = currentStreamVersionContainer.get();
         if (addedEvents != null && !addedEvents.isEmpty()) {
-            listener.accept(CommitNotification.of(this, addedEvents));
+            deliverToListener(notification);
             CloudEvent cloudEvent = addedEvents.getLast();
             long newStreamVersion = OccurrentExtensionGetter.getStreamVersion(cloudEvent);
             writeResult = new WriteResult(streamId, oldStreamVersion, newStreamVersion, appendId);
@@ -514,6 +530,7 @@ public class InMemoryEventStore implements EventStore, EventStoreOperations, Eve
         AppendId appendId = AppendId.mint();
         List<CloudEvent> addedEvents;
         DcbAppendResult result;
+        @Nullable CommitNotification notification;
         synchronized (state) {
             if (condition != null) {
                 // Positions are assigned and committed atomically under the lock, so the read head is a sound
@@ -561,10 +578,85 @@ public class InMemoryEventStore implements EventStore, EventStoreOperations, Eve
             long firstPosition = position(addedEvents.getFirst());
             long lastPosition = position(addedEvents.getLast());
             result = new DcbAppendResult(firstPosition, lastPosition, addedEvents.size(), Optional.of(appendId), appendedVersions);
+            notification = enqueueForListener(addedEvents);
         }
 
-        listener.accept(CommitNotification.of(this, addedEvents));
+        deliverToListener(notification);
         return result;
+    }
+
+    // Called under "state" once a commit succeeded, so the queue holds commits in the order they took "state".
+    // Returns null when there is nothing for the listener to get.
+    private @Nullable CommitNotification enqueueForListener(@Nullable List<CloudEvent> addedEvents) {
+        if (addedEvents == null || addedEvents.isEmpty()) {
+            return null;
+        }
+        CommitNotification notification = CommitNotification.of(this, addedEvents);
+        if (listener != NO_LISTENER) {
+            undelivered.add(notification);
+        }
+        return notification;
+    }
+
+    // Called after "state" is released. The thread that takes the drain calls the listener for every queued commit,
+    // its own included, and rethrows what its own call threw once the queue is empty. A thread that finds the drain
+    // taken returns at once, and so does a write the listener makes, since its thread is the one draining.
+    private void deliverToListener(@Nullable CommitNotification own) {
+        if (own == null || listener == NO_LISTENER) {
+            return;
+        }
+        synchronized (drainLock) {
+            if (draining) {
+                return;
+            }
+            draining = true;
+        }
+
+        Throwable ownFailure = null;
+        boolean released = false;
+        try {
+            while (true) {
+                CommitNotification next = undelivered.poll();
+                if (next == null) {
+                    // Checked and released under one lock, so a writer that queues after the check finds the drain free
+                    synchronized (drainLock) {
+                        if (undelivered.isEmpty()) {
+                            draining = false;
+                            released = true;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                try {
+                    listener.accept(next);
+                } catch (Throwable e) {
+                    // Throwable, since a Kotlin listener can throw a checked exception that Consumer does not declare
+                    if (next == own) {
+                        ownFailure = e;
+                    } else {
+                        CloudEvent first = next.getFirst();
+                        log.log(System.Logger.Level.ERROR, () -> "The listener of " + InMemoryEventStore.class.getSimpleName() + " threw for the commit whose first event is "
+                                + first.getId() + " in stream " + OccurrentExtensionGetter.getStreamId(first) + ". Another write delivered it, so the failure is only logged and later commits are still delivered.", e);
+                    }
+                }
+            }
+        } finally {
+            // Whatever ends the drain early, the next write must be able to take it
+            if (!released) {
+                synchronized (drainLock) {
+                    draining = false;
+                }
+            }
+        }
+        if (ownFailure != null) {
+            throwUnchecked(ownFailure);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T extends Throwable> void throwUnchecked(Throwable failure) throws T {
+        throw (T) failure;
     }
 
     /**

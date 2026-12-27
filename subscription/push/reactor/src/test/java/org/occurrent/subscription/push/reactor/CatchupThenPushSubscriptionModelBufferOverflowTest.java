@@ -43,7 +43,9 @@ import reactor.test.scheduler.VirtualTimeScheduler;
 import java.net.URI;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -59,9 +61,11 @@ import static org.assertj.core.api.InstanceOfAssertFactories.THROWABLE;
 import static org.awaitility.Awaitility.await;
 
 /**
- * A running {@link InMemoryEventStore} whose write path feeds {@link PushSubscriptionModel#accept(Iterable)}, with a
- * live buffer of one event. A write the buffer has no room for is kept by the store and nobody offers it again, so the
- * subscription has to stop delivering and leave no catch-up marker behind, which makes a replacement replay it.
+ * {@link PushSubscriptionModel} with a live buffer of one event, fed in two ways. An {@link InMemoryEventStore} listener
+ * that blocks on {@link PushSubscriptionModel#accept(Iterable)} is called for one commit at a time, so in these scenarios
+ * it cannot fill the buffer. A source whose deliveries overlap, as several consumers of a broker do, can. An event the
+ * buffer has no room for is kept by the store and nobody offers it again, so the subscription has to stop delivering and
+ * leave no catch-up marker behind, which makes a replacement replay it.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 class CatchupThenPushSubscriptionModelBufferOverflowTest {
@@ -72,10 +76,15 @@ class CatchupThenPushSubscriptionModelBufferOverflowTest {
     };
 
     private final PushSubscriptionModel feed = ReadyFeeds.pushModel();
-    private final InMemoryEventStore store = new InMemoryEventStore(events -> feed.accept(events).block());
+    // Has no listener, the test feeds the model itself
+    private final InMemoryEventStore store = new InMemoryEventStore();
     private final InMemoryCheckpointStorage marker = new InMemoryCheckpointStorage();
-    // Writes that wait for their delivery run here, so the test thread can write while they wait
+    // Calls that wait for their delivery run here, so the test thread can go on while they wait
     private final ExecutorService writers = Executors.newFixedThreadPool(2);
+    private final Map<String, Thread> writerThreads = new ConcurrentHashMap<>();
+    private final Map<String, Thread> listenerThreads = new ConcurrentHashMap<>();
+    private final List<String> listenerCalls = new CopyOnWriteArrayList<>();
+    private final InMemoryEventStore listenedStore = new InMemoryEventStore(this::feedFromTheStoreListener);
 
     @AfterEach
     void stop_the_writers() {
@@ -83,18 +92,18 @@ class CatchupThenPushSubscriptionModelBufferOverflowTest {
     }
 
     @Test
-    void a_live_write_the_buffer_has_no_room_for_stops_the_subscription_from_delivering_later_writes() {
+    void a_live_event_fed_that_the_buffer_has_no_room_for_stops_the_subscription_from_delivering_later_events() {
         List<String> delivered = new CopyOnWriteArrayList<>();
         overflowWhileLive(delivered);
 
-        Throwable later = catchThrowable(() -> write("later"));
+        Throwable later = catchThrowable(() -> feedAsAnOverlappingConsumer("later"));
 
         assertThat(later).as("a write after the refused one").isInstanceOf(IllegalStateException.class);
         assertThat(delivered).as("events the subscription delivered").containsExactly("h1", "slow");
     }
 
     @Test
-    void a_live_write_the_buffer_has_no_room_for_deletes_the_catch_up_marker_so_a_new_subscription_replays_it() {
+    void a_live_event_fed_that_the_buffer_has_no_room_for_deletes_the_catch_up_marker_so_a_new_subscription_replays_it() {
         CatchupThenPushSubscriptionModel model = overflowWhileLive(new CopyOnWriteArrayList<>());
 
         await().atMost(WAIT).untilAsserted(() -> assertThat(marker.read(ID).block()).as("catch-up marker before any cancel").isNull());
@@ -106,27 +115,27 @@ class CatchupThenPushSubscriptionModelBufferOverflowTest {
     }
 
     @Test
-    void a_write_the_buffer_has_no_room_for_during_the_replay_stops_the_subscription_from_delivering_later_writes() {
-        a_write_the_buffer_has_no_room_for_before_live_stops_later_writes(Hold.HISTORY_REPLAY);
+    void an_event_fed_during_the_replay_that_the_buffer_has_no_room_for_stops_the_subscription_from_delivering_later_events() {
+        an_event_the_buffer_has_no_room_for_before_live_stops_later_events(Hold.HISTORY_REPLAY);
     }
 
     @Test
-    void a_write_the_buffer_has_no_room_for_during_the_replay_leaves_no_catch_up_marker_so_a_new_subscription_replays_it() {
-        a_write_the_buffer_has_no_room_for_before_live_leaves_no_marker(Hold.HISTORY_REPLAY);
+    void an_event_fed_during_the_replay_that_the_buffer_has_no_room_for_leaves_no_catch_up_marker_so_a_new_subscription_replays_it() {
+        an_event_the_buffer_has_no_room_for_before_live_leaves_no_marker(Hold.HISTORY_REPLAY);
     }
 
     @Test
-    void the_write_taken_in_before_the_one_the_buffer_has_no_room_for_during_the_replay_returns_with_the_overflow_as_its_error() {
-        the_write_taken_in_before_the_refused_one_returns_with_the_overflow_as_its_error(Hold.HISTORY_REPLAY);
+    void the_feed_taken_in_before_the_one_the_buffer_has_no_room_for_during_the_replay_returns_with_the_overflow_as_its_error() {
+        the_feed_taken_in_before_the_refused_one_returns_with_the_overflow_as_its_error(Hold.HISTORY_REPLAY);
     }
 
     @Test
-    void the_write_taken_in_before_the_one_the_buffer_has_no_room_for_before_the_head_is_read_returns_with_the_overflow_as_its_error() {
-        the_write_taken_in_before_the_refused_one_returns_with_the_overflow_as_its_error(Hold.HEAD_READ);
+    void the_feed_taken_in_before_the_one_the_buffer_has_no_room_for_before_the_head_is_read_returns_with_the_overflow_as_its_error() {
+        the_feed_taken_in_before_the_refused_one_returns_with_the_overflow_as_its_error(Hold.HEAD_READ);
     }
 
     // The catch-up it waited for ends without going live, so it is refused rather than left waiting
-    private void the_write_taken_in_before_the_refused_one_returns_with_the_overflow_as_its_error(Hold hold) {
+    private void the_feed_taken_in_before_the_refused_one_returns_with_the_overflow_as_its_error(Hold hold) {
         CompletableFuture<Void> admitted = overflowBeforeLive(hold, new CopyOnWriteArrayList<>()).admitted();
 
         assertThat(admitted).as("the write taken in before the refused one").failsWithin(WAIT)
@@ -134,37 +143,37 @@ class CatchupThenPushSubscriptionModelBufferOverflowTest {
     }
 
     @Test
-    void a_write_the_buffer_has_no_room_for_before_the_head_is_read_stops_the_subscription_from_delivering_later_writes() {
-        a_write_the_buffer_has_no_room_for_before_live_stops_later_writes(Hold.HEAD_READ);
+    void an_event_fed_before_the_head_is_read_that_the_buffer_has_no_room_for_stops_the_subscription_from_delivering_later_events() {
+        an_event_the_buffer_has_no_room_for_before_live_stops_later_events(Hold.HEAD_READ);
     }
 
     @Test
-    void a_write_the_buffer_has_no_room_for_before_the_head_is_read_leaves_no_catch_up_marker_so_a_new_subscription_replays_it() {
-        a_write_the_buffer_has_no_room_for_before_live_leaves_no_marker(Hold.HEAD_READ);
+    void an_event_fed_before_the_head_is_read_that_the_buffer_has_no_room_for_leaves_no_catch_up_marker_so_a_new_subscription_replays_it() {
+        an_event_the_buffer_has_no_room_for_before_live_leaves_no_marker(Hold.HEAD_READ);
     }
 
     @Test
-    void a_write_from_the_handler_the_live_buffer_has_no_room_for_stops_the_subscription_from_delivering_later_writes() {
+    void an_event_fed_from_the_handler_that_the_live_buffer_has_no_room_for_stops_the_subscription_from_delivering_later_events() {
         List<String> delivered = new CopyOnWriteArrayList<>();
         List<Throwable> fedFailures = new CopyOnWriteArrayList<>();
-        write("h1");
+        feedAsAnOverlappingConsumer("h1");
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(readerOf(store, NOTHING, NOTHING), feed, marker, bufferOfOne());
         model.subscribe(ID, null, StartAt.subscriptionModelDefault(), event -> Mono.fromRunnable(() -> {
             delivered.add(event.getId());
             if (event.getId().equals("trigger")) {
-                // Swallowed, so only the refusal of the fed write can stop the subscription
-                Throwable fed = catchThrowable(() -> write("fed"));
+                // Swallowed, so only the refusal of the fed event can stop the subscription
+                Throwable fed = catchThrowable(() -> feedAsAnOverlappingConsumer("fed"));
                 if (fed != null) {
                     fedFailures.add(fed);
                 }
             }
         })).waitUntilStarted().block(WAIT);
-        catchThrowable(() -> write("trigger"));
+        catchThrowable(() -> feedAsAnOverlappingConsumer("trigger"));
         assertThat(fedFailures).as("refusal of the write the handler made").singleElement()
                 .asInstanceOf(THROWABLE).hasMessageContaining("buffer overflowed");
         assertThat(idsInStore()).as("events the store kept").contains("fed");
 
-        Throwable later = catchThrowable(() -> write("later"));
+        Throwable later = catchThrowable(() -> feedAsAnOverlappingConsumer("later"));
 
         assertThat(later).as("a write after the refused one").isInstanceOf(IllegalStateException.class);
         assertThat(delivered).as("events the subscription delivered").containsExactly("h1", "trigger");
@@ -224,7 +233,7 @@ class CatchupThenPushSubscriptionModelBufferOverflowTest {
     @Test
     void a_failed_new_subscription_deletes_the_marker_its_failing_save_stored_after_two_failed_marker_deletes() {
         MarkerWhoseFirstTwoDeletesFail storage = new MarkerWhoseFirstTwoDeletesFail(marker);
-        write("h1");
+        feedAsAnOverlappingConsumer("h1");
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(readerOf(store, NOTHING, NOTHING), feed, storage, bufferOfOne());
         model.subscribe(ID, null, StartAt.subscriptionModelDefault(), recordInto(new CopyOnWriteArrayList<>())).waitUntilStarted().block(WAIT);
         await().atMost(WAIT).untilAsserted(() -> assertThat(marker.read(ID).block()).as("catch-up marker of the first subscription").isNotNull());
@@ -238,17 +247,118 @@ class CatchupThenPushSubscriptionModelBufferOverflowTest {
         await().atMost(WAIT).untilAsserted(() -> assertThat(marker.read(ID).block()).as("catch-up marker after the new subscription failed").isNull());
     }
 
-    private void a_write_the_buffer_has_no_room_for_before_live_stops_later_writes(Hold hold) {
+    @Test
+    void a_write_while_the_handler_holds_a_live_event_is_delivered_after_it_on_the_first_writers_thread_when_the_store_listener_feeds_the_model() {
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        CountDownLatch slowEntered = new CountDownLatch(1);
+        CountDownLatch releaseSlow = new CountDownLatch(1);
+        writeThroughTheStoreListener("h1");
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(readerOf(listenedStore, NOTHING, NOTHING), feed, marker, bufferOfOne());
+        model.subscribe(ID, null, StartAt.subscriptionModelDefault(), holdingOn("slow", slowEntered, releaseSlow, delivered)).waitUntilStarted().block(WAIT);
+        await().atMost(WAIT).untilAsserted(() -> assertThat(marker.read(ID).block()).as("catch-up marker once live").isNotNull());
+        CompletableFuture<Void> slow = writeThroughTheStoreListenerAsync("slow");
+        awaitLatch(slowEntered);
+
+        Throwable refusal = catchThrowable(() -> writeThroughTheStoreListener("refused"));
+
+        assertThat(refusal).as("a write while the handler holds \"slow\"").isNull();
+        assertThat(listenerThreads).as("listener calls made while the call for \"slow\" is running").doesNotContainKey("refused");
+        releaseSlow.countDown();
+        assertThat(slow).as("the write of \"slow\"").succeedsWithin(WAIT);
+        assertThat(writerThreads.get("refused")).as("thread that wrote \"refused\"").isNotSameAs(writerThreads.get("slow"));
+        assertThat(listenerThreads.get("refused")).as("thread of the listener call for \"refused\"").isSameAs(writerThreads.get("slow"));
+        assertThat(delivered).as("events the subscription delivered").containsExactly("h1", "slow", "refused");
+        writeThroughTheStoreListener("later");
+        assertThat(delivered).as("events the subscription delivered").containsExactly("h1", "slow", "refused", "later");
+        assertThat(marker.read(ID).block()).as("catch-up marker").isNotNull();
+    }
+
+    @Test
+    void concurrent_writes_before_the_head_is_read_are_fed_one_at_a_time_and_both_delivered_when_the_store_listener_feeds_the_model() {
+        concurrent_writes_before_live_are_fed_one_at_a_time_and_both_delivered(Hold.HEAD_READ);
+    }
+
+    @Test
+    void concurrent_writes_during_the_replay_are_fed_one_at_a_time_and_both_delivered_when_the_store_listener_feeds_the_model() {
+        concurrent_writes_before_live_are_fed_one_at_a_time_and_both_delivered(Hold.HISTORY_REPLAY);
+    }
+
+    @Test
+    void a_write_from_the_handler_is_fed_after_the_triggering_event_and_delivered_when_the_store_listener_feeds_the_model() {
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        List<Throwable> fedFailures = new CopyOnWriteArrayList<>();
+        writeThroughTheStoreListener("h1");
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(readerOf(listenedStore, NOTHING, NOTHING), feed, marker, bufferOfOne());
+        model.subscribe(ID, null, StartAt.subscriptionModelDefault(), event -> Mono.fromRunnable(() -> {
+            delivered.add(event.getId());
+            if (event.getId().equals("trigger")) {
+                Throwable fed = catchThrowable(() -> writeThroughTheStoreListener("fed"));
+                if (fed != null) {
+                    fedFailures.add(fed);
+                }
+            }
+        })).waitUntilStarted().block(WAIT);
+        await().atMost(WAIT).untilAsserted(() -> assertThat(marker.read(ID).block()).as("catch-up marker once live").isNotNull());
+
+        writeThroughTheStoreListener("trigger");
+
+        assertThat(fedFailures).as("failures of the write the handler made").isEmpty();
+        assertThat(listenerCalls).as("listener calls in order")
+                .containsExactly("called h1", "returned h1", "called trigger", "returned trigger", "called fed", "returned fed");
+        assertThat(listenerThreads.get("fed")).as("thread of the listener call for \"fed\"").isSameAs(writerThreads.get("trigger"));
+        assertThat(delivered).as("events the subscription delivered").containsExactly("h1", "trigger", "fed");
+        assertThat(marker.read(ID).block()).as("catch-up marker").isNotNull();
+    }
+
+    // The store calls its listener one commit at a time, so the writer that finds a call running returns at once and the
+    // other writer's thread makes both calls
+    private void concurrent_writes_before_live_are_fed_one_at_a_time_and_both_delivered(Hold hold) {
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        CountDownLatch held = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        Runnable holdHere = () -> {
+            held.countDown();
+            awaitLatch(release);
+        };
+        writeThroughTheStoreListener("h1");
+        PositionOrderedReader reader = hold == Hold.HEAD_READ ? readerOf(listenedStore, holdHere, NOTHING) : readerOf(listenedStore, NOTHING, NOTHING);
+        Function<CloudEvent, Mono<Void>> action = hold == Hold.HEAD_READ ? recordInto(delivered) : holdingOn("h1", held, release, delivered);
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, marker, bufferOfOne());
+        Subscription subscription = model.subscribe(ID, null, StartAt.subscriptionModelDefault(), action);
+        awaitLatch(held);
+        CompletableFuture<Void> w1 = writeThroughTheStoreListenerAsync("w1");
+        CompletableFuture<Void> w2 = writeThroughTheStoreListenerAsync("w2");
+
+        await().atMost(WAIT).until(() -> w1.isDone() || w2.isDone());
+        boolean w1Returned = w1.isDone();
+        CompletableFuture<Void> returned = w1Returned ? w1 : w2;
+        CompletableFuture<Void> feeding = w1Returned ? w2 : w1;
+        String returnedId = w1Returned ? "w1" : "w2";
+        String feedingId = w1Returned ? "w2" : "w1";
+
+        assertThat(returned).as("the write that found a listener call running").isCompletedWithValue(null);
+        assertThat(feeding).as("the write making the listener calls, while the catch-up is held").isNotDone();
+        release.countDown();
+        subscription.waitUntilStarted().block(WAIT);
+        assertThat(feeding).as("the write making the listener calls").succeedsWithin(WAIT);
+        assertThat(writerThreads.get(returnedId)).as("thread of the write that returned").isNotSameAs(writerThreads.get(feedingId));
+        assertThat(listenerThreads.get(returnedId)).as("thread of the listener call for the write that returned").isSameAs(writerThreads.get(feedingId));
+        assertThat(listenerThreads.get(feedingId)).as("thread of the listener call for the other write").isSameAs(writerThreads.get(feedingId));
+        await().atMost(WAIT).untilAsserted(() -> assertThat(delivered).as("events the subscription delivered").containsExactlyElementsOf(idsIn(listenedStore)));
+        assertThat(idsIn(listenedStore)).as("events the store kept").containsExactlyInAnyOrder("h1", "w1", "w2");
+    }
+
+    private void an_event_the_buffer_has_no_room_for_before_live_stops_later_events(Hold hold) {
         List<String> delivered = new CopyOnWriteArrayList<>();
         String refused = overflowBeforeLive(hold, delivered).refused();
 
-        Throwable later = catchThrowable(() -> write("later"));
+        Throwable later = catchThrowable(() -> feedAsAnOverlappingConsumer("later"));
 
         assertThat(later).as("a write after the refused one").isInstanceOf(IllegalStateException.class);
         assertThat(delivered).as("events the subscription delivered").doesNotContain(refused, "later");
     }
 
-    private void a_write_the_buffer_has_no_room_for_before_live_leaves_no_marker(Hold hold) {
+    private void an_event_the_buffer_has_no_room_for_before_live_leaves_no_marker(Hold hold) {
         BeforeLive overflow = overflowBeforeLive(hold, new CopyOnWriteArrayList<>());
 
         assertThat(marker.read(ID).block()).as("catch-up marker once the catch-up has ended").isNull();
@@ -259,7 +369,7 @@ class CatchupThenPushSubscriptionModelBufferOverflowTest {
         assertThat(replayed).as("events the new subscription delivered").contains(overflow.refused()).containsExactlyElementsOf(idsInStore());
     }
 
-    // Live with h1 delivered and the marker written, then "refused" is written while the handler holds "slow", the one
+    // Live with h1 delivered and the marker written, then "refused" is fed while the handler holds "slow", the one
     // event the buffer has room for. Returns once "slow" is delivered.
     private CatchupThenPushSubscriptionModel overflowWhileLive(List<String> delivered) {
         return overflowWhileLive(marker, delivered);
@@ -268,14 +378,14 @@ class CatchupThenPushSubscriptionModelBufferOverflowTest {
     private CatchupThenPushSubscriptionModel overflowWhileLive(CheckpointStorage markerStorage, List<String> delivered) {
         CountDownLatch slowEntered = new CountDownLatch(1);
         CountDownLatch releaseSlow = new CountDownLatch(1);
-        write("h1");
+        feedAsAnOverlappingConsumer("h1");
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(readerOf(store, NOTHING, NOTHING), feed, markerStorage, bufferOfOne());
         model.subscribe(ID, null, StartAt.subscriptionModelDefault(), holdingOn("slow", slowEntered, releaseSlow, delivered)).waitUntilStarted().block(WAIT);
         await().atMost(WAIT).untilAsserted(() -> assertThat(marker.read(ID).block()).as("catch-up marker once live").isNotNull());
-        CompletableFuture<Void> slow = writeAsync("slow");
+        CompletableFuture<Void> slow = feedAsAnOverlappingConsumerAsync("slow");
         awaitLatch(slowEntered);
 
-        Throwable overflow = catchThrowable(() -> write("refused"));
+        Throwable overflow = catchThrowable(() -> feedAsAnOverlappingConsumer("refused"));
 
         assertThat(overflow).as("the write the buffer has no room for").isInstanceOf(IllegalStateException.class).hasMessageContaining("buffer overflowed");
         assertThat(idsInStore()).as("events the store kept").contains("refused");
@@ -284,8 +394,8 @@ class CatchupThenPushSubscriptionModelBufferOverflowTest {
         return model;
     }
 
-    // h1 is in the store, and the catch-up is held at the given point while two writes race for the one place in the
-    // buffer. Either may win, the other is refused. Returns once the catch-up has ended, without waiting for the write
+    // h1 is in the store, and the catch-up is held at the given point while two consumers race for the one place in the
+    // buffer. Either may win, the other is refused. Returns once the catch-up has ended, without waiting for the feed
     // that won.
     private BeforeLive overflowBeforeLive(Hold hold, List<String> delivered) {
         CountDownLatch held = new CountDownLatch(1);
@@ -294,15 +404,15 @@ class CatchupThenPushSubscriptionModelBufferOverflowTest {
             held.countDown();
             awaitLatch(release);
         };
-        write("h1");
+        feedAsAnOverlappingConsumer("h1");
         PositionOrderedReader reader = hold == Hold.HEAD_READ ? readerOf(store, holdHere, NOTHING) : readerOf(store, NOTHING, NOTHING);
         Function<CloudEvent, Mono<Void>> action = hold == Hold.HEAD_READ ? recordInto(delivered) : holdingOn("h1", held, release, delivered);
         CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, marker, bufferOfOne());
         Subscription subscription = model.subscribe(ID, null, StartAt.subscriptionModelDefault(), action);
         awaitLatch(held);
-        CompletableFuture<Void> w1 = writeAsync("w1");
-        CompletableFuture<Void> w2 = writeAsync("w2");
-        // The write that won can be refused too once the catch-up ends, with the overflow as the cause of its refusal,
+        CompletableFuture<Void> w1 = feedAsAnOverlappingConsumerAsync("w1");
+        CompletableFuture<Void> w2 = feedAsAnOverlappingConsumerAsync("w2");
+        // The feed that won can be refused too once the catch-up ends, with the overflow as the cause of its refusal,
         // so the one refused for the overflow itself is preferred and either will do when both name it only as a cause
         await().atMost(WAIT).until(() -> overflowIn(w1) || overflowIn(w2));
         boolean firstRefused = refusedForOverflow(w1) || !refusedForOverflow(w2) && overflowIn(w1);
@@ -326,8 +436,36 @@ class CatchupThenPushSubscriptionModelBufferOverflowTest {
         return new CatchupThenLiveOptions(CatchupThenLiveOptions.DEFAULT_DEDUP_CACHE_SIZE, 1);
     }
 
-    private void write(String id) {
+    // Stores the event, then feeds it on the caller's own thread, so two callers feed the model at once
+    private void feedAsAnOverlappingConsumer(String id) {
         store.write("stream", List.of(cloudEvent(id)));
+        CloudEvent stored = store.readInPositionOrder(Filter.id(id), PositionRange.fromBeginning()).findFirst().orElseThrow();
+        feed.accept(List.of(stored)).block();
+    }
+
+    private void writeThroughTheStoreListener(String id) {
+        writerThreads.put(id, Thread.currentThread());
+        listenedStore.write("stream", List.of(cloudEvent(id)));
+    }
+
+    private CompletableFuture<Void> writeThroughTheStoreListenerAsync(String id) {
+        return CompletableFuture.runAsync(() -> writeThroughTheStoreListener(id), writers);
+    }
+
+    private void feedFromTheStoreListener(List<CloudEvent> events) {
+        events.forEach(event -> {
+            listenerThreads.put(event.getId(), Thread.currentThread());
+            listenerCalls.add("called " + event.getId());
+        });
+        try {
+            feed.accept(events).block();
+        } finally {
+            events.forEach(event -> listenerCalls.add("returned " + event.getId()));
+        }
+    }
+
+    private static List<String> idsIn(InMemoryEventStore eventStore) {
+        return eventStore.readInPositionOrder(Filter.all(), PositionRange.fromBeginning()).map(CloudEvent::getId).toList();
     }
 
     private static boolean refusedForOverflow(CompletableFuture<Void> write) {
@@ -350,12 +488,12 @@ class CatchupThenPushSubscriptionModelBufferOverflowTest {
         return false;
     }
 
-    private CompletableFuture<Void> writeAsync(String id) {
-        return CompletableFuture.runAsync(() -> write(id), writers);
+    private CompletableFuture<Void> feedAsAnOverlappingConsumerAsync(String id) {
+        return CompletableFuture.runAsync(() -> feedAsAnOverlappingConsumer(id), writers);
     }
 
     private List<String> idsInStore() {
-        return store.readInPositionOrder(Filter.all(), PositionRange.fromBeginning()).map(CloudEvent::getId).toList();
+        return idsIn(store);
     }
 
     // Reads the store itself, running beforeHead before the head is read and beforeReplay before the history is

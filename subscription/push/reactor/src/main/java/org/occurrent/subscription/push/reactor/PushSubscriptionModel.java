@@ -52,8 +52,10 @@ import java.util.concurrent.atomic.AtomicReference;
  * in-memory event store. Occurrent has no reactive in-memory event store, so that means a listener on the blocking
  * {@code InMemoryEventStore} that subscribes to the returned {@link Mono} and waits for it, such as
  * {@code events -> model.accept(events).block()}. The {@link Mono} does nothing until something subscribes, so
- * {@code new InMemoryEventStore(model::accept)} compiles but delivers nothing. The store calls that listener on the
- * thread that wrote, once it has kept the events, so write from a thread that may block. On a Reactor non-blocking
+ * {@code new InMemoryEventStore(model::accept)} compiles but delivers nothing. The store calls that listener once it
+ * has kept the events, one commit at a time in the order they were stored. A write that finds no other call running
+ * makes the call on its own thread. A write made during another call returns at once, and the thread already calling
+ * makes the call for it, so write only from threads that may block. On a Reactor non-blocking
  * thread, such as a WebFlux event loop, {@code block()} throws, and the write call fails although the store holds the
  * events. Occurrent ships no reactive {@code PositionOrderedReader} over the in-memory event store for a
  * {@link CatchupThenPushSubscriptionModel} in front to replay.
