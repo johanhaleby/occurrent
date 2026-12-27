@@ -41,7 +41,6 @@ final class CommandLog implements CommandListener {
     static final class Sent {
         private final String name;
         private final BsonDocument command;
-        private final long startedNanos = System.nanoTime();
         private volatile BsonDocument reply;
         private volatile Throwable failure;
 
@@ -56,11 +55,6 @@ final class CommandLog implements CommandListener {
 
         BsonDocument command() {
             return command;
-        }
-
-        // System.nanoTime() when the client sent the command
-        long startedNanos() {
-            return startedNanos;
         }
 
         BsonDocument lsid() {
