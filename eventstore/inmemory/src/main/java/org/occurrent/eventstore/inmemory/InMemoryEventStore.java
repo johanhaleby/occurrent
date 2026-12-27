@@ -29,6 +29,7 @@ import org.occurrent.eventstore.api.SortBy.NaturalImpl;
 import org.occurrent.eventstore.api.SortBy.SingleFieldImpl;
 import org.occurrent.eventstore.api.WriteCondition.StreamVersionWriteCondition;
 import org.occurrent.eventstore.api.blocking.*;
+import org.occurrent.eventstore.api.blocking.internal.AdmitsUnderCommitLock;
 import org.occurrent.eventstore.api.blocking.internal.CommitNotification;
 import org.occurrent.eventstore.api.blocking.internal.PairableEventStore;
 import org.occurrent.eventstore.api.blocking.internal.CatchupReadScope;
@@ -106,7 +107,8 @@ public class InMemoryEventStore implements EventStore, EventStoreOperations, Eve
 
     private final Consumer<List<CloudEvent>> listener;
     // Commits the listener has not been called with yet, added under "state" so they queue in commit order. One
-    // thread at a time drains them, the one that set "draining" under "drainLock", which is never held with "state"
+    // thread at a time drains them, the one that set "draining" under "drainLock", which is never held with "state".
+    // An AdmitsUnderCommitLock listener is called under "state" instead, so nothing is queued for it
     private final Queue<CommitNotification> undelivered = new ConcurrentLinkedQueue<>();
     private final Object drainLock = new Object();
     private boolean draining;
@@ -150,7 +152,14 @@ public class InMemoryEventStore implements EventStore, EventStoreOperations, Eve
      * exception the listener throws for its events reaches the caller of the write although the events are kept.
      * A write made while another thread is calling the listener, or made by the listener itself, returns before the
      * listener gets its events. The thread already calling the listener calls it with them later, and an exception the
-     * listener throws for them is logged, and the write doesn't get it. The listener is also called with an empty list when a
+     * listener throws for them is logged, and the write doesn't get it.
+     * <p>
+     * Pass an {@code InMemorySubscriptionModel} itself, as in {@code new InMemoryEventStore(model)}. The store then calls
+     * it on the writing thread while it commits, in commit order, so a write returns only once the model has admitted
+     * its events, and the writer gets what the model throws. A method reference such as {@code model::accept}, or a
+     * lambda that calls the model, is called as described above instead.
+     * <p>
+     * The listener is also called with an empty list when a
      * {@code CatchupThenPushSubscriptionModel} is built on this store, which is how that model learns whether the
      * listener feeds its push feed. While a subscription of such a model reads this store, {@link #deleteAll()},
      * {@link #deleteEventStream(String)}, {@link #deleteEvent(String, URI)}, {@link #delete(Filter)} and
@@ -585,22 +594,26 @@ public class InMemoryEventStore implements EventStore, EventStoreOperations, Eve
         return result;
     }
 
-    // Called under "state" once a commit succeeded, so the queue holds commits in the order they took "state".
-    // Returns null when there is nothing for the listener to get.
+    // Called under "state" once a commit succeeded, so the queue holds commits in the order they took "state". A
+    // listener that admits under this lock gets the commit right here, and what it throws reaches the writer.
+    // Returns null when there is nothing left for deliverToListener to do.
     private @Nullable CommitNotification enqueueForListener(@Nullable List<CloudEvent> addedEvents) {
-        if (addedEvents == null || addedEvents.isEmpty()) {
+        if (addedEvents == null || addedEvents.isEmpty() || listener == NO_LISTENER) {
             return null;
         }
         CommitNotification notification = CommitNotification.of(this, addedEvents);
-        if (listener != NO_LISTENER) {
-            undelivered.add(notification);
+        if (listener instanceof AdmitsUnderCommitLock) {
+            listener.accept(notification);
+            return null;
         }
+        undelivered.add(notification);
         return notification;
     }
 
-    // Called after "state" is released. The thread that takes the drain calls the listener for every queued commit,
-    // its own included, and rethrows what its own call threw once the queue is empty. A thread that finds the drain
-    // taken returns at once, and so does a write the listener makes, since its thread is the one draining.
+    // Called after "state" is released, for a listener that doesn't admit under it. The thread that takes the drain
+    // calls the listener for every queued commit, its own included, and rethrows what its own call threw once the
+    // queue is empty. A thread that finds the drain taken returns at once, and so does a write the listener makes,
+    // since its thread is the one draining.
     private void deliverToListener(@Nullable CommitNotification own) {
         if (own == null || listener == NO_LISTENER) {
             return;

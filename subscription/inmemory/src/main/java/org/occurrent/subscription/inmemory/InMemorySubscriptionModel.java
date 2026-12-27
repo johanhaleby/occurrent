@@ -20,6 +20,7 @@ import io.cloudevents.CloudEvent;
 import jakarta.annotation.PreDestroy;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
+import org.occurrent.eventstore.api.blocking.internal.AdmitsUnderCommitLock;
 import org.occurrent.filtermatching.DataFieldReader;
 import org.occurrent.retry.RetryStrategy;
 import org.occurrent.subscription.DuplicateSubscriptionIdException;
@@ -60,6 +61,11 @@ import java.util.stream.Collectors;
  * handle those events, use a {@code CatchupThenPushSubscriptionModel} built on the store, with a
  * {@code PushSubscriptionModel} as the store's listener.
  * <p>
+ * Pass the model itself to the store, as in {@code new InMemoryEventStore(model)}. The store then admits a write's
+ * events to the subscriptions before the write returns, so pausing a subscription after the write returned doesn't
+ * keep them from it. Passing {@code model::accept}, or a lambda that calls the model, makes it an ordinary listener to
+ * the store, and a write can then return before its events are admitted.
+ * <p>
  * Each subscription runs on its own platform thread and keeps the events admitted to it, however many, until each one
  * settles. A subscription whose retries give up on an event holds it, as {@link InMemorySubscription} describes, and the
  * other subscriptions go on.
@@ -70,7 +76,7 @@ import java.util.stream.Collectors;
  * on every node.
  */
 @NullMarked
-public class InMemorySubscriptionModel implements SubscriptionModel, IntrospectableSubscriptions, ProcessLocalSubscriptions, Consumer<List<CloudEvent>> {
+public class InMemorySubscriptionModel implements SubscriptionModel, IntrospectableSubscriptions, ProcessLocalSubscriptions, AdmitsUnderCommitLock {
 
     /** How long {@link #shutdown()} waits for the worker threads to end before it interrupts them. */
     private static final long WORKER_SHUTDOWN_GRACE_NANOS = TimeUnit.SECONDS.toNanos(5);
@@ -179,12 +185,20 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
 
         final Predicate<CloudEvent> matcher = SubscriptionFilterMatcher.matcherFor(filter, dataFieldReader);
 
+        InMemorySubscription subscription = new InMemorySubscription(subscriptionId, action, matcher, retryStrategy);
+        // Asked for before taking the lifecycle lock, since WorkerThreads may run caller code that writes to the store,
+        // and a write takes this lock in accept while it holds the store's own
+        Thread worker = newWorker(subscription);
         synchronized (lifecycle) {
-            // Checked again, since a shutdown or a subscribe with the same id may have come in while StartAt was resolved
-            requireSubscribable(subscriptionId);
-            InMemorySubscription subscription = new InMemorySubscription(subscriptionId, action, matcher, retryStrategy);
-            launch(subscription);
-            // Published only once its worker runs, so a launch that throws leaves no subscription and admits nothing
+            try {
+                // Checked again, since a shutdown or a subscribe with the same id may have come in meanwhile
+                requireSubscribable(subscriptionId);
+            } catch (Throwable e) {
+                subscription.shutdown();
+                throw e;
+            }
+            start(worker, subscription);
+            // Published only once its worker runs, so a worker that fails to start leaves no subscription and admits nothing
             subscriptions.put(subscriptionId, subscription);
             if (!running || holdPaused) {
                 pausedSubscriptions.put(subscriptionId, true);
@@ -203,23 +217,28 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
         }
     }
 
-    private void launch(InMemorySubscription subscription) {
+    private Thread newWorker(InMemorySubscription subscription) {
         try {
-            Thread worker = workerThreads.newWorker(subscription.id(), () -> {
+            return workerThreads.newWorker(subscription.id(), () -> {
                 try {
                     subscription.run();
                 } finally {
                     workers.remove(Thread.currentThread());
                 }
             });
-            workers.add(worker);
-            try {
-                worker.start();
-            } catch (Throwable e) {
-                workers.remove(worker);
-                throw e;
-            }
         } catch (Throwable e) {
+            // Settles the start as not started for anyone holding the instance
+            subscription.shutdown();
+            throw e;
+        }
+    }
+
+    private void start(Thread worker, InMemorySubscription subscription) {
+        workers.add(worker);
+        try {
+            worker.start();
+        } catch (Throwable e) {
+            workers.remove(worker);
             // Settles the start as not started for anyone holding the instance
             subscription.shutdown();
             throw e;
@@ -245,7 +264,8 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
      * <p>
      * The subscriptions that take part are those not paused when this is called, and each of them is offered the whole
      * batch, even if it is paused while the batch is offered. A subscription subscribed or resumed meanwhile is offered
-     * none of it.
+     * none of it. An {@code InMemoryEventStore} given this model as its listener calls this while it commits a write,
+     * so for a write to that store they are the subscriptions not paused when the write was committed.
      * <p>
      * The calling thread runs no filter. Each subscription's own thread applies its filter to an event once that event
      * is first in line, under the subscription's retry strategy, so a filter that blocks holds up only its own
