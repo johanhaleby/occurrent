@@ -24,7 +24,6 @@ import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import org.occurrent.subscription.StartAt;
-import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
 
 import java.net.URI;
@@ -36,6 +35,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.awaitility.Awaitility.await;
 
 @DisplayName("CatchupThenPushSubscriptionModelStoppedReplayDoesNotShareItsModelWithAnotherSubscription")
 @DisplayNameGeneration(ReplaceUnderscores.class)
@@ -53,7 +53,7 @@ class CatchupThenPushSubscriptionModelStoppedReplayDoesNotShareItsModelWithAnoth
         CountDownLatch folding = new CountDownLatch(1);
         CountDownLatch releaseFold = new CountDownLatch(1);
         AtomicBoolean folded = new AtomicBoolean(false);
-        Subscription stopped = model.subscribe("stopped", null, StartAt.subscriptionModelDefault(), ce -> {
+        model.subscribe("stopped", null, StartAt.subscriptionModelDefault(), ce -> {
             if (folded.compareAndSet(false, true)) {
                 folding.countDown();
                 awaitLatch(releaseFold);
@@ -62,7 +62,8 @@ class CatchupThenPushSubscriptionModelStoppedReplayDoesNotShareItsModelWithAnoth
         assertThat(folding.await(2, SECONDS)).isTrue();
         model.stop();
         releaseFold.countDown();
-        assertThat(stopped.waitUntilStarted(Duration.ofSeconds(2))).isFalse();
+        // The id stays catching up until the stopped replay has unwound
+        await().atMost(Duration.ofSeconds(2)).until(() -> !model.isCatchingUp("stopped"));
 
         // When
         Throwable thrown = catchThrowable(() -> model.subscribe("other", null, StartAt.subscriptionModelDefault(), ce -> {
