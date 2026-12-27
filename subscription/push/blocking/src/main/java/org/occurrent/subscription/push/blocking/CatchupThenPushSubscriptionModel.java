@@ -39,6 +39,7 @@ import org.occurrent.subscription.api.blocking.internal.LiveFeedFence;
 import org.occurrent.subscription.CatchupListener;
 import org.occurrent.subscription.internal.CatchupMarkers;
 import org.occurrent.subscription.internal.HandoverMessages;
+import org.occurrent.subscription.internal.LiveFeedKeepingShutdown;
 import org.occurrent.subscription.internal.ReplayFilters;
 import org.occurrent.subscription.internal.SharedStorageMessages;
 import org.slf4j.Logger;
@@ -212,7 +213,8 @@ import java.util.stream.Stream;
  * delegated per-subscription to {@link BlockingHandover}, shared with {@code CatchupProjectionFeed}.
  */
 @NullMarked
-public class CatchupThenPushSubscriptionModel implements SubscriptionModel, IntrospectableSubscriptions, ReplayAwareSubscriptions {
+public class CatchupThenPushSubscriptionModel implements SubscriptionModel, IntrospectableSubscriptions, ReplayAwareSubscriptions,
+        LiveFeedKeepingShutdown {
 
     private static long readablePosition(CloudEvent event) {
         try {
@@ -1243,6 +1245,24 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
      */
     @Override
     public void shutdown() {
+        stopReplaysThen(() -> {
+            handoversBySubscriptionId.clear();
+            liveFeed.shutdown();
+        });
+    }
+
+    @Override
+    public void shutdownKeepingLiveFeed() {
+        stopReplaysThen(() -> {
+            // Under the monitor, so a subscribe has either added its id here or has not registered on the feed yet
+            synchronized (this) {
+                handoversBySubscriptionId.keySet().forEach(liveFeed::cancelSubscription);
+                handoversBySubscriptionId.clear();
+            }
+        });
+    }
+
+    private void stopReplaysThen(Runnable releaseLiveFeed) {
         // Under the monitor a paired subscribe claims the store under, so a subscribe has either installed its reader,
         // which is closed below, or is refused before it claims the store
         synchronized (this) {
@@ -1254,11 +1274,10 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         pauseRequestedDuringReplay.clear();
         // Unlike stop(), a shutdown keeps nothing to launch again: it drops the registrations too.
         interruptibleReplays.clear();
-        handoversBySubscriptionId.clear();
         // markerLocks is deliberately not cleared. A replay that outlived the wait above may still hold one, and
         // dropping the map would not release it, it would only hand the next caller for that id a different lock
         // and lose the exclusion the write is relying on.
-        liveFeed.shutdown();
+        releaseLiveFeed.run();
         // Under the monitor, which a cancel holds while it removes and closes a reader, so a reader a cancel has
         // removed is closed before this returns
         synchronized (this) {

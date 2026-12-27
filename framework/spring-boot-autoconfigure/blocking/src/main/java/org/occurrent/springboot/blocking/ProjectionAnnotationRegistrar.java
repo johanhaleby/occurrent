@@ -123,6 +123,9 @@ class ProjectionAnnotationRegistrar {
     private final Queue<DomainFeedCatchUp> domainFeedsToCatchUp = new ConcurrentLinkedQueue<>();
     // Push catch-up models created here, kept so the context can stop their replay threads on the way down.
     private final Queue<CatchupThenPushSubscriptionModel> pushModels = new ConcurrentLinkedQueue<>();
+    // One cancel per catchup = NONE subscription made on a push feed bean, run by close(). That bean can belong to a
+    // parent context, where it keeps running after this context has closed.
+    private final Queue<Runnable> bareFeedCancellations = new ConcurrentLinkedQueue<>();
     // Catch-ups this registrar started on a thread of its own, plus how to stop each one. Concurrent because under
     // occurrent.subscription.mode = manual these are added from whichever thread calls ManualStartPushSources.start,
     // which can run long after refresh and alongside close().
@@ -238,12 +241,16 @@ class ProjectionAnnotationRegistrar {
         activationsToCancel.forEach(LiveOnlyFeedActivation::cancel);
         awaitTermination(pollSchedulerToClose);
         awaitTermination(tickExecutorToClose);
-        // The models first, because their shutdown is what stops a push replay and so releases the watcher joined
+        // The models first, because shutting them down is what stops a push replay and so releases the watcher joined
         // below. Each model waits for its own replays, so this can take that long again before the join starts.
         CatchupThenPushSubscriptionModel pushModel;
         // Poll until empty, never iterate then clear, since an entry added between those two is dropped.
         while ((pushModel = pushModels.poll()) != null) {
-            pushModel.shutdown();
+            pushModel.shutdownKeepingLiveFeed();
+        }
+        Runnable cancellation;
+        while ((cancellation = bareFeedCancellations.poll()) != null) {
+            cancellation.run();
         }
         // Drained by polling before anything is stopped, so an entry added while this runs is either taken here or
         // left in the queue, never cleared without being stopped and waited for. Everything is stopped before
@@ -436,9 +443,9 @@ class ProjectionAnnotationRegistrar {
         return true;
     }
 
-    // Whether close() has begun, undoing what this registration built on the way out when it has. A catch-up model
-    // is this registrar's own, so it is shut down whole. Under catchup = NONE the feed is a bean the application
-    // supplied and may keep running past the context, so only the subscription this registration added is cancelled.
+    // Whether close() has begun, undoing what this registration built on the way out when it has. The feed is a bean
+    // the application supplied and may keep running past the context, so a catch-up model is shut down without it,
+    // and under catchup = NONE only the subscription this registration added is cancelled.
     // Cancelling rather than leaving it is what keeps the refusal honest, since a registration left on a feed that
     // outlives the context goes on handling pushed events while startAll() reports the id as never started.
     private boolean stopIfClosing(@Nullable ReplayAwareSubscriptions catchupModel, Subscribable subscribable, String id) {
@@ -446,7 +453,7 @@ class ProjectionAnnotationRegistrar {
             return false;
         }
         if (catchupModel instanceof CatchupThenPushSubscriptionModel model) {
-            stopThenRemove(pushModels, model, CatchupThenPushSubscriptionModel::shutdown);
+            stopThenRemove(pushModels, model, CatchupThenPushSubscriptionModel::shutdownKeepingLiveFeed);
         } else if (subscribable instanceof CancellableSubscriptions cancellable) {
             cancellable.cancelSubscription(id);
         }
@@ -1034,9 +1041,7 @@ class ProjectionAnnotationRegistrar {
             // Published so a CloudEvent-level broker source, wired in a separate starter module that never depends
             // on this one, can look this exact object up and gate its own consumption on
             // model::isReadyForLiveDelivery. See CatchupThenPushSubscriptionModelPublisher.
-            // Before close() can reach the model, since publishing claims the feed. A model whose claim is refused
-            // would otherwise be shut down with this context, and its shutdown shuts down the feed, which another
-            // context's registration may be running on.
+            // Publishing claims the feed, so a model whose claim is refused is never kept for close()
             CatchupThenPushSubscriptionModelPublisher.publish(applicationContext, "@Projection", id, pushModel, model, log);
             // Retained so close() can stop it. Its replay runs on its own thread, so a context that closes without
             // stopping it leaves that replay folding into a store that is closing with it.
@@ -1072,6 +1077,9 @@ class ProjectionAnnotationRegistrar {
                 // With waits the catch-up replay finishes here before handing over to the live push feed. Without it
                 // the replay runs on its own thread and this returns straight away.
                 Subscription subscription = runner.project(id, projection, materializedView, null, waits);
+                if (catchupModel == null) {
+                    bareFeedCancellations.add(() -> pushModel.cancelSubscription(id));
+                }
                 // Checked after project(), because that is what subscribes, and the model does not refuse a subscribe
                 // once close() has shut it down. It starts a replay instead, and by then the model is out of the queue
                 // and close() cannot stop it a second time.
@@ -1094,6 +1102,9 @@ class ProjectionAnnotationRegistrar {
         applicationContext.getBean(ManualStartPushSources.class).register(id, () -> {
             boolean waits = waitUntilStarted && BackgroundStartup.waitsForCatchUp("@Projection", id, subscribable);
             Subscription deferred = runner.project(id, projection, materializedView, null, waits);
+            if (catchupModel == null) {
+                bareFeedCancellations.add(() -> pushModel.cancelSubscription(id));
+            }
             // Runs on whichever thread called ManualStartPushSources.start, so close() may have gone past long ago.
             // Checked after project(), which is what subscribes, so a refusal here is taken with the subscribe
             // already done.

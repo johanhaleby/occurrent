@@ -178,7 +178,8 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
     private final AtomicReference<@Nullable String> soleSubscriptionId = new AtomicReference<>();
     // Held only while subscribe and cancelSubscription rearrange the four collections above, never by route, which
     // reads a CopyOnWriteArrayList snapshot. Without it a cancel landing between the slot claim and the registration
-    // frees the slot while leaving the handler registered, and a second id could then claim it and fan out.
+    // frees the slot while leaving the handler registered, and a second id could then claim it and fan out. A method
+    // that holds both this and writeWindows takes writeWindows first.
     private final Object registrationLock = new Object();
     private volatile boolean running = true;
     private final DataFieldReader dataFieldReader;
@@ -295,17 +296,23 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
 
     /**
      * Cancels the subscription. Unlike a pause or a stop, this doesn't wait for a write {@link #openWriteWindow()}
-     * admitted before it, so a write running at the same time as the cancel may or may not reach the handler.
+     * admitted before it, so a write running at the same time as the cancel may or may not reach the handler. A pause
+     * still waiting for writes is dropped, and the call waiting on it returns.
      */
     @Override
     public final void cancelSubscription(String subscriptionId) {
         Objects.requireNonNull(subscriptionId, "subscriptionId cannot be null");
-        synchronized (registrationLock) {
-            // Drop the registration before releasing the id, so the id is never free while its handler can still be routed to.
-            registrations.removeIf(registration -> registration.id().equals(subscriptionId));
-            subscriptionIds.remove(subscriptionId);
-            pausedSubscriptions.remove(subscriptionId);
-            soleSubscriptionId.compareAndSet(subscriptionId, null);
+        synchronized (writeWindows) {
+            synchronized (registrationLock) {
+                // Drop the registration before releasing the id, so the id is never free while its handler can still be routed to.
+                registrations.removeIf(registration -> registration.id().equals(subscriptionId));
+                subscriptionIds.remove(subscriptionId);
+                pausedSubscriptions.remove(subscriptionId);
+                soleSubscriptionId.compareAndSet(subscriptionId, null);
+            }
+            // A held-back pause belongs to the cancelled registration, not to a later one with the same id
+            pausing.remove(subscriptionId);
+            writeWindows.notifyAll();
         }
     }
 
@@ -419,17 +426,20 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
     @Override
     public final void pauseSubscription(String subscriptionId) {
         Objects.requireNonNull(subscriptionId, "subscriptionId cannot be null");
-        requireKnown(subscriptionId);
-        if (!isRunning(subscriptionId)) {
-            throw new SubscriptionNotRunningException(subscriptionId);
-        }
         synchronized (writeWindows) {
+            // Checked in the same block that records the pause, so a cancel can't run between the two
+            requireKnown(subscriptionId);
+            if (!isRunning(subscriptionId)) {
+                throw new SubscriptionNotRunningException(subscriptionId);
+            }
             if (openWriteWindowsByEpoch.isEmpty()) {
                 pausedSubscriptions.add(subscriptionId);
                 return;
             }
             pauseAfterOpenWrites(List.of(subscriptionId));
-            awaitWriteWindowsClosed(() -> pausing.containsKey(subscriptionId));
+            // Waits for the pause held back now. A later one of the same id has a later epoch.
+            Long heldBackAt = pausing.get(subscriptionId);
+            awaitWriteWindowsClosed(() -> Objects.equals(pausing.get(subscriptionId), heldBackAt));
         }
     }
 

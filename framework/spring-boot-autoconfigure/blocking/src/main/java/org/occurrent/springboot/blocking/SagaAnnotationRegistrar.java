@@ -93,6 +93,9 @@ class SagaAnnotationRegistrar {
     // are created on the refresh thread, and a saga on a bean Spring Boot builds after startup falsified that. It
     // registers from postProcessAfterInitialization, on whatever thread asked for the bean.
     private final Queue<CatchupThenPushSubscriptionModel> pushModels = new ConcurrentLinkedQueue<>();
+    // One cancel per subscription made straight on a push feed bean (catchup = NONE), run by close(). That bean can
+    // belong to a parent context, where it keeps running after this context has closed.
+    private final Queue<Runnable> bareFeedCancellations = new ConcurrentLinkedQueue<>();
     // A registration added after the timer queue is drained stops its own poller.
     private volatile boolean closing = false;
     // Keep event subscriptions running until bean destruction so they can deliver events during shutdown.
@@ -192,6 +195,7 @@ class SagaAnnotationRegistrar {
                 boolean waits = waitUntilStarted && BackgroundStartup.waitsForCatchUp("@Saga", id, subscribable);
                 SagaSubscription deferred = runner.run(id, saga, stateStore, commandDispatcher, startAt, config, timersEnabledFor(subscribable, id), waits);
                 sagaSubscriptions.add(deferred);
+                keepBareFeedCancellation(deferred, subscribable);
                 if (stopOwnRegistrationIfClosing(deferred, subscribable)) {
                     return false;
                 }
@@ -209,6 +213,7 @@ class SagaAnnotationRegistrar {
             boolean waits = waitUntilStarted && BackgroundStartup.waitsForCatchUp("@Saga", id, subscribable);
             SagaSubscription sagaSubscription = runner.run(id, saga, stateStore, commandDispatcher, startAt, config, timersEnabledFor(subscribable, id), waits);
             sagaSubscriptions.add(sagaSubscription);
+            keepBareFeedCancellation(sagaSubscription, subscribable);
             if (stopOwnRegistrationIfClosing(sagaSubscription, subscribable)) {
                 return;
             }
@@ -332,9 +337,7 @@ class SagaAnnotationRegistrar {
         // Published so a CloudEvent-level broker source, wired in a separate starter module that never depends on
         // this one, can look this exact object up and gate its own consumption on model::isReadyForLiveDelivery.
         // See CatchupThenPushSubscriptionModelPublisher.
-        // Before close() can reach the model, since publishing claims the feed. A model whose claim is refused would
-        // otherwise be shut down with this context, and its shutdown shuts down the feed, which another context's
-        // registration may be running on.
+        // Publishing claims the feed, so a model whose claim is refused is never kept for close()
         CatchupThenPushSubscriptionModelPublisher.publish(applicationContext, "@Saga", id, pushModel, model, log);
         // Retained so close() can stop it. Its replay runs on its own thread, so a context that closes without stopping
         // it leaves that replay folding into a store that is closing with it, and a saga folding a replayed history is
@@ -495,7 +498,18 @@ class SagaAnnotationRegistrar {
         CatchupThenPushSubscriptionModel pushModel;
         // Poll until empty, never iterate then clear, since an entry added between those two is dropped.
         while ((pushModel = pushModels.poll()) != null) {
-            pushModel.shutdown();
+            pushModel.shutdownKeepingLiveFeed();
+        }
+        Runnable cancellation;
+        while ((cancellation = bareFeedCancellations.poll()) != null) {
+            cancellation.run();
+        }
+    }
+
+    private void keepBareFeedCancellation(SagaSubscription subscription, Subscribable subscribable) {
+        if (subscribable instanceof PushSubscriptionModel pushModel) {
+            String id = subscription.id();
+            bareFeedCancellations.add(() -> pushModel.cancelSubscription(id));
         }
     }
 
@@ -517,7 +531,7 @@ class SagaAnnotationRegistrar {
         if (subscribable instanceof CatchupThenPushSubscriptionModel model) {
             // Close even if destruction took the model from the queue before this registration activated it.
             pushModels.remove(model);
-            model.shutdown();
+            model.shutdownKeepingLiveFeed();
         } else if (subscribable instanceof CancellableSubscriptions cancellable) {
             // close() releases the lease and stops the timer poller, and leaves the event subscription alone. On a
             // feed the application supplied and may keep running past the context, that subscription goes on issuing
