@@ -44,12 +44,15 @@ oplog.
    for a handler that only reacts to what happens now, such as a live notification, or when you can repair its effects
    another way. If it keeps a read model or has to handle every event, or if you can't establish or accept that range,
    use the replay procedure above.
-2. Stop every process that writes the checkpoint, let pending writes drain, and save the record with its write version.
-3. Delete the checkpoint with `CheckpointStorage.delete(subscriptionId)`.
-4. Start at `StartAt.now()`. For a subscription you subscribe in code, call
+2. For an annotated subscription, check that the application has no `SubscriptionResumePoints` bean, or that the bean
+   returns `null` for the subscription id when the application restarts. A non-null answer replaces the annotation's
+   start, so the subscription doesn't start at the present. In that case use the replay procedure above.
+3. Stop every process that writes the checkpoint, let pending writes drain, and save the record with its write version.
+4. Delete the checkpoint with `CheckpointStorage.delete(subscriptionId)`.
+5. Start at `StartAt.now()`. For a subscription you subscribe in code, call
    `subscribe(subscriptionId, filter, StartAt.now(), action)`. For an annotated subscription with
    `startAt = DEFAULT`, restart the application, which starts it at the present when no checkpoint is stored.
-5. Write an event and check that the subscription receives it. This shows that the subscription runs, and the events
+6. Write an event and check that the subscription receives it. This shows that the subscription runs, and the events
    in the skipped range are still undelivered.
 
 ## Outcomes when the checkpoint has expired
