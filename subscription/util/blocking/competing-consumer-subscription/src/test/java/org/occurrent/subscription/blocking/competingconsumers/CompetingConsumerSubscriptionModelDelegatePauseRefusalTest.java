@@ -662,10 +662,24 @@ class CompetingConsumerSubscriptionModelDelegatePauseRefusalTest {
             CompletableFuture<Void> replay = draining.startAReplayAndThrowOnTheNextResume(SUBSCRIPTION_ID);
             CompetingConsumerSubscriptionModel model = subscribedModelWith(stoppable);
 
-            // When
+            // When the failed resume is handled, which stops the acquiring or releases the lease
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(recording.calls).containsAnyOf(
+                    "stop:" + SUBSCRIPTION_ID + ":" + SUBSCRIBER_ID,
+                    "release:" + SUBSCRIPTION_ID + ":" + SUBSCRIBER_ID));
+
+            // Then the lease is kept while the replay runs
+            assertThat(replay).isNotDone();
+            assertThat(givenUp(SUBSCRIPTION_ID)).as("given up during the replay, after %s", recording.calls).isEmpty();
+            assertThat(stoppable.stopped).as("stopped acquiring during the replay").containsExactly(SUBSCRIPTION_ID);
+
+            // When the replay ends
             replay.complete(null);
-            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(model.isRunning(SUBSCRIPTION_ID)
-                    || recording.calls.contains("release:" + SUBSCRIPTION_ID + ":" + SUBSCRIBER_ID)).isTrue());
+
+            // Then acquiring resumes and the consumer runs again
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(stoppable.stopped).as("stopped acquiring after %s", recording.calls).isEmpty());
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(model.isRunning(SUBSCRIPTION_ID)).isTrue());
+
+            // When the lease is lost and frees up again
             returnsInTime(() -> recording.loseTheLease(SUBSCRIPTION_ID, SUBSCRIBER_ID));
             await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(draining.isRunning(SUBSCRIPTION_ID)).isFalse());
             returnsInTime(() -> stoppable.theLeaseFreesUpUnlessStopped(SUBSCRIPTION_ID, SUBSCRIBER_ID));
