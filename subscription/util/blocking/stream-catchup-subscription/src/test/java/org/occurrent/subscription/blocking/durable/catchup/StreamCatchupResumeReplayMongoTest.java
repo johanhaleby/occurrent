@@ -3119,7 +3119,10 @@ class StreamCatchupResumeReplayMongoTest {
                 throw new IllegalStateException(UNAVAILABLE);
             }
             boolean paused = super.isPaused(subscriptionId);
-            if (asked == holdTheListingOn && StackWalker.getInstance().walk(frames -> frames.anyMatch(frame -> frame.getMethodName().equals("subscriptionsTheLiveDelegateHoldsPaused")))) {
+            if (asked == holdTheListingOn && StackWalker.getInstance().walk(frames -> {
+                List<String> methods = frames.map(StackWalker.StackFrame::getMethodName).toList();
+                return methods.contains("subscriptionsTheLiveDelegateHoldsPaused") && !methods.contains("readBeforeTheTurn");
+            })) {
                 holdTheListingOn = null;
                 listed.countDown();
                 awaitUninterrupted(releaseListing);
