@@ -200,6 +200,8 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
     // Each subscription whose pause waits, with the last epoch it waits for
     private final Map<String, Long> pausing = new HashMap<>();
     private boolean stopping;
+    // Numbers each pending stop, so a stop() waits only for the one it joined
+    private long stopEpoch;
     // The thread that opened each write, which a pause or a stop on it must not wait for
     private final Map<Thread, Integer> openWriteWindowsByThread = new HashMap<>();
     // How many routings of written events are under way. A handler runs on whatever thread the store calls back on, so
@@ -317,8 +319,12 @@ public abstract class RegisteringSubscribable implements SubscriptionModel, Intr
                 applyStop();
                 return;
             }
-            stopping = true;
-            awaitWriteWindowsClosed(() -> stopping);
+            if (!stopping) {
+                stopping = true;
+                stopEpoch++;
+            }
+            long joined = stopEpoch;
+            awaitWriteWindowsClosed(() -> stopping && stopEpoch == joined);
         }
     }
 
