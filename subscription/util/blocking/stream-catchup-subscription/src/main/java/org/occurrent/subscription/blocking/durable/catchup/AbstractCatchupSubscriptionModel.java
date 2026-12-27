@@ -1564,7 +1564,13 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             readsBegan = System.nanoTime();
             SubscriptionModel liveDelegate = getWrappedSubscriptionModel();
             // Only those the turn resumes, so a checkpoint read of a running subscription that doesn't answer holds up no resume
-            Set<String> ids = subscriptionsTheLiveDelegateHoldsPaused();
+            Set<String> ids;
+            try {
+                ids = subscriptionsTheLiveDelegateHoldsPaused();
+            } catch (Throwable e) {
+                // Every Throwable, and nothing is read before the turn. The turn lists them again and reports the failure.
+                return;
+            }
             Map<String, CompletableFuture<@Nullable ResumeRead>> reading = new LinkedHashMap<>();
             for (String id : ids) {
                 if (!parkedForStart.containsKey(id)) {

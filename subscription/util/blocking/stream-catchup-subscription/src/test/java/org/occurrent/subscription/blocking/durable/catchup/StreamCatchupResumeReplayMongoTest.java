@@ -3114,7 +3114,8 @@ class StreamCatchupResumeReplayMongoTest {
         @Override
         public boolean isPaused(String subscriptionId) {
             Thread asked = Thread.currentThread();
-            if (asked == failIsPausedOn) {
+            // Not in the listing a start(true) makes before its turn, since a failure there reads nothing and throws nothing
+            if (asked == failIsPausedOn && StackWalker.getInstance().walk(frames -> frames.noneMatch(frame -> frame.getMethodName().equals("readBeforeTheTurn")))) {
                 failIsPausedOn = null;
                 throw new IllegalStateException(UNAVAILABLE);
             }
