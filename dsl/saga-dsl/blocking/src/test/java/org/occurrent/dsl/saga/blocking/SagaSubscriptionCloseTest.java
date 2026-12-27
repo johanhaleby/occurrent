@@ -125,6 +125,37 @@ class SagaSubscriptionCloseTest {
         }
 
         @Test
+        void releases_the_lease_only_after_the_release_poll_ends() throws InterruptedException {
+            // Given
+            CountDownLatch shutdownRequested = new CountDownLatch(1);
+            ExecutorService releasePoller = new ShutdownSignallingPoller(shutdownRequested);
+            RecordingLease lease = new RecordingLease(releasePoller);
+            CountDownLatch endPoll = new CountDownLatch(1);
+            Thread closer = new Thread(subscriptionOf(Executors.newSingleThreadExecutor(), releasePoller, lease)::close);
+            try {
+                holdPoll(releasePoller, endPoll);
+
+                // When
+                closer.start();
+                assertThat(shutdownRequested.await(10, TimeUnit.SECONDS)).isTrue();
+                // Well inside the 5 seconds close waits, and long enough for a close that doesn't wait to release
+                boolean releasedWhilePollWasHeld = lease.released.await(500, TimeUnit.MILLISECONDS);
+                endPoll.countDown();
+
+                // Then
+                assertAll(
+                        () -> assertThat(releasedWhilePollWasHeld).as("lease released while a release poll was running").isFalse(),
+                        () -> assertThat(lease.released.await(10, TimeUnit.SECONDS)).as("lease released").isTrue(),
+                        () -> assertThat(lease.pollerTerminatedAtRelease).as("release poller terminated at release").isTrue()
+                );
+            } finally {
+                endPoll.countDown();
+                closer.join(Duration.ofSeconds(10));
+                releasePoller.shutdownNow();
+            }
+        }
+
+        @Test
         void releases_the_lease_only_after_a_poll_that_ends_after_the_interrupt() throws InterruptedException {
             // Given
             ExecutorService timerPoller = Executors.newSingleThreadExecutor();
@@ -399,7 +430,7 @@ class SagaSubscriptionCloseTest {
     @Test
     void stops_the_timer_poller_when_the_release_throws_a_checked_exception() {
         ExecutorService timerPoller = Executors.newSingleThreadExecutor();
-        SagaSubscription sagaSubscription = new SagaSubscription(new NeverStartedSubscription(), timerPoller,
+        SagaSubscription sagaSubscription = new SagaSubscription(new NeverStartedSubscription(), timerPoller, Executors.newSingleThreadExecutor(),
                 SagaInstances.of(SagaStateStore.inMemory()), new ReleaseThrows(new IOException("mapped to a checked exception")),
                 "a-lease-key", "a-holder");
 
@@ -413,7 +444,7 @@ class SagaSubscriptionCloseTest {
     @Test
     void stops_the_timer_poller_when_the_release_throws_an_unchecked_exception() {
         ExecutorService timerPoller = Executors.newSingleThreadExecutor();
-        SagaSubscription sagaSubscription = new SagaSubscription(new NeverStartedSubscription(), timerPoller,
+        SagaSubscription sagaSubscription = new SagaSubscription(new NeverStartedSubscription(), timerPoller, Executors.newSingleThreadExecutor(),
                 SagaInstances.of(SagaStateStore.inMemory()), new ReleaseThrows(new IllegalStateException("MongoDB is not answering")),
                 "a-lease-key", "a-holder");
 
@@ -423,7 +454,11 @@ class SagaSubscriptionCloseTest {
     }
 
     private static SagaSubscription subscriptionOf(ExecutorService timerPoller, CompetingConsumerStrategy strategy) {
-        return new SagaSubscription(new NeverStartedSubscription(), timerPoller,
+        return subscriptionOf(timerPoller, Executors.newSingleThreadExecutor(), strategy);
+    }
+
+    private static SagaSubscription subscriptionOf(ExecutorService timerPoller, ExecutorService releasePoller, CompetingConsumerStrategy strategy) {
+        return new SagaSubscription(new NeverStartedSubscription(), timerPoller, releasePoller,
                 SagaInstances.of(SagaStateStore.inMemory()), strategy, "a-lease-key", "a-holder");
     }
 

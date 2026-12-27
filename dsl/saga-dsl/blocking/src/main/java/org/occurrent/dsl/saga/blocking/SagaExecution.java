@@ -657,8 +657,8 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
         pollTimers(() -> false);
     }
 
-    // Once stopped, a running poll finishes what it is on and starts no further timer, releasing instance or record.
-    // Those stay in the store for the next poll, here or on the node that takes the timer lease over
+    // Once stopped, a running poll finishes the timer it is on and starts no further one. The rest stay in the store for
+    // the next poll, here or on the node that takes the timer lease over
     void pollTimers(BooleanSupplier stopped) {
         // Catch Throwable so a failure never lets the scheduled task die and stop all future polling. The schedule stays
         // alive and the next tick recovers.
@@ -695,13 +695,20 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
         } catch (Throwable t) {
             log.warn("Saga timer poll failed", t);
         }
-        continueReleases(stopped);
+    }
+
+    void pollReleases() {
+        pollReleases(() -> false);
     }
 
     /**
      * Go on with the release of every instance that is releasing, which retries an input that failed during a release
      * until it succeeds or its budget runs out, and resumes a release a crash interrupted. Asked on every poll, so with
-     * a competing-consumer strategy only the node holding the saga's timer lease asks.
+     * a competing-consumer strategy only the node holding the saga's timer lease asks. The runner polls releases on a
+     * thread of their own, a {@code timerPollInterval} apart like the timers, so a release whose command doesn't return
+     * holds up the saga's other releases, but not its timers.
+     * <p>
+     * Once stopped, a running poll finishes the record it is on and starts no further releasing instance or record.
      * <p>
      * A release writes the instance for every record it replays and the first time an input fails, so an instance written
      * within the last {@code timerPollInterval} has a release still running, on this node or another, and the poll
@@ -732,7 +739,7 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
      * the poll after it starts from the first again, and every releasing instance gets a turn however many sit at the
      * front.
      */
-    private void continueReleases(BooleanSupplier stopped) {
+    void pollReleases(BooleanSupplier stopped) {
         SagaStateStoreSkippedInputs records = skippedInputs;
         if (records == null || stopped.getAsBoolean()) {
             return;

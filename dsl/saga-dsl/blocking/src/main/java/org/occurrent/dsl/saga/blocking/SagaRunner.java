@@ -228,7 +228,8 @@ public final class SagaRunner<E, C> {
      * nothing without querying it. Without a strategy (the default) every instance polls.
      * {@link SagaSubscription#close()} releases the lease once the running poll has ended, or after about 10 seconds if it
      * has not. The poller also goes on with the release of every instance that is releasing, so with a strategy only the
-     * lease holder does that too.
+     * lease holder does that too. It does that on a thread of its own, so a release whose command doesn't return holds up
+     * the saga's other releases, but not its timers.
      */
     public SagaRunner<E, C> competingConsumerStrategy(CompetingConsumerStrategy strategy) {
         return new SagaRunner<>(subscriptionModel, cloudEventConverter, toSubscriptionFilter,
@@ -319,8 +320,8 @@ public final class SagaRunner<E, C> {
         Consumer<CloudEvent> action = execution::onCloudEvent;
         StartAt effectiveStartAt = startAt != null ? startAt : StartAt.subscriptionModelDefault();
         Subscription subscription = subscriptionModel.subscribe(subscriptionId, filter, effectiveStartAt, action);
-        // Deliberately above the lease registration and the poller's executor below. A replay failure thrown here
-        // aborts before either is allocated, so nothing leaks and the caller never receives a SagaSubscription it
+        // Deliberately above the lease registration and the pollers' executors below. A replay failure thrown here
+        // aborts before any of them is allocated, so nothing leaks and the caller never receives a SagaSubscription it
         // would have to close. Skipping the wait skips that protection too, which is what timersEnabled is for.
         if (waitUntilStarted) {
             subscription.waitUntilStarted();
@@ -329,40 +330,45 @@ public final class SagaRunner<E, C> {
         // Register the poller as a competing consumer under its own lease key, then poll only while this instance holds it
         // and timersEnabled says to. hasLock is an in-memory check the strategy's background refresh maintains, and
         // timersEnabled is expected to be similarly cheap, so a gated tick costs no store query either way.
+        // Releases poll on a thread of their own, so a release whose command doesn't return holds up neither the timers
+        // nor the go-live retry. The releases of one saga still go on one at a time, as its live deliveries do
         final @Nullable CompetingConsumerStrategy strategy = competingConsumerStrategy;
         final @Nullable String leaseKey;
         final @Nullable String holderId;
-        final Runnable pollTask;
+        final BooleanSupplier mayPoll;
         ScheduledExecutorService poller = Executors.newSingleThreadScheduledExecutor(daemonThreadFactory("occurrent-saga-timer-" + subscriptionId));
+        ScheduledExecutorService releasePoller = Executors.newSingleThreadScheduledExecutor(daemonThreadFactory("occurrent-saga-release-" + subscriptionId));
         // The go-live write runs here rather than on the catch-up's thread, and close() lets it finish
         startPoint.goLiveOn(poller);
         if (strategy != null) {
             String key = timerLeaseKey(subscriptionId);
             String holder = UUID.randomUUID().toString();
             strategy.registerCompetingConsumer(key, holder);
-            pollTask = () -> {
-                // Ungated, since the start point is this node's subscription and costs no store query once live
-                startPoint.retryGoingLive();
-                if (timersEnabled.getAsBoolean() && strategy.hasLock(key, holder)) {
-                    execution.pollTimers(poller::isShutdown);
-                }
-            };
+            mayPoll = () -> timersEnabled.getAsBoolean() && strategy.hasLock(key, holder);
             leaseKey = key;
             holderId = holder;
         } else {
             leaseKey = null;
             holderId = null;
-            pollTask = () -> {
-                startPoint.retryGoingLive();
-                if (timersEnabled.getAsBoolean()) {
-                    execution.pollTimers(poller::isShutdown);
-                }
-            };
+            mayPoll = timersEnabled;
         }
+        Runnable pollTask = () -> {
+            // Ungated, since the start point is this node's subscription and costs no store query once live
+            startPoint.retryGoingLive();
+            if (mayPoll.getAsBoolean()) {
+                execution.pollTimers(poller::isShutdown);
+            }
+        };
+        Runnable releaseTask = () -> {
+            if (mayPoll.getAsBoolean()) {
+                execution.pollReleases(releasePoller::isShutdown);
+            }
+        };
 
         long intervalMillis = config.timerPollInterval().toMillis();
         poller.scheduleWithFixedDelay(pollTask, intervalMillis, intervalMillis, TimeUnit.MILLISECONDS);
-        return new SagaSubscription(subscription, poller, SagaInstances.of(stateStore), strategy, leaseKey, holderId, execution::release);
+        releasePoller.scheduleWithFixedDelay(releaseTask, intervalMillis, intervalMillis, TimeUnit.MILLISECONDS);
+        return new SagaSubscription(subscription, poller, releasePoller, SagaInstances.of(stateStore), strategy, leaseKey, holderId, execution::release);
     }
 
     /**

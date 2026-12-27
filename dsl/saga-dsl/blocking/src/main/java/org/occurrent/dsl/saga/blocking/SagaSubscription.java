@@ -31,8 +31,9 @@ import java.util.function.Function;
 import static java.util.Objects.requireNonNull;
 
 /**
- * A running saga: the underlying event {@link Subscription} plus the timer poller. Closing it stops the poller and, when
- * the poller was lease-gated, releases the timer lease so another instance can take over. The event subscription is
+ * A running saga: the underlying event {@link Subscription} plus the timer poller, which polls due timers on one thread
+ * and releasing instances on another. Closing it stops the poller and, when the poller was lease-gated, releases the
+ * timer lease so another instance can take over. The event subscription is
  * cancelled through the subscription model the way any subscription is (this handle only owns the poller it started).
  * <p>
  * {@link #instances()} is read-only, as ADR 70 intended. {@link #release(String)} brings a quarantined instance back.
@@ -44,6 +45,7 @@ public final class SagaSubscription implements AutoCloseable {
 
     private final Subscription subscription;
     private final ExecutorService timerPoller;
+    private final ExecutorService releasePoller;
     private final SagaInstances instances;
     private final @Nullable CompetingConsumerStrategy competingConsumerStrategy;
     private final @Nullable String leaseKey;
@@ -78,20 +80,21 @@ public final class SagaSubscription implements AutoCloseable {
         NOT_FOUND
     }
 
-    SagaSubscription(Subscription subscription, ExecutorService timerPoller, SagaInstances instances,
+    SagaSubscription(Subscription subscription, ExecutorService timerPoller, ExecutorService releasePoller, SagaInstances instances,
                      @Nullable CompetingConsumerStrategy competingConsumerStrategy,
                      @Nullable String leaseKey, @Nullable String holderId) {
-        this(subscription, timerPoller, instances, competingConsumerStrategy, leaseKey, holderId, sagaId -> {
+        this(subscription, timerPoller, releasePoller, instances, competingConsumerStrategy, leaseKey, holderId, sagaId -> {
             throw new IllegalStateException("This saga subscription cannot release instances");
         });
     }
 
-    SagaSubscription(Subscription subscription, ExecutorService timerPoller, SagaInstances instances,
+    SagaSubscription(Subscription subscription, ExecutorService timerPoller, ExecutorService releasePoller, SagaInstances instances,
                      @Nullable CompetingConsumerStrategy competingConsumerStrategy,
                      @Nullable String leaseKey, @Nullable String holderId, Function<String, ReleaseResult> release) {
         this.release = requireNonNull(release, "release cannot be null");
         this.subscription = requireNonNull(subscription, "subscription cannot be null");
         this.timerPoller = requireNonNull(timerPoller, "timerPoller cannot be null");
+        this.releasePoller = requireNonNull(releasePoller, "releasePoller cannot be null");
         this.instances = requireNonNull(instances, "instances cannot be null");
         this.competingConsumerStrategy = competingConsumerStrategy;
         this.leaseKey = leaseKey;
@@ -214,7 +217,8 @@ public final class SagaSubscription implements AutoCloseable {
     /**
      * Stop the poller and then release the timer lease (if gated). A running poll finishes the timer fire or replayed
      * input it is on and starts no other. A timer fire that loses its write from then on doesn't try it again, and leaves
-     * the timer to the instance that takes the lease over, which dispatches its commands again. The poll gets 5 seconds before it is interrupted, and 5 more after that.
+     * the timer to the instance that takes the lease over, which dispatches its commands again. The timer poll and the
+     * release poll, which run on a thread each, share 5 seconds before they are interrupted, and 5 more after that.
      * <p>
      * A saga that applies its history without effects and has read it also finishes recording that it went live, when
      * that write is running or waiting to run, within the same 5 seconds and the 5 after them.
@@ -227,18 +231,27 @@ public final class SagaSubscription implements AutoCloseable {
     @Override
     public void close() {
         timerPoller.shutdown();
+        releasePoller.shutdown();
         boolean interrupted = false;
+        long deadline = System.nanoTime() + POLL_GRACE.toNanos();
         try {
-            if (!timerPoller.awaitTermination(POLL_GRACE.toNanos(), TimeUnit.NANOSECONDS)) {
-                timerPoller.shutdownNow();
-            }
+            timerPoller.awaitTermination(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
+            releasePoller.awaitTermination(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
         } catch (InterruptedException e) {
             interrupted = true;
+        }
+        if (!timerPoller.isTerminated()) {
             timerPoller.shutdownNow();
         }
-        interrupted |= awaitInterruptedPoll();
+        if (!releasePoller.isTerminated()) {
+            releasePoller.shutdownNow();
+        }
+        interrupted |= awaitInterruptedPolls();
         if (!timerPoller.isTerminated()) {
             log.warn("The timer poll of saga subscription '{}' is still running, so another instance can dispatch that timer's commands again", subscription.id());
+        }
+        if (!releasePoller.isTerminated()) {
+            log.warn("The release poll of saga subscription '{}' is still running, so another instance can dispatch that input's commands again", subscription.id());
         }
         // Released before the interrupt status is set again, since the strategy's store client may refuse to work on an
         // interrupted thread
@@ -249,13 +262,14 @@ public final class SagaSubscription implements AutoCloseable {
     }
 
     // Returns whether the calling thread was interrupted while waiting. An interrupt does not cut the wait short, since
-    // the poll has only just been interrupted itself
-    private boolean awaitInterruptedPoll() {
+    // the polls have only just been interrupted themselves
+    private boolean awaitInterruptedPolls() {
         long deadline = System.nanoTime() + INTERRUPTED_POLL_GRACE.toNanos();
         boolean interrupted = false;
         while (true) {
             try {
                 timerPoller.awaitTermination(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
+                releasePoller.awaitTermination(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
                 return interrupted;
             } catch (InterruptedException e) {
                 interrupted = true;
