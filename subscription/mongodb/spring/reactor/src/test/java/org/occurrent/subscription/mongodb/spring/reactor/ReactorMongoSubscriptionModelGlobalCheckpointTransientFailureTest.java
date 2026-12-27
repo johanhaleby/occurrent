@@ -130,9 +130,9 @@ class ReactorMongoSubscriptionModelGlobalCheckpointTransientFailureTest {
         Disposable subscription = subscriptionModel.canResumeFrom(checkpoint).subscribe(canResume -> { }, error -> { });
         await().atMost(TIMEOUT).until(() -> commands.failed("aggregate").size() == 1);
         subscription.dispose();
-        int sentWhenCancelled = commands.changeStreamsOpened().size();
+        int sentWhenCancelled = commands.canResumeFromProbes().size();
 
         Thread.sleep(BACKOFF.multipliedBy(3).toMillis());
-        assertThat(commands.changeStreamsOpened()).as("probes sent").hasSize(sentWhenCancelled);
+        assertThat(commands.canResumeFromProbes()).as("probes sent").hasSize(sentWhenCancelled);
     }
 }

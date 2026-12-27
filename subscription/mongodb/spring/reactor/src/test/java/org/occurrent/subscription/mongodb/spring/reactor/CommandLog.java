@@ -21,6 +21,7 @@ import com.mongodb.event.CommandListener;
 import com.mongodb.event.CommandStartedEvent;
 import com.mongodb.event.CommandSucceededEvent;
 import org.bson.BsonDocument;
+import org.bson.BsonInt32;
 import org.bson.BsonValue;
 
 import java.util.List;
@@ -81,6 +82,11 @@ final class CommandLog implements CommandListener {
         @Override
         public String toString() {
             return name + " " + command.toJson();
+        }
+
+        // canResumeFrom asks with a batch size of 1. The driver opens with 0 and never asks for 1 on a change stream of its own.
+        boolean isCanResumeFromProbe() {
+            return isChangeStream() && command.getDocument("cursor").getNumber("batchSize", new BsonInt32(0)).intValue() == 1;
         }
 
         // The $changeStream stage of an aggregate that opens a change stream
@@ -148,9 +154,17 @@ final class CommandLog implements CommandListener {
 
     /**
      * @return The aggregates that opened a change stream, in the order they were sent. One that the server refused is among them.
+     * The probes of {@code canResumeFrom} are not, see {@link #canResumeFromProbes()}.
      */
     List<Sent> changeStreamsOpened() {
-        return sent.stream().filter(Sent::isChangeStream).toList();
+        return sent.stream().filter(command -> command.isChangeStream() && !command.isCanResumeFromProbe()).toList();
+    }
+
+    /**
+     * @return The aggregates that {@code canResumeFrom} asked with, in the order they were sent. One that the server refused is among them.
+     */
+    List<Sent> canResumeFromProbes() {
+        return sent.stream().filter(Sent::isCanResumeFromProbe).toList();
     }
 
     /**

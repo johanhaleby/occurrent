@@ -99,7 +99,7 @@ class ReactorMongoSubscriptionModelCanResumeFromTransientFailureTest {
         assertAll(
                 () -> assertThat(commands.failed("aggregate")).as("probes the server failed").singleElement()
                         .satisfies(probe -> assertThat(probe.failure()).isInstanceOf(MongoNotPrimaryException.class)),
-                () -> assertThat(commands.changeStreamsOpened()).as("probes sent").hasSize(2));
+                () -> assertThat(commands.canResumeFromProbes()).as("probes sent").hasSize(2));
     }
 
     @Test
@@ -110,7 +110,7 @@ class ReactorMongoSubscriptionModelCanResumeFromTransientFailureTest {
 
         assertAll(
                 () -> assertThat(canResume).as("answer").isFalse(),
-                () -> assertThat(commands.changeStreamsOpened()).as("probes sent").hasSize(1));
+                () -> assertThat(commands.canResumeFromProbes()).as("probes sent").hasSize(1));
     }
 
     @Test
@@ -121,6 +121,6 @@ class ReactorMongoSubscriptionModelCanResumeFromTransientFailureTest {
                 .hasRootCauseInstanceOf(MongoCommandException.class)
                 .rootCause().satisfies(cause -> assertThat(((MongoCommandException) cause).getErrorCode()).isEqualTo(UNAUTHORIZED));
 
-        assertThat(commands.changeStreamsOpened()).as("probes sent").hasSize(1);
+        assertThat(commands.canResumeFromProbes()).as("probes sent").hasSize(1);
     }
 }

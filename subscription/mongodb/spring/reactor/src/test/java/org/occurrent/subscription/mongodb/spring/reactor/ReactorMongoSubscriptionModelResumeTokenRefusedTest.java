@@ -215,7 +215,6 @@ class ReactorMongoSubscriptionModelResumeTokenRefusedTest {
         }
         int openedBefore = commands.changeStreamsOpened().size();
         AtomicBoolean pausedAndResumed = new AtomicBoolean();
-        AtomicReference<String> pausedWhile = new AtomicReference<>("never");
         AtomicReference<Throwable> pauseAndResumeFailure = new AtomicReference<>();
         // Another thread pauses and resumes, and the thread that handles the refusal waits for it
         Runnable pauseAndResumeOnce = () -> {
@@ -226,21 +225,13 @@ class ReactorMongoSubscriptionModelResumeTokenRefusedTest {
                 }).get(20, TimeUnit.SECONDS)));
             }
         };
-        Checkpoint customCheckpointOfTheRefusedToken = () -> {
-            // A read of the token once the change stream was sent is the one the refusal's handling makes
-            if (commands.changeStreamsOpened().size() > openedBefore && !pausedAndResumed.get()) {
-                pausedWhile.set("the token was read after the change stream was sent");
-                pauseAndResumeOnce.run();
-            }
-            return new Document("resumeToken", refusedToken.resumeToken).toJson();
-        };
+        Checkpoint customCheckpointOfTheRefusedToken = () -> new Document("resumeToken", refusedToken.resumeToken).toJson();
         String fallbackWarning = MongoCommons.resumeTokenRefusedFallbackMessage(SUBSCRIPTION_ID, refusedToken.resumeToken, MongoCommons.clusterTimeOf(refusedToken.resumeToken));
         ListAppender<ILoggingEvent> pausesOnTheFallbackWarning = new ListAppender<>() {
             @Override
             protected void append(ILoggingEvent entry) {
                 super.append(entry);
                 if (entry.getLevel() == Level.WARN && fallbackWarning.equals(entry.getFormattedMessage()) && !pausedAndResumed.get()) {
-                    pausedWhile.set("the fallback warning was logged");
                     pauseAndResumeOnce.run();
                 }
             }
@@ -268,7 +259,7 @@ class ReactorMongoSubscriptionModelResumeTokenRefusedTest {
 
         // Then
         List<CommandLog.Sent> openedAtTheRefusedToken = commands.changeStreamsOpened().stream().skip(openedBefore).filter(opened -> opened.changeStreamStage().toJson().contains(tokenData(refusedToken))).toList();
-        String observations = "\nevents delivered: " + delivered + "\nchange streams opened at the refused token: " + openedAtTheRefusedToken.size() + "\npaused and resumed: " + pausedAndResumed + " when " + pausedWhile + "\npause and resume failure: " + pauseAndResumeFailure.get()
+        String observations = "\nevents delivered: " + delivered + "\nchange streams opened at the refused token: " + openedAtTheRefusedToken.size() + "\npaused and resumed: " + pausedAndResumed + "\npause and resume failure: " + pauseAndResumeFailure.get()
                 + "\nmodel log (WARN and above): " + logLines(Level.WARN);
         assertThat(pausedAndResumed).as("the subscription was paused and resumed around the refusal" + observations).isTrue();
         assertThat(pauseAndResumeFailure.get()).as("the pause and resume" + observations).isNull();
