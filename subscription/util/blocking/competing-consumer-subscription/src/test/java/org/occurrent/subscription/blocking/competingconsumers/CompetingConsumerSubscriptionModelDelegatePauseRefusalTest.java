@@ -757,6 +757,43 @@ class CompetingConsumerSubscriptionModelDelegatePauseRefusalTest {
                     .contains("unregister:" + SUBSCRIPTION_ID + ":" + SUBSCRIBER_ID));
         }
 
+        @Test
+        void a_start_before_the_delivery_ends_leaves_the_consumer_able_to_take_a_lost_lease_again() throws InterruptedException {
+            // Given a subscribe that a stop() reached while it delivered, so it keeps its lease until the delivery ends
+            StoppableRecordingStrategy stoppable = new StoppableRecordingStrategy(recording);
+            CountDownLatch subscribeEntered = new CountDownLatch(1);
+            CountDownLatch subscribeMayReturn = draining.blockSubscribe(subscribeEntered);
+            CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(draining, stoppable);
+            models.add(model);
+            CompletableFuture<Void> subscribing = onItsOwnThread(() -> model.subscribe(SUBSCRIBER_ID, SUBSCRIPTION_ID, null, StartAt.subscriptionModelDefault(), event -> {
+            }));
+            assertThat(subscribeEntered.await(5, TimeUnit.SECONDS)).as("the subscribe in the wrapped model").isTrue();
+            CompletableFuture<Void> delivery = draining.startDelivery(SUBSCRIPTION_ID);
+            returnsInTime(model::stop);
+            subscribeMayReturn.countDown();
+            assertThat(subscribing).succeedsWithin(Duration.ofSeconds(5));
+            assertThat(stoppable.stopped).as("stopped acquiring after %s", recording.calls).containsExactly(SUBSCRIPTION_ID);
+
+            // When start() runs before the delivery ends, and the lease is lost after it has ended
+            returnsInTime(model::start);
+            Set<String> stoppedOnceStartReturned = Set.copyOf(stoppable.stopped);
+            assertThat(delivery).isNotDone();
+            delivery.complete(null);
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(model.isRunning(SUBSCRIPTION_ID)).isTrue());
+            recording.loseTheLease(SUBSCRIPTION_ID, SUBSCRIBER_ID);
+            assertThat(model.isRunning(SUBSCRIPTION_ID)).isFalse();
+            stoppable.theLeaseFreesUpUnlessStopped(SUBSCRIPTION_ID, SUBSCRIBER_ID);
+
+            // Then
+            assertAll(
+                    () -> assertThat(stoppedOnceStartReturned).as("stopped acquiring once start() returned").isEmpty(),
+                    () -> await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(model.isRunning(SUBSCRIPTION_ID))
+                            .as("running after the lease was taken again, after %s", recording.calls)
+                            .isTrue()),
+                    () -> assertThat(stoppable.stopped).as("stopped acquiring after %s", recording.calls).isEmpty()
+            );
+        }
+
         private CompetingConsumerSubscriptionModel subscribedModelWith(CompetingConsumerStrategy strategy) {
             CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(draining, strategy);
             models.add(model);

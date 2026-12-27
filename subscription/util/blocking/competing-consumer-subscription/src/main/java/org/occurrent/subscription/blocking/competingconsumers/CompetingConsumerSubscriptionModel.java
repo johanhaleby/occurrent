@@ -2011,6 +2011,10 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
             // since this model was built stopped and the user did not pause it.
             if (cc.isWaiting()) {
                 logDebug("Starting CompetingConsumer subscription (subscriberId={}, subscriptionId={}, state={})", cc.getSubscriberId(), cc.getSubscriptionId(), cc.state.getClass().getSimpleName());
+                // Competing again, so as in a resume a give-up that a stopped subscribe left pending no longer applies,
+                // and the strategy may take the lease again. Before the register, which can grant the lock on this thread
+                pendingGiveUps.remove(cc.subscriptionIdAndSubscriberId);
+                resumeAcquiringTheLease(cc.subscriptionIdAndSubscriberId);
                 registerAndStartIfGranted(cc);
             } else if (cc.isPaused() && (resumes(start, cc.getSubscriptionId()) || cc.isPausedByTheLossOfItsLease())) {
                 logDebug("Starting CompetingConsumer subscription (subscriberId={}, subscriptionId={}, state={})", cc.getSubscriberId(), cc.getSubscriptionId(), cc.state.getClass().getSimpleName());
@@ -4304,7 +4308,7 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
             recordWaiting(beingMade);
             try {
                 if (stoppedByUser.get() && !mayRunWhileStopped.contains(key)) {
-                    giveUpOnceDrained(key, () -> giveUpTheRegistration(beingMade));
+                    giveUpOnceDrained(key, () -> giveUpTheRegistration(beingMade), () -> competeAgainOnceDrained(key));
                 } else if (beingMade.registered && hasLock(subscriptionId, key.subscriberId())) {
                     giveUpOnceDrained(key, () -> competingConsumerStrategy.releaseCompetingConsumer(subscriptionId, key.subscriberId()), () -> competeAgainOnceDrained(key));
                 }
@@ -6479,7 +6483,7 @@ public class CompetingConsumerSubscriptionModel implements SubscriptionModelWrap
         return drained == null || drained.isDone() ? null : drained;
     }
 
-    // Runs once the deliveries that held back the release of a waiting consumer have ended. While the consumer still
+    // Runs once the deliveries that held back the give-up of a waiting consumer have ended. While the consumer still
     // competes the strategy may take its lease again, and the try starts the consumer if this node still holds the lease.
     // A give-up that a later pause left pending keeps the lease acquisition stopped
     private void competeAgainOnceDrained(SubscriptionIdAndSubscriberId key) {
