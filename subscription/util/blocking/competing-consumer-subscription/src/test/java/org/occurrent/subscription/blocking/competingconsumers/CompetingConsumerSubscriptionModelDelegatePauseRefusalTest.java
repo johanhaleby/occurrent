@@ -667,9 +667,10 @@ class CompetingConsumerSubscriptionModelDelegatePauseRefusalTest {
                     "stop:" + SUBSCRIPTION_ID + ":" + SUBSCRIBER_ID,
                     "release:" + SUBSCRIPTION_ID + ":" + SUBSCRIBER_ID));
 
-            // Then the lease is kept while the replay runs
+            // Then the lease is kept for as long as the replay runs
             assertThat(replay).isNotDone();
-            assertThat(givenUp(SUBSCRIPTION_ID)).as("given up during the replay, after %s", recording.calls).isEmpty();
+            staysHeld(SUBSCRIPTION_ID);
+            assertThat(replay).isNotDone();
             assertThat(stoppable.stopped).as("stopped acquiring during the replay").containsExactly(SUBSCRIPTION_ID);
 
             // When the replay ends
@@ -678,6 +679,7 @@ class CompetingConsumerSubscriptionModelDelegatePauseRefusalTest {
             // Then acquiring resumes and the consumer runs again
             await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(stoppable.stopped).as("stopped acquiring after %s", recording.calls).isEmpty());
             await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(model.isRunning(SUBSCRIPTION_ID)).isTrue());
+            assertThat(givenUp(SUBSCRIPTION_ID)).as("given up before the lease was lost, after %s", recording.calls).isEmpty();
 
             // When the lease is lost and frees up again
             returnsInTime(() -> recording.loseTheLease(SUBSCRIPTION_ID, SUBSCRIBER_ID));
