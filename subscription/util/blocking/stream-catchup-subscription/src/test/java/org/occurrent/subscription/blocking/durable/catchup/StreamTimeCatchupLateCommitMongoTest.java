@@ -65,6 +65,7 @@ import java.util.concurrent.TimeUnit;
 
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.awaitility.Awaitility.await;
 import static org.occurrent.eventstore.api.EventStoreCapability.STREAM;
 import static org.occurrent.subscription.blocking.durable.catchup.CheckpointStorageConfig.useCheckpointStorage;
@@ -81,6 +82,8 @@ class StreamTimeCatchupLateCommitMongoTest {
     private static final Duration AT_MOST = Duration.ofSeconds(20);
     private static final String HELD_WRITER = "writer-A-held";
     private static final String DATABASE = "latecommit";
+    // Caps a writer that would otherwise never stop, so a replay that chases it still ends
+    private static final int WRITER_CAP = 50;
 
     @Container
     private static final ReplicaSetReadyMongoDBContainer mongoDBContainer = ChangeStreamHistory.container();
@@ -336,6 +339,51 @@ class StreamTimeCatchupLateCommitMongoTest {
     }
 
     // The Spring Boot starter's default
+    @Test
+    void a_catch_up_hands_over_while_a_writer_keeps_appending_a_matching_event_for_every_event_it_receives() throws Exception {
+        // Given
+        appendToStream("stream-history", named("history"));
+        SpringMongoSubscriptionModel live = new SpringMongoSubscriptionModel(mongoTemplate, "events", TimeRepresentation.RFC_3339_STRING);
+        StreamCatchupSubscriptionModel model = new StreamCatchupSubscriptionModel(live, eventStore, new CatchupSubscriptionModelConfig(100));
+        WriterAppendingForEveryEventItReceives writer = new WriterAppendingForEveryEventItReceives();
+        try {
+            // When
+            Subscription subscription = model.subscribe("sub", StartAt.checkpoint(TimeBasedCheckpoint.beginningOfTime()), writer::receive);
+            boolean handedOver = subscription.waitUntilStarted(Duration.ofSeconds(10));
+            int appendedAtHandover = writer.appended.size();
+
+            // Then
+            assertAll(
+                    () -> assertThat(handedOver).as("handed over to live delivery").isTrue(),
+                    () -> assertThat(appendedAtHandover).as("events the writer had appended when the catch-up handed over").isLessThan(WRITER_CAP));
+            await().atMost(Duration.ofSeconds(10)).untilAsserted(writer::receivedEverythingItAppended);
+        } finally {
+            model.shutdown();
+        }
+    }
+
+    @Test
+    void a_catch_up_whose_start_resolves_to_nothing_for_the_live_model_delivers_every_event_a_writer_appends_across_the_replay() throws Exception {
+        // Given
+        appendToStream("stream-history", named("history"));
+        SpringMongoCheckpointStorage storage = new SpringMongoCheckpointStorage(mongoTemplate, "checkpoints");
+        SpringMongoSubscriptionModel live = new SpringMongoSubscriptionModel(mongoTemplate, "events", TimeRepresentation.RFC_3339_STRING);
+        StreamCatchupSubscriptionModel model = new StreamCatchupSubscriptionModel(live, eventStore, new CatchupSubscriptionModelConfig(100, useCheckpointStorage(storage)));
+        StartAt resolvesToNothingForTheLiveModel = StartAt.dynamic(context ->
+                context.hasSubscriptionModelType(SpringMongoSubscriptionModel.class) ? null : StartAt.checkpoint(TimeBasedCheckpoint.beginningOfTime()));
+        WriterAppendingForEveryEventItReceives writer = new WriterAppendingForEveryEventItReceives();
+        try {
+            // When
+            boolean handedOver = model.subscribe("sub", resolvesToNothingForTheLiveModel, writer::receive).waitUntilStarted(Duration.ofSeconds(10));
+
+            // Then
+            assertThat(handedOver).as("handed over to live delivery").isTrue();
+            await().atMost(Duration.ofSeconds(10)).untilAsserted(writer::receivedEverythingItAppended);
+        } finally {
+            model.shutdown();
+        }
+    }
+
     private SpringMongoSubscriptionModel liveModelThatRestartsOnLostHistory() {
         return new SpringMongoSubscriptionModel(mongoTemplate, SpringMongoSubscriptionModelConfig.withConfig("events", TimeRepresentation.RFC_3339_STRING).restartSubscriptionsOnChangeStreamHistoryLost(true));
     }
@@ -368,6 +416,28 @@ class StreamTimeCatchupLateCommitMongoTest {
             latch.await(4, TimeUnit.MINUTES);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+        }
+    }
+
+    // Appends one matching event for every event it receives until it has appended WRITER_CAP, during the replay and
+    // after the handover alike
+    private class WriterAppendingForEveryEventItReceives {
+        private final CopyOnWriteArrayList<String> received = new CopyOnWriteArrayList<>();
+        private final CopyOnWriteArrayList<String> appended = new CopyOnWriteArrayList<>();
+
+        void receive(CloudEvent cloudEvent) {
+            received.add(nameOf(cloudEvent));
+            if (appended.size() < WRITER_CAP) {
+                String name = "appended" + appended.size();
+                appended.add(name);
+                appendToStream("stream-" + name, named(name));
+            }
+        }
+
+        void receivedEverythingItAppended() {
+            assertAll(
+                    () -> assertThat(appended).as("events appended").hasSize(WRITER_CAP),
+                    () -> assertThat(received).as("events received").containsAll(appended).contains("history"));
         }
     }
 
