@@ -102,8 +102,6 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
     private final boolean acceptOverridden;
     // The commit this thread is calling the accept override with, set only while that call runs
     private final ThreadLocal<RecordedCommit> delivering = new ThreadLocal<>();
-    // How many times stop() was called, read and written under the lifecycle lock
-    private long stops;
 
 
     /**
@@ -286,12 +284,13 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
      * subscriptions not paused when the write was committed.
      * <p>
      * An override of this method gets its commits from that store once it has released its commit lock, in commit
-     * order, so a write can return before the override gets its events. While the
-     * store calls the override, a call to {@code super.accept} on the same thread admits the events to the
+     * order, so a write can return before the override gets its events. While the store calls the override, a call to
+     * {@code super.accept} on the same thread with the same list the override was given admits the events to the
      * subscriptions not paused when the write was committed, whether or not they are paused now. A subscription
-     * cancelled since the commit gets none of them, and neither does any subscription once this model was stopped
-     * since the commit. A call to {@code super.accept} from another thread, or outside a call from the store, admits
-     * the events to the subscriptions not paused when it is called.
+     * cancelled since the commit gets none of them, and neither does any subscription while this model is stopped.
+     * Any other call to {@code super.accept} admits its events to the subscriptions not paused when it is called, for
+     * example a call from another thread, a call with a copy of the list, or a call with the events of another store
+     * the override writes to.
      * <p>
      * The calling thread runs no filter. Each subscription's own thread applies its filter to an event once that event
      * is first in line, under the subscription's retry strategy, so a filter that blocks holds up only its own
@@ -300,7 +299,9 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
      */
     @Override
     public void accept(List<CloudEvent> cloudEvents) {
-        admit(cloudEvents, delivering.get());
+        RecordedCommit commit = delivering.get();
+        // Compared by identity, so the events of another store the override writes to go to the subscriptions not paused now
+        admit(cloudEvents, commit != null && commit.cloudEvents() == cloudEvents ? commit : null);
     }
 
     /**
@@ -317,7 +318,7 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
         }
         RecordedCommit commit;
         synchronized (lifecycle) {
-            commit = new RecordedCommit(notPaused(), stops);
+            commit = new RecordedCommit(cloudEvents, notPaused());
         }
         return () -> callOverride(cloudEvents, commit);
     }
@@ -374,9 +375,9 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
                 .toList();
     }
 
-    // Called under the lifecycle lock. Skips a subscription cancelled since the commit, and returns none after a stop since the commit
+    // Called under the lifecycle lock. Skips a subscription cancelled since the commit, and returns none while the model is stopped
     private List<InMemorySubscription> stillSubscribed(RecordedCommit commit) {
-        if (commit.stops() != stops) {
+        if (!running) {
             return List.of();
         }
         return commit.subscriptions().stream()
@@ -384,8 +385,8 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
                 .toList();
     }
 
-    // The subscriptions not paused when a write was committed, and how many times stop() had been called by then
-    private record RecordedCommit(List<InMemorySubscription> subscriptions, long stops) {
+    // The batch the store hands the override for a write, and the subscriptions not paused when that write was committed
+    private record RecordedCommit(List<CloudEvent> cloudEvents, List<InMemorySubscription> subscriptions) {
     }
 
     /**
@@ -505,7 +506,6 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
     public void stop() {
         synchronized (lifecycle) {
             running = false;
-            stops++;
             subscriptions.values().forEach(subscription -> pausedSubscriptions.put(subscription.id(), true));
         }
     }

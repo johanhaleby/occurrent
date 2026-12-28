@@ -178,6 +178,20 @@ class OverriddenAcceptRunsOutsideTheCommitLockTest {
             assertThat(receivedEventIds).doesNotContain("e2");
         }
 
+        @Test
+        void a_subscription_stopped_and_restarted_before_the_override_gets_the_write_still_gets_its_event() throws Exception {
+            // Given
+            writeE2WhileTheOverrideBlocksOnE1();
+            subscriptionModel.stop();
+            subscriptionModel.start(true);
+
+            // When
+            subscriptionModel.release.countDown();
+
+            // Then
+            assertThat(e2Received.await(WAIT.toSeconds(), SECONDS)).as("the subscription gets e2").isTrue();
+        }
+
         private void writeE2WhileTheOverrideBlocksOnE1() throws InterruptedException {
             new Thread(() -> eventStore.write("a", List.of(event("e1"))), "first-writer").start();
             assertThat(subscriptionModel.blocking.await(WAIT.toSeconds(), SECONDS)).as("the override blocks on e1").isTrue();
@@ -215,6 +229,56 @@ class OverriddenAcceptRunsOutsideTheCommitLockTest {
 
             // Then
             assertThat(receivedEventIds).isEmpty();
+        }
+    }
+
+    @Nested
+    @DisplayName("when an accept override writes to another store that calls the same model through model::accept")
+    class When_the_override_writes_to_another_store {
+
+        private CrossStoreSubscriptionModel subscriptionModel;
+        private InMemoryEventStore eventStore;
+        private List<String> receivedEventIds;
+
+        @BeforeEach
+        void create() {
+            subscriptionModel = new CrossStoreSubscriptionModel();
+            eventStore = new InMemoryEventStore(subscriptionModel);
+            subscriptionModel.otherStore = new InMemoryEventStore(subscriptionModel::accept);
+            receivedEventIds = new CopyOnWriteArrayList<>();
+            subscriptionModel.subscribe("s", event -> receivedEventIds.add(event.getId())).waitUntilStarted();
+        }
+
+        @AfterEach
+        void shutdown() {
+            subscriptionModel.shutdown();
+        }
+
+        @Test
+        void a_subscription_resumed_before_that_write_gets_its_event() {
+            // Given
+            subscriptionModel.pauseSubscription("s");
+            subscriptionModel.beforeTheOtherWrite = () -> subscriptionModel.resumeSubscription("s");
+
+            // When
+            eventStore.write("a", List.of(event("e1")));
+            subscriptionModel.waitUntilAllEventsProcessed(WAIT);
+
+            // Then
+            assertThat(receivedEventIds).contains("e2");
+        }
+
+        @Test
+        void a_subscription_paused_before_that_write_does_not_get_its_event() {
+            // Given
+            subscriptionModel.beforeTheOtherWrite = () -> subscriptionModel.pauseSubscription("s");
+
+            // When
+            eventStore.write("a", List.of(event("e1")));
+            subscriptionModel.waitUntilAllEventsProcessed(WAIT);
+
+            // Then
+            assertThat(receivedEventIds).doesNotContain("e2");
         }
     }
 
@@ -301,6 +365,22 @@ class OverriddenAcceptRunsOutsideTheCommitLockTest {
                 delegated.countDown();
             }, "delegating").start();
             await(delegated);
+        }
+    }
+
+    // On e1, runs beforeTheOtherWrite, writes e2 to the other store and then delegates e1
+    private static final class CrossStoreSubscriptionModel extends InMemorySubscriptionModel {
+        private volatile InMemoryEventStore otherStore;
+        private volatile Runnable beforeTheOtherWrite = () -> {
+        };
+
+        @Override
+        public void accept(List<CloudEvent> cloudEvents) {
+            if (contains(cloudEvents, "e1")) {
+                beforeTheOtherWrite.run();
+                otherStore.write("b", List.of(event("e2")));
+            }
+            super.accept(cloudEvents);
         }
     }
 
