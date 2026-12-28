@@ -27,7 +27,9 @@ import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.occurrent.cloudevents.OccurrentExtensionGetter;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
+import org.occurrent.subscription.api.blocking.Subscription;
 
+import java.lang.reflect.Field;
 import java.net.URI;
 import java.time.Duration;
 import java.time.OffsetDateTime;
@@ -35,6 +37,8 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
+import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.time.ZoneOffset.UTC;
@@ -130,6 +134,7 @@ class OverriddenAcceptRunsOutsideTheCommitLockTest {
         private CountDownLatch e1Received;
         private CountDownLatch e2Received;
         private CountDownLatch e3Received;
+        private Subscription subscription;
 
         @BeforeEach
         void create() {
@@ -139,14 +144,15 @@ class OverriddenAcceptRunsOutsideTheCommitLockTest {
             e1Received = new CountDownLatch(1);
             e2Received = new CountDownLatch(1);
             e3Received = new CountDownLatch(1);
-            subscriptionModel.subscribe("s", event -> {
+            subscription = subscriptionModel.subscribe("s", event -> {
                 receivedEventIds.add(event.getId());
                 switch (event.getId()) {
                     case "e1" -> e1Received.countDown();
                     case "e2" -> e2Received.countDown();
                     case "e3" -> e3Received.countDown();
                 }
-            }).waitUntilStarted();
+            });
+            subscription.waitUntilStarted();
         }
 
         @AfterEach
@@ -278,6 +284,81 @@ class OverriddenAcceptRunsOutsideTheCommitLockTest {
             subscriptionModel.waitUntilAllEventsProcessed(WAIT);
             assertThat(newSubscriptionEventIds).containsExactly("e3");
             assertThat(receivedEventIds).containsExactly("e1");
+        }
+
+        @Test
+        void a_write_commits_while_a_resume_is_still_handing_over_the_held_events() throws Exception {
+            // Given
+            writeE2WhileTheOverrideBlocksOnE1();
+            awaitE1Received();
+            List<CloudEvent> moreHeldEvents = Stream.concat(
+                    IntStream.range(0, 99).mapToObj(i -> event("held-" + i)),
+                    Stream.of(event("last-held"))).toList();
+            eventStore.write("c", moreHeldEvents);
+            subscriptionModel.pauseSubscription("s");
+            subscriptionModel.release.countDown();
+            assertThat(subscriptionModel.lastHeldDelegated.await(WAIT.toSeconds(), SECONDS)).as("the override delegates every held event").isTrue();
+
+            Field lockField = InMemorySubscription.class.getDeclaredField("lock");
+            lockField.setAccessible(true);
+            Object subscriptionLock = lockField.get(subscription);
+            CountDownLatch lockHeld = new CountDownLatch(1);
+            CountDownLatch releaseLock = new CountDownLatch(1);
+            Thread lockHolder = new Thread(() -> {
+                synchronized (subscriptionLock) {
+                    lockHeld.countDown();
+                    await(releaseLock);
+                }
+            }, "lock-holder");
+            FutureTask<Object> resume = new FutureTask<>(() -> subscriptionModel.resumeSubscription("s"));
+            Thread resumer = new Thread(resume, "resumer");
+            FutureTask<Object> write = new FutureTask<>(() -> eventStore.write("d", List.of(event("e3"))));
+            Thread writer = new Thread(write, "writer-during-resume");
+
+            try {
+                lockHolder.start();
+                assertThat(lockHeld.await(WAIT.toSeconds(), SECONDS)).as("the subscription's lock is held").isTrue();
+                resumer.start();
+                long deadline = System.nanoTime() + WAIT.toNanos();
+                while (resumer.getState() != Thread.State.BLOCKED && !resume.isDone() && System.nanoTime() < deadline) {
+                    Thread.sleep(1);
+                }
+                assertThat(resumer.getState() == Thread.State.BLOCKED || resume.isDone()).as("the resume reaches its hand-over").isTrue();
+
+                // When
+                writer.start();
+
+                // Then
+                // write() can block on the held lock after committing, so wait for the override, called after the commit
+                assertThat(subscriptionModel.e3Entered.await(WAIT.toSeconds(), SECONDS)).as("the write commits during the hand-over").isTrue();
+            } finally {
+                releaseLock.countDown();
+                lockHolder.join(WAIT.toMillis());
+                resumer.join(WAIT.toMillis());
+                writer.join(WAIT.toMillis());
+            }
+            resume.get(WAIT.toSeconds(), SECONDS);
+            write.get(WAIT.toSeconds(), SECONDS);
+        }
+
+        @Test
+        void held_events_reach_a_resumed_subscription_in_commit_order_before_an_event_written_after_the_resume() throws Exception {
+            // Given
+            writeE2WhileTheOverrideBlocksOnE1();
+            awaitE1Received();
+            eventStore.write("c", List.of(event("e2b")));
+            eventStore.write("d", List.of(event("last-held")));
+            subscriptionModel.pauseSubscription("s");
+            subscriptionModel.release.countDown();
+            assertThat(subscriptionModel.lastHeldDelegated.await(WAIT.toSeconds(), SECONDS)).as("the override delegates every held event").isTrue();
+            assertThat(receivedEventIds).containsExactly("e1");
+
+            // When
+            subscriptionModel.resumeSubscription("s");
+            writeE3AndAwaitIt();
+
+            // Then
+            assertThat(receivedEventIds).containsExactly("e1", "e2", "e2b", "last-held", "e3");
         }
 
         // e1 is delegated before the override blocks, so it reaches a subscription that is still running
@@ -435,20 +516,28 @@ class OverriddenAcceptRunsOutsideTheCommitLockTest {
         }
     }
 
-    // Blocks, once it has delegated e1, until the test releases it, and counts down once it has delegated e2
+    // Blocks, once it has delegated e1, until the test releases it.
+    // Counts down once it has delegated e2 or last-held, and on entry for e3.
     private static final class BlockingSubscriptionModel extends InMemorySubscriptionModel {
         private final CountDownLatch blocking = new CountDownLatch(1);
         private final CountDownLatch release = new CountDownLatch(1);
         private final CountDownLatch e2Delegated = new CountDownLatch(1);
+        private final CountDownLatch lastHeldDelegated = new CountDownLatch(1);
+        private final CountDownLatch e3Entered = new CountDownLatch(1);
 
         @Override
         public void accept(List<CloudEvent> cloudEvents) {
+            if (contains(cloudEvents, "e3")) {
+                e3Entered.countDown();
+            }
             super.accept(cloudEvents);
             if (contains(cloudEvents, "e1")) {
                 blocking.countDown();
                 await(release);
             } else if (contains(cloudEvents, "e2")) {
                 e2Delegated.countDown();
+            } else if (contains(cloudEvents, "last-held")) {
+                lastHeldDelegated.countDown();
             }
         }
     }

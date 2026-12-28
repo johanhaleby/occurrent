@@ -537,29 +537,29 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
 
     @Override
     public void start(boolean resumeSubscriptionsAutomatically) {
+        List<InMemorySubscription> handedOver;
         synchronized (lifecycle) {
             running = true;
             if (resumeSubscriptionsAutomatically) {
                 pausedSubscriptions.clear();
             }
-            handOverHeldBatches();
+            handedOver = handOverHeldBatches();
         }
+        handedOver.forEach(InMemorySubscription::admitHandedOver);
     }
 
-    // Called under the lifecycle lock, so a subscription gets its held batches before anything admitted after its resume
-    private void handOverHeldBatches() {
+    // Called under the lifecycle lock, so a subscription gets its held batches before anything admitted after its resume.
+    // It copies no event, so a write waiting on the lock waits the same however many events are held.
+    private List<InMemorySubscription> handOverHeldBatches() {
+        List<InMemorySubscription> handedOver = new ArrayList<>();
         for (InMemorySubscription subscription : List.copyOf(heldBatches.keySet())) {
             if (!isAdmitting(subscription.id())) {
                 continue;
             }
-            SortedMap<Long, List<CloudEvent>> held = heldBatches.remove(subscription);
-            subscription.offeringBegins();
-            try {
-                held.values().forEach(batch -> batch.forEach(subscription::offer));
-            } finally {
-                subscription.offeringEnded();
-            }
+            subscription.handOver(heldBatches.remove(subscription).values());
+            handedOver.add(subscription);
         }
+        return handedOver;
     }
 
     @Override
@@ -596,6 +596,8 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
 
     @Override
     public Subscription resumeSubscription(String subscriptionId) {
+        List<InMemorySubscription> handedOver;
+        InMemorySubscription resumed;
         synchronized (lifecycle) {
             requireKnown(subscriptionId);
             if (!isPaused(subscriptionId)) {
@@ -603,9 +605,11 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
             }
             running = true;
             pausedSubscriptions.remove(subscriptionId);
-            handOverHeldBatches();
-            return subscriptions.get(subscriptionId);
+            handedOver = handOverHeldBatches();
+            resumed = subscriptions.get(subscriptionId);
         }
+        handedOver.forEach(InMemorySubscription::admitHandedOver);
+        return resumed;
     }
 
     @Override
