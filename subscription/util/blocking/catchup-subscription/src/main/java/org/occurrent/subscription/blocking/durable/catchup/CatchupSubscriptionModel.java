@@ -500,6 +500,7 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
         }
         AbstractCatchupSubscriptionModel.LifecycleCall call = begun.call();
         Map<AbstractCatchupSubscriptionModel, AbstractCatchupSubscriptionModel.StartAttempt> attempts = begun.attempts();
+        startResumes.began(attempts);
         try {
             // Walking the stored positions counts as part of starting the delegate, as a child's own start does. A failure
             // of one subscription doesn't throw here, its own resume throws it. What it answers decides nothing, since a
@@ -544,7 +545,6 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
     private void resumeOnceTheLiveDelegateStarted(boolean resumeSubscriptionsAutomatically, AbstractCatchupSubscriptionModel.StartResumes startResumes,
                                                   AbstractCatchupSubscriptionModel.LifecycleCall call,
                                                   Map<AbstractCatchupSubscriptionModel, AbstractCatchupSubscriptionModel.StartAttempt> attempts, long shutdownsBegunBefore) {
-        attempts.forEach(AbstractCatchupSubscriptionModel::liveStartEnded);
         try {
             resumeAsTheStartAsked(resumeSubscriptionsAutomatically, startResumes, call, attempts, shutdownsBegunBefore);
         } finally {
@@ -563,8 +563,8 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
         // Each also when an earlier one throws, so a parked replay whose claim fails holds up no other subscription
         List<Runnable> resumes = new ArrayList<>();
         // A start(true) runs every parked replay and resumes every subscription the delegate holds paused, also those a
-        // resume from inside the delegate's start left parked, but none a pause inside the delegate's start, or a stop()
-        // or a stopReplay() since the start began, kept paused or parked
+        // resume from inside the delegate's start left parked, but none a pause, a stop() or a stopReplay() since the
+        // start began kept paused or parked
         if (resumeSubscriptionsAutomatically) {
             resumes.add(() -> AbstractCatchupSubscriptionModel.runEach(presentCatchupModels().toList(),
                     model -> model.relaunchParkedReplays(subscriptionId -> startStillResumes(attempts, subscriptionId), startResumes)));
