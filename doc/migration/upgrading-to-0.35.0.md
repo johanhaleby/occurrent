@@ -5227,8 +5227,10 @@ subscription model and forwards `listenForCatchup` to it.
   catch-up of `id` that starts, such as the replay of a `start(true)` or a `resumeSubscription(id)`, tells it after
   the listeners already told, and those are still told.
 * A listener registered while `id` doesn't run, because it was never subscribed or is stopped, paused or cancelled,
-  is told from the next catch-up of `id` instead of the listeners already told, as in 0.34.0. So code that
-  stops `id`, registers a new listener and starts `id` again doesn't have to remove the old listener.
+  is told from the next catch-up of `id` instead of the listeners already told, as in 0.34.0. `id` counts as stopped
+  or paused from the moment the stop or the pause takes effect, also while a catch-up of `id` that started before it
+  is still finishing. So code that stops `id`, registers a new listener and starts `id` again doesn't have to remove
+  the old listener.
 * The next subscribe of `id` that the model accepts tells the listeners waiting for it instead of the ones told
   before, since the subscription those were told about is gone. When no listener waits, that subscribe keeps telling
   the ones told before, so a listener registered once is still told after a cancel and a new subscribe.

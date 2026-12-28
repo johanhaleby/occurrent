@@ -2367,7 +2367,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     public boolean listenForCatchup(String subscriptionId, CatchupListener listener) {
         Objects.requireNonNull(subscriptionId, "subscriptionId cannot be null");
         Objects.requireNonNull(listener, "listener cannot be null");
-        return listenForCatchup(subscriptionId, listener, isRunning(subscriptionId));
+        // A paused id counts as not running here, also while a replay the pause held reads as running until its action
+        // returns. A stop parks every replay, and a parked replay reads as paused
+        return listenForCatchup(subscriptionId, listener, !isPaused(subscriptionId) && isRunning(subscriptionId));
     }
 
     // For a model that registers each listener on every catch-up model it holds, since only that model knows whether

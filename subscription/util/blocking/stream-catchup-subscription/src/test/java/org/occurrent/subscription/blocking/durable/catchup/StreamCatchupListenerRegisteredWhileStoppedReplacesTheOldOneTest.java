@@ -41,6 +41,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.awaitility.Awaitility.await;
 
 /**
@@ -119,6 +120,43 @@ class StreamCatchupListenerRegisteredWhileStoppedReplacesTheOldOneTest {
         assertThatTheReplayWentLiveTellingOnlyTheNewListener();
     }
 
+    @Test
+    void a_listener_registered_after_a_pause_but_before_the_action_returns_replaces_the_old_one() {
+        // Given x paused while its action still holds the first event, and the resource of the old listener closed
+        model.pauseSubscription(X);
+        oldListener.close();
+        assertThat(model.isRunning(X)).as("whether x still reads as running after the pause").isTrue();
+        assertThat(model.isPaused(X)).as("whether x reads as paused after the pause").isTrue();
+
+        // When a new listener is registered before the action returns and x is then resumed
+        model.listenForCatchup(X, newListener);
+        actionMayReturn.countDown();
+        await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> assertThat(model.isRunning(X)).as("whether x runs after the action returned").isFalse());
+
+        // Then
+        assertThatCode(() -> model.resumeSubscription(X)).as("resume of x").doesNotThrowAnyException();
+        assertThatTheReplayWentLiveTellingOnlyTheNewListener();
+    }
+
+    @Test
+    void the_end_of_a_paused_replay_tells_a_listener_registered_before_the_action_returned_nothing() {
+        // Given x paused while its action still holds the first event
+        model.pauseSubscription(X);
+        assertThat(model.isRunning(X)).as("whether x still reads as running after the pause").isTrue();
+
+        // When a new listener is registered and the action returns
+        model.listenForCatchup(X, newListener);
+        actionMayReturn.countDown();
+        await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> assertThat(model.isRunning(X)).as("whether x runs after the action returned").isFalse());
+
+        // Then
+        await().during(Duration.ofMillis(500)).atMost(Duration.ofSeconds(5)).untilAsserted(() -> {
+            assertThat(newListener.started).as("episodes the new listener saw start").isEmpty();
+            assertThat(newListener.historyRead).as("episodes whose history the new listener saw read").isEmpty();
+            assertThat(newListener.alreadyDelivered).as("replayed events the new listener was told about").isEmpty();
+        });
+    }
+
     private void assertThatTheReplayWentLiveTellingOnlyTheNewListener() {
         await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
             assertThat(newListener.historyRead).as("episodes whose history the new listener saw read").hasSize(1);
@@ -157,6 +195,7 @@ class StreamCatchupListenerRegisteredWhileStoppedReplacesTheOldOneTest {
         private final CopyOnWriteArrayList<Object> started = new CopyOnWriteArrayList<>();
         private final CopyOnWriteArrayList<Object> historyRead = new CopyOnWriteArrayList<>();
         private final CopyOnWriteArrayList<String> callsAfterClose = new CopyOnWriteArrayList<>();
+        private final CopyOnWriteArrayList<CloudEvent> alreadyDelivered = new CopyOnWriteArrayList<>();
         private volatile boolean closed;
 
         private void close() {
@@ -178,6 +217,7 @@ class StreamCatchupListenerRegisteredWhileStoppedReplacesTheOldOneTest {
         @Override
         public void alreadyDeliveredByReplay(CloudEvent event) {
             failWhenClosed("alreadyDeliveredByReplay");
+            alreadyDelivered.add(event);
         }
 
         private void failWhenClosed(String call) {

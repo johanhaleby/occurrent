@@ -59,6 +59,94 @@ class CatchupThenPushListenerRegisteredWhileStoppedReplacesTheOldOneTest {
         });
     }
 
+    @Test
+    void a_listener_registered_after_stop_but_before_the_replay_gives_up_the_id_replaces_the_old_one() throws Exception {
+        PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
+        InMemoryEventStore store = new InMemoryEventStore(feed::accept);
+        store.write("s1", List.of(event("1"), event("2"), event("3")));
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, null);
+
+        RecordingListener oldListener = new RecordingListener();
+        model.listenForCatchup("sub", oldListener);
+
+        CountDownLatch replayParked = new CountDownLatch(1);
+        CountDownLatch releaseReplay = new CountDownLatch(1);
+        List<String> handled = new CopyOnWriteArrayList<>();
+        try {
+            model.subscribe("sub", null, StartAt.subscriptionModelDefault(), ce -> {
+                handled.add(ce.getId());
+                replayParked.countDown();
+                awaitLatch(releaseReplay);
+            });
+            assertThat(replayParked.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(oldListener.calls).extracting(Call::name).containsExactly("catchupStarted");
+
+            model.stop();
+            oldListener.close();
+            assertThat(model.isRunning("sub")).isTrue();
+            RecordingListener newListener = new RecordingListener();
+            model.listenForCatchup("sub", newListener);
+            releaseReplay.countDown();
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(model.isRunning("sub")).isFalse());
+            handled.clear();
+
+            assertThatCode(() -> model.start(true)).doesNotThrowAnyException();
+
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> {
+                assertThat(model.isCatchingUp("sub")).isFalse();
+                assertThat(model.isRunning("sub")).isTrue();
+                assertThat(handled).containsExactly("1", "2", "3");
+            });
+            store.write("s2", List.of(event("4")));
+
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(handled).containsExactly("1", "2", "3", "4"));
+            List<Call> boundaries = new ArrayList<>(newListener.calls);
+            boundaries.removeIf(call -> call.name().equals("alreadyDeliveredByReplay"));
+            assertThat(boundaries).extracting(Call::name).containsExactly("catchupStarted", "historyRead");
+            assertThat(boundaries.get(1).argument()).isSameAs(boundaries.get(0).argument());
+            assertThat(oldListener.calls).isEmpty();
+        } finally {
+            releaseReplay.countDown();
+            model.shutdown();
+        }
+    }
+
+    @Test
+    void the_end_of_a_stopped_replay_tells_a_listener_registered_before_it_gave_up_the_id_nothing() throws Exception {
+        PushSubscriptionModel feed = new PushSubscriptionModel();
+        feed.liveFeedReady();
+        InMemoryEventStore store = new InMemoryEventStore(feed::accept);
+        store.write("s1", List.of(event("1"), event("2"), event("3")));
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(store, feed, null);
+
+        RecordingListener oldListener = new RecordingListener();
+        model.listenForCatchup("sub", oldListener);
+
+        CountDownLatch replayParked = new CountDownLatch(1);
+        CountDownLatch releaseReplay = new CountDownLatch(1);
+        try {
+            model.subscribe("sub", null, StartAt.subscriptionModelDefault(), ce -> {
+                replayParked.countDown();
+                awaitLatch(releaseReplay);
+            });
+            assertThat(replayParked.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(oldListener.calls).extracting(Call::name).containsExactly("catchupStarted");
+
+            model.stop();
+            assertThat(model.isRunning("sub")).isTrue();
+            RecordingListener newListener = new RecordingListener();
+            model.listenForCatchup("sub", newListener);
+            releaseReplay.countDown();
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(model.isRunning("sub")).isFalse());
+
+            assertThat(newListener.calls).isEmpty();
+        } finally {
+            releaseReplay.countDown();
+            model.shutdown();
+        }
+    }
+
     private static void assertNewListenerReplacesOldOne(Consumer<CatchupThenPushSubscriptionModel> restart) throws Exception {
         PushSubscriptionModel feed = new PushSubscriptionModel();
         feed.liveFeedReady();

@@ -753,7 +753,8 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
      * marker delivers its events the way the live feed does and sends nothing about itself, so a recording projection
      * keeps what it recorded before the restart (ADR 179). Before the next catch-up of the id replays, whether from the
      * beginning or after a marker, the listener hears {@code historyRead} for a catch-up it heard start and that a
-     * stop, a cancel or a failure cut short. A catch-up a shutdown cuts short gets no {@code historyRead}. The
+     * stop, a cancel or a failure cut short, unless a listener registered while the id didn't run is told instead from
+     * that next catch-up on. A catch-up a shutdown cuts short gets no {@code historyRead}. The
      * listener hears nothing about a catch-up that started before it was registered. The blocking push model still
      * tells its listener about every start.
      * <p>
@@ -766,7 +767,8 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     public boolean listenForCatchup(String subscriptionId, CatchupListener listener) {
         Objects.requireNonNull(subscriptionId, "subscriptionId cannot be null");
         Objects.requireNonNull(listener, "listener cannot be null");
-        catchupListeners.add(subscriptionId, listener, isRunning(subscriptionId));
+        // A stopped or paused id counts as not running here, also while a replay from before the stop or the pause holds it
+        catchupListeners.add(subscriptionId, listener, !stopped && !isPaused(subscriptionId) && isRunning(subscriptionId));
         return true;
     }
 
@@ -1034,7 +1036,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     // Called only under this model's monitor, by an attempt that owns the id
     private void endUnfinishedEpisode(String subscriptionId) {
         Sinks.One<Boolean> unfinished = episodesReadingHistory.remove(subscriptionId);
-        CatchupListener listener = catchupListeners.get(subscriptionId);
+        CatchupListener listener = catchupListeners.getUnlessReplaced(subscriptionId);
         if (unfinished != null && listener != null) {
             listener.historyRead(unfinished);
         }

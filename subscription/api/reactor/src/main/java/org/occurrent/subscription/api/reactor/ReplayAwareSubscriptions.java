@@ -63,8 +63,9 @@ public interface ReplayAwareSubscriptions extends SubscriptionModelCapability {
      * cancel and a new subscribe.
      * <p>
      * A listener registered while the id doesn't run, because it was never subscribed or is stopped, paused or
-     * cancelled, is told from the id's next catch-up start instead of the listeners already told, as in 0.34.0. So a
-     * caller that stops the id, registers a new listener and starts the id again doesn't have to remove
+     * cancelled, is told from the id's next catch-up start instead of the listeners already told, as in 0.34.0. The id
+     * counts as stopped or paused from the moment the stop or the pause takes effect, also while a catch-up of the id
+     * that started before it is still finishing. So a caller that stops the id, registers a new listener and starts the id again doesn't have to remove
      * the old listener first. A listener registered while the id runs never replaces the ones already told. A catch-up
      * start other than an accepted subscribe, such as the replay of a start or a resume, tells it after them, and those
      * stay told. Listeners are told in the order they were registered. A listener whose subscribe is refused because

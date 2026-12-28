@@ -48,8 +48,9 @@ public final class CatchupListeners {
 
     /**
      * Adds {@code listener} to wait for the next subscribe of {@code subscriptionId} the model accepts or the id's next
-     * catch-up start. Pass whether the model runs the id right now, as its {@code isRunning(subscriptionId)} answers.
-     * The listener waits after those already waiting, once, compared by identity. Added while the id doesn't run, the
+     * catch-up start. Pass {@code false} once a stop or a pause of the id has taken effect, also while a catch-up of the
+     * id that started before it is still finishing, and otherwise whether the model runs the id, as its
+     * {@code isRunning(subscriptionId)} answers. The listener waits after those already waiting, once, compared by identity. Added while the id doesn't run, the
      * waiting listeners are told from the id's next catch-up start instead of those told before.
      */
     public void add(String subscriptionId, CatchupListener listener, boolean idRunning) {
@@ -102,14 +103,28 @@ public final class CatchupListeners {
      */
     public @Nullable CatchupListener get(String subscriptionId) {
         Registered registered = byId.get(subscriptionId);
-        if (registered == null || registered.told.isEmpty()) {
-            return null;
-        }
-        return registered.told.size() == 1 ? registered.told.get(0) : new AllOf(registered.told);
+        return registered == null ? null : toldOf(registered.told);
+    }
+
+    /**
+     * The listener to tell the end of a catch-up of {@code subscriptionId} that started before the one now starting,
+     * or {@code null} when none is told. Also {@code null} when a listener waits that was added while the id didn't
+     * run, since the listeners told so far are told nothing more once the next catch-up starts.
+     */
+    public @Nullable CatchupListener getUnlessReplaced(String subscriptionId) {
+        Registered registered = byId.get(subscriptionId);
+        return registered == null || !registered.replacing.isEmpty() ? null : toldOf(registered.told);
     }
 
     public void clear() {
         byId.clear();
+    }
+
+    private static @Nullable CatchupListener toldOf(List<CatchupListener> told) {
+        if (told.isEmpty()) {
+            return null;
+        }
+        return told.size() == 1 ? told.get(0) : new AllOf(told);
     }
 
     private static boolean contains(List<CatchupListener> listeners, CatchupListener listener) {

@@ -1142,7 +1142,8 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     public boolean listenForCatchup(String subscriptionId, CatchupListener listener) {
         Objects.requireNonNull(subscriptionId, "subscriptionId cannot be null");
         Objects.requireNonNull(listener, "listener cannot be null");
-        catchupListeners.add(subscriptionId, listener, isRunning(subscriptionId));
+        // A stopped or paused id counts as not running here, also while a replay from before the stop or the pause holds it
+        catchupListeners.add(subscriptionId, listener, !stopped && !isPaused(subscriptionId) && isRunning(subscriptionId));
         return true;
     }
 
