@@ -117,7 +117,12 @@ public final class RabbitMqConfirmPublisher implements AutoCloseable {
         }
     }
 
-    record RetryableParkFailure(RuntimeException cause, boolean nacked) {
+    /**
+     * Describes a park that failed and that the source can try again. {@code nacked} means RabbitMQ refused the copy.
+     * {@code mayBeParked} means the copy was sent but its confirm never came, so the broker may hold it and a retry
+     * can park a second copy.
+     */
+    record RetryableParkFailure(RuntimeException cause, boolean nacked, boolean mayBeParked) {
     }
 
     public RabbitMqConfirmPublisher(Connection connection, Duration acknowledgementTimeout) {
@@ -198,7 +203,11 @@ public final class RabbitMqConfirmPublisher implements AutoCloseable {
 
     /**
      * Publishes a parking copy. Returns {@code null} once RabbitMQ confirms and routes the copy.
-     * Returns a failure when the source can retry the park. The source treats an exception as an unknown outcome.
+     * Returns a failure when the source can retry the park, with {@code mayBeParked} set when the copy was sent and
+     * its confirm never came. That covers a confirm timeout, a channel or connection shutdown and an I/O failure
+     * while sending. Throws when the client fails on its own side during or after the send, such as a
+     * {@code MetricsCollector} hook that throws, or when the thread is interrupted. The source treats a thrown
+     * exception as an unknown outcome.
      */
     public @Nullable RetryableParkFailure publishForParking(String exchange, String routingKey, BasicProperties properties, byte[] body) {
         // basic.return carries no delivery tag, so this internal token is the only way to tell which publish a
@@ -210,7 +219,7 @@ public final class RabbitMqConfirmPublisher implements AutoCloseable {
             if (closed) {
                 // Replacing the closed channel would open one that nothing ever closes
                 return new RetryableParkFailure(new RabbitMqPublishException("Cannot publish to exchange \"" + exchange +
-                        "\" with routing key \"" + routingKey + "\", this publisher is closed"), false);
+                        "\" with routing key \"" + routingKey + "\", this publisher is closed"), false, false);
             }
             // Nothing is sent before basicPublish, so an exception in this block is safe to retry
             BasicProperties correlated;
@@ -221,9 +230,9 @@ public final class RabbitMqConfirmPublisher implements AutoCloseable {
                 }
                 correlated = encodeBeforePublishing(exchange, routingKey, properties, token, body);
             } catch (IOException e) {
-                return new RetryableParkFailure(publishException(exchange, routingKey, e), false);
+                return new RetryableParkFailure(publishException(exchange, routingKey, e), false, false);
             } catch (RuntimeException e) {
-                return new RetryableParkFailure(e, false);
+                return new RetryableParkFailure(e, false, false);
             }
             try {
                 channel.basicPublish(exchange, routingKey, true, correlated, body);
@@ -241,14 +250,15 @@ public final class RabbitMqConfirmPublisher implements AutoCloseable {
             boolean acknowledged = channel.waitForConfirms(acknowledgementTimeout.toMillis());
             if (!acknowledged) {
                 return new RetryableParkFailure(new NackedException("Broker sent a negative acknowledgement for a publish to exchange \"" +
-                        exchange + "\" with routing key \"" + routingKey + "\""), true);
+                        exchange + "\" with routing key \"" + routingKey + "\""), true, false);
             }
             if (returnedTokens.remove(token)) {
-                return new RetryableParkFailure(new RabbitMqUnroutableEventException(exchange, routingKey), false);
+                return new RetryableParkFailure(new RabbitMqUnroutableEventException(exchange, routingKey), false, false);
             }
             return null;
         } catch (IOException e) {
-            throw publishException(exchange, routingKey, e);
+            // The write failed partway, so the copy may have reached the broker. Retired by the send catch above.
+            return new RetryableParkFailure(publishException(exchange, routingKey, e), false, true);
         } catch (ShutdownSignalException e) {
             // A dropped connection or channel surfaces here as an unchecked ShutdownSignalException, not as an
             // IOException, so it needs its own catch to reach the caller at all. The RabbitMQ client leaves this
@@ -264,11 +274,11 @@ public final class RabbitMqConfirmPublisher implements AutoCloseable {
             RabbitMqPublishException shutdownException = new RabbitMqPublishException("Channel or connection shut down while publishing to exchange \"" +
                     exchange + "\" with routing key \"" + routingKey + "\"", e);
             retireChannelPreserving(shutdownException);
-            throw shutdownException;
+            return new RetryableParkFailure(shutdownException, false, true);
         } catch (TimeoutException e) {
             RabbitMqPublishTimeoutException timeoutException = new RabbitMqPublishTimeoutException(acknowledgementTimeout, e);
             retireChannelPreserving(timeoutException);
-            throw timeoutException;
+            return new RetryableParkFailure(timeoutException, false, true);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             // The unconfirmed publish is abandoned here too, exactly as it is on a confirm-wait timeout, so a later
