@@ -214,13 +214,9 @@ import static java.util.Objects.requireNonNull;
  * destination and doesn't offer the delivery to the feed. Later deliveries wait behind it. Once a park succeeds, the
  * source acknowledges the original without applying it, so applying it takes a replay from the parking destination.
  * The parking destination gets each failed delivery at least once, since a publish that was nacked may already have
- * reached some of the queues bound there, and one whose confirm never came may already be parked. A parked copy keeps
- * the headers of the original message. When a parked copy has non-empty {@code cloudEvents_id} and
- * {@code cloudEvents_source} headers, a consumer of the parking destination can drop its extra copies by those two
- * headers. For any other copy, the consumer needs a stable identity from the message's own wire format. It must never
- * use a missing or empty value as a key. Dropping extra copies is not enough to make a replay safe, because the
- * original can also have been applied, by this source or by another consumer, so a replay is safe only when applying
- * an event twice is safe.
+ * reached some of the queues bound there, and one whose confirm never came may already be parked. The original can
+ * also have been applied, by this source or by another consumer, so a replay is safe only when applying an event
+ * twice is safe.
  * <p>
  * <strong>Stop before the delivery limit.</strong> A quorum queue counts each return of a delivery in its
  * {@code x-delivery-count} header and deletes or dead-letters it once the count passes the queue's delivery limit. When
@@ -1310,10 +1306,7 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
          * acknowledgement (nack) can still put a copy in some of them, and each new attempt can add one more.
          * <p>
          * The parking destination gets each failed delivery at least once. A park whose confirm never came is tried
-         * again, and the copy it sent may already be parked. When a parked copy has non-empty {@code cloudEvents_id} and
-         * {@code cloudEvents_source} headers, a consumer of the parking destination can drop its extra copies by those
-         * two headers. For any other copy, the consumer needs a stable identity from the message's own wire format. It
-         * must never use a missing or empty value as a key.
+         * again, and the copy it sent may already be parked.
          */
         public Builder<E> parkingDestination(RabbitMqDestination parkingDestination) {
             this.parkingDestination = requireNonNull(parkingDestination, "parkingDestination cannot be null");
