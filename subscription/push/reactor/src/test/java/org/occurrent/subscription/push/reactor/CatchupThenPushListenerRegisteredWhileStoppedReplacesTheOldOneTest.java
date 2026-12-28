@@ -187,6 +187,51 @@ class CatchupThenPushListenerRegisteredWhileStoppedReplacesTheOldOneTest {
     }
 
     @Test
+    void a_restart_that_resumes_after_a_marker_completes_when_the_history_read_of_the_old_listener_throws_after_a_new_one_is_registered_while_stopped() throws Exception {
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
+        InMemoryReactivePositionOrderedReader reader = readerWithHistory();
+        InMemoryCheckpointStorage storage = new InMemoryCheckpointStorage();
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, storage);
+        RecordingListener oldListener = new RecordingListener();
+        model.listenForCatchup("sub", oldListener);
+
+        CountDownLatch replayParked = new CountDownLatch(1);
+        CountDownLatch releaseReplay = new CountDownLatch(1);
+        List<String> handled = new CopyOnWriteArrayList<>();
+        try {
+            subscribeParking(model, handled, replayParked, releaseReplay);
+            assertThat(replayParked.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(oldListener.calls).extracting(Call::name).containsExactly("catchupStarted");
+
+            model.stop();
+            releaseReplay.countDown();
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(model.isCatchingUp("sub")).isFalse());
+            oldListener.close();
+            RecordingListener newListener = new RecordingListener();
+            model.listenForCatchup("sub", newListener);
+            storage.save("sub", GlobalCheckpoint.of(1)).block(Duration.ofSeconds(5));
+            handled.clear();
+            assertThatCode(() -> model.start(true)).doesNotThrowAnyException();
+
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> {
+                assertThat(model.isCatchingUp("sub")).as("catching up").isFalse();
+                assertThat(model.isRunning("sub")).as("running").isTrue();
+                assertThat(handled).containsExactly("2", "3");
+            });
+            assertThat(oldListener.calls).extracting(Call::name).containsExactly("historyRead");
+
+            reader.append(List.of(event("4")));
+            feed.accept(event("4")).block(Duration.ofSeconds(5));
+
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(handled).containsExactly("2", "3", "4"));
+            assertThat(newListener.calls).isEmpty();
+        } finally {
+            releaseReplay.countDown();
+            model.shutdown();
+        }
+    }
+
+    @Test
     void every_listener_of_the_stopped_replay_hears_its_history_read_when_a_new_listener_and_one_of_them_are_registered_while_stopped() throws Exception {
         PushSubscriptionModel feed = ReadyFeeds.pushModel();
         InMemoryReactivePositionOrderedReader reader = readerWithHistory();

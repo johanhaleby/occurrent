@@ -1040,7 +1040,13 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     private void endUnfinishedEpisode(String subscriptionId, @Nullable CatchupListener listener) {
         Sinks.One<Boolean> unfinished = episodesReadingHistory.remove(subscriptionId);
         if (unfinished != null && listener != null) {
-            listener.historyRead(unfinished);
+            try {
+                listener.historyRead(unfinished);
+            } catch (RuntimeException e) {
+                // historyRead must not throw, and a listener that does anyway must not stop this catch-up, which may
+                // be delivering to a listener registered in its place
+                log.warn("Could not end the history read of the listener of subscription {}, so the catch-up goes on", subscriptionId, e);
+            }
         }
     }
 
