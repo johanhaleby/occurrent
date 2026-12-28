@@ -231,8 +231,9 @@ public final class DomainEventFeed<E> {
     /**
      * Records that whatever feeds this feed is in place, so every event published from now on reaches it. Occurrent
      * ships no reactor source, so the feeder you write yourself, such as a broker listener or an HTTP endpoint, calls
-     * it once, as soon as it is ready to receive events. It can come before or after {@link #register}. Calling it
-     * again does nothing, until a catch-up has been let through to read the store.
+     * it once, as soon as it is ready to receive events. That feeder must also deliver again what was published while
+     * the feed was down, as the {@link CatchupProjectionFeed} class javadoc explains. The call can come before or after
+     * {@link #register}. Calling it again does nothing, until a catch-up has been let through to read the store.
      * <p>
      * {@link #catchUpAll()} and {@link #catchUp(String)} don't read the store until this call, so a feeder that
      * becomes ready after the catch-up was asked for, while it is still waiting, still gets every event the replay

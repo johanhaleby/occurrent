@@ -6678,6 +6678,8 @@ In 0.35.0 the listener gets one commit at a time, in the order the commits were 
 | Made by the listener, on the same store | Calls the listener again before the outer call returns | Returns at once. The listener gets its events after the outer call has returned |
 | One of the two above, with a listener that throws for its events | The write throws | The write returns. The store logs the exception at `ERROR` and goes on with the next commit |
 
+An `InMemorySubscriptionModel` you pass to the store itself, as in `new InMemoryEventStore(model)`, is called while the store commits, on the writing thread and in commit order. Every write to that store returns only once the model has admitted its events, as in 0.34.0, and the writer gets what the model throws. Pausing a subscription after a write returned doesn't keep that write's events from it. Passed as `model::accept`, or inside a lambda, the model is called like any other listener, and a write can return before the model has admitted its events. A subclass that overrides `accept` is called like any other listener too. When the override calls `super.accept` with the list it was given, on the thread the store calls it on, the events go to the subscriptions that weren't paused when the write was committed, so a pause after the write doesn't keep them from a subscription.
+
 `InMemorySubscriptionModel` now runs each subscription's filter on that subscription's own thread, so a filter that blocks holds up only its own subscription. While a subscription holds an event whose action failed, the filter still runs on the events written meanwhile, and only those it accepts wait behind the held event. A filter that keeps throwing is called once less than in 0.34.0, since the writing thread no longer makes the first call.
 
 What to do:
@@ -6685,6 +6687,7 @@ What to do:
 1. Replace a check that expects a handler's effect as soon as a write returns with a wait, for example with Awaitility, when other threads write at the same time or the write comes from a handler.
 2. Look for a handler exception of such a write in the log. The write that made the commit doesn't throw it.
 3. Make a handler that depends on the writing thread, for example through a `ThreadLocal` or a transaction bound to that thread, get what it needs from the event.
+4. Pass an `InMemorySubscriptionModel` to the store itself, not as `model::accept`, so that a pause after a write returned can't take that write's events from a subscription.
 
 ## A blocking catch-up waits for its live feed before it replays
 
@@ -7145,14 +7148,14 @@ Both RabbitMQ sources hand no later delivery from a queue to the model or the fe
 A delivery is held when:
 
 * it fails under `DeliveryFailurePolicy.REDELIVER`
-* parking it under `DeliveryFailurePolicy.PARK` fails and no copy was parked, or RabbitMQ refuses the copy with a negative acknowledgement (nack)
+* parking it under `DeliveryFailurePolicy.PARK` fails and no copy was parked, RabbitMQ refuses the copy with a negative acknowledgement (nack), or the copy was sent and its confirm never came
 * the model or the feed answers `DEFERRED` or `UNAVAILABLE`
 
-The source retries a held delivery on each poll, once per second by default, without a negative acknowledgement, so a local attempt doesn't count toward RabbitMQ's delivery limit. Under `REDELIVER`, and after `DEFERRED` or `UNAVAILABLE`, the retry offers the delivery to the model or the feed again. In 0.34.0 a failed delivery under `REDELIVER` and a `DEFERRED` one went back to the queue on the next poll. A park that fails with an unknown outcome, a publish that timed out say, stops the source, since a retry could park a second copy.
+The source retries a held delivery on each poll, once per second by default, without a negative acknowledgement, so a local attempt doesn't count toward RabbitMQ's delivery limit. Under `REDELIVER`, and after `DEFERRED` or `UNAVAILABLE`, the retry offers the delivery to the model or the feed again. In 0.34.0 a failed delivery under `REDELIVER` and a `DEFERRED` one went back to the queue on the next poll. A park whose confirm never came, because the wait timed out, the channel or the connection shut down, or the send failed, is retried the same way, even though the copy may already be parked. A park that fails in the RabbitMQ client itself after the copy may have been sent, such as a `MetricsCollector` that throws, stops the source, since every retry could park another copy.
 
-When a park leaves no copy, or RabbitMQ refuses the copy with a nack, each retry only publishes to the parking destination again, and the model or the feed doesn't get the delivery. A projection that failed on a temporary error therefore doesn't run again while the source retries the park, even if the error clears, and the delivery and everything behind it wait. Once a park succeeds, the source acknowledges the original without applying it. Restoring the parking route can let the queue continue, but to apply that event you have to replay it from the parking destination, and Occurrent has no tool for that.
+When a park leaves no copy, RabbitMQ refuses the copy with a nack, or the confirm never came, each retry only publishes to the parking destination again, and the model or the feed doesn't get the delivery. A projection that failed on a temporary error therefore doesn't run again while the source retries the park, even if the error clears, and the delivery and everything behind it wait. Once a park succeeds, the source acknowledges the original without applying it. Restoring the parking route can let the queue continue, but to apply that event you have to replay it from the parking destination, and Occurrent has no tool for that.
 
-A publish that was nacked may already have reached some of the bound queues. Deduplicating the parked copies is not enough, because the original can also have been applied, by this source or by another consumer, so a replay is safe only when applying an event twice is safe.
+A publish that was nacked may already have reached some of the bound queues, and one whose confirm never came may already be parked, so once a park succeeds, the parking destination can hold more than one copy of the delivery. Until a park succeeds, the parking destination can still hold copies and the original can remain on the source queue, so a recovery checks both. The original can also have been applied, by this source or by another consumer, so a replay from the parking destination is safe only when applying an event twice is safe.
 
 The source holds a delivery until `localRetryWindow(Duration)` on the builder has passed since it arrived, 15 minutes by default. Then it cancels its consumer, waits until the client reports the cancel, returns the held delivery and every delivery behind it with a negative acknowledgement and requeue, in the order they arrived, and registers a new consumer. That return counts once toward the delivery limit of every delivery it returns.
 

@@ -110,7 +110,7 @@ class SagaStoreDroppingAQuarantineFieldTest {
     private final FieldDroppingStore store = new FieldDroppingStore(new InMemorySagaStateStore<>());
     private final SagaExecution<OrderEvent, Order, Object> execution =
             new SagaExecution<>("orders", saga(), store, dispatched::add, converter, CONFIG, now::get);
-    private final SagaSubscription subscription = new SagaSubscription(new NoSubscription(), Executors.newSingleThreadExecutor(), SagaInstances.of(store), null, null, null, execution::release);
+    private final SagaSubscription subscription = new SagaSubscription(new NoSubscription(), Executors.newSingleThreadExecutor(), Executors.newSingleThreadExecutor(), SagaInstances.of(store), null, null, null, execution::release);
 
     private ListAppender<ILoggingEvent> appender;
     private Logger executionLog;

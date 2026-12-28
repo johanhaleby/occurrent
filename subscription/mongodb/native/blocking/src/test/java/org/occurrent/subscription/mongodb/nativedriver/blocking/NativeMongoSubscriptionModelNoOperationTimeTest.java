@@ -2124,9 +2124,9 @@ class NativeMongoSubscriptionModelNoOperationTimeTest {
         }
     }
 
-    // Holds the thread that reads the first change stream right after the read returned, so a test can act before that
-    // thread reports that the subscription started. Counts down ended when that thread closes its cursor the second time,
-    // which it does last when it stops, after a pause closed it first
+    // Holds the thread that reads the first change stream opened after this holder was installed, right after the read
+    // returned, so a test can act before that thread reports that the subscription started. Counts down ended when that
+    // thread closes its cursor the second time, which it does last when it stops, after a pause closed it first
     private static final class HoldsTheFirstReply {
         final CountDownLatch replied = new CountDownLatch(1);
         final CountDownLatch release = new CountDownLatch(1);
@@ -2363,12 +2363,13 @@ class NativeMongoSubscriptionModelNoOperationTimeTest {
     @SuppressWarnings("unchecked")
     private MongoChangeStreamCursor<ChangeStreamDocument<Document>> losingItsHistoryWhenAsked(MongoChangeStreamCursor<ChangeStreamDocument<Document>> real) {
         MongoChangeStreamCursor<ChangeStreamDocument<Document>> cursor = mock(MongoChangeStreamCursor.class, delegatesTo(real));
+        // Read once at open, so a run already reading cannot claim a holder installed later
+        HoldsTheFirstReply holding = holdsTheFirstReply.get();
         doAnswer(invocation -> {
             if (historyLost.compareAndSet(true, false)) {
                 throw historyLostError();
             }
             ChangeStreamDocument<Document> read = real.tryNext();
-            HoldsTheFirstReply holding = holdsTheFirstReply.get();
             if (holding != null) {
                 holding.holdAfterTheRead(invocation.getMock());
             }
@@ -2376,7 +2377,6 @@ class NativeMongoSubscriptionModelNoOperationTimeTest {
         }).when(cursor).tryNext();
         doAnswer(invocation -> {
             real.close();
-            HoldsTheFirstReply holding = holdsTheFirstReply.get();
             if (holding != null) {
                 holding.closed(invocation.getMock());
             }

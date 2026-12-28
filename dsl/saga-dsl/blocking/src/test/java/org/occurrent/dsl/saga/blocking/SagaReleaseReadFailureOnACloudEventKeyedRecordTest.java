@@ -160,7 +160,7 @@ class SagaReleaseReadFailureOnACloudEventKeyedRecordTest {
 
     private void pollAfterTheInterval() {
         now.set(now.get().plus(CONFIG.timerPollInterval()).plusMillis(1));
-        execution.pollTimers();
+        execution.pollReleases();
     }
 
     private String evidence(@Nullable ReleaseResult result, @Nullable Throwable thrown) {
@@ -179,7 +179,7 @@ class SagaReleaseReadFailureOnACloudEventKeyedRecordTest {
         SagaEnvelope<Order> afterFirstPoll = instance();
         String pollEvidence = evidence(null, null);
         now.set(now.get().plus(BUDGET));
-        Throwable thrownByLastPoll = catchThrowable(execution::pollTimers);
+        Throwable thrownByLastPoll = catchThrowable(execution::pollReleases);
 
         SagaEnvelope<Order> after = instance();
         String evidence = evidence(null, thrownByLastPoll);

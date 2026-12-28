@@ -40,7 +40,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
+import java.time.Duration;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLong;
@@ -71,6 +73,13 @@ import java.util.function.LongConsumer;
  * at-least-once, so folding the same event twice must give the same result as folding it once. Once the feed is
  * live, a call errors when the live events taken in and not yet folded, the one being folded included, reach
  * {@link CatchupThenLiveOptions#maxBufferedEvents()}.
+ * <p>
+ * A catch-up that resumes after a stored marker replays only the events at positions above it. When an earlier catch-up
+ * reads the head of the store, an append that has reserved a position at or below that head can still be in flight. If
+ * that append commits after the earlier catch-up's replay has read the store, no restart that resumes after the marker
+ * returns its events, and they reach the feed only through the feeder. So the feeder must deliver again what was published while the feed was down,
+ * as a broker queue that keeps an offline consumer's backlog does. See the "Why H is safe to resume after" section of
+ * <a href="https://github.com/johanhaleby/occurrent/blob/main/doc/architecture/decisions/0179-a-catch-up-marker-means-done-on-blocking-and-a-resume-position-on-reactor.md">ADR 179</a>.
  * <p>
  * A listener whose {@link Mono} errors, or completes with {@link RoutingOutcome#DEFERRED}, does not acknowledge the
  * message and has the broker deliver it again, as {@link RoutingOutcome.Disposition#HOLD} describes. Not acknowledging
@@ -474,7 +483,10 @@ public final class CatchupProjectionFeed<E> {
 
             @Override
             public Mono<Boolean> isAlreadyCaughtUp() {
-                return readReplayStart().doOnNext(read -> start = read).thenReturn(false);
+                return readReplayStart(() -> stops.get() == stopsWhenAsked).map(read -> {
+                    start = read;
+                    return false;
+                });
             }
 
             @Override
@@ -598,7 +610,10 @@ public final class CatchupProjectionFeed<E> {
      * not notice a stop, and finishes as if there had been none, so the feed goes live. That is a {@link #goLive()},
      * even one called before the stop and waiting for the stopped replay, one whose history is empty, one that finds
      * no event after its stored marker, and one whose replay has handed its last event to the view, for example while
-     * a view that buffers during a replay writes that buffer in {@code replayCompleted()}.
+     * a view that buffers during a replay writes that buffer in {@code replayCompleted()}. A catch-up reads its marker
+     * only once the marker writes queued before it have ended, such as an earlier catch-up's confirmation, and a stop
+     * made after its {@link #catchUp()} call ends that wait with no replay and no marker, the same as the wait for
+     * {@link #liveFeedReady()}.
      * <p>
      * What a stop the replay notices does with the live events depends on where the feed stood when the replay started.
      * One that had not gone live drains nothing and does not go live, and the {@link Mono} {@link #acceptAndWait(Object)}
@@ -638,7 +653,8 @@ public final class CatchupProjectionFeed<E> {
     /**
      * Records that whatever feeds this feed is in place, so every event published from now on reaches it. A feeder you
      * write yourself, such as a broker listener or an HTTP endpoint, calls it once, as soon as it is ready to receive
-     * events. Calling it again does nothing, until a {@link #catchUp()} has been let through to read the store. From
+     * events. It must also deliver again what was published while the feed was down, as the class javadoc explains.
+     * Calling this method again does nothing, until a {@link #catchUp()} has been let through to read the store. From
      * then on every call throws an {@link IllegalStateException}, because an event stored after that read and fed only
      * by the feeder making the call would reach neither the catch-up nor this feed. So every feeder makes its call
      * before the catch-up starts. A feed that a {@link DomainEventFeed} registers shares that
@@ -683,17 +699,40 @@ public final class CatchupProjectionFeed<E> {
         return Objects.requireNonNull(eventId.apply(event), "The eventId function returned null; every domain event must have a stable non-null id for de-duplication.");
     }
 
-    private Mono<ReplayStart> readReplayStart() {
+    // Empty, with nothing read, when a stop ends the wait for the marker operations queued before the read
+    private Mono<ReplayStart> readReplayStart(BooleanSupplier notStopped) {
         if (catchupMarker == null) {
             return Mono.just(ReplayStart.FROM_BEGINNING_UNMARKED);
         }
         // An unconfirmed marker reads as none, so a catch-up whose held live events were not all delivered replays from
         // the beginning
-        return catchupMarker.read(id)
+        return afterTheMarkerOperationsQueuedSoFar(notStopped, catchupMarker.read(id)
                 .map(stored -> CatchupMarkers.isUnconfirmed(stored) ? Optional.<Long>empty() : Optional.of(CatchupMarkers.positionOf(id, stored)))
                 .defaultIfEmpty(Optional.empty())
                 .flatMap(storedPosition -> reader.currentPosition()
-                        .map(head -> new ReplayStart(storedPosition.orElse(null), head)));
+                        .map(head -> new ReplayStart(storedPosition.orElse(null), head))));
+    }
+
+    // Reads once every marker operation queued before the read has ended, so a confirm still saving is read as
+    // confirmed and not as the unconfirmed marker before it. Not queued itself, so no marker operation waits for a read.
+    // Completes empty without reading once notStopped answers false, asked every LiveFeedFence.CHECK_INTERVAL_MILLIS
+    // while it waits. The queued operations run on either way, since this only subscribes to the cached last one.
+    private <T> Mono<T> afterTheMarkerOperationsQueuedSoFar(BooleanSupplier notStopped, Mono<T> read) {
+        return Mono.defer(() -> {
+            Mono<Void> queued;
+            synchronized (markerOperationLock) {
+                queued = lastMarkerOperation;
+            }
+            Mono<Boolean> ended = queued.onErrorResume(__ -> Mono.empty()).thenReturn(true);
+            Mono<Boolean> stopped = Flux.interval(Duration.ZERO, Duration.ofMillis(LiveFeedFence.CHECK_INTERVAL_MILLIS))
+                    .filter(tick -> !notStopped.getAsBoolean())
+                    .next()
+                    .publishOn(Schedulers.boundedElastic())
+                    .thenReturn(false);
+            return Mono.firstWithValue(ended, stopped)
+                    .filter(endedFirst -> endedFirst)
+                    .flatMap(__ -> read);
+        });
     }
 
     // Stores the head read before the replay, not the head now (ADR 179). Stores it unconfirmed, which a catch-up reads

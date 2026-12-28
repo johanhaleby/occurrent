@@ -500,6 +500,7 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
         }
         AbstractCatchupSubscriptionModel.LifecycleCall call = begun.call();
         Map<AbstractCatchupSubscriptionModel, AbstractCatchupSubscriptionModel.StartAttempt> attempts = begun.attempts();
+        startResumes.began(attempts);
         try {
             // Walking the stored positions counts as part of starting the delegate, as a child's own start does. A failure
             // of one subscription doesn't throw here, its own resume throws it. What it answers decides nothing, since a
@@ -544,7 +545,6 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
     private void resumeOnceTheLiveDelegateStarted(boolean resumeSubscriptionsAutomatically, AbstractCatchupSubscriptionModel.StartResumes startResumes,
                                                   AbstractCatchupSubscriptionModel.LifecycleCall call,
                                                   Map<AbstractCatchupSubscriptionModel, AbstractCatchupSubscriptionModel.StartAttempt> attempts, long shutdownsBegunBefore) {
-        attempts.forEach(AbstractCatchupSubscriptionModel::liveStartEnded);
         try {
             resumeAsTheStartAsked(resumeSubscriptionsAutomatically, startResumes, call, attempts, shutdownsBegunBefore);
         } finally {
@@ -563,8 +563,8 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
         // Each also when an earlier one throws, so a parked replay whose claim fails holds up no other subscription
         List<Runnable> resumes = new ArrayList<>();
         // A start(true) runs every parked replay and resumes every subscription the delegate holds paused, also those a
-        // resume from inside the delegate's start left parked, but none a pause inside the delegate's start, or a stop()
-        // or a stopReplay() since the start began, kept paused or parked
+        // resume from inside the delegate's start left parked, but none a pause, a stop() or a stopReplay() since the
+        // start began kept paused or parked
         if (resumeSubscriptionsAutomatically) {
             resumes.add(() -> AbstractCatchupSubscriptionModel.runEach(presentCatchupModels().toList(),
                     model -> model.relaunchParkedReplays(subscriptionId -> startStillResumes(attempts, subscriptionId), startResumes)));
@@ -750,20 +750,24 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
     // Reads no storage, see AbstractCatchupSubscriptionModel.ResumeRead
     private @Nullable Subscription resumeAlone(String subscriptionId, AbstractCatchupSubscriptionModel.ResumeRead read) {
         anyCatchupModel().refuseWhileAStartOwesTheResume(subscriptionId);
-        return resumeAlone(subscriptionId, read, true, null, false);
+        return resumeAlone(subscriptionId, read, true, null, null);
     }
 
     private @Nullable Subscription resumeFromStart(String subscriptionId, AbstractCatchupSubscriptionModel.ResumeRead read, boolean mayStart,
-                                                   AbstractCatchupSubscriptionModel.@Nullable OwedResume owed) {
-        return resumeAlone(subscriptionId, read, mayStart, owed, true);
+                                                   AbstractCatchupSubscriptionModel.@Nullable OwedResume owed,
+                                                   Map<AbstractCatchupSubscriptionModel, Long> pausesAsTheStartBegan) {
+        return resumeAlone(subscriptionId, read, mayStart, owed, pausesAsTheStartBegan);
     }
 
     // With mayStart false a stopped child stays stopped, so a replay this starts parks itself. With owed set, see
     // AbstractCatchupSubscriptionModel.ResumeAlone. Changes nothing when, by the time it holds the claim, a shutdown() is
     // under way or has begun since this resume began, since the wait for the claim counts as a wait for one subscription,
-    // and a shutdown() can shut the delegate down meanwhile without the lock
+    // and a shutdown() can shut the delegate down meanwhile without the lock. pausesAsTheStartBegan is null unless a
+    // start(..) resumes
     private @Nullable Subscription resumeAlone(String subscriptionId, AbstractCatchupSubscriptionModel.ResumeRead read, boolean mayStart,
-                                               AbstractCatchupSubscriptionModel.@Nullable OwedResume owed, boolean fromStart) {
+                                               AbstractCatchupSubscriptionModel.@Nullable OwedResume owed,
+                                               @Nullable Map<AbstractCatchupSubscriptionModel, Long> pausesAsTheStartBegan) {
+        boolean fromStart = pausesAsTheStartBegan != null;
         if (owed != null && !owed.stillOwed(anyCatchupModel())) {
             return null;
         }
@@ -787,7 +791,8 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
                     : anyCatchupModel().claim(subscriptionId, whatChanged,
                     () -> !startedSoFar && startsAsTheResumeGivesUp(subscriptionId, mayStart, shutdownsBegunBefore) ? AbstractCatchupSubscriptionModel.STARTED_BUT_NOT_RESUMED : whatChanged)) {
                 // Asked again under the claim, which a pause or a cancel that takes the resume off holds
-                if (anyCatchupModel().shutDownSince(this, shutdownsBegunBefore) || owed != null && !owed.stillOwed(anyCatchupModel())) {
+                if (anyCatchupModel().shutDownSince(this, shutdownsBegunBefore) || owed != null && !owed.stillOwed(anyCatchupModel())
+                        || pausesAsTheStartBegan != null && AbstractCatchupSubscriptionModel.pausedSinceTheStartBegan(pausesAsTheStartBegan, subscriptionId)) {
                     return null;
                 }
                 presentCatchupModels().forEach(model -> model.forgetThePause(subscriptionId));
