@@ -48,6 +48,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
@@ -126,16 +127,46 @@ class RabbitMqDeliveryFailureActionTest {
                         .doesNotContain("Holding", "try again", "next poll")));
     }
 
+    @Test
+    void apply_returns_FAILED_without_acknowledging_when_the_parking_confirm_is_lost_after_the_copy_was_sent() throws Exception {
+        // Given
+        Channel consumeChannel = mock(Channel.class);
+        Connection connection = mock(Connection.class);
+        Channel parkingChannel = mock(Channel.class);
+        when(connection.openChannel()).thenReturn(Optional.of(parkingChannel), Optional.of(mock(Channel.class)));
+        when(parkingChannel.isOpen()).thenReturn(true);
+        when(parkingChannel.waitForConfirms(anyLong())).thenThrow(new TimeoutException("expected, no confirm came"));
+        RabbitMqConfirmPublisher parkingPublisher = new RabbitMqConfirmPublisher(connection, Duration.ofSeconds(5));
+        Logger log = LoggerFactory.getLogger("RabbitMqDeliveryFailureActionTest.lostConfirm");
+        ListAppender<ILoggingEvent> logged = captureLogOf(log);
+        RabbitMqDeliveryFailureAction action = new RabbitMqDeliveryFailureAction(consumeChannel, DeliveryFailurePolicy.PARK,
+                parkingPublisher, RabbitMqDestination.of("exchange", "routingKey"), log);
+
+        // When
+        RabbitMqHeldWindow.Outcome outcome = action.apply(42L, new BasicProperties(), new byte[0], () -> true);
+
+        // Then
+        assertAll(
+                () -> assertThat(outcome).isEqualTo(RabbitMqHeldWindow.Outcome.FAILED),
+                () -> verify(consumeChannel, never()).basicAck(anyLong(), anyBoolean()),
+                () -> verify(consumeChannel, never()).basicNack(anyLong(), anyBoolean(), anyBoolean()),
+                () -> assertThat(logged.list).singleElement().satisfies(event -> assertAll(
+                        () -> assertThat(event.getLevel()).isEqualTo(Level.WARN),
+                        () -> assertThat(event.getFormattedMessage())
+                                .contains("Failed to park delivery tag 42", "may already be parked", "second copy",
+                                        "The original was not acknowledged here"))));
+    }
+
     /**
-     * A park that may have written its copy before failing cannot be told apart from one that did not, so it returns
-     * UNCERTAIN and acknowledges nothing.
+     * A failure the RabbitMQ client raises on its own side after the copy may have gone out, a metrics hook say,
+     * would repeat on every retry, so it returns UNCERTAIN and acknowledges nothing.
      */
     @Test
-    void apply_returns_UNCERTAIN_without_acknowledging_when_the_parking_publish_fails_with_a_shutdown() throws Exception {
+    void apply_returns_UNCERTAIN_without_acknowledging_when_the_parking_publish_throws() throws Exception {
         Channel consumeChannel = mock(Channel.class);
         RabbitMqConfirmPublisher parkingPublisher = mock(RabbitMqConfirmPublisher.class);
         RabbitMqDestination parkingDestination = RabbitMqDestination.of("exchange", "routingKey");
-        doThrow(new ShutdownSignalException(false, false, null, null))
+        doThrow(new IllegalStateException("expected, a MetricsCollector hook threw"))
                 .when(parkingPublisher).publishForParking("exchange", "routingKey", new BasicProperties(), new byte[0]);
         RabbitMqDeliveryFailureAction action = new RabbitMqDeliveryFailureAction(consumeChannel, DeliveryFailurePolicy.PARK,
                 parkingPublisher, parkingDestination, LoggerFactory.getLogger(getClass()));
