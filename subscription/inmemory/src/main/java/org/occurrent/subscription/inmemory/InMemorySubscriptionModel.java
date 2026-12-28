@@ -41,10 +41,15 @@ import org.occurrent.subscription.api.blocking.internal.ProcessLocalSubscription
 import org.occurrent.subscription.inmemory.internal.WorkerThreads;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.SortedMap;
 import java.util.StringJoiner;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
@@ -66,7 +71,9 @@ import java.util.stream.Collectors;
  * keep them from it. Passing {@code model::accept}, or a lambda that calls the model, makes it an ordinary listener to
  * the store, and a write can then return before its events are admitted. The store calls an override of
  * {@link #accept(List)} like any other listener, and a pause after the write still doesn't keep the events from the
- * subscription when the override calls {@code super.accept} on the thread the store calls it on.
+ * subscription when the override calls {@code super.accept} on the thread the store calls it on. A subscription that
+ * ran when the write was committed, and is paused or stopped by the time the override calls {@code super.accept}, gets
+ * the write's events once {@link #resumeSubscription(String)} or {@link #start(boolean) start(true)} resumes it.
  * <p>
  * Each subscription runs on its own platform thread and keeps the events admitted to it, however many, until each one
  * settles. A subscription whose retries give up on an event holds it, as {@link InMemorySubscription} describes, and the
@@ -91,6 +98,10 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
     private final Object lifecycle = new Object();
     private final ConcurrentMap<String, InMemorySubscription> subscriptions;
     private final ConcurrentMap<String, Boolean> pausedSubscriptions;
+    // Used only under the lifecycle lock. The batches each paused subscription holds until it is resumed, in commit order
+    private final Map<InMemorySubscription, SortedMap<Long, List<CloudEvent>>> heldBatches = new IdentityHashMap<>();
+    // Used only under the lifecycle lock. The number of the latest recorded commit
+    private long recordedCommits = 0;
     private final Set<Thread> workers = ConcurrentHashMap.newKeySet();
     private final RetryStrategy retryStrategy;
     private final WorkerThreads workerThreads;
@@ -268,6 +279,7 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
             InMemorySubscription subscription = subscriptions.remove(subscriptionId);
             if (subscription != null) {
                 subscription.shutdown();
+                heldBatches.remove(subscription);
             }
             pausedSubscriptions.remove(subscriptionId);
         }
@@ -286,8 +298,10 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
      * An override of this method gets its commits from that store once it has released its commit lock, in commit
      * order, so a write can return before the override gets its events. While the store calls the override, a call to
      * {@code super.accept} on the same thread with the same list the override was given admits the events to the
-     * subscriptions not paused when the write was committed, whether or not they are paused now. A subscription
-     * cancelled since the commit gets none of them, and neither does any subscription while this model is stopped.
+     * subscriptions not paused when the write was committed. One of them that is paused by then, as {@link #stop()}
+     * pauses every subscription, gets the events once {@link #resumeSubscription(String)} or
+     * {@link #start(boolean) start(true)} resumes it, ahead of any event admitted after the resume. A subscription
+     * cancelled since the commit gets none of them, and neither does a new subscription with the same id.
      * Any other call to {@code super.accept} admits its events to the subscriptions not paused when it is called, for
      * example a call from another thread, a call with a copy of the list, or a call with the events of another store
      * the override writes to.
@@ -318,7 +332,7 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
         }
         RecordedCommit commit;
         synchronized (lifecycle) {
-            commit = new RecordedCommit(cloudEvents, notPaused());
+            commit = new RecordedCommit(++recordedCommits, cloudEvents, notPaused());
         }
         return () -> callOverride(cloudEvents, commit);
     }
@@ -344,7 +358,19 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
         }
         List<InMemorySubscription> takingPart;
         synchronized (lifecycle) {
-            takingPart = commit == null ? notPaused() : stillSubscribed(commit);
+            if (commit == null) {
+                takingPart = notPaused();
+            } else {
+                takingPart = new ArrayList<>();
+                for (InMemorySubscription subscription : stillSubscribed(commit)) {
+                    if (isAdmitting(subscription.id())) {
+                        takingPart.add(subscription);
+                    } else {
+                        // Paused or stopped since the commit, so it gets the batch once resumed
+                        heldBatches.computeIfAbsent(subscription, ignored -> new TreeMap<>()).put(commit.sequence(), batch);
+                    }
+                }
+            }
             // Under the lock, so a pause that returns before this sees the subscription as offered to
             takingPart.forEach(InMemorySubscription::offeringBegins);
         }
@@ -375,18 +401,15 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
                 .toList();
     }
 
-    // Called under the lifecycle lock. Skips a subscription cancelled since the commit, and returns none while the model is stopped
+    // Called under the lifecycle lock. Skips a subscription cancelled or replaced since the commit
     private List<InMemorySubscription> stillSubscribed(RecordedCommit commit) {
-        if (!running) {
-            return List.of();
-        }
         return commit.subscriptions().stream()
                 .filter(subscription -> subscriptions.get(subscription.id()) == subscription)
                 .toList();
     }
 
-    // The batch the store hands the override for a write, and the subscriptions not paused when that write was committed
-    private record RecordedCommit(List<CloudEvent> cloudEvents, List<InMemorySubscription> subscriptions) {
+    // The commit's number, the batch the store hands the override for it, and the subscriptions not paused when it was committed
+    private record RecordedCommit(long sequence, List<CloudEvent> cloudEvents, List<InMemorySubscription> subscriptions) {
     }
 
     /**
@@ -401,7 +424,8 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
      * Pausing does not exclude a subscription from the wait. A pause only stops {@code accept(...)} from admitting
      * anything new, and the subscription's own thread keeps settling whatever was already admitted. A handler that keeps
      * throwing is retried by the subscription's {@code RetryStrategy}, and this waits for those retries, which is why it
-     * takes a timeout.
+     * takes a timeout. The wait doesn't cover the events a paused subscription gets only once it is resumed, as
+     * {@link #accept(List)} describes.
      * <p>
      * This exists because delivery here is asynchronous. {@code accept(...)} admits on the caller's thread and the
      * subscription's own thread runs the handler. It has no equivalent on a change-stream model, where the cursor is
@@ -472,6 +496,7 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
             subscriptions.values().forEach(InMemorySubscription::shutdown);
             subscriptions.clear();
             pausedSubscriptions.clear();
+            heldBatches.clear();
         }
         awaitWorkers();
     }
@@ -517,6 +542,23 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
             if (resumeSubscriptionsAutomatically) {
                 pausedSubscriptions.clear();
             }
+            handOverHeldBatches();
+        }
+    }
+
+    // Called under the lifecycle lock, so a subscription gets its held batches before anything admitted after its resume
+    private void handOverHeldBatches() {
+        for (InMemorySubscription subscription : List.copyOf(heldBatches.keySet())) {
+            if (!isAdmitting(subscription.id())) {
+                continue;
+            }
+            SortedMap<Long, List<CloudEvent>> held = heldBatches.remove(subscription);
+            subscription.offeringBegins();
+            try {
+                held.values().forEach(batch -> batch.forEach(subscription::offer));
+            } finally {
+                subscription.offeringEnded();
+            }
         }
     }
 
@@ -561,6 +603,7 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
             }
             running = true;
             pausedSubscriptions.remove(subscriptionId);
+            handOverHeldBatches();
             return subscriptions.get(subscriptionId);
         }
     }

@@ -127,18 +127,24 @@ class OverriddenAcceptRunsOutsideTheCommitLockTest {
         private BlockingSubscriptionModel subscriptionModel;
         private InMemoryEventStore eventStore;
         private List<String> receivedEventIds;
+        private CountDownLatch e1Received;
         private CountDownLatch e2Received;
+        private CountDownLatch e3Received;
 
         @BeforeEach
         void create() {
             subscriptionModel = new BlockingSubscriptionModel();
             eventStore = new InMemoryEventStore(subscriptionModel);
             receivedEventIds = new CopyOnWriteArrayList<>();
+            e1Received = new CountDownLatch(1);
             e2Received = new CountDownLatch(1);
+            e3Received = new CountDownLatch(1);
             subscriptionModel.subscribe("s", event -> {
                 receivedEventIds.add(event.getId());
-                if (event.getId().equals("e2")) {
-                    e2Received.countDown();
+                switch (event.getId()) {
+                    case "e1" -> e1Received.countDown();
+                    case "e2" -> e2Received.countDown();
+                    case "e3" -> e3Received.countDown();
                 }
             }).waitUntilStarted();
         }
@@ -190,6 +196,104 @@ class OverriddenAcceptRunsOutsideTheCommitLockTest {
 
             // Then
             assertThat(e2Received.await(WAIT.toSeconds(), SECONDS)).as("the subscription gets e2").isTrue();
+        }
+
+        @Test
+        void a_subscription_stopped_and_started_without_resuming_gets_the_held_event_only_once_it_is_resumed() throws Exception {
+            // Given
+            writeE2WhileTheOverrideBlocksOnE1();
+            awaitE1Received();
+            subscriptionModel.stop();
+            subscriptionModel.start(false);
+
+            // When
+            releaseAndAwaitThatTheOverrideDelegatesE2();
+
+            // Then
+            assertThat(receivedEventIds).containsExactly("e1");
+
+            subscriptionModel.resumeSubscription("s");
+            writeE3AndAwaitIt();
+            assertThat(receivedEventIds).containsExactly("e1", "e2", "e3");
+        }
+
+        @Test
+        void a_subscription_paused_when_the_override_gets_the_write_gets_the_held_event_only_once_it_is_resumed() throws Exception {
+            // Given
+            writeE2WhileTheOverrideBlocksOnE1();
+            awaitE1Received();
+            subscriptionModel.pauseSubscription("s");
+
+            // When
+            releaseAndAwaitThatTheOverrideDelegatesE2();
+
+            // Then
+            assertThat(receivedEventIds).containsExactly("e1");
+
+            subscriptionModel.resumeSubscription("s");
+            writeE3AndAwaitIt();
+            assertThat(receivedEventIds).containsExactly("e1", "e2", "e3");
+        }
+
+        @Test
+        void a_subscription_of_a_stopped_model_gets_the_held_event_when_the_model_is_started_with_its_subscriptions() throws Exception {
+            // Given
+            writeE2WhileTheOverrideBlocksOnE1();
+            awaitE1Received();
+            subscriptionModel.stop();
+            releaseAndAwaitThatTheOverrideDelegatesE2();
+            assertThat(receivedEventIds).containsExactly("e1");
+
+            // When
+            subscriptionModel.start(true);
+
+            // Then
+            assertThat(e2Received.await(WAIT.toSeconds(), SECONDS)).as("the subscription gets e2").isTrue();
+            writeE3AndAwaitIt();
+            assertThat(receivedEventIds).containsExactly("e1", "e2", "e3");
+        }
+
+        @Test
+        void a_held_event_is_dropped_with_its_cancelled_subscription_and_not_given_to_a_new_one_of_the_same_id() throws Exception {
+            // Given
+            writeE2WhileTheOverrideBlocksOnE1();
+            awaitE1Received();
+            subscriptionModel.pauseSubscription("s");
+            releaseAndAwaitThatTheOverrideDelegatesE2();
+
+            // When
+            subscriptionModel.cancelSubscription("s");
+            List<String> newSubscriptionEventIds = new CopyOnWriteArrayList<>();
+            CountDownLatch newSubscriptionGotE3 = new CountDownLatch(1);
+            subscriptionModel.subscribe("s", event -> {
+                newSubscriptionEventIds.add(event.getId());
+                if (event.getId().equals("e3")) {
+                    newSubscriptionGotE3.countDown();
+                }
+            }).waitUntilStarted();
+            eventStore.write("c", List.of(event("e3")));
+
+            // Then
+            assertThat(newSubscriptionGotE3.await(WAIT.toSeconds(), SECONDS)).as("the new subscription gets e3").isTrue();
+            subscriptionModel.waitUntilAllEventsProcessed(WAIT);
+            assertThat(newSubscriptionEventIds).containsExactly("e3");
+            assertThat(receivedEventIds).containsExactly("e1");
+        }
+
+        // e1 is delegated before the override blocks, so it reaches a subscription that is still running
+        private void awaitE1Received() throws InterruptedException {
+            assertThat(e1Received.await(WAIT.toSeconds(), SECONDS)).as("the subscription gets e1").isTrue();
+        }
+
+        private void releaseAndAwaitThatTheOverrideDelegatesE2() throws InterruptedException {
+            subscriptionModel.release.countDown();
+            assertThat(subscriptionModel.e2Delegated.await(WAIT.toSeconds(), SECONDS)).as("the override delegates e2").isTrue();
+            subscriptionModel.waitUntilAllEventsProcessed(WAIT);
+        }
+
+        private void writeE3AndAwaitIt() throws InterruptedException {
+            eventStore.write("c", List.of(event("e3")));
+            assertThat(e3Received.await(WAIT.toSeconds(), SECONDS)).as("the subscription gets e3").isTrue();
         }
 
         private void writeE2WhileTheOverrideBlocksOnE1() throws InterruptedException {
