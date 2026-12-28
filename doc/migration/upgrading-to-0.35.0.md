@@ -5230,7 +5230,7 @@ subscription model and forwards `listenForCatchup` to it.
   is told from the next catch-up of `id` instead of the listeners already told, as in 0.34.0. `id` counts as stopped
   or paused from the moment the stop or the pause takes effect, also while a catch-up of `id` that started before it
   is still finishing. So code that stops `id`, registers a new listener and starts `id` again doesn't have to remove
-  the old listener.
+  the old listener. A listener already told that's registered again replaces nothing and is still told.
 * The next subscribe of `id` that the model accepts tells the listeners waiting for it instead of the ones told
   before, since the subscription those were told about is gone. When no listener waits, that subscribe keeps telling
   the ones told before, so a listener registered once is still told after a cancel and a new subscribe.

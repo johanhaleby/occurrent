@@ -22,7 +22,9 @@ import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
 import org.occurrent.subscription.CatchupListener;
+import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.inmemory.reactor.InMemoryCheckpointStorage;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 
@@ -130,6 +132,54 @@ class CatchupThenPushListenerRegisteredWhileStoppedReplacesTheOldOneTest {
             await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(model.isRunning("sub")).isFalse());
 
             assertThat(newListener.calls).isEmpty();
+        } finally {
+            releaseReplay.countDown();
+            model.shutdown();
+        }
+    }
+
+    @Test
+    void the_same_listener_registered_again_while_stopped_hears_the_history_read_when_the_restart_resumes_after_a_marker() throws Exception {
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
+        InMemoryReactivePositionOrderedReader reader = readerWithHistory();
+        InMemoryCheckpointStorage storage = new InMemoryCheckpointStorage();
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, storage);
+        RecordingListener listener = new RecordingListener();
+        model.listenForCatchup("sub", listener);
+
+        CountDownLatch replayParked = new CountDownLatch(1);
+        CountDownLatch releaseReplay = new CountDownLatch(1);
+        List<String> handled = new CopyOnWriteArrayList<>();
+        try {
+            subscribeParking(model, handled, replayParked, releaseReplay);
+            assertThat(replayParked.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(listener.calls).extracting(Call::name).containsExactly("catchupStarted");
+
+            model.stop();
+            releaseReplay.countDown();
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(model.isCatchingUp("sub")).isFalse());
+            model.listenForCatchup("sub", listener);
+            assertThat(listener.calls).extracting(Call::name).containsExactly("catchupStarted");
+            storage.save("sub", GlobalCheckpoint.of(1)).block(Duration.ofSeconds(5));
+            handled.clear();
+            model.start(true);
+
+            // Replayed after the marker, so this restart starts no episode of its own
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> {
+                assertThat(model.isCatchingUp("sub")).isFalse();
+                assertThat(model.isRunning("sub")).isTrue();
+                assertThat(handled).containsExactly("2", "3");
+            });
+            // Checked before the live event is sent, so the listener has left history mode when it arrives
+            assertThat(listener.calls).extracting(Call::name).containsExactly("catchupStarted", "historyRead");
+            assertThat(listener.calls.get(1).argument()).isSameAs(listener.calls.get(0).argument());
+
+            reader.append(List.of(event("4")));
+            feed.accept(event("4")).block(Duration.ofSeconds(5));
+
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(handled).containsExactly("2", "3", "4"));
+            assertThat(listener.calls).filteredOn(call -> !call.name().equals("alreadyDeliveredByReplay"))
+                    .extracting(Call::name).containsExactly("catchupStarted", "historyRead");
         } finally {
             releaseReplay.countDown();
             model.shutdown();

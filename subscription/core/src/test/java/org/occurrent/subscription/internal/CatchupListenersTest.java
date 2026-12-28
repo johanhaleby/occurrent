@@ -327,6 +327,60 @@ class CatchupListenersTest {
     }
 
     @Test
+    void the_told_listener_added_again_while_its_id_does_not_run_is_still_returned_unless_replaced() {
+        CatchupListener first = heard("first");
+        listeners.add(ID, first, false);
+        listeners.subscriptionAccepted(ID);
+
+        listeners.add(ID, first, false);
+
+        assertThat(listeners.getUnlessReplaced(ID)).isSameAs(first);
+    }
+
+    @Test
+    void no_listener_is_returned_unless_replaced_while_another_one_waits_to_replace_the_told_one() {
+        listeners.add(ID, heard("first"), false);
+        listeners.subscriptionAccepted(ID);
+
+        listeners.add(ID, heard("second"), false);
+
+        assertThat(listeners.getUnlessReplaced(ID)).isNull();
+    }
+
+    @Test
+    void a_told_listener_added_again_while_its_id_does_not_run_does_not_drop_another_told_one() {
+        CatchupListener first = heard("first");
+        listeners.add(ID, first, false);
+        listeners.add(ID, heard("third"), false);
+        listeners.subscriptionAccepted(ID);
+
+        listeners.add(ID, first, false);
+        listeners.catchupStarting(ID);
+        tellStarted();
+
+        assertThat(heard).containsExactly("first", "third");
+    }
+
+    @Test
+    void only_the_told_listeners_added_again_are_returned_unless_replaced_while_a_replacing_one_waits() {
+        CatchupListener first = heard("first");
+        listeners.add(ID, first, false);
+        listeners.add(ID, heard("third"), false);
+        listeners.subscriptionAccepted(ID);
+        listeners.add(ID, heard("second"), false);
+        listeners.add(ID, first, false);
+
+        CatchupListener notReplaced = listeners.getUnlessReplaced(ID);
+        assertThat(notReplaced).as("a listener not replaced").isNotNull();
+        notReplaced.catchupStarted(EPISODE);
+        listeners.catchupStarting(ID);
+        tellStarted();
+
+        // "first" from the listeners not replaced, then the ones told from the next catch-up start
+        assertThat(heard).containsExactly("first", "second", "first");
+    }
+
+    @Test
     void refusing_the_second_of_two_subscribes_racing_for_an_id_that_does_not_run_keeps_telling_the_first() {
         CatchupListener refused = heard("refused");
         listeners.add(ID, heard("first"), false);
