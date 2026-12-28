@@ -41,10 +41,12 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
@@ -196,10 +198,8 @@ class ReactorDurableSubscriptionModelOneStartPositionCallAtATimeTest {
         Subscription third = model.subscribe("a", null, healthyStartPosition(healthyCalls), __ -> Mono.empty());
 
         // Then
-        assertThatThrownBy(() -> third.waitUntilStarted().block(TIMEOUT))
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("Subscription a ")
-                .hasMessageContaining("have not returned");
+        CompletableFuture<Void> started = third.waitUntilStarted().toFuture();
+        assertThatThrownBy(() -> started.get(500, MILLISECONDS)).as("start of the subscription while both calls are outstanding").isInstanceOf(TimeoutException.class);
         assertThat(healthyCalls.get()).as("calls of the healthy start position").isZero();
         assertThat(calls.get()).as("calls of the stuck start positions").isEqualTo(2);
         assertThat(newStartPositionThreads()).as("live threads asking a start position").hasSize(2);
@@ -213,7 +213,8 @@ class ReactorDurableSubscriptionModelOneStartPositionCallAtATimeTest {
         BlockingQueue<String> deliveredToB = new LinkedBlockingQueue<>();
         leaveTwoCallsOfAOutstanding();
         Subscription third = model.subscribe("a", null, healthyStartPosition(new AtomicInteger()), __ -> Mono.empty());
-        assertThatThrownBy(() -> third.waitUntilStarted().block(TIMEOUT)).isInstanceOf(IllegalStateException.class);
+        CompletableFuture<Void> started = third.waitUntilStarted().toFuture();
+        assertThatThrownBy(() -> started.get(500, MILLISECONDS)).as("start of the subscription while both calls are outstanding").isInstanceOf(TimeoutException.class);
 
         // When
         Subscription b = model.subscribe("b", null, healthyStartPosition(new AtomicInteger()), event -> Mono.fromRunnable(() -> deliveredToB.add(event.getId())));
@@ -225,27 +226,52 @@ class ReactorDurableSubscriptionModelOneStartPositionCallAtATimeTest {
     }
 
     @Test
-    void a_subscribe_asks_its_start_position_again_once_one_of_the_two_outstanding_calls_returns() throws InterruptedException {
+    void a_subscribe_that_finds_two_outstanding_calls_waits_and_starts_once_one_of_them_returns() throws InterruptedException {
+        // Given
+        Sinks.Many<CloudEvent> written = Sinks.many().replay().all();
+        delegate.events = written.asFlux();
+        BlockingQueue<String> delivered = new LinkedBlockingQueue<>();
+        AtomicInteger healthyCalls = new AtomicInteger();
+        leaveTwoCallsOfAOutstanding();
+        Subscription third = model.subscribe("a", null, healthyStartPosition(healthyCalls), event -> Mono.fromRunnable(() -> delivered.add(event.getId())));
+        CompletableFuture<Void> started = third.waitUntilStarted().toFuture();
+        assertThatThrownBy(() -> started.get(500, MILLISECONDS)).as("start of the subscription while both calls are outstanding").isInstanceOf(TimeoutException.class);
+        assertThat(healthyCalls.get()).as("calls of the healthy start position while both calls are outstanding").isZero();
+
+        // When
+        releaseFirst.countDown();
+
+        // Then
+        assertThatCode(() -> started.get(TIMEOUT.toMillis(), MILLISECONDS)).as("start of the waiting subscribe once a call returned").doesNotThrowAnyException();
+        written.tryEmitNext(eventWithId("1"));
+        assertThat(delivered.poll(TIMEOUT.toMillis(), MILLISECONDS)).as("event delivered to the action").isEqualTo("1");
+        assertThat(healthyCalls.get()).as("calls of the healthy start position").isEqualTo(1);
+        assertThat(model.isRunning("a")).isTrue();
+    }
+
+    @Test
+    void a_cancel_of_a_subscribe_that_waits_for_one_of_two_outstanding_calls_keeps_its_start_position_from_being_asked() throws InterruptedException {
         // Given
         Sinks.Many<CloudEvent> written = Sinks.many().replay().all();
         delegate.events = written.asFlux();
         BlockingQueue<String> delivered = new LinkedBlockingQueue<>();
         AtomicInteger healthyCalls = new AtomicInteger();
         Thread firstCall = leaveTwoCallsOfAOutstanding();
-        Subscription refused = model.subscribe("a", null, healthyStartPosition(healthyCalls), __ -> Mono.empty());
-        assertThatThrownBy(() -> refused.waitUntilStarted().block(TIMEOUT)).isInstanceOf(IllegalStateException.class);
-        releaseFirst.countDown();
-        firstCall.join(TIMEOUT.toMillis());
-        assertThat(firstCall.isAlive()).as("thread of the released call").isFalse();
+        model.subscribe("a", null, healthyStartPosition(healthyCalls), event -> Mono.fromRunnable(() -> delivered.add(event.getId())));
+        awaitAskedOrWaiting();
 
         // When
-        Subscription subscription = model.subscribe("a", null, healthyStartPosition(healthyCalls), event -> Mono.fromRunnable(() -> delivered.add(event.getId())));
+        model.cancelSubscription("a").block(TIMEOUT);
+        releaseFirst.countDown();
+        firstCall.join(TIMEOUT.toMillis());
 
         // Then
-        assertThatCode(() -> subscription.waitUntilStarted().block(TIMEOUT)).as("start once a call has returned").doesNotThrowAnyException();
+        assertThat(firstCall.isAlive()).as("thread of the released call").isFalse();
         written.tryEmitNext(eventWithId("1"));
-        assertThat(delivered.poll(TIMEOUT.toMillis(), MILLISECONDS)).as("event delivered to the action").isEqualTo("1");
-        assertThat(healthyCalls.get()).as("calls of the healthy start position").isEqualTo(1);
+        assertThat(delivered.poll(500, MILLISECONDS)).as("event delivered to the cancelled action").isNull();
+        assertThat(healthyCalls.get()).as("calls of the healthy start position").isZero();
+        assertThat(model.isRunning("a")).isFalse();
+        assertThat(delegate.startedAt).extracting(StartAt::toString).doesNotContain("healthy");
     }
 
     // Leaves two calls of "a" outstanding, each from a cancelled subscribe, and returns the thread of the first one
