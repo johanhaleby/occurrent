@@ -480,6 +480,55 @@ class CatchupProjectionFeedResumePositionTest {
     }
 
     @Test
+    void a_stop_ends_a_catch_up_that_waits_for_the_catch_up_before_it_to_save_its_confirmed_marker() {
+        log.append("1", "2", "3");
+        ConfirmHeldBack confirmsLate = new ConfirmHeldBack();
+        RecordingReplayAwareView view = new RecordingReplayAwareView();
+        CatchupProjectionFeed<Counted> feed = feed(view, confirmsLate);
+        feed.catchUp().block(TIMEOUT);
+        log.append("4");
+
+        CompletableFuture<Void> next = feed.catchUp().toFuture();
+        feed.stopCatchUp();
+        try {
+            assertThat(next).as("the stopped catch-up, while the confirm save before it is held").succeedsWithin(TIMEOUT);
+            assertThat(view.updates()).as("what the view folded").containsExactly("1", "2", "3");
+        } finally {
+            confirmsLate.confirmGate.complete(null);
+        }
+
+        await().atMost(TIMEOUT).untilAsserted(() -> assertThat(confirmsLate.read("counter").map(CatchupMarkers::isUnconfirmed).block(TIMEOUT)).as("the first catch-up confirmed its marker").isFalse());
+        assertThat(confirmsLate.read("counter").map(GlobalCheckpoint::positionOf).block(TIMEOUT)).as("the stored position").isEqualTo(3L);
+        assertThat(confirmsLate.saves).as("the unconfirmed and the confirmed save of the first catch-up only").hasValue(2);
+        assertThat(view.updates()).as("what the view folded after the release").containsExactly("1", "2", "3");
+    }
+
+    @Test
+    void a_stop_made_before_a_catch_up_does_not_end_its_wait_for_the_confirmed_marker_of_the_catch_up_before_it() {
+        log.append("1", "2", "3");
+        ConfirmHeldBack confirmsLate = new ConfirmHeldBack();
+        RecordingReplayAwareView view = new RecordingReplayAwareView();
+        CatchupProjectionFeed<Counted> feed = feed(view, confirmsLate);
+        feed.catchUp().block(TIMEOUT);
+        log.append("4");
+
+        feed.stopCatchUp();
+        CompletableFuture<Void> next = feed.catchUp().toFuture();
+        try {
+            // Spans several of the intervals at which a waiting catch-up looks for a stop
+            await().during(Duration.ofMillis(500)).atMost(TIMEOUT).untilAsserted(() -> {
+                assertThat(next).as("the next catch-up, while the confirm save before it is held").isNotDone();
+                assertThat(view.updates()).as("what the view folded").containsExactly("1", "2", "3");
+            });
+        } finally {
+            confirmsLate.confirmGate.complete(null);
+        }
+
+        assertThat(next).as("the next catch-up, after the release").succeedsWithin(TIMEOUT);
+        assertThat(view.updates()).as("replayed only what comes after the confirmed marker").containsExactly("1", "2", "3", "4");
+    }
+
+    @Test
     void a_catch_up_asked_for_while_the_catch_up_before_it_delivers_an_event_it_held_replays_only_the_events_after_the_marker_that_one_confirms() throws Exception {
         log.append("1", "2", "3");
         CountDownLatch replaying = new CountDownLatch(1);
@@ -661,6 +710,20 @@ class CatchupProjectionFeedResumePositionTest {
             latch.await(5, TimeUnit.SECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+        }
+    }
+
+    // Holds back the second save, which is the confirm save of the first catch-up, until the gate is completed
+    private static class ConfirmHeldBack extends InMemoryCheckpointStorage {
+        private final AtomicInteger saves = new AtomicInteger();
+        private final CompletableFuture<Void> confirmGate = new CompletableFuture<>();
+
+        @Override
+        public Mono<Checkpoint> save(String subscriptionId, Checkpoint checkpoint, org.occurrent.subscription.CheckpointWriteCondition condition) {
+            if (saves.incrementAndGet() != 2) {
+                return super.save(subscriptionId, checkpoint, condition);
+            }
+            return Mono.fromFuture(confirmGate).then(Mono.defer(() -> super.save(subscriptionId, checkpoint, condition)));
         }
     }
 

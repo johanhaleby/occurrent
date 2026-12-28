@@ -127,6 +127,10 @@ public final class ReactiveHandover<T, K> {
          * {@link #replayStarted()} and {@link #replay()}. So a source that replays after a stored position reads what
          * is stored when its turn comes. Only the first answer decides the skip. The second read is there for the
          * position it stores, and its answer is ignored.
+         * <p>
+         * A source whose read waits for something first can complete empty, without reading, when a stop ends that
+         * wait. The handover treats an empty completion of either read the same as {@link #awaitLiveFeed()} emitting
+         * {@code false}.
          */
         Mono<Boolean> isAlreadyCaughtUp();
 
@@ -2562,9 +2566,12 @@ public final class ReactiveHandover<T, K> {
         failedForGood.tryEmitError(FailedForGood.INSTANCE);
     }
 
-    // Cleared when a read starts and set once it succeeds, so a read again on a catch-up's turn that fails counts too
+    // Cleared when a read starts and set once it succeeds, so a read again on a catch-up's turn that fails counts too.
+    // A read that completes empty read nothing, because a stop ended its wait, so the catch-up unwinds as stopped
     private static Mono<Boolean> readMarker(Mono<Boolean> read, AtomicBoolean succeeded) {
-        return read.doOnSubscribe(ignored -> succeeded.set(false)).doOnSuccess(ignored -> succeeded.set(true));
+        return read.doOnSubscribe(ignored -> succeeded.set(false))
+                .doOnNext(ignored -> succeeded.set(true))
+                .switchIfEmpty(Mono.error(CatchupStopped.INSTANCE));
     }
 
     // Retried, since a catch-up that reads a marker left in place resumes after it, so a failed payload at or below

@@ -1456,6 +1456,39 @@ class ReactiveHandoverTest {
         assertThat(forgotten).as("checkpoints forgotten").hasValue(0);
     }
 
+    @Test
+    void a_marker_read_that_completes_empty_stops_the_catch_up_without_replaying_or_recording_a_marker() {
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        ReactiveHandover<String, String> handover = handover(delivered);
+        AtomicInteger replays = new AtomicInteger();
+        AtomicInteger markersRecorded = new AtomicInteger();
+        ReactiveHandover.Source<String> source = new ReactiveHandover.Source<>() {
+            @Override
+            public Mono<Boolean> isAlreadyCaughtUp() {
+                return Mono.empty();
+            }
+
+            @Override
+            public Flux<String> replay() {
+                return Flux.defer(() -> {
+                    replays.incrementAndGet();
+                    return Flux.just("R1");
+                });
+            }
+
+            @Override
+            public Mono<Void> markCaughtUp() {
+                return Mono.fromRunnable(markersRecorded::incrementAndGet);
+            }
+        };
+
+        StepVerifier.create(handover.catchUp(source)).expectNext(false).expectComplete().verify(Duration.ofSeconds(5));
+
+        assertThat(delivered).as("delivered").isEmpty();
+        assertThat(replays).as("replays subscribed").hasValue(0);
+        assertThat(markersRecorded).as("markers recorded").hasValue(0);
+    }
+
     // The source is asked on the thread that called catchUp(..), before any pipeline exists, and asking it can take
     // as long as the source likes.
     @Test
