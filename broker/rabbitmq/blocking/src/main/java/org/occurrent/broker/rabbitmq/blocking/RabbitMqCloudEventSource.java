@@ -202,9 +202,10 @@ import static java.util.Objects.requireNonNull;
  * destination and doesn't offer the delivery to the model. Later deliveries wait behind it. Once a park succeeds, the
  * source acknowledges the original without applying it, so applying it takes a replay from the parking destination.
  * Once a park succeeds, the parking destination can hold more than one copy, since a publish that was nacked may
- * already have reached some of the queues bound there, and one whose confirm never came may already be parked. If no
- * park succeeds, it holds no copy and the original can remain on the source queue. The original can also have been
- * applied, by this source or by another consumer, so a replay is safe only when applying an event twice is safe.
+ * already have reached some of the queues bound there, and one whose confirm never came may already be parked. Until a
+ * park succeeds, the parking destination can still hold copies and the original can remain on the source queue, so a
+ * recovery checks both. The original can also have been applied, by this source or by another consumer, so a replay is
+ * safe only when applying an event twice is safe.
  * <p>
  * <strong>Stop before the delivery limit.</strong> A quorum queue counts each return of a delivery in its
  * {@code x-delivery-count} header and deletes or dead-letters it once the count passes the queue's delivery limit. When
