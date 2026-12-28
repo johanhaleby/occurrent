@@ -54,6 +54,9 @@ import static org.awaitility.Awaitility.await;
  * again. A {@code start(true)} does run it, as it runs what a stop parked. The replay parks either from the check before an event,
  * where the stop does not wait for it, or from the end of the replay, under the handover lock, where the stop waits for
  * the handover and gives up after the lifecycle wait of 10 s, which the give-up tests here take.
+ * <p>
+ * A {@code start(true)} keeps x paused when a pause holds the replay of x after the start let replays run again, both
+ * when the start finds the replay parked in its turn and when it finds the claim of x busy and owes x the resume.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 @Timeout(120)
@@ -192,6 +195,138 @@ class StreamCatchupStartFalseKeepsAReplayAStopMissedParkedTest {
         assertThat(model.hasParkedReplay(X)).as("whether the replay of x is parked after start(true)").isFalse();
     }
 
+    @Test
+    void start_true_leaves_x_paused_when_a_pause_of_its_replay_returned_before_the_start_resumes_it_in_its_turn() throws Exception {
+        // Given a history for x and a stopped model
+        List<CloudEvent> history = writeEvents(2);
+        stopWithoutHoldingTheStop();
+
+        // And, once start(true) lets replays run again and before it resumes anything, a subscribe of x whose replay is
+        // held in its action after the first event, and a pause of x that holds the replay and returns
+        AtomicReference<@Nullable Throwable> pauseThrew = new AtomicReference<>();
+        AtomicBoolean pausedInTheTurn = new AtomicBoolean();
+        model.runBetweenTheLiveStartAndTheResumes(once(() -> {
+            subscribeXHeldInItsActionAfterTheFirstEvent();
+            assertThat(onAnotherThread("pause-of-x", () -> pauseX(pauseThrew))).as("the pause of x made after start(true) let replays run again").succeedsWithin(10, TimeUnit.SECONDS);
+            releaseTheAction.countDown();
+            pausedInTheTurn.set(true);
+        }));
+        AtomicBoolean deferred = new AtomicBoolean();
+        model.runBeforeAStartDefersAResume(() -> deferred.set(true));
+
+        // When start(true) resumes what it finds parked
+        model.start(true);
+
+        // Then the start asked about x in its turn, the pause returned normally, and x stays paused and gets no event
+        // written after the pause
+        assertThat(pausedInTheTurn).as("whether x was subscribed and paused in the turn of start(true)").isTrue();
+        assertThat(deferred).as("whether start(true) left a resume until after its turn").isFalse();
+        assertThat(pauseThrew.get()).as("what the pause of x threw").isNull();
+        assertThatXStaysPausedAndGetsNothingPastTheFirstEventOf(history);
+    }
+
+    @Test
+    void start_true_leaves_x_paused_when_a_pause_of_its_replay_counts_itself_before_the_start_records_the_resume_it_owes_x() throws Exception {
+        // Given a history for x and a stopped model
+        List<CloudEvent> history = writeEvents(2);
+        stopWithoutHoldingTheStop();
+
+        // And a pause of x held once it took effect and before it counts itself, with the claim of x held
+        CountDownLatch pauseTookEffect = new CountDownLatch(1);
+        CountDownLatch releaseThePause = new CountDownLatch(1);
+        model.runBetweenAPauseAndItsCount(once(() -> {
+            pauseTookEffect.countDown();
+            awaitLatch(releaseThePause, 10);
+        }));
+
+        // And, once start(true) lets replays run again and before it resumes anything, a subscribe of x whose replay is
+        // held in its action after the first event, and that pause of x, which holds the replay and parks it
+        AtomicReference<@Nullable Throwable> pauseThrew = new AtomicReference<>();
+        AtomicReference<CompletableFuture<Void>> pause = new AtomicReference<>();
+        model.runBetweenTheLiveStartAndTheResumes(once(() -> {
+            subscribeXHeldInItsActionAfterTheFirstEvent();
+            pause.set(onAnotherThread("pause-of-x", () -> pauseX(pauseThrew)));
+            awaitLatch(pauseTookEffect, 10);
+            releaseTheAction.countDown();
+            eventually(10, () -> assertThat(model.hasParkedReplay(X)).as("whether the pause of x parked its replay").isTrue());
+        }));
+
+        // And the start finds the claim of x busy, asks whether it still resumes x, and is held before it records the
+        // resume it owes x, while the pause counts itself and returns
+        AtomicBoolean deferred = new AtomicBoolean();
+        model.runBeforeAStartDefersAResume(once(() -> {
+            releaseThePause.countDown();
+            assertThat(pause.get()).as("the pause of x once it counted itself").succeedsWithin(10, TimeUnit.SECONDS);
+            deferred.set(true);
+        }));
+
+        // When start(true) records the resume it owes x and runs it after its turn
+        model.start(true);
+
+        // Then the start left the resume of x until after its turn, the pause returned normally, and x stays paused and
+        // gets no event written after the pause
+        assertThat(deferred).as("whether start(true) left the resume of x until after its turn once the pause had returned").isTrue();
+        assertThat(pauseThrew.get()).as("what the pause of x threw").isNull();
+        assertThatXStaysPausedAndGetsNothingPastTheFirstEventOf(history);
+    }
+
+    // The one-shot holds of the stop and of the check after a park are spent, so the stop returns at once and a replay
+    // the pause holds is not held again
+    private void stopWithoutHoldingTheStop() {
+        stopHeld.set(true);
+        checkHeld.set(true);
+        model.stop();
+    }
+
+    // Subscribes x on its own thread, since the caller is the start(true) the hook holds, and returns once the replay of
+    // x is held in its action after the first event
+    private void subscribeXHeldInItsActionAfterTheFirstEvent() {
+        CompletableFuture<Void> subscribe = onAnotherThread("subscribe-of-x", () -> model.subscribe(X, StartAtTime.beginningOfTime(), event -> {
+            idsDeliveredToX.add(event.getId());
+            if (actionCalls.incrementAndGet() == 1) {
+                holdTheReplay();
+            }
+        }));
+        assertThat(subscribe).as("the subscribe of x made after start(true) let replays run again").succeedsWithin(10, TimeUnit.SECONDS);
+        awaitLatch(inTheAction, 10);
+    }
+
+    private void pauseX(AtomicReference<@Nullable Throwable> threw) {
+        try {
+            model.pauseSubscription(X);
+        } catch (Throwable e) {
+            threw.set(e);
+        }
+    }
+
+    // The pause holds the replay before its second event, so x has the first event only, and a start that ran the
+    // replay again would deliver the second and the one written here within the time given
+    private void assertThatXStaysPausedAndGetsNothingPastTheFirstEventOf(List<CloudEvent> history) {
+        String writtenAfterThePause = writeEvents(1).get(0).getId();
+        try {
+            await().during(LONG_ENOUGH_FOR_A_REPLAY_TO_DELIVER).atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
+                assertThat(model.isPaused(X)).as("whether x is paused after start(true)").isTrue();
+                assertThat(model.isRunning(X)).as("whether x runs after start(true)").isFalse();
+                assertThat(idsDeliveredToX).as("the events x delivered, of which the pause let only the first through").containsExactly(history.get(0).getId())
+                        .doesNotContain(writtenAfterThePause);
+            });
+        } catch (ConditionTimeoutException e) {
+            if (e.getCause() instanceof AssertionError failed) {
+                throw failed;
+            }
+            throw e;
+        }
+    }
+
+    private static Runnable once(Runnable hook) {
+        AtomicBoolean ran = new AtomicBoolean();
+        return () -> {
+            if (ran.compareAndSet(false, true)) {
+                hook.run();
+            }
+        };
+    }
+
     // A fresh model has begun no relaunch, so the count a stop snapshots when it lists equals the count the replay reads
     // afterwards whether or not the stop snapshots it. One stop and start(true) with no replay moves the count above that
     // initial 0, so only a snapshot taken at the listing keeps the two apart. The one-shot hold of the stop is spent
@@ -307,9 +442,17 @@ class StreamCatchupStartFalseKeepsAReplayAStopMissedParkedTest {
         }
     }
 
+    private static CompletableFuture<Void> onAnotherThread(String name, Runnable call) {
+        return CompletableFuture.runAsync(call, daemonExecutor(name));
+    }
+
     private static void awaitLatch(CountDownLatch latch) {
+        awaitLatch(latch, 60);
+    }
+
+    private static void awaitLatch(CountDownLatch latch, long seconds) {
         try {
-            if (!latch.await(60, TimeUnit.SECONDS)) {
+            if (!latch.await(seconds, TimeUnit.SECONDS)) {
                 throw new IllegalStateException("latch not released");
             }
         } catch (InterruptedException e) {
