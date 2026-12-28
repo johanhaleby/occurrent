@@ -213,10 +213,10 @@ import static java.util.Objects.requireNonNull;
  * nack, or was sent without its confirm coming back is held too, but each retry only publishes to the parking
  * destination and doesn't offer the delivery to the feed. Later deliveries wait behind it. Once a park succeeds, the
  * source acknowledges the original without applying it, so applying it takes a replay from the parking destination.
- * The parking destination gets each failed delivery at least once, since a publish that was nacked may already have
- * reached some of the queues bound there, and one whose confirm never came may already be parked. The original can
- * also have been applied, by this source or by another consumer, so a replay is safe only when applying an event
- * twice is safe.
+ * Once a park succeeds, the parking destination can hold more than one copy, since a publish that was nacked may
+ * already have reached some of the queues bound there, and one whose confirm never came may already be parked. If no
+ * park succeeds, it holds no copy and the original can remain on the source queue. The original can also have been
+ * applied, by this source or by another consumer, so a replay is safe only when applying an event twice is safe.
  * <p>
  * <strong>Stop before the delivery limit.</strong> A quorum queue counts each return of a delivery in its
  * {@code x-delivery-count} header and deletes or dead-letters it once the count passes the queue's delivery limit. When
@@ -1305,8 +1305,8 @@ public final class RabbitMqDomainEventSource<E> implements AutoCloseable {
          * When the parking exchange routes to several queues, a park that RabbitMQ refuses with a negative
          * acknowledgement (nack) can still put a copy in some of them, and each new attempt can add one more.
          * <p>
-         * The parking destination gets each failed delivery at least once. A park whose confirm never came is tried
-         * again, and the copy it sent may already be parked.
+         * Once a park succeeds, the parking destination can hold more than one copy.
+         * A park whose confirm never came is tried again, and the copy it sent may already be parked.
          */
         public Builder<E> parkingDestination(RabbitMqDestination parkingDestination) {
             this.parkingDestination = requireNonNull(parkingDestination, "parkingDestination cannot be null");
