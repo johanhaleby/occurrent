@@ -32,10 +32,14 @@ import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
 import java.util.ArrayDeque;
+import java.util.Collection;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Queue;
 import java.util.StringJoiner;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
@@ -86,8 +90,16 @@ public class InMemorySubscription implements Subscription, UnsettledWorkSubscrip
     private final Map<DrainWait, Long> drains = new HashMap<>();
     private volatile boolean cancelled;
     private volatile @Nullable Throwable retryCause;
-    /** The accept(..) calls that took this subscription part and haven't offered it their whole batch yet. */
+    /**
+     * The accept(..) calls that took this subscription part and haven't offered it their whole batch yet, and the
+     * hand-overs in {@link #handedOver}.
+     */
     private final AtomicInteger offersUnderWay = new AtomicInteger();
+    /**
+     * Held batches a start or resume handed over, in commit order, not yet in {@link #admitted}. Added without
+     * {@link #lock}, and moved to {@link #admitted} ahead of the next event offered.
+     */
+    private final Queue<Collection<List<CloudEvent>>> handedOver = new ConcurrentLinkedQueue<>();
 
     /** Counted down once, by whichever of {@link #run()} and {@link #shutdown()} comes first. */
     private final CountDownLatch startSettled = new CountDownLatch(1);
@@ -152,14 +164,48 @@ public class InMemorySubscription implements Subscription, UnsettledWorkSubscrip
         }
     }
 
-    // Called by accept(..) under the model's lifecycle lock, once it has taken this subscription part
+    // Called under the model's lifecycle lock, by accept(..) once it has taken this subscription part and by handOver(..)
     void offeringBegins() {
         offersUnderWay.incrementAndGet();
     }
 
-    // Called once accept(..) has offered its whole batch to this subscription
+    // Called once accept(..) has offered its whole batch to this subscription, or a hand-over is in admitted
     void offeringEnded() {
         offersUnderWay.decrementAndGet();
+    }
+
+    // Called by a start or resume under the model's lifecycle lock. Takes no lock and copies no event, so it costs the same for any number of held events
+    void handOver(Collection<List<CloudEvent>> heldBatches) {
+        offeringBegins();
+        handedOver.add(heldBatches);
+    }
+
+    // Called by a start or resume once it has released the lifecycle lock
+    void admitHandedOver() {
+        synchronized (lock) {
+            admitHandedOverUnderLock();
+        }
+    }
+
+    // Called under the lock before anything else is admitted, so the held events come before those offered after the resume
+    private void admitHandedOverUnderLock() {
+        Collection<List<CloudEvent>> heldBatches;
+        while ((heldBatches = handedOver.poll()) != null) {
+            try {
+                if (!cancelled) {
+                    heldBatches.forEach(this::admit);
+                }
+            } finally {
+                offeringEnded();
+            }
+        }
+    }
+
+    // Called under the lock
+    private void admit(List<CloudEvent> batch) {
+        admitted.addAll(batch);
+        admittedCount += batch.size();
+        lock.notifyAll();
     }
 
     /**
@@ -187,6 +233,7 @@ public class InMemorySubscription implements Subscription, UnsettledWorkSubscrip
      */
     void offer(CloudEvent event) {
         synchronized (lock) {
+            admitHandedOverUnderLock();
             if (cancelled) {
                 return;
             }

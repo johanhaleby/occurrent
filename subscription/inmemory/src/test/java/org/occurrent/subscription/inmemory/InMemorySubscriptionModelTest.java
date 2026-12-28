@@ -44,6 +44,9 @@ import org.occurrent.subscription.UnsupportedStartAtException;
 import org.occurrent.subscription.inmemory.internal.WorkerThreads;
 import org.occurrent.time.TimeConversion;
 
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadInfo;
+import java.lang.management.ThreadMXBean;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -798,6 +801,106 @@ public class InMemorySubscriptionModelTest {
             release.countDown();
             model.shutdown();
         }
+    }
+
+    @Test
+    @Timeout(value = 20, unit = SECONDS)
+    void an_action_that_hangs_holds_up_no_later_commit_to_another_subscription() throws InterruptedException {
+        // Given
+        CountDownLatch stuck = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch yGotE2 = new CountDownLatch(1);
+        List<String> handledByY = new CopyOnWriteArrayList<>();
+        try {
+            inMemorySubscriptionModel.subscribe("x", cloudEvent -> {
+                stuck.countDown();
+                awaitRelease(release);
+            }).waitUntilStarted();
+            inMemorySubscriptionModel.subscribe("y", cloudEvent -> {
+                handledByY.add(cloudEvent.getId());
+                if (cloudEvent.getId().equals("e2")) {
+                    yGotE2.countDown();
+                }
+            }).waitUntilStarted();
+            inMemoryEventStore.write("a", List.of(cloudEvent("e1")));
+            assertThat(stuck.await(2, SECONDS)).as("x's action hangs on e1").isTrue();
+
+            // When
+            inMemoryEventStore.write("b", List.of(cloudEvent("e2")));
+
+            // Then
+            assertAll(
+                    () -> assertThat(yGotE2.await(2, SECONDS)).as("y gets e2 while x's action hangs on e1").isTrue(),
+                    () -> assertThat(release.getCount()).as("x's action still hangs on e1").isEqualTo(1),
+                    () -> assertThat(handledByY).containsExactly("e1", "e2")
+            );
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    @Timeout(value = 20, unit = SECONDS)
+    void a_worker_factory_that_writes_to_the_store_does_not_deadlock_subscribe_with_a_concurrent_write() throws InterruptedException {
+        // Given
+        AtomicReference<InMemoryEventStore> storeRef = new AtomicReference<>();
+        AtomicReference<Thread> concurrentWriterRef = new AtomicReference<>();
+        CountDownLatch inNewWorker = new CountDownLatch(1);
+        CountDownLatch concurrentWriterStarted = new CountDownLatch(1);
+        WorkerThreads writingWorkerThreads = (subscriptionId, worker) -> {
+            inNewWorker.countDown();
+            awaitRelease(concurrentWriterStarted);
+            awaitEndedOrBlockedOnALockOfTheCurrentThread(concurrentWriterRef.get());
+            storeRef.get().write("from-new-worker", List.of(cloudEvent("e2")));
+            Thread thread = new Thread(worker);
+            thread.setDaemon(true);
+            return thread;
+        };
+        InMemorySubscriptionModel model = new InMemorySubscriptionModel(RetryStrategy.none(), DataFieldReader.refusing(), writingWorkerThreads);
+        storeRef.set(new InMemoryEventStore(model));
+        Thread subscriber = new Thread(() -> model.subscribe("s", cloudEvent -> {
+        }));
+        subscriber.setDaemon(true);
+        Thread concurrentWriter = new Thread(() -> storeRef.get().write("concurrent", List.of(cloudEvent("e1"))));
+        concurrentWriter.setDaemon(true);
+        concurrentWriterRef.set(concurrentWriter);
+
+        // When
+        subscriber.start();
+        assertThat(inNewWorker.await(2, SECONDS)).as("subscribe asks for its worker").isTrue();
+        concurrentWriter.start();
+        concurrentWriterStarted.countDown();
+        subscriber.join(2_000);
+        concurrentWriter.join(2_000);
+
+        // Then
+        boolean subscribed = !subscriber.isAlive();
+        boolean written = !concurrentWriter.isAlive();
+        if (subscribed && written) {
+            model.shutdown();
+        }
+        assertAll(
+                () -> assertThat(subscribed).as("subscribe returns").isTrue(),
+                () -> assertThat(written).as("the concurrent write returns").isTrue()
+        );
+    }
+
+    // Waits until the thread has ended, or is blocked on a lock the calling thread holds, whichever comes first
+    private static void awaitEndedOrBlockedOnALockOfTheCurrentThread(Thread thread) {
+        ThreadMXBean threads = ManagementFactory.getThreadMXBean();
+        long current = Thread.currentThread().threadId();
+        long deadline = System.nanoTime() + SECONDS.toNanos(2);
+        while (System.nanoTime() < deadline) {
+            if (thread.getState() == Thread.State.TERMINATED) {
+                return;
+            }
+            ThreadInfo info = threads.getThreadInfo(thread.threadId());
+            if (info != null && info.getThreadState() == Thread.State.BLOCKED && info.getLockOwnerId() == current) {
+                return;
+            }
+            Thread.onSpinWait();
+        }
+        throw new IllegalStateException(thread.getName() + " neither ended nor blocked on a lock of " + Thread.currentThread().getName() + " within 2 seconds");
     }
 
     // Reads data fields with Jackson, but parks the read of the event with the given id until release
