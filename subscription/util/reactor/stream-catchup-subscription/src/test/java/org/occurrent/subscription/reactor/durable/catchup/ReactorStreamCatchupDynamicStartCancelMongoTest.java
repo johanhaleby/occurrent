@@ -128,6 +128,9 @@ class ReactorStreamCatchupDynamicStartCancelMongoTest {
 
         await(CompletableFuture.allOf(subscribeOfX, subscribeOfY), "The subscribes of x and y did not return. x returned: " + subscribeOfX.isDone()
                 + ", " + describe(subscribingX) + ". y returned: " + subscribeOfY.isDone() + ", " + describe(subscribingY));
+        // A start function can store its cancel after its subscribe returned
+        Awaitility.await("Both start functions stored their cancel").atMost(STARTUP)
+                .untilAsserted(() -> assertThat(cancels).as("cancels stored, keyed by the id whose start function fired it").containsKeys("x", "y"));
         await(CompletableFuture.allOf(cancels.get("x"), cancels.get("y")), "A cancel did not complete");
 
         assertThat(evaluatedOn).as("threads the Mongo model evaluated the start on").containsOnlyKeys("x", "y")
