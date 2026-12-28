@@ -750,20 +750,24 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
     // Reads no storage, see AbstractCatchupSubscriptionModel.ResumeRead
     private @Nullable Subscription resumeAlone(String subscriptionId, AbstractCatchupSubscriptionModel.ResumeRead read) {
         anyCatchupModel().refuseWhileAStartOwesTheResume(subscriptionId);
-        return resumeAlone(subscriptionId, read, true, null, false);
+        return resumeAlone(subscriptionId, read, true, null, null);
     }
 
     private @Nullable Subscription resumeFromStart(String subscriptionId, AbstractCatchupSubscriptionModel.ResumeRead read, boolean mayStart,
-                                                   AbstractCatchupSubscriptionModel.@Nullable OwedResume owed) {
-        return resumeAlone(subscriptionId, read, mayStart, owed, true);
+                                                   AbstractCatchupSubscriptionModel.@Nullable OwedResume owed,
+                                                   Map<AbstractCatchupSubscriptionModel, Long> pausesAsTheStartBegan) {
+        return resumeAlone(subscriptionId, read, mayStart, owed, pausesAsTheStartBegan);
     }
 
     // With mayStart false a stopped child stays stopped, so a replay this starts parks itself. With owed set, see
     // AbstractCatchupSubscriptionModel.ResumeAlone. Changes nothing when, by the time it holds the claim, a shutdown() is
     // under way or has begun since this resume began, since the wait for the claim counts as a wait for one subscription,
-    // and a shutdown() can shut the delegate down meanwhile without the lock
+    // and a shutdown() can shut the delegate down meanwhile without the lock. pausesAsTheStartBegan is null unless a
+    // start(..) resumes
     private @Nullable Subscription resumeAlone(String subscriptionId, AbstractCatchupSubscriptionModel.ResumeRead read, boolean mayStart,
-                                               AbstractCatchupSubscriptionModel.@Nullable OwedResume owed, boolean fromStart) {
+                                               AbstractCatchupSubscriptionModel.@Nullable OwedResume owed,
+                                               @Nullable Map<AbstractCatchupSubscriptionModel, Long> pausesAsTheStartBegan) {
+        boolean fromStart = pausesAsTheStartBegan != null;
         if (owed != null && !owed.stillOwed(anyCatchupModel())) {
             return null;
         }
@@ -787,7 +791,8 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
                     : anyCatchupModel().claim(subscriptionId, whatChanged,
                     () -> !startedSoFar && startsAsTheResumeGivesUp(subscriptionId, mayStart, shutdownsBegunBefore) ? AbstractCatchupSubscriptionModel.STARTED_BUT_NOT_RESUMED : whatChanged)) {
                 // Asked again under the claim, which a pause or a cancel that takes the resume off holds
-                if (anyCatchupModel().shutDownSince(this, shutdownsBegunBefore) || owed != null && !owed.stillOwed(anyCatchupModel())) {
+                if (anyCatchupModel().shutDownSince(this, shutdownsBegunBefore) || owed != null && !owed.stillOwed(anyCatchupModel())
+                        || pausesAsTheStartBegan != null && AbstractCatchupSubscriptionModel.pausedSinceTheStartBegan(pausesAsTheStartBegan, subscriptionId)) {
                     return null;
                 }
                 presentCatchupModels().forEach(model -> model.forgetThePause(subscriptionId));
