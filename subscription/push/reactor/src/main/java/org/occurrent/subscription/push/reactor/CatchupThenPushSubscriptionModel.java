@@ -753,10 +753,11 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
      * marker delivers its events the way the live feed does and sends nothing about itself, so a recording projection
      * keeps what it recorded before the restart (ADR 179). Before the next catch-up of the id replays, whether from the
      * beginning or after a marker, the listener hears {@code historyRead} for a catch-up it heard start and that a
-     * stop, a cancel or a failure cut short, unless a listener registered while the id didn't run is told instead from
-     * that next catch-up on. A catch-up a shutdown cuts short gets no {@code historyRead}. The
-     * listener hears nothing about a catch-up that started before it was registered. The blocking push model still
-     * tells its listener about every start.
+     * stop, a cancel or a failure cut short. It doesn't when a listener registered while the id didn't run replaces it,
+     * which happens at a new subscribe of the id, or when the next catch-up replays from the beginning. A
+     * {@code start} or a {@code resumeSubscription} that resumes after a marker replaces no listener. A catch-up a
+     * shutdown cuts short gets no {@code historyRead}. The listener hears nothing about a catch-up that started before
+     * it was registered. The blocking push model still tells its listener about every start.
      * <p>
      * This model calls {@code catchupStarted} and {@code historyRead} while it holds its own lock, so a listener that
      * blocks holds up {@code subscribe}, {@code cancelSubscription}, {@code stop}, {@code start},
@@ -998,7 +999,8 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         if (catchupOwners.get(subscriptionId) != replayDone) {
             return false;
         }
-        endUnfinishedEpisode(subscriptionId);
+        // A listener that the catchupStarting below stops telling doesn't get this historyRead
+        endUnfinishedEpisode(subscriptionId, catchupListeners.getUnlessReplaced(subscriptionId));
         // After the unfinished episode ends, so a listener told from this catch-up on isn't told the end of a history
         // read whose start it never heard
         catchupListeners.catchupStarting(subscriptionId);
@@ -1012,12 +1014,13 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     }
 
     // Under the same monitor and owner check as announceCatchupStart, so an attempt that has lost the id cannot end the
-    // episode of the attempt that replaced it.
+    // episode of the attempt that replaced it. This attempt calls no catchupStarting, so every listener told so far
+    // stays told and hears the end.
     private synchronized void endEpisodeStillReadingHistory(String subscriptionId, Sinks.One<Boolean> replayDone) {
         if (catchupOwners.get(subscriptionId) != replayDone) {
             return;
         }
-        endUnfinishedEpisode(subscriptionId);
+        endUnfinishedEpisode(subscriptionId, catchupListeners.get(subscriptionId));
     }
 
     // Sent only by whoever removes the episode, so a replay whose episode a later attempt ended first sends no
@@ -1034,9 +1037,8 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     }
 
     // Called only under this model's monitor, by an attempt that owns the id
-    private void endUnfinishedEpisode(String subscriptionId) {
+    private void endUnfinishedEpisode(String subscriptionId, @Nullable CatchupListener listener) {
         Sinks.One<Boolean> unfinished = episodesReadingHistory.remove(subscriptionId);
-        CatchupListener listener = catchupListeners.getUnlessReplaced(subscriptionId);
         if (unfinished != null && listener != null) {
             listener.historyRead(unfinished);
         }

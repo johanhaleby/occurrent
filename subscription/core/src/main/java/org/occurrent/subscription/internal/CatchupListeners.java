@@ -111,10 +111,11 @@ public final class CatchupListeners {
     }
 
     /**
-     * The listener to tell the end of a catch-up of {@code subscriptionId} that started before the one now starting,
-     * or {@code null} when none is told. When a listener added while the id didn't run is waiting, it's only those of
-     * the listeners told so far that have been added again, because the others are told nothing more once the next
-     * catch-up starts, and {@code null} when none of them has.
+     * The listener to tell the end of an earlier catch-up of {@code subscriptionId} right before
+     * {@link #catchupStarting(String)} for the next one, or {@code null} when none is told. When a listener added while
+     * the id didn't run is waiting, it's only those of the listeners told so far that have been added again, because
+     * {@code catchupStarting} stops telling the others, and {@code null} when none of them has. A catch-up that doesn't
+     * call {@code catchupStarting} replaces no listener, so its caller uses {@link #get(String)} instead.
      */
     public @Nullable CatchupListener getUnlessReplaced(String subscriptionId) {
         Registered registered = byId.get(subscriptionId);

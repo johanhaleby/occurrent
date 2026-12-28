@@ -186,6 +186,65 @@ class CatchupThenPushListenerRegisteredWhileStoppedReplacesTheOldOneTest {
         }
     }
 
+    @Test
+    void every_listener_of_the_stopped_replay_hears_its_history_read_when_a_new_listener_and_one_of_them_are_registered_while_stopped() throws Exception {
+        PushSubscriptionModel feed = ReadyFeeds.pushModel();
+        InMemoryReactivePositionOrderedReader reader = readerWithHistory();
+        InMemoryCheckpointStorage storage = new InMemoryCheckpointStorage();
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader, feed, storage);
+        RecordingListener listenerA = new RecordingListener();
+        RecordingListener listenerB = new RecordingListener();
+        model.listenForCatchup("sub", listenerA);
+        model.listenForCatchup("sub", listenerB);
+
+        CountDownLatch replayParked = new CountDownLatch(1);
+        CountDownLatch releaseReplay = new CountDownLatch(1);
+        List<String> handled = new CopyOnWriteArrayList<>();
+        try {
+            subscribeParking(model, handled, replayParked, releaseReplay);
+            assertThat(replayParked.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(listenerA.calls).extracting(Call::name).containsExactly("catchupStarted");
+            assertThat(listenerB.calls).extracting(Call::name).containsExactly("catchupStarted");
+
+            model.stop();
+            releaseReplay.countDown();
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(model.isCatchingUp("sub")).isFalse());
+            RecordingListener listenerC = new RecordingListener();
+            model.listenForCatchup("sub", listenerC);
+            model.listenForCatchup("sub", listenerA);
+            storage.save("sub", GlobalCheckpoint.of(1)).block(Duration.ofSeconds(5));
+            handled.clear();
+            model.start(true);
+
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> {
+                assertThat(model.isCatchingUp("sub")).isFalse();
+                assertThat(model.isRunning("sub")).isTrue();
+                assertThat(handled).containsExactly("2", "3");
+            });
+            assertHeardOneEpisodeStartAndEnd(listenerA);
+            assertHeardOneEpisodeStartAndEnd(listenerB);
+            assertThat(listenerC.calls).extracting(Call::name).doesNotContain("historyRead");
+
+            reader.append(List.of(event("4")));
+            feed.accept(event("4")).block(Duration.ofSeconds(5));
+
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(handled).containsExactly("2", "3", "4"));
+            assertHeardOneEpisodeStartAndEnd(listenerA);
+            assertHeardOneEpisodeStartAndEnd(listenerB);
+            assertThat(listenerC.calls).extracting(Call::name).doesNotContain("historyRead");
+        } finally {
+            releaseReplay.countDown();
+            model.shutdown();
+        }
+    }
+
+    private static void assertHeardOneEpisodeStartAndEnd(RecordingListener listener) {
+        List<Call> boundaries = new ArrayList<>(listener.calls);
+        boundaries.removeIf(call -> call.name().equals("alreadyDeliveredByReplay"));
+        assertThat(boundaries).extracting(Call::name).containsExactly("catchupStarted", "historyRead");
+        assertThat(boundaries.get(1).argument()).isSameAs(boundaries.get(0).argument());
+    }
+
     private static void subscribeParking(CatchupThenPushSubscriptionModel model, List<String> handled,
                                          CountDownLatch replayParked, CountDownLatch releaseReplay) {
         model.subscribe("sub", null, StartAt.subscriptionModelDefault(), ce -> Mono.<Void>fromRunnable(() -> {
