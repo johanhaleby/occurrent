@@ -25,6 +25,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.catchThrowable;
 
 @DisplayNameGeneration(ReplaceUnderscores.class)
@@ -38,14 +39,14 @@ class CatchupListenersTest {
 
     @Test
     void a_listener_hears_nothing_before_a_subscribe_of_its_id_is_accepted() {
-        listeners.add(ID, heard("first"));
+        listeners.add(ID, heard("first"), false);
 
         assertThat(listeners.get(ID)).isNull();
     }
 
     @Test
     void a_listener_is_told_once_a_subscribe_of_its_id_is_accepted() {
-        listeners.add(ID, heard("first"));
+        listeners.add(ID, heard("first"), false);
 
         listeners.subscriptionAccepted(ID);
         tellStarted();
@@ -55,7 +56,7 @@ class CatchupListenersTest {
 
     @Test
     void a_subscribe_accepted_for_another_id_tells_nothing() {
-        listeners.add(ID, heard("first"));
+        listeners.add(ID, heard("first"), false);
 
         listeners.subscriptionAccepted("other");
 
@@ -64,10 +65,10 @@ class CatchupListenersTest {
 
     @Test
     void a_listener_added_while_its_id_is_subscribed_waits_for_the_next_catch_up() {
-        listeners.add(ID, heard("first"));
+        listeners.add(ID, heard("first"), false);
         listeners.subscriptionAccepted(ID);
 
-        listeners.add(ID, heard("second"));
+        listeners.add(ID, heard("second"), true);
         tellStarted();
 
         assertThat(heard).containsExactly("first");
@@ -75,9 +76,9 @@ class CatchupListenersTest {
 
     @Test
     void the_next_accepted_subscribe_tells_the_listeners_waiting_for_it_instead_of_those_told_before() {
-        listeners.add(ID, heard("first"));
+        listeners.add(ID, heard("first"), false);
         listeners.subscriptionAccepted(ID);
-        listeners.add(ID, heard("second"));
+        listeners.add(ID, heard("second"), false);
 
         listeners.subscriptionAccepted(ID);
         tellStarted();
@@ -87,9 +88,9 @@ class CatchupListenersTest {
 
     @Test
     void a_listener_waiting_on_an_id_joins_at_a_resume_and_the_told_listener_stays() {
-        listeners.add(ID, heard("running"));
+        listeners.add(ID, heard("running"), false);
         listeners.subscriptionAccepted(ID);
-        listeners.add(ID, heard("waiting"));
+        listeners.add(ID, heard("waiting"), true);
 
         // A resume of the running subscription starts its next catch-up
         listeners.catchupStarting(ID);
@@ -101,9 +102,9 @@ class CatchupListenersTest {
     @Test
     void a_listener_told_and_added_again_is_told_once_after_the_next_catch_up_starts() {
         CatchupListener running = heard("running");
-        listeners.add(ID, running);
+        listeners.add(ID, running, false);
         listeners.subscriptionAccepted(ID);
-        listeners.add(ID, running);
+        listeners.add(ID, running, true);
 
         listeners.catchupStarting(ID);
         tellStarted();
@@ -113,7 +114,7 @@ class CatchupListenersTest {
 
     @Test
     void a_subscribe_accepted_with_no_listener_waiting_keeps_telling_those_told_before() {
-        listeners.add(ID, heard("first"));
+        listeners.add(ID, heard("first"), false);
         listeners.subscriptionAccepted(ID);
 
         listeners.subscriptionAccepted(ID);
@@ -124,8 +125,8 @@ class CatchupListenersTest {
 
     @Test
     void listeners_added_for_the_same_subscribe_are_told_in_the_order_they_were_added() {
-        listeners.add(ID, heard("first"));
-        listeners.add(ID, heard("second"));
+        listeners.add(ID, heard("first"), false);
+        listeners.add(ID, heard("second"), false);
 
         listeners.subscriptionAccepted(ID);
         tellStarted();
@@ -136,8 +137,8 @@ class CatchupListenersTest {
     @Test
     void a_listener_added_twice_is_told_once() {
         CatchupListener first = heard("first");
-        listeners.add(ID, first);
-        listeners.add(ID, first);
+        listeners.add(ID, first, false);
+        listeners.add(ID, first, false);
 
         listeners.subscriptionAccepted(ID);
         tellStarted();
@@ -148,10 +149,10 @@ class CatchupListenersTest {
     @Test
     void a_listener_told_and_added_again_keeps_being_told_after_the_next_subscribe() {
         CatchupListener first = heard("first");
-        listeners.add(ID, first);
+        listeners.add(ID, first, false);
         listeners.subscriptionAccepted(ID);
-        listeners.add(ID, first);
-        listeners.add(ID, heard("second"));
+        listeners.add(ID, first, false);
+        listeners.add(ID, heard("second"), true);
 
         listeners.subscriptionAccepted(ID);
         tellStarted();
@@ -162,9 +163,9 @@ class CatchupListenersTest {
     @Test
     void a_removed_waiting_listener_is_not_told_after_the_next_subscribe() {
         CatchupListener refused = heard("refused");
-        listeners.add(ID, heard("running"));
+        listeners.add(ID, heard("running"), false);
         listeners.subscriptionAccepted(ID);
-        listeners.add(ID, refused);
+        listeners.add(ID, refused, true);
 
         listeners.remove(ID, refused);
         listeners.subscriptionAccepted(ID);
@@ -176,8 +177,8 @@ class CatchupListenersTest {
     @Test
     void a_removed_told_listener_is_not_told_and_the_others_are() {
         CatchupListener removed = heard("removed");
-        listeners.add(ID, removed);
-        listeners.add(ID, heard("kept"));
+        listeners.add(ID, removed, false);
+        listeners.add(ID, heard("kept"), false);
         listeners.subscriptionAccepted(ID);
 
         listeners.remove(ID, removed);
@@ -188,7 +189,7 @@ class CatchupListenersTest {
 
     @Test
     void removing_compares_by_identity() {
-        listeners.add(ID, new Named("same", heard));
+        listeners.add(ID, new Named("same", heard), false);
         listeners.subscriptionAccepted(ID);
 
         listeners.remove(ID, new Named("same", heard));
@@ -200,8 +201,8 @@ class CatchupListenersTest {
     @Test
     void a_listener_that_throws_does_not_keep_the_next_one_from_being_told_and_its_failure_is_thrown() {
         IllegalStateException failure = new IllegalStateException("first failed");
-        listeners.add(ID, throwing(failure));
-        listeners.add(ID, heard("second"));
+        listeners.add(ID, throwing(failure), false);
+        listeners.add(ID, heard("second"), false);
         listeners.subscriptionAccepted(ID);
 
         Throwable thrown = catchThrowable(this::tellStarted);
@@ -214,8 +215,8 @@ class CatchupListenersTest {
     void a_second_failure_is_suppressed_in_the_first() {
         IllegalStateException first = new IllegalStateException("first failed");
         AssertionError second = new AssertionError("second failed");
-        listeners.add(ID, throwing(first));
-        listeners.add(ID, throwing(second));
+        listeners.add(ID, throwing(first), false);
+        listeners.add(ID, throwing(second), false);
         listeners.subscriptionAccepted(ID);
 
         Throwable thrown = catchThrowable(this::tellStarted);
@@ -226,12 +227,117 @@ class CatchupListenersTest {
 
     @Test
     void clear_removes_every_listener() {
-        listeners.add(ID, heard("first"));
+        listeners.add(ID, heard("first"), false);
         listeners.subscriptionAccepted(ID);
 
         listeners.clear();
 
         assertThat(listeners.get(ID)).isNull();
+    }
+
+    @Test
+    void a_listener_added_while_its_id_does_not_run_replaces_the_told_one_from_the_next_catch_up() {
+        listeners.add(ID, heard("first"), false);
+        listeners.subscriptionAccepted(ID);
+        listeners.add(ID, heard("second"), false);
+
+        listeners.catchupStarting(ID);
+        tellStarted();
+
+        assertThat(heard).containsExactly("second");
+    }
+
+    @Test
+    void a_replaced_listener_that_throws_on_every_call_is_not_called_after_the_next_catch_up_starts() {
+        CatchupListener broken = new CatchupListener() {
+            @Override
+            public void catchupStarted(Object episode) {
+                throw new IllegalStateException("catchupStarted");
+            }
+
+            @Override
+            public void historyRead(Object episode) {
+                throw new IllegalStateException("historyRead");
+            }
+        };
+        listeners.add(ID, broken, false);
+        listeners.subscriptionAccepted(ID);
+        listeners.add(ID, heard("second"), false);
+
+        listeners.catchupStarting(ID);
+
+        assertThatCode(() -> {
+            tellStarted();
+            listeners.get(ID).historyRead(EPISODE);
+        }).doesNotThrowAnyException();
+        assertThat(heard).containsExactly("second");
+    }
+
+    @Test
+    void removing_a_replacing_listener_before_the_next_catch_up_keeps_the_told_one() {
+        listeners.add(ID, heard("first"), false);
+        listeners.subscriptionAccepted(ID);
+        CatchupListener refused = heard("refused");
+        listeners.add(ID, refused, false);
+
+        listeners.remove(ID, refused);
+        listeners.catchupStarting(ID);
+        tellStarted();
+
+        assertThat(heard).containsExactly("first");
+    }
+
+    @Test
+    void a_listener_added_while_its_id_runs_never_replaces_the_told_one() {
+        listeners.add(ID, heard("first"), false);
+        listeners.subscriptionAccepted(ID);
+        CatchupListener second = heard("second");
+        listeners.add(ID, second, true);
+        listeners.catchupStarting(ID);
+        tellStarted();
+
+        listeners.remove(ID, second);
+        tellStarted();
+
+        assertThat(heard).containsExactly("first", "second", "first");
+    }
+
+    @Test
+    void a_listener_added_once_keeps_being_told_across_a_cancel_and_a_new_subscribe() {
+        listeners.add(ID, heard("first"), false);
+        listeners.subscriptionAccepted(ID);
+
+        // A cancel calls nothing here
+        listeners.subscriptionAccepted(ID);
+        listeners.catchupStarting(ID);
+        tellStarted();
+
+        assertThat(heard).containsExactly("first");
+    }
+
+    @Test
+    void the_told_listener_is_still_returned_until_the_next_catch_up_of_a_replacing_one_starts() {
+        CatchupListener first = heard("first");
+        listeners.add(ID, first, false);
+        listeners.subscriptionAccepted(ID);
+
+        listeners.add(ID, heard("second"), false);
+
+        assertThat(listeners.get(ID)).isSameAs(first);
+    }
+
+    @Test
+    void refusing_the_second_of_two_subscribes_racing_for_an_id_that_does_not_run_keeps_telling_the_first() {
+        CatchupListener refused = heard("refused");
+        listeners.add(ID, heard("first"), false);
+        listeners.add(ID, refused, false);
+        listeners.subscriptionAccepted(ID);
+
+        listeners.remove(ID, refused);
+        listeners.catchupStarting(ID);
+        tellStarted();
+
+        assertThat(heard).containsExactly("first");
     }
 
     private void tellStarted() {

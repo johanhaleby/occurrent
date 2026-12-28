@@ -57,11 +57,16 @@ public interface ReplayAwareSubscriptions extends SubscriptionModelCapability {
      * catch-up of the id that starts. A subscribe that listeners wait for tells them from then on instead of the ones
      * registered before them, since those were told about a subscription of the id that's gone. A subscribe that no
      * listener waits for keeps telling the ones registered before, so a listener registered once is still told after a
-     * cancel and a new subscribe. Any other catch-up start, such as the replay of a start or a resume, tells the
-     * waiting listeners after the ones already told, and those stay told. Listeners are told in the order they were
-     * registered. A listener whose subscribe is refused because the id is taken is told the next catch-up of the
-     * subscription that holds the id, unless it's removed with {@link #stopListeningForCatchup(String, CatchupListener)}
-     * before that catch-up starts.
+     * cancel and a new subscribe.
+     * <p>
+     * A listener registered while the id doesn't run, because it was never subscribed or is stopped, paused or
+     * cancelled, is told from the id's next catch-up start instead of the listeners already told, as in 0.34.0. So a
+     * caller that stops the id, registers a new listener and starts the id again doesn't have to remove
+     * the old listener first. A listener registered while the id runs never replaces the ones already told. A catch-up
+     * start other than an accepted subscribe, such as the replay of a start or a resume, tells it after them, and those
+     * stay told. Listeners are told in the order they were registered. A listener whose subscribe is refused because
+     * the id is taken is told the next catch-up of the subscription that holds the id, unless it's removed with
+     * {@link #stopListeningForCatchup(String, CatchupListener)} before that catch-up starts.
      * <p>
      * Told rather than asked, because a caller that samples this model has to work out what happened between two of
      * its own readings, and a catch-up that started and finished in between looks like no catch-up at all. A model

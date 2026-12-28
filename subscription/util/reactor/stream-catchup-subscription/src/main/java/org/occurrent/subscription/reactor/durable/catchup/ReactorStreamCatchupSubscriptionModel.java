@@ -403,7 +403,7 @@ public class ReactorStreamCatchupSubscriptionModel implements CheckpointAwareSub
     public boolean listenForCatchup(String subscriptionId, CatchupListener listener) {
         Objects.requireNonNull(subscriptionId, "subscriptionId cannot be null");
         Objects.requireNonNull(listener, "listener cannot be null");
-        return namedSubscriptions.listenForCatchup(subscriptionId, listener);
+        return namedSubscriptions.listenForCatchup(subscriptionId, listener, isRunning(subscriptionId));
     }
 
     @Override

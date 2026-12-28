@@ -54,6 +54,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
 
@@ -85,6 +86,8 @@ class SagaRefusedDuplicateRunDoesNotChangeTheRunningSagaTest {
     private final InMemoryEventStore eventStore = new InMemoryEventStore(liveFeed::accept);
     private final List<SagaSubscription> subscriptionsToClose = new ArrayList<>();
     private CatchupThenPushSubscriptionModel model;
+    // The latch a replay waits for at each event of the history
+    private volatile CountDownLatch replayGate = releaseReplay;
 
     @AfterEach
     void shutdown() {
@@ -272,6 +275,90 @@ class SagaRefusedDuplicateRunDoesNotChangeTheRunningSagaTest {
         assertThat(listeners.of(1).boundaries()).as("the boundaries told to the refused run").isEmpty();
     }
 
+    @Test
+    void a_catch_up_starting_after_a_duplicate_run_registered_and_before_it_was_refused_is_told_to_the_running_saga() {
+        // Given a catch-up that is cut short and resumed, and then held, once the second run has registered
+        givenAHistoryAndACatchUpModel();
+        write("more history");
+        CountDownLatch releaseResumed = new CountDownLatch(1);
+        AtomicReference<ToldListeners> told = new AtomicReference<>();
+        ToldListeners listeners = new ToldListeners(new AfterSecondRegistration(model, () -> {
+            model.stop();
+            releaseReplay.countDown();
+            Awaitility.await().atMost(WAIT).until(() -> !model.isCatchingUp(SAGA_ID));
+            replayGate = releaseResumed;
+            model.start(false);
+            model.resumeSubscription(SAGA_ID);
+            Awaitility.await().atMost(WAIT).until(() -> told.get().of(0).episodes().size() == 2);
+        }));
+        told.set(listeners);
+        SagaSubscription running = run(listeners);
+        await(replaying);
+
+        // When
+        assertThatThrownBy(() -> run(listeners)).isInstanceOf(DuplicateSubscriptionIdException.class);
+        assertThat(listeners.of(0).episodes()).as("the catch-ups started before the second run was refused").hasSize(2);
+        assertThat(model.isCatchingUp(SAGA_ID)).as("the resumed catch-up is still held").isTrue();
+        // and a later catch-up, after the refusal
+        model.stop();
+        releaseResumed.countDown();
+        Awaitility.await().atMost(WAIT).until(() -> !model.isCatchingUp(SAGA_ID));
+        model.start(false);
+        assertThat(model.resumeSubscription(SAGA_ID).waitUntilStarted(WAIT)).as("the later catch-up completed").isTrue();
+        write("live");
+
+        // Then
+        assertThat(listeners.of(0).episodes()).as("the catch-ups whose start the running saga was told").hasSize(3).doesNotHaveDuplicates();
+        assertThat(listeners.of(0).boundaries()).as("the boundaries told to the running saga").containsExactly(STARTED, STARTED, STARTED, READ);
+        // The catch-up held during its refusal may have told the second run its start, the one after the refusal tells it nothing
+        assertThat(listeners.of(1).episodes()).as("the catch-ups whose start the refused run was told").doesNotContain(listeners.of(0).episodes().get(2));
+        assertThat(listeners.of(1).boundaries()).as("the boundaries told to the refused run").doesNotContain(READ);
+        assertDispatchesOnlyForTheLiveEvent(running);
+    }
+
+    @Test
+    void a_run_whose_filter_throws_leaves_no_start_point_waiting_for_a_later_catch_up() {
+        // Given a converter that fails to name the event type, which the subscription filter is built from, twice
+        givenAHistoryAndACatchUpModel();
+        releaseReplay.countDown();
+        AtomicInteger failures = new AtomicInteger();
+        CloudEventConverter<OrderPlaced> failingTwice = new CloudEventConverter<>() {
+            @Override
+            public CloudEvent toCloudEvent(OrderPlaced domainEvent) {
+                return converter.toCloudEvent(domainEvent);
+            }
+
+            @Override
+            public OrderPlaced toDomainEvent(CloudEvent cloudEvent) {
+                return converter.toDomainEvent(cloudEvent);
+            }
+
+            @Override
+            public String getCloudEventType(Class<? extends OrderPlaced> type) {
+                if (failures.get() < 2) {
+                    failures.incrementAndGet();
+                    throw new IllegalStateException("no type");
+                }
+                return converter.getCloudEventType(type);
+            }
+        };
+        ToldListeners listeners = new ToldListeners(model);
+        for (int attempt = 0; attempt < 2; attempt++) {
+            assertThatThrownBy(() -> run(listeners, store, failingTwice)).hasMessage("no type");
+        }
+
+        // When
+        SagaSubscription running = run(listeners, store, failingTwice);
+        assertThat(running.waitUntilStarted(WAIT)).as("the catch-up completed").isTrue();
+        write("live");
+
+        // Then
+        assertThat(failures).as("the runs that failed on the filter").hasValue(2);
+        assertThat(listeners.registrations()).as("the start points registered, by the third run only").isEqualTo(1);
+        assertThat(listeners.of(0).boundaries()).as("the boundaries told to the third run").containsExactly(STARTED, READ);
+        assertDispatchesOnlyForTheLiveEvent(running);
+    }
+
     private void assertDispatchesOnlyForTheLiveEvent(SagaSubscription running) {
         assertThat(SagaEnvelopes.of(store, null).find("live")).as("the running saga applied the live event").isPresent();
         assertThat(nextCommand()).as("the first command of the running saga").isEqualTo("pack live");
@@ -287,7 +374,7 @@ class SagaRefusedDuplicateRunDoesNotChangeTheRunningSagaTest {
             public Stream<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
                 return eventStore.readInPositionOrder(filter, range).peek(event -> {
                     replaying.countDown();
-                    SagaRefusedDuplicateRunDoesNotChangeTheRunningSagaTest.await(releaseReplay);
+                    SagaRefusedDuplicateRunDoesNotChangeTheRunningSagaTest.await(replayGate);
                 });
             }
 
@@ -315,6 +402,10 @@ class SagaRefusedDuplicateRunDoesNotChangeTheRunningSagaTest {
     }
 
     private SagaSubscription run(Subscribable subscriptionModel, SagaStateStore<String> store) {
+        return run(subscriptionModel, store, converter);
+    }
+
+    private SagaSubscription run(Subscribable subscriptionModel, SagaStateStore<String> store, CloudEventConverter<OrderPlaced> converter) {
         Saga<OrderPlaced, String, String> saga = Saga.<OrderPlaced, String, String>builder(null)
                 .correlateAll(OrderPlaced::orderId)
                 .startsOn(OrderPlaced.class)
@@ -391,6 +482,42 @@ class SagaRefusedDuplicateRunDoesNotChangeTheRunningSagaTest {
         }
     }
 
+    // Runs an action once the second run has registered its listener and before that run subscribes
+    private static final class AfterSecondRegistration implements Subscribable, ReplayAwareSubscriptions {
+        private final CatchupThenPushSubscriptionModel delegate;
+        private final Runnable action;
+        private final AtomicInteger registrations = new AtomicInteger();
+
+        private AfterSecondRegistration(CatchupThenPushSubscriptionModel delegate, Runnable action) {
+            this.delegate = delegate;
+            this.action = action;
+        }
+
+        @Override
+        public Subscription subscribe(String subscriptionId, SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> consumer) {
+            return delegate.subscribe(subscriptionId, filter, startAt, consumer);
+        }
+
+        @Override
+        public boolean isCatchingUp(String subscriptionId) {
+            return delegate.isCatchingUp(subscriptionId);
+        }
+
+        @Override
+        public boolean listenForCatchup(String subscriptionId, CatchupListener listener) {
+            boolean listening = delegate.listenForCatchup(subscriptionId, listener);
+            if (registrations.incrementAndGet() == 2) {
+                action.run();
+            }
+            return listening;
+        }
+
+        @Override
+        public void stopListeningForCatchup(String subscriptionId, CatchupListener listener) {
+            delegate.stopListeningForCatchup(subscriptionId, listener);
+        }
+    }
+
     // Puts a recording listener in front of each one a run registers, in the order the runs register them
     private static final class ToldListeners implements Subscribable, ReplayAwareSubscriptions {
         private final Subscribable subscribable;
@@ -404,6 +531,10 @@ class SagaRefusedDuplicateRunDoesNotChangeTheRunningSagaTest {
 
         Told of(int registration) {
             return registered.get(registration);
+        }
+
+        int registrations() {
+            return registered.size();
         }
 
         List<Told> toldTheStartOf(Object episode) {

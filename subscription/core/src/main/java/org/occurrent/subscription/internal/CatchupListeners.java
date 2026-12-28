@@ -33,9 +33,11 @@ import java.util.function.Consumer;
  * A listener added for an id waits, and hears nothing until the id's next accepted subscribe or next catch-up start.
  * An accepted subscribe makes the waiting listeners the ones told, and drops those told before, since they were told
  * for a subscription of the id that's gone. A subscribe accepted with no listener waiting keeps the ones told before,
- * so a listener added once keeps hearing its id across a cancel and a new subscribe. Any other catch-up start, of a
- * start, a resume or a takeover, adds the waiting listeners after the ones told and drops none. Once removed, a
- * listener is never told anything.
+ * so a listener added once keeps hearing its id across a cancel and a new subscribe. A listener added while the id
+ * doesn't run, because it was never subscribed or is stopped, paused or cancelled, is told from the id's next catch-up
+ * start instead of the ones told before, as in 0.34.0, and so is every listener waiting with it. A listener added
+ * while the id runs never replaces the ones told, and any catch-up start, of a start, a resume or a takeover, adds it
+ * after them. Once removed, a listener is never told anything.
  * <p>
  * Thread-safe, and every method is atomic for its id.
  */
@@ -45,13 +47,17 @@ public final class CatchupListeners {
     private final ConcurrentMap<String, Registered> byId = new ConcurrentHashMap<>();
 
     /**
-     * Adds {@code listener} to wait for the next subscribe of {@code subscriptionId} the model accepts. Does nothing
-     * for a listener already waiting, compared by identity.
+     * Adds {@code listener} to wait for the next subscribe of {@code subscriptionId} the model accepts or the id's next
+     * catch-up start. Pass whether the model runs the id right now, as its {@code isRunning(subscriptionId)} answers.
+     * The listener waits after those already waiting, once, compared by identity. Added while the id doesn't run, the
+     * waiting listeners are told from the id's next catch-up start instead of those told before.
      */
-    public void add(String subscriptionId, CatchupListener listener) {
+    public void add(String subscriptionId, CatchupListener listener, boolean idRunning) {
         byId.compute(subscriptionId, (id, registered) -> {
             Registered current = registered == null ? Registered.NONE : registered;
-            return contains(current.waiting, listener) ? current : new Registered(with(current.waiting, listener), current.told);
+            List<CatchupListener> waiting = contains(current.waiting, listener) ? current.waiting : with(current.waiting, listener);
+            List<CatchupListener> replacing = idRunning || contains(current.replacing, listener) ? current.replacing : with(current.replacing, listener);
+            return new Registered(waiting, replacing, current.told);
         });
     }
 
@@ -59,7 +65,8 @@ public final class CatchupListeners {
      * Removes {@code listener}, compared by identity, whether it waits or is told.
      */
     public void remove(String subscriptionId, CatchupListener listener) {
-        byId.computeIfPresent(subscriptionId, (id, registered) -> new Registered(without(registered.waiting, listener), without(registered.told, listener)).orNull());
+        byId.computeIfPresent(subscriptionId, (id, registered) -> new Registered(without(registered.waiting, listener),
+                without(registered.replacing, listener), without(registered.told, listener)).orNull());
     }
 
     /**
@@ -67,21 +74,25 @@ public final class CatchupListeners {
      * listeners waiting for it are told its catch-ups from now on instead of those told before, unless none is waiting.
      */
     public void subscriptionAccepted(String subscriptionId) {
-        byId.computeIfPresent(subscriptionId, (id, registered) -> registered.waiting.isEmpty() ? registered : new Registered(List.of(), registered.waiting));
+        byId.computeIfPresent(subscriptionId, (id, registered) -> registered.waiting.isEmpty() ? registered : new Registered(List.of(), List.of(), registered.waiting));
     }
 
     /**
      * Call where the model starts a catch-up for {@code subscriptionId}, whether a subscribe, a start, a resume or a
-     * takeover runs it, before it tells the catch-up's start. The listeners waiting for the id are told from now on
-     * too, after those told before, and none of those is dropped. A listener already told is told once.
+     * takeover runs it, before it tells the catch-up's start. The listeners waiting for the id are told from now on.
+     * When one of them was added while the id didn't run, they're told instead of those told before. Otherwise
+     * they're told after those told before, and a listener already told is told once.
      */
     public void catchupStarting(String subscriptionId) {
         byId.computeIfPresent(subscriptionId, (id, registered) -> {
+            if (!registered.replacing.isEmpty()) {
+                return new Registered(List.of(), List.of(), registered.waiting);
+            }
             List<CatchupListener> told = registered.told;
             for (CatchupListener waiting : registered.waiting) {
                 told = contains(told, waiting) ? told : with(told, waiting);
             }
-            return new Registered(List.of(), told);
+            return new Registered(List.of(), List.of(), told);
         });
     }
 
@@ -115,8 +126,9 @@ public final class CatchupListeners {
         return listeners.stream().filter(registered -> registered != listener).toList();
     }
 
-    private record Registered(List<CatchupListener> waiting, List<CatchupListener> told) {
-        private static final Registered NONE = new Registered(List.of(), List.of());
+    // replacing holds the waiting listeners added while the id didn't run
+    private record Registered(List<CatchupListener> waiting, List<CatchupListener> replacing, List<CatchupListener> told) {
+        private static final Registered NONE = new Registered(List.of(), List.of(), List.of());
 
         private @Nullable Registered orNull() {
             return waiting.isEmpty() && told.isEmpty() ? null : this;

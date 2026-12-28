@@ -108,8 +108,8 @@ final class SagaStartPoint implements CatchupListener {
     }
 
     /**
-     * Stops listening to the catch-ups of {@code subscriptionModel}, for a saga whose subscribe was refused. Does
-     * nothing for a start point that never listened.
+     * Stops listening to the catch-ups of {@code subscriptionModel}, for a saga run that fails before its subscribe
+     * returns or whose subscribe was refused. Does nothing for a start point that never listened.
      */
     void stopListening(SubscriptionModelCapability subscriptionModel) {
         ReplayAwareSubscriptions.findIn(subscriptionModel).ifPresent(model -> model.stopListeningForCatchup(subscriptionId, this));

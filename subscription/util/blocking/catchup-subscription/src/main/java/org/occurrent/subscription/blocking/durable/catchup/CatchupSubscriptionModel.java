@@ -636,7 +636,8 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
     public boolean listenForCatchup(String subscriptionId, CatchupListener listener) {
         Objects.requireNonNull(subscriptionId, "subscriptionId cannot be null");
         Objects.requireNonNull(listener, "listener cannot be null");
-        return presentCatchupModels().map(model -> model.listenForCatchup(subscriptionId, listener))
+        boolean idRunning = isRunning(subscriptionId);
+        return presentCatchupModels().map(model -> model.listenForCatchup(subscriptionId, listener, idRunning))
                 .reduce(Boolean.TRUE, (a1, b1) -> a1 && b1);
     }
 

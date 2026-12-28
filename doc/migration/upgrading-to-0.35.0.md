@@ -5208,24 +5208,27 @@ Nothing, unless the action can't take the events after the last stored position 
 often during the replay with `PersistCheckpointDuringCatchupPhase`, or make the action skip an event it has already
 handled.
 
-## A second catch-up listener for an id joins at its next catch-up
+## A catch-up listener registered while its id runs joins the listeners already told
 
 In 0.34.0 `listenForCatchup(id, listener)` on a replay-aware subscription model replaced any listener already
-registered for `id`, at once. Now the new listener waits until the next catch-up of `id` starts, and from then on it's
-told as well as the listeners already told. That keeps a saga run refused with `DuplicateSubscriptionIdException` from
-taking the catch-ups of the saga already running, which would then dispatch no commands for live events, or dispatch
-them for its history. See [#2124](https://github.com/johanhaleby/occurrent/issues/2124).
+registered for `id`, at once. Now a listener registered while `id` runs waits until the next catch-up of `id` starts,
+and from then on it's told as well as the listeners already told. That keeps a saga run refused with
+`DuplicateSubscriptionIdException` from taking the catch-ups of the saga already running, which would then dispatch no
+commands for live events, or dispatch them for its history. See [#2124](https://github.com/johanhaleby/occurrent/issues/2124).
 
 ### Who is affected
 
-Code that calls `listenForCatchup` for an id that already has a listener, and code that wraps a replay-aware
+Code that calls `listenForCatchup` for an id that runs and already has a listener, and code that wraps a replay-aware
 subscription model and forwards `listenForCatchup` to it.
 
 ### What changes
 
-* A listener registered while `id` is catching up hears nothing of that catch-up. The next catch-up of `id` that
-  starts, such as the replay of a `start(true)` or a `resumeSubscription(id)`, tells it after the listeners already
-  told, and those are still told.
+* A listener registered while `id` runs hears nothing of a catch-up of `id` that has already started. The next
+  catch-up of `id` that starts, such as the replay of a `start(true)` or a `resumeSubscription(id)`, tells it after
+  the listeners already told, and those are still told.
+* A listener registered while `id` doesn't run, because it was never subscribed or is stopped, paused or cancelled,
+  is told from the next catch-up of `id` instead of the listeners already told, as in 0.34.0. So code that
+  stops `id`, registers a new listener and starts `id` again doesn't have to remove the old listener.
 * The next subscribe of `id` that the model accepts tells the listeners waiting for it instead of the ones told
   before, since the subscription those were told about is gone. When no listener waits, that subscribe keeps telling
   the ones told before, so a listener registered once is still told after a cancel and a new subscribe.
@@ -5240,7 +5243,7 @@ subscription model and forwards `listenForCatchup` to it.
 * Register a listener before the subscribe it's for. To replace the listener of a subscription, cancel the
   subscription, register the new listener, and subscribe again.
 * Call `stopListeningForCatchup` as soon as the subscribe you registered a listener for is refused. `SagaRunner` does
-  this for a saga run that's refused.
+  this for a saga run that's refused or fails before its subscribe returns.
 * A wrapper that forwards `listenForCatchup` forwards `stopListeningForCatchup` too. Otherwise the listener of a
   subscribe refused through the wrapper stays registered, and the next catch-up of the id tells it.
 

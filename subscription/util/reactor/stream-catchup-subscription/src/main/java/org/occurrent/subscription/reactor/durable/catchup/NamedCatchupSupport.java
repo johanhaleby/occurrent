@@ -306,8 +306,8 @@ final class NamedCatchupSupport {
     }
 
     // Who to tell about an id's catch-up boundaries, registered before the subscription that produces them.
-    boolean listenForCatchup(String subscriptionId, CatchupListener listener) {
-        catchupListeners.add(subscriptionId, listener);
+    boolean listenForCatchup(String subscriptionId, CatchupListener listener, boolean idRunning) {
+        catchupListeners.add(subscriptionId, listener, idRunning);
         return true;
     }
 

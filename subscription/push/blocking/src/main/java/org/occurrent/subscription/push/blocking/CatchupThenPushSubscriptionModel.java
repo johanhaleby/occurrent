@@ -1142,7 +1142,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     public boolean listenForCatchup(String subscriptionId, CatchupListener listener) {
         Objects.requireNonNull(subscriptionId, "subscriptionId cannot be null");
         Objects.requireNonNull(listener, "listener cannot be null");
-        catchupListeners.add(subscriptionId, listener);
+        catchupListeners.add(subscriptionId, listener, isRunning(subscriptionId));
         return true;
     }
 
