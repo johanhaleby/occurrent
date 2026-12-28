@@ -32,6 +32,7 @@ import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.inmemory.reactor.InMemoryCheckpointStorage;
+import org.occurrent.subscription.internal.CatchupMarkers;
 import org.occurrent.subscription.internal.SharedStorageMessages;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
@@ -438,6 +439,89 @@ class CatchupProjectionFeedResumePositionTest {
         marker.save("counter", GlobalCheckpoint.of(1)).block(TIMEOUT);
 
         assertThat(foldsWhenFoldingAskedForACatchUpOn("2")).containsExactly("2", "3");
+    }
+
+    @Test
+    void a_catch_up_asked_for_while_the_catch_up_before_it_still_saves_its_confirmed_marker_replays_only_the_events_after_that_marker() throws Exception {
+        log.append("1", "2", "3");
+        AtomicInteger saves = new AtomicInteger();
+        CompletableFuture<Void> confirmGate = new CompletableFuture<>();
+        CompletableFuture<Void> readWhileConfirming = new CompletableFuture<>();
+        InMemoryCheckpointStorage confirmsLate = new InMemoryCheckpointStorage() {
+            @Override
+            public Mono<Checkpoint> save(String subscriptionId, Checkpoint checkpoint, org.occurrent.subscription.CheckpointWriteCondition condition) {
+                if (saves.incrementAndGet() != 2) {
+                    return super.save(subscriptionId, checkpoint, condition);
+                }
+                return Mono.fromFuture(confirmGate).then(Mono.defer(() -> super.save(subscriptionId, checkpoint, condition)));
+            }
+
+            @Override
+            public Mono<Checkpoint> read(String subscriptionId) {
+                return super.read(subscriptionId).doFinally(signal -> {
+                    if (saves.get() == 2 && !confirmGate.isDone()) {
+                        readWhileConfirming.complete(null);
+                    }
+                });
+            }
+        };
+        List<String> folds = new CopyOnWriteArrayList<>();
+        BiFunction<EventMetadata, Counted, Mono<Void>> fold = (metadata, event) -> Mono.fromRunnable(() -> folds.add(event.eventId()));
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create("counter", fold, Filter.all(), log, converter, Counted::eventId, confirmsLate);
+        feed.catchUp().block(TIMEOUT);
+        CompletableFuture<Void> next = feed.catchUp().toFuture();
+        // Gives the next catch-up a second to read the marker while the confirm save is held. With the read queued
+        // behind that save this wait runs out.
+        catchThrowable(() -> readWhileConfirming.get(1, TimeUnit.SECONDS));
+        confirmGate.complete(null);
+        next.get(5, TimeUnit.SECONDS);
+
+        assertThat(folds).as("what the view folded").containsExactly("1", "2", "3");
+    }
+
+    @Test
+    void a_catch_up_asked_for_while_the_catch_up_before_it_delivers_an_event_it_held_replays_only_the_events_after_the_marker_that_one_confirms() throws Exception {
+        log.append("1", "2", "3");
+        CountDownLatch replaying = new CountDownLatch(1);
+        CountDownLatch xSent = new CountDownLatch(1);
+        CountDownLatch xFolding = new CountDownLatch(1);
+        CountDownLatch nextRead = new CountDownLatch(1);
+        AtomicBoolean nextAsked = new AtomicBoolean();
+        InMemoryCheckpointStorage observed = new InMemoryCheckpointStorage() {
+            @Override
+            public Mono<Checkpoint> read(String subscriptionId) {
+                return super.read(subscriptionId).doFinally(signal -> {
+                    if (nextAsked.get()) {
+                        nextRead.countDown();
+                    }
+                });
+            }
+        };
+        List<String> folds = new CopyOnWriteArrayList<>();
+        BiFunction<EventMetadata, Counted, Mono<Void>> fold = (metadata, event) -> Mono.fromRunnable(() -> {
+            folds.add(event.eventId());
+            if (event.eventId().equals("1")) {
+                replaying.countDown();
+                awaitBounded(xSent);
+            } else if (event.eventId().equals("X")) {
+                xFolding.countDown();
+                awaitBounded(nextRead);
+            }
+        });
+        CatchupProjectionFeed<Counted> feed = ReadyFeeds.create("counter", fold, Filter.all(), log, converter, Counted::eventId, observed);
+        CompletableFuture<Void> first = Mono.defer(feed::catchUp).subscribeOn(Schedulers.boundedElastic()).toFuture();
+        assertThat(replaying.await(5, TimeUnit.SECONDS)).as("the replay is folding 1").isTrue();
+        CompletableFuture<Void> x = feed.acceptAndWait(new Counted("X")).toFuture();
+        xSent.countDown();
+        assertThat(xFolding.await(5, TimeUnit.SECONDS)).as("the held X is being folded").isTrue();
+        assertThat(observed.read("counter").map(CatchupMarkers::isUnconfirmed).block(TIMEOUT)).as("the marker is unconfirmed while the held X is folded").isTrue();
+        nextAsked.set(true);
+        CompletableFuture<Void> next = feed.catchUp().toFuture();
+        x.get(5, TimeUnit.SECONDS);
+        first.get(5, TimeUnit.SECONDS);
+        next.get(5, TimeUnit.SECONDS);
+
+        assertThat(folds).as("what the view folded").containsExactly("1", "2", "3", "X");
     }
 
     @Test

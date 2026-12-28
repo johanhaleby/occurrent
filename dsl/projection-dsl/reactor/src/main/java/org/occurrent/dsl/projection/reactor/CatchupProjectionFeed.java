@@ -697,11 +697,23 @@ public final class CatchupProjectionFeed<E> {
         }
         // An unconfirmed marker reads as none, so a catch-up whose held live events were not all delivered replays from
         // the beginning
-        return catchupMarker.read(id)
+        return afterTheMarkerOperationsQueuedSoFar(catchupMarker.read(id))
                 .map(stored -> CatchupMarkers.isUnconfirmed(stored) ? Optional.<Long>empty() : Optional.of(CatchupMarkers.positionOf(id, stored)))
                 .defaultIfEmpty(Optional.empty())
                 .flatMap(storedPosition -> reader.currentPosition()
                         .map(head -> new ReplayStart(storedPosition.orElse(null), head)));
+    }
+
+    // Reads once every marker operation queued before the read has ended, so a confirm still saving is read as
+    // confirmed and not as the unconfirmed marker before it. Not queued itself, so no marker operation waits for a read.
+    private Mono<Checkpoint> afterTheMarkerOperationsQueuedSoFar(Mono<Checkpoint> read) {
+        return Mono.defer(() -> {
+            Mono<Void> queued;
+            synchronized (markerOperationLock) {
+                queued = lastMarkerOperation;
+            }
+            return queued.onErrorResume(__ -> Mono.empty()).then(read);
+        });
     }
 
     // Stores the head read before the replay, not the head now (ADR 179). Stores it unconfirmed, which a catch-up reads
