@@ -72,9 +72,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * A straight-to-live subscribe on top of {@link ReactorMongoSubscriptionModel}, which calls the caller's dynamic
- * {@link StartAt} again on the thread that subscribed. Two subscriptions whose functions each cancel the other through
- * the catch-up model, without blocking on the cancel, must neither deadlock nor leave either one running. Code on the
- * thread that subscribed can block on a cancel of the id it is subscribing, and the Mongo model then no longer runs it.
+ * {@link StartAt} again on a thread of its own. Two subscriptions whose functions each cancel the other through the
+ * catch-up model, without blocking on the cancel, must neither deadlock nor leave either one running. A function can
+ * block on a cancel of the id it starts, and the Mongo model then no longer runs it.
  */
 @Timeout(120)
 @Testcontainers
@@ -128,9 +128,13 @@ class ReactorStreamCatchupDynamicStartCancelMongoTest {
 
         await(CompletableFuture.allOf(subscribeOfX, subscribeOfY), "The subscribes of x and y did not return. x returned: " + subscribeOfX.isDone()
                 + ", " + describe(subscribingX) + ". y returned: " + subscribeOfY.isDone() + ", " + describe(subscribingY));
+        // A start function can store its cancel after its subscribe returned
+        Awaitility.await("Both start functions stored their cancel").atMost(STARTUP)
+                .untilAsserted(() -> assertThat(cancels).as("cancels stored, keyed by the id whose start function fired it").containsKeys("x", "y"));
         await(CompletableFuture.allOf(cancels.get("x"), cancels.get("y")), "A cancel did not complete");
 
-        assertThat(evaluatedOn).as("threads the Mongo model evaluated the start on").containsEntry("x", "subscribe-x").containsEntry("y", "subscribe-y");
+        assertThat(evaluatedOn).as("threads the Mongo model evaluated the start on").containsOnlyKeys("x", "y")
+                .doesNotContainEntry("x", "subscribe-x").doesNotContainEntry("y", "subscribe-y");
         assertThat(subscriptions.isRunning("x") || subscriptions.isPaused("x")).as("whether the Mongo model holds x").isFalse();
         assertThat(subscriptions.isRunning("y") || subscriptions.isPaused("y")).as("whether the Mongo model holds y").isFalse();
     }
@@ -146,6 +150,7 @@ class ReactorStreamCatchupDynamicStartCancelMongoTest {
         AtomicReference<Throwable> blockFailure = new AtomicReference<>();
         AtomicBoolean mongoRunsXWhenTheBlockReturned = new AtomicBoolean(true);
         AtomicBoolean catchupRunsXWhenTheBlockReturned = new AtomicBoolean(true);
+        CountDownLatch blockReturned = new CountDownLatch(1);
         CompletableFuture<Void> subscribeOfX = new CompletableFuture<>();
         daemon("subscribe-x", subscribeOfX, () -> catchup.subscribe("x", FILTER, StartAt.dynamic(context -> {
             if (!context.hasSubscriptionModelType(ReactorMongoSubscriptionModel.class)) {
@@ -158,12 +163,16 @@ class ReactorStreamCatchupDynamicStartCancelMongoTest {
                     catchupRunsXWhenTheBlockReturned.set(catchup.isRunning("x"));
                 } catch (Throwable t) {
                     blockFailure.set(t);
+                } finally {
+                    blockReturned.countDown();
                 }
             }
             return StartAt.now();
         }), cloudEvent -> Mono.fromRunnable(() -> xGot.add(cloudEvent.getId())))).start();
 
         await(subscribeOfX, "The subscribe of x did not return");
+        // The Mongo model asks the start on a thread of its own, which can be after the subscribe returned
+        awaitLatch(blockReturned, DEADLINE, "The block on a cancel of x inside the start of x did not return");
         assertThat(blockFailure.get()).as("what the block on a cancel of x inside the start of x threw").isNull();
         assertThat(mongoRunsXWhenTheBlockReturned.get()).as("whether the Mongo model runs x when the block returned").isFalse();
         assertThat(catchupRunsXWhenTheBlockReturned.get()).as("whether the catch-up model runs x when the block returned").isFalse();

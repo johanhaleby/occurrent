@@ -916,8 +916,10 @@ public class ReactorMongoSubscriptionModelTest {
                 // And that resume is paused while its position is asked, so its present is the moment of the resume
                 subscription.pauseSubscription(subscriptionId);
 
-                // When it is resumed again at a dynamic position answering a catch-up position, while the first position is still asked
+                // When it is resumed again at a dynamic position answering a catch-up position, while the first position is still
+                // asked, and the first position answers while that resume waits for it
                 Subscription resumed = subscription.resumeSubscription(subscriptionId, StartAt.dynamic(ctx -> StartAt.checkpoint(GlobalCheckpoint.of(0))));
+                mayAnswer.countDown();
 
                 // Then the event written after it was subscribed is delivered, as it opens at the moment it was subscribed and not at the first resume
                 assertThat(resumed.waitUntilStarted(Duration.ofSeconds(10)).block()).isTrue();
