@@ -19,6 +19,7 @@ package org.occurrent.subscription.mongodb.spring.reactor;
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.classic.spi.IThrowableProxy;
 import ch.qos.logback.core.AppenderBase;
 import com.mongodb.ConnectionString;
 import com.mongodb.reactivestreams.client.MongoClient;
@@ -58,6 +59,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -96,6 +98,9 @@ class ReactorMongoSubscriptionModelOneStartPositionCallAtATimeTest {
     OccurrentMongoFlush flushMongoDBExtension = OccurrentMongoFlush.everyCollectionIn(MongoTestDatabase.of(mongoDBContainer));
 
     private final CountDownLatch release = new CountDownLatch(1);
+    // Releases the first of two stuck calls alone
+    private final CountDownLatch releaseFirst = new CountDownLatch(1);
+    private final BlockingQueue<String> refusals = new LinkedBlockingQueue<>();
     private final AtomicInteger calls = new AtomicInteger();
     // A permit for each call of the stuck function and for each run that logs it waits for an earlier call
     private final Semaphore askedOrWaiting = new Semaphore(0);
@@ -130,6 +135,7 @@ class ReactorMongoSubscriptionModelOneStartPositionCallAtATimeTest {
     @AfterEach
     void releaseAndShutdown() {
         release.countDown();
+        releaseFirst.countDown();
         modelLogger.detachAppender(waitsLogged);
         subscriptionModel.shutdown();
         mongoClient.close();
@@ -236,6 +242,85 @@ class ReactorMongoSubscriptionModelOneStartPositionCallAtATimeTest {
         assertThat(healthyCalls.get()).as("calls of the new start position after the cancelled call returned").isEqualTo(1);
     }
 
+    @Test
+    void a_subscribe_does_not_ask_its_start_position_while_two_calls_of_cancelled_subscribes_have_not_returned() throws Exception {
+        // Given
+        leaveTwoCallsOfAOutstanding();
+        AtomicInteger healthyCalls = new AtomicInteger();
+
+        // When
+        CompletableFuture<Void> started = subscribeCounting("a", healthyStartPosition(healthyCalls)).waitUntilStarted().toFuture();
+
+        // Then
+        assertThat(refusals.poll(TIMEOUT.toMillis(), MILLISECONDS)).as("WARN that the start position was not asked")
+                .contains("Subscription a ")
+                .contains("have not returned");
+        // Long enough for a few retries
+        Thread.sleep(2_000);
+        assertThat(started).as("start of the third subscribe").isNotDone();
+        assertThat(healthyCalls.get()).as("calls of the healthy start position").isZero();
+        assertThat(calls.get()).as("calls of the stuck start positions").isEqualTo(2);
+        assertThat(newStartPositionThreads()).as("live threads asking a start position").hasSize(2);
+    }
+
+    @Test
+    void a_subscription_with_two_outstanding_start_position_calls_does_not_hold_up_the_start_of_another() throws InterruptedException {
+        // Given
+        leaveTwoCallsOfAOutstanding();
+        subscribeCounting("a", healthyStartPosition(new AtomicInteger()));
+        assertThat(refusals.poll(TIMEOUT.toMillis(), MILLISECONDS)).as("WARN that the start position was not asked").isNotNull();
+
+        // When
+        Subscription b = subscribeCounting("b", healthyStartPosition(new AtomicInteger()));
+
+        // Then
+        assertThatCode(() -> b.waitUntilStarted().block(TIMEOUT)).as("start of the other subscription").doesNotThrowAnyException();
+        writeEvent();
+        assertThat(deliveries.get("b").await(TIMEOUT.toMillis(), MILLISECONDS)).as("'b' received the event").isTrue();
+    }
+
+    @Test
+    void a_subscribe_asks_its_start_position_again_once_one_of_the_two_outstanding_calls_returns() throws InterruptedException {
+        // Given
+        Thread firstCall = leaveTwoCallsOfAOutstanding();
+        AtomicInteger healthyCalls = new AtomicInteger();
+        subscribeCounting("a", healthyStartPosition(healthyCalls));
+        assertThat(refusals.poll(TIMEOUT.toMillis(), MILLISECONDS)).as("WARN that the start position was not asked").isNotNull();
+        subscriptionModel.cancelSubscription("a").block(TIMEOUT);
+        releaseFirst.countDown();
+        firstCall.join(TIMEOUT.toMillis());
+        assertThat(firstCall.isAlive()).as("thread of the released call").isFalse();
+
+        // When
+        Subscription subscription = subscribeCounting("a", healthyStartPosition(healthyCalls));
+
+        // Then
+        assertThatCode(() -> subscription.waitUntilStarted().block(TIMEOUT)).as("start once a call has returned").doesNotThrowAnyException();
+        writeEvent();
+        assertThat(deliveries.get("a").await(TIMEOUT.toMillis(), MILLISECONDS)).as("'a' received the event").isTrue();
+        assertThat(healthyCalls.get()).as("calls of the healthy start position").isEqualTo(1);
+    }
+
+    // Leaves two calls of "a" outstanding, each from a cancelled subscribe, and returns the thread of the first one
+    private Thread leaveTwoCallsOfAOutstanding() throws InterruptedException {
+        subscribeCounting("a", stuckUntil(releaseFirst));
+        awaitAskedOrWaiting();
+        List<Thread> firstCall = newStartPositionThreads();
+        assertThat(firstCall).as("thread of the first call").hasSize(1);
+        subscriptionModel.cancelSubscription("a").block(TIMEOUT);
+        subscribeCounting("a", stuckUntilReleased());
+        awaitAskedOrWaiting();
+        subscriptionModel.cancelSubscription("a").block(TIMEOUT);
+        return firstCall.get(0);
+    }
+
+    private static StartAt healthyStartPosition(AtomicInteger healthyCalls) {
+        return StartAt.dynamic(() -> {
+            healthyCalls.incrementAndGet();
+            return StartAt.now();
+        });
+    }
+
     private void awaitAskedOrWaiting() throws InterruptedException {
         assertThat(askedOrWaiting.tryAcquire(TIMEOUT.toMillis(), MILLISECONDS)).as("whether the start position was asked or a run waits for an earlier call").isTrue();
     }
@@ -262,6 +347,10 @@ class ReactorMongoSubscriptionModelOneStartPositionCallAtATimeTest {
 
     // Blocks until the test releases it, and ignores interruption, as a call stuck on a socket read does
     private StartAt stuckUntilReleased() {
+        return stuckUntil(release);
+    }
+
+    private StartAt stuckUntil(CountDownLatch latch) {
         return StartAt.dynamic(() -> {
             calls.incrementAndGet();
             askedOrWaiting.release();
@@ -269,7 +358,7 @@ class ReactorMongoSubscriptionModelOneStartPositionCallAtATimeTest {
             boolean interrupted = false;
             while (true) {
                 try {
-                    release.await(deadline - System.nanoTime(), NANOSECONDS);
+                    latch.await(deadline - System.nanoTime(), NANOSECONDS);
                     break;
                 } catch (InterruptedException e) {
                     interrupted = true;
@@ -303,12 +392,21 @@ class ReactorMongoSubscriptionModelOneStartPositionCallAtATimeTest {
         return event.getId();
     }
 
-    // Gives a permit for each WARN that a run waits for an earlier call of its start position
+    // Gives a permit for each WARN that a run waits for an earlier call of its start position, and keeps the message of
+    // each WARN that a run did not ask its start position
     private final class WaitsLogged extends AppenderBase<ILoggingEvent> {
         @Override
         protected void append(ILoggingEvent event) {
-            if (event.getLevel().equals(Level.WARN) && event.getFormattedMessage().startsWith("Subscription a waits for an earlier call of its start position")) {
+            if (!event.getLevel().equals(Level.WARN)) {
+                return;
+            }
+            if (event.getFormattedMessage().startsWith("Subscription a waits for an earlier call of its start position")) {
                 askedOrWaiting.release();
+            }
+            IThrowableProxy thrown = event.getThrowableProxy();
+            if (event.getFormattedMessage().startsWith("Error caught for change stream of subscription a:")
+                    && thrown != null && thrown.getClassName().equals(IllegalStateException.class.getName())) {
+                refusals.add(thrown.getMessage());
             }
         }
     }

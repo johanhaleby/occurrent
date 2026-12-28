@@ -5544,7 +5544,11 @@ A resume of a subscription whose function has not returned since an earlier star
 before it asks the function again, so `waitUntilStarted()` stays pending until then. Only the subscription that made
 the call waits for it. After `cancelSubscription(..)`, a new `subscribe(..)` of the same id asks its own function at
 once. `ReactorMongoSubscriptionModel` waits the same way for a subscription with an id. Both models log a `WARN` when a subscription starts to wait, and
-again every 10 seconds while it waits.
+again every 10 seconds while it waits. An id has at most two calls of its function that haven't returned, and the call
+of a cancelled subscription counts until its function returns or throws. A `subscribe(..)` that finds two calls of its id that
+haven't returned starts no thread and fails its start the way a function that throws does, with an
+`IllegalStateException` that names the id. `ReactorDurableSubscriptionModel` fails `waitUntilStarted()`, and
+`ReactorMongoSubscriptionModel` restarts the subscription after a backoff, as it does when the function throws.
 
 ### Who is affected
 

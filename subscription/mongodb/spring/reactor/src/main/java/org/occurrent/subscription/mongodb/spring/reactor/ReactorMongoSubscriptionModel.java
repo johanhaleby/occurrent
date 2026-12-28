@@ -201,7 +201,8 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
 
     // A new daemon thread for each dynamic position asked, so a function that blocks holds up no other, however many
     // block. A shared pool such as boundedElastic would queue later answers behind them once its cap is reached. A
-    // subscribe has at most one such call at a time, see startPositionCalls.
+    // subscribe has at most one such call at a time, see startPositionCalls, and an id at most
+    // START_POSITION_CALLS_PER_ID, see outstandingStartPositionCalls.
     private static final Scheduler DYNAMIC_START_POSITIONS = Schedulers.fromExecutor(task -> {
         Thread thread = new Thread(task, "occurrent-reactor-mongodb-dynamic-start-position");
         thread.setDaemon(true);
@@ -210,6 +211,8 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
 
     // How often a run that waits for an earlier call of its subscription's start position logs that it still waits
     private static final Duration STILL_WAITING_FOR_AN_EARLIER_START_POSITION_CALL_EVERY = Duration.ofSeconds(10);
+
+    private static final int START_POSITION_CALLS_PER_ID = 2;
 
     private final ReactiveMongoOperations mongo;
     private final KnownClusterTime knownClusterTime;
@@ -226,6 +229,11 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
     // waits for that call to return instead of asking the function again on another thread, see askOnItsOwnThread. A
     // cancel removes the entry of the subscribe it ends, and a subscribe of the id after it asks its own function at once.
     private final ConcurrentMap<Object, Sinks.Empty<Void>> startPositionCalls = new ConcurrentHashMap<>();
+    // How many calls of each id's dynamic start position have not returned, counting those of a subscribe a cancel
+    // ended. A call starts only while fewer than START_POSITION_CALLS_PER_ID are outstanding, so with a function that
+    // blocks for good and ignores interruption an id has at most one stuck thread beside the call of the subscribe that
+    // runs.
+    private final ConcurrentMap<String, Integer> outstandingStartPositionCalls = new ConcurrentHashMap<>();
     private final List<QuietPositionListener> quietPositionListeners = new CopyOnWriteArrayList<>();
     private final List<HistoryLossListener> historyLossListeners = new CopyOnWriteArrayList<>();
     private final List<ReadGate> readGates = new CopyOnWriteArrayList<>();
@@ -1085,26 +1093,39 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
     // the function is called until it returns or throws. A run that finds an earlier call waits for it with a WARN, and
     // then a WARN every STILL_WAITING_FOR_AN_EARLIER_START_POSITION_CALL_EVERY. Ending the run cancels the wait, and
     // fromCallable checks for a cancel right before it calls. The callable answers null only when another run of the
-    // subscribe took the call first, and the empty answer then starts the wait over.
+    // subscribe took the call first, and the empty answer then starts the wait over. A run that finds
+    // START_POSITION_CALLS_PER_ID calls of its id outstanding starts no thread and fails the way a function that throws
+    // does, so the restart after the backoff asks again.
     private Mono<Optional<StartAt>> askOnItsOwnThread(String subscriptionId, Object subscribe, StartAt tracked) {
         return Mono.defer(() -> {
             Sinks.Empty<Void> earlier = startPositionCalls.get(subscribe);
             if (earlier != null) {
                 return warnWhileAnEarlierCallRuns(subscriptionId, earlier.asMono()).then(askOnItsOwnThread(subscriptionId, subscribe, tracked));
             }
+            StartPositionCall counted = StartPositionCall.take(outstandingStartPositionCalls, subscriptionId);
+            if (counted == null) {
+                return Mono.error(new IllegalStateException("Subscription " + subscriptionId + " did not ask its start position, since earlier calls of its start position have not returned."));
+            }
             return Mono.<Optional<StartAt>>fromCallable(() -> {
+                        if (!counted.begin()) {
+                            return null;
+                        }
                         Sinks.Empty<Void> call = Sinks.empty();
                         if (startPositionCalls.putIfAbsent(subscribe, call) != null) {
+                            counted.giveBack();
                             return null;
                         }
                         try {
                             return ask(tracked);
                         } finally {
+                            // Before the wake-up, so a run that waited for this call finds it no longer counted
+                            counted.giveBack();
                             startPositionCalls.remove(subscribe, call);
                             call.tryEmitEmpty();
                         }
                     })
                     .subscribeOn(DYNAMIC_START_POSITIONS)
+                    .doFinally(__ -> counted.giveBackUnlessBegun())
                     .switchIfEmpty(Mono.defer(() -> askOnItsOwnThread(subscriptionId, subscribe, tracked)));
         });
     }
@@ -2028,6 +2049,47 @@ public class ReactorMongoSubscriptionModel implements CheckpointAwareSubscriptio
                 hasEnded = true;
             }
             ended.tryEmitEmpty();
+        }
+    }
+
+    // A call counted in outstandingStartPositionCalls. The thread that calls the function gives it back once the
+    // function returns or throws, and a run that ends before that thread calls the function gives it back instead.
+    private static final class StartPositionCall {
+        private final ConcurrentMap<String, Integer> outstanding;
+        private final String subscriptionId;
+        private final AtomicBoolean decided = new AtomicBoolean();
+
+        private StartPositionCall(ConcurrentMap<String, Integer> outstanding, String subscriptionId) {
+            this.outstanding = outstanding;
+            this.subscriptionId = subscriptionId;
+        }
+
+        // Null while START_POSITION_CALLS_PER_ID calls of the id are outstanding
+        private static @Nullable StartPositionCall take(ConcurrentMap<String, Integer> outstanding, String subscriptionId) {
+            AtomicBoolean taken = new AtomicBoolean();
+            outstanding.compute(subscriptionId, (id, calls) -> {
+                if (calls != null && calls >= START_POSITION_CALLS_PER_ID) {
+                    return calls;
+                }
+                taken.set(true);
+                return calls == null ? 1 : calls + 1;
+            });
+            return taken.get() ? new StartPositionCall(outstanding, subscriptionId) : null;
+        }
+
+        // False once a run that ended gave the call back, and the function is then not called
+        private boolean begin() {
+            return decided.compareAndSet(false, true);
+        }
+
+        private void giveBackUnlessBegun() {
+            if (decided.compareAndSet(false, true)) {
+                giveBack();
+            }
+        }
+
+        private void giveBack() {
+            outstanding.computeIfPresent(subscriptionId, (id, calls) -> calls == 1 ? null : calls - 1);
         }
     }
 

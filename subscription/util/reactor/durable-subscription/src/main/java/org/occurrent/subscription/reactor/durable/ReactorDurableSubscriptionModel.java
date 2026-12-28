@@ -332,9 +332,11 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
     // How often a subscription that waits for a read of where the feed was logs that it still waits. The read keeps
     // running, however long it takes.
     private static final Duration STILL_WAITING_FOR_A_POSITION_READ_EVERY = Duration.ofSeconds(10);
+    private static final int START_POSITION_CALLS_PER_ID = 2;
     // A new daemon thread for each dynamic start position asked, so a function that blocks holds up no other, however
     // many block. A shared pool such as boundedElastic would queue later answers behind them once its cap is reached. A
-    // subscribe has at most one such call at a time, see startPositionCalls.
+    // subscribe has at most one such call at a time, see startPositionCalls, and an id at most
+    // START_POSITION_CALLS_PER_ID, see outstandingStartPositionCalls.
     private static final Scheduler DYNAMIC_START_POSITIONS = Schedulers.fromExecutor(task -> {
         Thread thread = new Thread(task, "occurrent-reactor-durable-dynamic-start-position");
         thread.setDaemon(true);
@@ -356,6 +358,11 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
     // for that call to return instead of asking the function again on another thread, see askOnItsOwnThread. A cancel
     // removes the entry of the subscribe it ends, and a subscribe of the id after it asks its own function at once.
     private final ConcurrentMap<Object, Sinks.Empty<Void>> startPositionCalls = new ConcurrentHashMap<>();
+    // How many calls of each id's dynamic start position have not returned, counting those of a subscribe a cancel
+    // ended. A call starts only while fewer than START_POSITION_CALLS_PER_ID are outstanding, so with a function that
+    // blocks for good and ignores interruption an id has at most one stuck thread beside the call of the subscribe that
+    // runs.
+    private final ConcurrentMap<String, Integer> outstandingStartPositionCalls = new ConcurrentHashMap<>();
     // Both changed under this model's monitor, which is never held while calling the storage, the wrapped model or a
     // function the caller supplies, or while disposing a subscription to the wrapped model's feed
     private final ConcurrentMap<String, InternalSubscription> runningSubscriptions = new ConcurrentHashMap<>();
@@ -2823,20 +2830,31 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
     // when the function is called until it returns or throws. A start that finds an earlier call waits for it with a
     // WARN, and then a WARN every STILL_WAITING_FOR_A_POSITION_READ_EVERY. A cancel, a pause, a stop or a shutdown
     // cancels the wait, and Reactor checks for that before the task runs. The check of retired right before the call
-    // catches an end that comes after that check.
+    // catches an end that comes after that check. A start that finds START_POSITION_CALLS_PER_ID calls of its id
+    // outstanding starts no thread and fails the way a function that throws does.
     private Mono<StartAt> askOnItsOwnThread(String subscriptionId, PositionWriter writer, Supplier<Mono<StartAt>> ask) {
         return Mono.defer(() -> {
             Sinks.Empty<Void> earlier = startPositionCalls.get(writer.subscribe);
             if (earlier != null) {
                 return warnWhileAnEarlierCallRuns(subscriptionId, earlier.asMono()).then(askOnItsOwnThread(subscriptionId, writer, ask));
             }
+            StartPositionCall counted = StartPositionCall.take(outstandingStartPositionCalls, subscriptionId);
+            if (counted == null) {
+                writer.startPositionThrew = true;
+                return Mono.error(new IllegalStateException("Subscription " + subscriptionId + " did not ask its start position, since earlier calls of its start position have not returned."));
+            }
             return Mono.defer(() -> {
+                        if (!counted.begin()) {
+                            return Mono.<StartAt>never();
+                        }
                         if (retired(writer)) {
+                            counted.giveBack();
                             return Mono.<StartAt>never();
                         }
                         Sinks.Empty<Void> call = Sinks.empty();
                         if (startPositionCalls.putIfAbsent(writer.subscribe, call) != null) {
                             // Another start of the same subscribe put its call in startPositionCalls after the read above
+                            counted.giveBack();
                             return askOnItsOwnThread(subscriptionId, writer, ask);
                         }
                         try {
@@ -2845,11 +2863,14 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
                             writer.startPositionThrew = true;
                             return Mono.error(e);
                         } finally {
+                            // Before the wake-up, so a start that waited for this call finds it no longer counted
+                            counted.giveBack();
                             startPositionCalls.remove(writer.subscribe, call);
                             call.tryEmitEmpty();
                         }
                     })
-                    .subscribeOn(DYNAMIC_START_POSITIONS);
+                    .subscribeOn(DYNAMIC_START_POSITIONS)
+                    .doFinally(__ -> counted.giveBackUnlessBegun());
         });
     }
 
@@ -4962,8 +4983,8 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
         // position it was handed from is recorded, with the position to start it again from, if any, see
         // startAtTheCall. Null otherwise.
         private volatile @Nullable Mono<Optional<Checkpoint>> settled;
-        // Set when the function of a dynamic StartAt threw once a write back it waited for had ended, see
-        // resolveStartAt
+        // Set when the function of a dynamic StartAt threw once a write back it waited for had ended, or was not asked
+        // since earlier calls of the id have not returned, see resolveStartAt and askOnItsOwnThread
         private volatile boolean startPositionThrew;
         // Set when settled is, in the step that marks the hand-over, or before that for a subscription that waits to be
         // handed over, see startDelegatedOnceRestored. Taken away once settled has ended without a start again, or once
@@ -5217,6 +5238,47 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
 
         private DeleteDecision(String subscriptionId) {
             this.subscriptionId = subscriptionId;
+        }
+    }
+
+    // A call counted in outstandingStartPositionCalls. The thread that calls the function gives it back once the
+    // function returns or throws, and a start that ends before that thread calls the function gives it back instead.
+    private static final class StartPositionCall {
+        private final ConcurrentMap<String, Integer> outstanding;
+        private final String subscriptionId;
+        private final AtomicBoolean decided = new AtomicBoolean();
+
+        private StartPositionCall(ConcurrentMap<String, Integer> outstanding, String subscriptionId) {
+            this.outstanding = outstanding;
+            this.subscriptionId = subscriptionId;
+        }
+
+        // Null while START_POSITION_CALLS_PER_ID calls of the id are outstanding
+        private static @Nullable StartPositionCall take(ConcurrentMap<String, Integer> outstanding, String subscriptionId) {
+            AtomicBoolean taken = new AtomicBoolean();
+            outstanding.compute(subscriptionId, (id, calls) -> {
+                if (calls != null && calls >= START_POSITION_CALLS_PER_ID) {
+                    return calls;
+                }
+                taken.set(true);
+                return calls == null ? 1 : calls + 1;
+            });
+            return taken.get() ? new StartPositionCall(outstanding, subscriptionId) : null;
+        }
+
+        // False once a start that ended gave the call back, and the function is then not called
+        private boolean begin() {
+            return decided.compareAndSet(false, true);
+        }
+
+        private void giveBackUnlessBegun() {
+            if (decided.compareAndSet(false, true)) {
+                giveBack();
+            }
+        }
+
+        private void giveBack() {
+            outstanding.computeIfPresent(subscriptionId, (id, calls) -> calls == 1 ? null : calls - 1);
         }
     }
 
