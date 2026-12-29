@@ -277,6 +277,9 @@ other sections compile fine and behave differently, so read them first.
 - [A dynamic `StartAt.now()` that the wrapped model refuses fails `waitUntilStarted()` instead of `subscribe(..)`](#a-dynamic-startatnow-that-the-wrapped-model-refuses-fails-waituntilstarted-instead-of-subscribe).
   A refusal of the subscribe, for an unsupported filter for example, no longer throws from `subscribe(..)`. Compiles
   unchanged.
+- [A dynamic start position that throws fails `waitUntilStarted()` instead of the call](#a-dynamic-start-position-that-throws-fails-waituntilstarted-instead-of-the-call).
+  What a `StartAt.dynamic(..)` function throws no longer comes out of `subscribe(..)`, `resumeSubscription(..)` or
+  `start(boolean)` of a `ReactorDurableSubscriptionModel` that drives its subscriptions itself. Compiles unchanged.
 - [A resumed MongoDB subscription waits for the action that ran when it was paused](#a-resumed-mongodb-subscription-waits-for-the-action-that-ran-when-it-was-paused).
   A resumed `NativeMongoSubscriptionModel` or `SpringMongoSubscriptionModel` subscription calls its action only once the
   call from before the pause has returned. Compiles unchanged.
@@ -5529,6 +5532,38 @@ for a checkpoint that a cancel of the id deleted to be written back was handed o
 Handle the refusal where you wait for `waitUntilStarted()`, as 0.34.0 already required for a subscription from the
 subscription-model default. Keep handling `DuplicateSubscriptionIdException` at the call too, since it can come from
 either place.
+
+## A dynamic start position that throws fails `waitUntilStarted()` instead of the call
+
+Where `ReactorDurableSubscriptionModel` drives a subscription itself, over a wrapped model that offers only the plain
+`subscribe(filter, startAt)` primitive, it now asks a `StartAt.dynamic(..)` function on a thread of its own, after
+`subscribe(..)`, `resumeSubscription(..)` or `start(boolean)` has returned. So what the function throws no longer comes
+out of those calls. It fails `waitUntilStarted()` of the subscription, and an `ERROR` is logged. After a subscribe the
+id is free to subscribe again, and after a resume or a start the subscription stays paused and can be resumed again.
+A resume of a subscription whose function has not returned since an earlier start waits for that call to return
+before it asks the function again, so `waitUntilStarted()` stays pending until then. Only the subscription that made
+the call waits for it. After `cancelSubscription(..)`, a new `subscribe(..)` of the same id asks its own function at
+once. `ReactorMongoSubscriptionModel` waits the same way for a subscription with an id. Both models log a `WARN` when a subscription starts to wait, and
+again every 10 seconds while it waits. An id has at most two calls of its function that haven't returned, and the call
+of a cancelled subscription counts until its function returns or throws. A `subscribe(..)` that finds two calls of its id that
+haven't returned starts no thread. `ReactorDurableSubscriptionModel` keeps the subscription and waits, with the same
+`WARN`, until one of those calls returns or throws, and then asks the function, so `waitUntilStarted()` stays pending
+until then. A cancel of the subscription ends the wait. `ReactorMongoSubscriptionModel` fails the start with an
+`IllegalStateException` that names the id, and restarts the subscription after a backoff, as it does when the function
+throws.
+
+### Who is affected
+
+Code that catches what a dynamic start position throws around `subscribe(..)`, `resumeSubscription(..)` or
+`start(boolean)` of such a model. A subscription that the model hands to a wrapped model that manages named
+subscriptions is not affected, since the function is still asked during the call there.
+
+### What to do
+
+Call `waitUntilStarted()` on the subscription and handle the error there, as for a dynamic `StartAt.now()` that the
+wrapped model refuses. After `resumeSubscription(..)` that is the subscription the resume returned, and after
+`start(boolean)` it is the one `subscribe(..)` returned for the id. That one fails with what the function threw, and
+as in 0.34.0 it doesn't complete when `start(boolean)` starts the subscription.
 
 ## A resumed MongoDB subscription waits for the action that ran when it was paused
 

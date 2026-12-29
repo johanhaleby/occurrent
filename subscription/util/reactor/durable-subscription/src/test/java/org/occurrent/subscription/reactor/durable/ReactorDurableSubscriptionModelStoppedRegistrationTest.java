@@ -487,7 +487,7 @@ class ReactorDurableSubscriptionModelStoppedRegistrationTest {
         model.subscribe(SUBSCRIPTION_ID, null, dynamic, __ -> Mono.empty());
         assertThat(evaluations).hasValue(0);
 
-        model.resumeSubscription(SUBSCRIPTION_ID);
+        model.resumeSubscription(SUBSCRIPTION_ID).waitUntilStarted().block(TIMEOUT);
 
         assertThat(evaluations.get()).isPositive();
         assertThat(storage.read(SUBSCRIPTION_ID).block(TIMEOUT).asString()).isEqualTo("at-registration");
@@ -502,7 +502,7 @@ class ReactorDurableSubscriptionModelStoppedRegistrationTest {
         StartAt optOut = StartAt.dynamic(() -> null);
 
         model.subscribe(SUBSCRIPTION_ID, null, optOut, __ -> Mono.empty());
-        model.resumeSubscription(SUBSCRIPTION_ID);
+        model.resumeSubscription(SUBSCRIPTION_ID).waitUntilStarted().block(TIMEOUT);
 
         assertThat(storage.read(SUBSCRIPTION_ID).blockOptional(TIMEOUT)).isEmpty();
         assertThat(storage.saves).hasValue(0);
