@@ -16,6 +16,7 @@
 
 package org.occurrent.subscription.internal;
 
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
@@ -23,6 +24,7 @@ import org.occurrent.subscription.CatchupListener;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -387,7 +389,7 @@ class CatchupListenersTest {
 
         listeners.add(ID, heard("second"), true);
 
-        assertThat(listeners.getReplaced(ID)).isNull();
+        assertThat(listeners.getReplacedAndKept(ID).replaced()).isNull();
     }
 
     @Test
@@ -398,7 +400,7 @@ class CatchupListenersTest {
 
         listeners.add(ID, heard("second"), false);
 
-        assertThat(listeners.getReplaced(ID)).isSameAs(first);
+        assertThat(listeners.getReplacedAndKept(ID).replaced()).isSameAs(first);
     }
 
     @Test
@@ -410,12 +412,40 @@ class CatchupListenersTest {
 
         listeners.add(ID, first, false);
 
-        assertThat(listeners.getReplaced(ID)).isNull();
+        assertThat(listeners.getReplacedAndKept(ID).replaced()).isNull();
     }
 
     @Test
     void no_listener_is_returned_as_replaced_for_an_id_with_no_listeners() {
-        assertThat(listeners.getReplaced(ID)).isNull();
+        assertThat(listeners.getReplacedAndKept(ID).replaced()).isNull();
+    }
+
+    @Test
+    void a_listener_added_again_while_the_replaced_and_kept_ones_are_read_is_in_only_one_of_them() throws InterruptedException {
+        // Repeated because the two threads only sometimes overlap
+        for (int i = 0; i < 10_000; i++) {
+            CatchupListeners racing = new CatchupListeners();
+            AtomicInteger historyReads = new AtomicInteger();
+            CatchupListener first = countingHistoryReads(historyReads);
+            racing.add(ID, first, false);
+            racing.subscriptionAccepted(ID);
+            racing.add(ID, heard("second"), false);
+            AtomicInteger arrived = new AtomicInteger();
+            Thread addingAgain = new Thread(() -> {
+                awaitBoth(arrived);
+                racing.add(ID, first, false);
+            });
+            addingAgain.start();
+
+            awaitBoth(arrived);
+            CatchupListeners.ReplacedAndKept read = racing.getReplacedAndKept(ID);
+            addingAgain.join();
+            tellHistoryRead(read.replaced());
+            tellHistoryRead(read.kept());
+
+            assertThat(historyReads).hasValueLessThanOrEqualTo(1);
+            assertThat(read).isIn(new CatchupListeners.ReplacedAndKept(first, null), new CatchupListeners.ReplacedAndKept(null, first));
+        }
     }
 
     @Test
@@ -440,6 +470,33 @@ class CatchupListenersTest {
 
     private CatchupListener heard(String name) {
         return new Named(name, heard);
+    }
+
+    // Spins so both threads leave at nearly the same instant
+    private static void awaitBoth(AtomicInteger arrived) {
+        arrived.incrementAndGet();
+        while (arrived.get() < 2) {
+            Thread.onSpinWait();
+        }
+    }
+
+    private static void tellHistoryRead(@Nullable CatchupListener listener) {
+        if (listener != null) {
+            listener.historyRead(EPISODE);
+        }
+    }
+
+    private static CatchupListener countingHistoryReads(AtomicInteger historyReads) {
+        return new CatchupListener() {
+            @Override
+            public void catchupStarted(Object episode) {
+            }
+
+            @Override
+            public void historyRead(Object episode) {
+                historyReads.incrementAndGet();
+            }
+        };
     }
 
     private static CatchupListener throwing(Throwable failure) {

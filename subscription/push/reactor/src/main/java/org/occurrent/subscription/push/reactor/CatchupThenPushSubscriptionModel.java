@@ -1022,7 +1022,8 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         if (catchupOwners.get(subscriptionId) != replayDone) {
             return;
         }
-        endUnfinishedEpisode(subscriptionId, catchupListeners.getReplaced(subscriptionId), catchupListeners.getUnlessReplaced(subscriptionId));
+        CatchupListeners.ReplacedAndKept told = catchupListeners.getReplacedAndKept(subscriptionId);
+        endUnfinishedEpisode(subscriptionId, told.replaced(), told.kept());
     }
 
     // Sent only by whoever removes the episode, so a replay whose episode a later attempt ended first sends no

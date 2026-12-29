@@ -118,24 +118,32 @@ public final class CatchupListeners {
      * call {@code catchupStarting} replaces no listener, so its caller uses {@link #get(String)} instead.
      */
     public @Nullable CatchupListener getUnlessReplaced(String subscriptionId) {
-        Registered registered = byId.get(subscriptionId);
-        if (registered == null) {
-            return null;
-        }
-        return toldOf(registered.replacing.isEmpty() ? registered.told
-                : registered.told.stream().filter(told -> contains(registered.waiting, told)).toList());
+        return getReplacedAndKept(subscriptionId).kept();
     }
 
     /**
-     * The listeners told so far for {@code subscriptionId} that {@link #getUnlessReplaced(String)} leaves out, because
-     * {@link #catchupStarting(String)} stops telling them, or {@code null} when it leaves out none.
+     * The listeners told so far for {@code subscriptionId}, split into those {@link #catchupStarting(String)} stops
+     * telling and those it keeps telling, the ones {@link #getUnlessReplaced(String)} returns. Both come from one read
+     * of the registry, so a listener added again while this runs is in one of them, never in both.
      */
-    public @Nullable CatchupListener getReplaced(String subscriptionId) {
+    public ReplacedAndKept getReplacedAndKept(String subscriptionId) {
         Registered registered = byId.get(subscriptionId);
-        if (registered == null || registered.replacing.isEmpty()) {
-            return null;
+        if (registered == null) {
+            return ReplacedAndKept.NONE;
         }
-        return toldOf(registered.told.stream().filter(told -> !contains(registered.waiting, told)).toList());
+        if (registered.replacing.isEmpty()) {
+            return new ReplacedAndKept(null, toldOf(registered.told));
+        }
+        return new ReplacedAndKept(toldOf(registered.told.stream().filter(told -> !contains(registered.waiting, told)).toList()),
+                toldOf(registered.told.stream().filter(told -> contains(registered.waiting, told)).toList()));
+    }
+
+    /**
+     * The told listeners of an id that {@link #catchupStarting(String)} stops telling, and those it keeps telling,
+     * each {@code null} when there are none.
+     */
+    public record ReplacedAndKept(@Nullable CatchupListener replaced, @Nullable CatchupListener kept) {
+        private static final ReplacedAndKept NONE = new ReplacedAndKept(null, null);
     }
 
     public void clear() {
