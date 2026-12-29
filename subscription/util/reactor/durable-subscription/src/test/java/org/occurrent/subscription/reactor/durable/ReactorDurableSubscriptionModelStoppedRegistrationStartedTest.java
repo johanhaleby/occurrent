@@ -52,6 +52,7 @@ import java.util.stream.Stream;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.awaitility.Awaitility.await;
 
 /**
@@ -237,7 +238,7 @@ class ReactorDurableSubscriptionModelStoppedRegistrationStartedTest {
 
         @Test
         @Timeout(30)
-        void callbacks_that_block_on_the_waits_ended_by_a_shutdown_run_on_virtual_threads_and_do_not_hold_back_another_model() throws Exception {
+        void callbacks_that_block_on_the_waits_ended_by_a_shutdown_do_not_hold_back_another_model() throws Exception {
             // Given
             RecordingSubscriptionModel unrelatedDelegate = new RecordingSubscriptionModel("global");
             Sinks.Many<CloudEvent> written = Sinks.many().replay().all();
@@ -285,9 +286,61 @@ class ReactorDurableSubscriptionModelStoppedRegistrationStartedTest {
                         assertThat(checkpointStorage.read("unrelated").map(checkpoint -> checkpoint.asString()).block(TIMEOUT))
                                 .as("checkpoint the unrelated subscription saved while the callbacks block").isEqualTo("1"));
                 assertThat(errors).as("errors the callbacks received").hasSize(callbacks).allMatch(SubscriptionModelShutdownException.class::isInstance);
-                assertThat(ranOnVirtualThread).as("whether each callback ran on a virtual thread").hasSize(callbacks).containsOnly(true);
+                assertThat(ranOnVirtualThread).as("whether each callback ran on a virtual thread").hasSize(callbacks).containsOnly(Runtime.version().feature() >= 24);
             } finally {
                 release.countDown();
+            }
+        }
+
+        @Test
+        @Timeout(30)
+        void dynamic_start_positions_that_block_inside_synchronized_on_more_threads_than_processors_do_not_hold_back_another_subscription() throws Exception {
+            // Given
+            ReactorDurableSubscriptionModel model = new ReactorDurableSubscriptionModel(new RecordingSubscriptionModel("global"), new InMemoryCheckpointStorage());
+            // One more than the carrier threads that run virtual threads by default
+            int blockedSubscriptions = Runtime.getRuntime().availableProcessors() + 1;
+            List<Boolean> ranOnVirtualThread = new CopyOnWriteArrayList<>();
+            CountDownLatch suppliersEntered = new CountDownLatch(blockedSubscriptions);
+            CountDownLatch release = new CountDownLatch(1);
+
+            try {
+                for (int i = 0; i < blockedSubscriptions; i++) {
+                    Object monitor = new Object();
+                    StartAt blocking = StartAt.dynamic(() -> {
+                        ranOnVirtualThread.add(Thread.currentThread().isVirtual());
+                        synchronized (monitor) {
+                            suppliersEntered.countDown();
+                            try {
+                                // Longer than the two waits of the test together, so no supplier returns before the unrelated wait ends
+                                release.await(5, SECONDS);
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                            }
+                        }
+                        return StartAt.checkpoint(new StringBasedCheckpoint("stored"));
+                    });
+                    model.subscribe("blocked" + i, null, blocking, __ -> Mono.empty());
+                }
+                // Asserted after the unrelated wait, since a failure here would hide whether the unrelated subscription starts
+                boolean allSuppliersEntered = suppliersEntered.await(1, SECONDS);
+
+                // When
+                Subscription unrelated = model.subscribe("unrelated", null, StartAt.dynamic(() -> {
+                    ranOnVirtualThread.add(Thread.currentThread().isVirtual());
+                    return StartAt.checkpoint(new StringBasedCheckpoint("stored"));
+                }), __ -> Mono.empty());
+
+                // Then
+                assertThatCode(() -> unrelated.waitUntilStarted().block(Duration.ofSeconds(3)))
+                        .as("wait of the unrelated subscription while the other start position suppliers block inside synchronized")
+                        .doesNotThrowAnyException();
+                assertThat(model.isRunning("unrelated")).as("whether the unrelated subscription is running").isTrue();
+                assertThat(allSuppliersEntered).as("whether every blocking start position supplier was entered").isTrue();
+                assertThat(ranOnVirtualThread).as("whether each start position supplier ran on a virtual thread")
+                        .containsOnly(Runtime.version().feature() >= 24);
+            } finally {
+                release.countDown();
+                model.shutdown();
             }
         }
     }

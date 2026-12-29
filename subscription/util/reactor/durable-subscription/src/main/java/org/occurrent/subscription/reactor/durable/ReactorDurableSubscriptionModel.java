@@ -334,19 +334,23 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
     // running, however long it takes.
     private static final Duration STILL_WAITING_FOR_A_POSITION_READ_EVERY = Duration.ofSeconds(10);
     private static final int START_POSITION_CALLS_PER_ID = 2;
-    // A new virtual thread for each dynamic start position asked, so a function that blocks holds up no other, however
-    // many block. Platform threads could run into the thread limit of the process, and a shared pool such as
+    // A new thread for each dynamic start position asked, so a function that blocks holds up no other, however many
+    // block. Java 24 and later use a virtual thread, since platform threads could run into the thread limit of the
+    // process. Java 21 to 23 use a platform daemon thread, since a virtual thread that blocks inside synchronized keeps
+    // its carrier thread there, and a few such functions would stall all other virtual threads. A shared pool such as
     // boundedElastic would queue later answers once its cap is reached. A subscribe has at most one such call at a time,
     // see startPositionCalls, and an id at most START_POSITION_CALLS_PER_ID, see outstandingStartPositionCalls.
-    private static final Scheduler DYNAMIC_START_POSITIONS = virtualThreadPerTask("occurrent-reactor-durable-dynamic-start-position");
-    // A new virtual thread for each outcome of waitUntilStarted(), so a callback chained on it that blocks holds up no
-    // other callback and no work of this model, however many block. Platform threads could run into the thread limit of
-    // the process, and on boundedElastic the callbacks would take the workers that release events held while paused and
-    // read the generation a save needs.
-    private static final Scheduler HANDLE_OUTCOMES = virtualThreadPerTask("occurrent-reactor-durable-handle-outcome");
+    private static final Scheduler DYNAMIC_START_POSITIONS = threadPerTask("occurrent-reactor-durable-dynamic-start-position");
+    // A new thread for each outcome of waitUntilStarted(), so a callback chained on it that blocks holds up no other
+    // callback and no work of this model, however many block. Java 24 and later use a virtual thread, since platform
+    // threads could run into the thread limit of the process. Java 21 to 23 use a platform daemon thread, since a virtual
+    // thread that blocks inside synchronized keeps its carrier thread there. On boundedElastic the callbacks would take
+    // the workers that release events held while paused and read the generation a save needs.
+    private static final Scheduler HANDLE_OUTCOMES = threadPerTask("occurrent-reactor-durable-handle-outcome");
 
-    private static Scheduler virtualThreadPerTask(String threadName) {
-        ThreadFactory threads = Thread.ofVirtual().name(threadName + "-", 0).factory();
+    private static Scheduler threadPerTask(String threadName) {
+        Thread.Builder builder = Runtime.version().feature() >= 24 ? Thread.ofVirtual() : Thread.ofPlatform().daemon();
+        ThreadFactory threads = builder.name(threadName + "-", 0).factory();
         return Schedulers.fromExecutor(task -> threads.newThread(task).start());
     }
 

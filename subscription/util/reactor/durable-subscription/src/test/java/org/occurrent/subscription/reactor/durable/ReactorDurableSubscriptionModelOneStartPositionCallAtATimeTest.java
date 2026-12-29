@@ -81,7 +81,7 @@ class ReactorDurableSubscriptionModelOneStartPositionCallAtATimeTest {
     private final WaitsLogged waitsLogged = new WaitsLogged();
     private final RecordingSubscriptionModel delegate = new RecordingSubscriptionModel("global");
     private final ReactorDurableSubscriptionModel model = new ReactorDurableSubscriptionModel(delegate, new InMemoryCheckpointStorage());
-    // Virtual threads are not listed by the JVM, so each one records itself when it calls a function or logs a wait
+    // The JVM does not list virtual threads, so every thread records itself when it calls a function or logs a wait
     private final Set<Thread> seenThreads = ConcurrentHashMap.newKeySet();
 
     @BeforeEach
