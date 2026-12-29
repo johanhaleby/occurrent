@@ -2463,7 +2463,7 @@ class StreamCatchupResumeReplayMongoTest {
         storage.delete(subscriptionId);
 
         // Then no resume replay is registered, so a start that resumes lets the live delegate resume the subscriptions
-        var resumes = catchupB.new StartResumes(catchupB, List.of(catchupB), (id, read, mayStart, owed) -> null);
+        var resumes = catchupB.new StartResumes(catchupB, List.of(catchupB), (id, read, mayStart, owed, pausesAsTheStartBegan, registrationKept) -> null);
         resumes.readBeforeTheTurn();
         assertThat(catchupB.anyResumeReplays(resumes.reads())).as("a resume replay or a cancel is registered").isFalse();
     }
@@ -3114,12 +3114,16 @@ class StreamCatchupResumeReplayMongoTest {
         @Override
         public boolean isPaused(String subscriptionId) {
             Thread asked = Thread.currentThread();
-            if (asked == failIsPausedOn) {
+            // Not in the listing a start(true) makes before its turn, since a failure there reads nothing and throws nothing
+            if (asked == failIsPausedOn && StackWalker.getInstance().walk(frames -> frames.noneMatch(frame -> frame.getMethodName().equals("readBeforeTheTurn")))) {
                 failIsPausedOn = null;
                 throw new IllegalStateException(UNAVAILABLE);
             }
             boolean paused = super.isPaused(subscriptionId);
-            if (asked == holdTheListingOn && StackWalker.getInstance().walk(frames -> frames.anyMatch(frame -> frame.getMethodName().equals("subscriptionsTheLiveDelegateHoldsPaused")))) {
+            if (asked == holdTheListingOn && StackWalker.getInstance().walk(frames -> {
+                List<String> methods = frames.map(StackWalker.StackFrame::getMethodName).toList();
+                return methods.contains("subscriptionsTheLiveDelegateHoldsPaused") && !methods.contains("readBeforeTheTurn");
+            })) {
                 holdTheListingOn = null;
                 listed.countDown();
                 awaitUninterrupted(releaseListing);

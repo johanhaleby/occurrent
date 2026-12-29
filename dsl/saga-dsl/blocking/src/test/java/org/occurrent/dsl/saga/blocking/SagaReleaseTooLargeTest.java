@@ -438,7 +438,7 @@ class SagaReleaseTooLargeTest {
         now.set(instance().updatedAt().plus(POLL_INTERVAL));
         dispatched.clear();
 
-        execution.pollTimers();
+        execution.pollReleases();
 
         SagaEnvelope<Order> afterThePoll = instance();
         List<Object> dispatchedByThePoll = List.copyOf(dispatched);

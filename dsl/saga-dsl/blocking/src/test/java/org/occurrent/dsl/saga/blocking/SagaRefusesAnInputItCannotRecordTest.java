@@ -306,7 +306,7 @@ class SagaRefusesAnInputItCannotRecordTest {
 
         for (int poll = 0; poll < 3; poll++) {
             now.set(now.get().plusSeconds(15));
-            execution.pollTimers();
+            execution.pollReleases();
         }
 
         assertAll(
@@ -326,8 +326,8 @@ class SagaRefusesAnInputItCannotRecordTest {
         quarantinedEarlier();
         SagaExecution<OrderEvent, Order, Object> execution = executionWithQuarantineOff();
 
-        execution.pollTimers();
-        execution.pollTimers();
+        execution.pollReleases();
+        execution.pollReleases();
 
         assertAll(
                 () -> assertThat(errors()).as("nothing to say").isEmpty(),

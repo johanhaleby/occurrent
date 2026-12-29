@@ -79,6 +79,8 @@ class ReactorDurableSubscriptionModelCancelCompletionTest {
 
     private static final Duration TIMEOUT = Duration.ofSeconds(5);
     private static final String PAUSE_HOOK = "pause-for-" + ReactorDurableSubscriptionModelCancelCompletionTest.class.getSimpleName();
+    private static final String HELD_DYNAMIC_START_POSITIONS = "held-dynamic-start-positions-for-" + ReactorDurableSubscriptionModelCancelCompletionTest.class.getSimpleName();
+    private static final String DYNAMIC_START_POSITION_THREAD = "occurrent-reactor-durable-dynamic-start-position";
     private static final String SUBSCRIPTION_ID = "sub";
     private static final StringBasedCheckpoint REACHED_BEFORE_THE_CANCEL = new StringBasedCheckpoint("reached-before-the-cancel");
     private static final StringBasedCheckpoint ANOTHER_STARTS_AT = new StringBasedCheckpoint("another-starts-at");
@@ -1174,7 +1176,8 @@ class ReactorDurableSubscriptionModelCancelCompletionTest {
     /**
      * A dynamic start position that reads no storage is subscribed on a thread where Reactor does not allow blocking,
      * a WebFlux request thread for example. With no delete of the id, or one under way that read nothing stored, there
-     * is nothing to write back, and it is asked on that thread before the subscribe returns. With a checkpoint a delete
+     * is nothing to write back. It is then asked on that thread before the subscribe returns when the subscription is
+     * handed to a wrapped model, and on a thread of this model's own when this model drives it. With a checkpoint a delete
      * removed or is about to remove still to be written back, on either storage, the subscribe returns without asking
      * it. It is asked on another thread once the checkpoint is written back, and the subscription starts from its
      * answer.
@@ -1228,9 +1231,11 @@ class ReactorDurableSubscriptionModelCancelCompletionTest {
             assertThat(thrown).as("how the subscribe on a thread that may not block ended").isNull();
             await().atMost(TIMEOUT).until(() -> startedAt.size() == startedBefore + 1);
             assertThat(resolved(startedAt.getLast())).as("start position of the subscription").hasToString(REACHED_BEFORE_THE_CANCEL.asString());
-            if (delete.equals("no-delete") || delete.equals("delete-of-nothing")) {
+            if ((delete.equals("no-delete") || delete.equals("delete-of-nothing")) && handsOver) {
                 assertThat(askedOn).as("the thread the start position was asked on").hasValue(subscriber.get());
                 assertThat(askedBeforeItReturned).as("whether the start position was asked before the subscribe returned").isTrue();
+            } else if (delete.equals("no-delete") || delete.equals("delete-of-nothing")) {
+                assertThat(askedOn.get()).as("the thread the start position was asked on").isNotNull().isNotSameAs(subscriber.get());
             } else {
                 assertThat(askedWhileTheDeleteRan).as("the thread the start position was asked on while the delete ran").isNull();
                 assertThat(askedOn.get()).as("the thread the start position was asked on").isNotNull().isNotSameAs(subscriber.get());
@@ -1773,8 +1778,9 @@ class ReactorDurableSubscriptionModelCancelCompletionTest {
     }
 
     /**
-     * start(true) has reserved every subscription it starts and is held in the dynamic start position of the first
-     * one while the caller cancels or pauses another, or shuts the model down.
+     * start(true) has started two subscriptions, and the thread of this model's own that asks each dynamic start
+     * position has begun and is held before it asks, while the caller cancels or pauses one of them, or shuts the
+     * model down.
      */
     @ParameterizedTest
     @EnumSource
@@ -1782,35 +1788,48 @@ class ReactorDurableSubscriptionModelCancelCompletionTest {
         // Given
         RecordingSubscriptionModel feed = new RecordingSubscriptionModel(WHERE_THE_FEED_IS_NOW);
         ReactorDurableSubscriptionModel model = new ReactorDurableSubscriptionModel(feed, new InMemoryCheckpointStorage());
-        CountDownLatch functionEntered = new CountDownLatch(1);
-        CountDownLatch releaseFunction = new CountDownLatch(1);
+        CountDownLatch asksBegun = new CountDownLatch(2);
+        CountDownLatch releaseAsks = new CountDownLatch(1);
+        CountDownLatch asksEnded = new CountDownLatch(2);
         AtomicBoolean startPositionOfAResolved = new AtomicBoolean();
         model.stop();
-        // Started first, since start(true) goes through the ids in the order the map holds them and "0" comes before
-        // "a" there
-        model.subscribe("0", null, StartAt.dynamic(() -> {
-            functionEntered.countDown();
-            awaitLatch(releaseFunction);
-            return StartAt.checkpoint(BEGINNING);
-        }), __ -> Mono.empty());
+        model.subscribe("0", null, StartAt.dynamic(() -> StartAt.checkpoint(BEGINNING)), __ -> Mono.empty());
         model.subscribe("a", null, StartAt.dynamic(() -> {
             startPositionOfAResolved.set(true);
             return StartAt.checkpoint(REACHED_BEFORE_THE_CANCEL);
         }), __ -> Mono.empty());
-        CompletableFuture<Void> started = CompletableFuture.runAsync(() -> model.start(true));
-        assertThat(functionEntered.await(5, TimeUnit.SECONDS)).as("start(true) resolves the start position of 0").isTrue();
+        // Holds each task on the threads that ask a dynamic start position once Reactor has checked that it was not
+        // disposed and runs it, so neither function is asked before the end below
+        Schedulers.onScheduleHook(HELD_DYNAMIC_START_POSITIONS, task -> () -> {
+            boolean asksStartPosition = Thread.currentThread().getName().equals(DYNAMIC_START_POSITION_THREAD);
+            if (asksStartPosition) {
+                asksBegun.countDown();
+                awaitLatch(releaseAsks);
+            }
+            try {
+                task.run();
+            } finally {
+                if (asksStartPosition) {
+                    asksEnded.countDown();
+                }
+            }
+        });
 
         try {
+            model.start(true);
+            assertThat(asksBegun.await(5, TimeUnit.SECONDS)).as("start(true) began asking both start positions").isTrue();
+
             // When
             endedBy.end(model, "a");
-            releaseFunction.countDown();
-            started.get(5, TimeUnit.SECONDS);
+            releaseAsks.countDown();
+            assertThat(asksEnded.await(5, TimeUnit.SECONDS)).as("both threads that ask a start position ended").isTrue();
 
             // Then
             assertThat(startPositionOfAResolved).as("start position of a resolved after it was ended").isFalse();
             assertThat(feed.startedAt).as("start positions the feed was subscribed from").noneMatch(startAt -> startAt.toString().equals(REACHED_BEFORE_THE_CANCEL.asString()));
         } finally {
-            releaseFunction.countDown();
+            releaseAsks.countDown();
+            Schedulers.resetOnScheduleHook(HELD_DYNAMIC_START_POSITIONS);
         }
     }
 
@@ -1903,24 +1922,24 @@ class ReactorDurableSubscriptionModelCancelCompletionTest {
         model.stop();
         IllegalStateException firstFailure = new IllegalStateException("x cannot answer");
         IllegalStateException secondFailure = new IllegalStateException("z cannot answer");
-        model.subscribe("x", null, StartAt.dynamic(() -> {
+        Subscription x = model.subscribe("x", null, StartAt.dynamic(() -> {
             throw firstFailure;
         }), __ -> Mono.empty());
-        model.subscribe("y", null, StartAt.checkpoint(BEGINNING), __ -> Mono.empty());
-        model.subscribe("z", null, StartAt.dynamic(() -> {
+        Subscription y = model.subscribe("y", null, StartAt.checkpoint(BEGINNING), __ -> Mono.empty());
+        Subscription z = model.subscribe("z", null, StartAt.dynamic(() -> {
             throw secondFailure;
         }), __ -> Mono.empty());
 
         // When
-        Throwable thrown = catchThrowable(() -> model.start(true));
+        model.start(true);
 
         // Then
+        assertThat(catchThrowable(() -> x.waitUntilStarted().block(TIMEOUT))).as("what the wait of x failed with").isSameAs(firstFailure);
+        assertThat(catchThrowable(() -> z.waitUntilStarted().block(TIMEOUT))).as("what the wait of z failed with").isSameAs(secondFailure);
         assertThat(model.isRunning("y")).as("y running").isTrue();
         assertThat(model.isPaused("x")).as("x paused").isTrue();
         assertThat(model.isPaused("z")).as("z paused").isTrue();
         assertThat(feed.startedAt).as("start positions the feed was subscribed from").map(StartAt::toString).containsExactly(BEGINNING.asString());
-        assertThat(thrown).as("what start(true) threw").isIn(firstFailure, secondFailure);
-        assertThat(thrown.getSuppressed()).as("what start(true) suppressed").containsExactly(thrown == firstFailure ? secondFailure : firstFailure);
     }
 
     /**

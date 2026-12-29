@@ -202,7 +202,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // ResumeMadeInside. Put under the id's handover lock, taken by the start under the id's claim and by a pause under both
     private final ConcurrentMap<String, ResumeMadeInside> resumesMadeInside = new ConcurrentHashMap<>();
     // How many pauses have taken effect on this model, and per subscription the count its latest pause made, taken off by
-    // a resume or a cancel, so a start leaves paused a subscription a pause inside its live start kept paused, see
+    // a resume or a cancel, so a start doesn't resume a subscription paused since that start began, see
     // startStillResumes. The count under the lifecycle lock, the map under the id's claim
     private long pausesTakenEffect = 0;
     private final ConcurrentMap<String, Long> latestPauses = new ConcurrentHashMap<>();
@@ -337,6 +337,22 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // Runs with the id on the thread of a lifecycle call that found the id's handover lock held, once per wait, after
     // its first poll for the lock failed. Exists for the same reason
     private volatile Consumer<String> whenACallWaitsForTheHandoverLock = subscriptionId -> {
+    };
+    // Runs on the thread of a start once its live start has returned or thrown and the model runs replays again, before
+    // the start resumes anything. Exists for the same reason
+    private volatile Runnable betweenTheLiveStartAndTheResumes = () -> {
+    };
+    // Runs on the thread of a pause once the pause has taken effect, before it counts the pause and takes off an owed
+    // resume, with the id's claim held. Exists for the same reason
+    private volatile Runnable betweenAPauseAndItsCount = () -> {
+    };
+    // Runs on the thread of a start that defers a resume until after its turn, before it records the owed resume.
+    // Exists for the same reason
+    private volatile Runnable beforeAStartDefersAResume = () -> {
+    };
+    // Runs on the thread of a start that resumes a subscription as read, before it takes the id's claim for the resume.
+    // Exists for the same reason
+    private volatile Runnable beforeAStartClaimsAResume = () -> {
     };
     // One claim per subscriptionId, held by a lifecycle call for as long as it runs, see claim(..). An entry exists
     // while a thread holds the claim or waits for it, and is removed once none does, so the map holds nothing for an id
@@ -1353,6 +1369,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         if (attempt == null) {
             return false;
         }
+        startResumes.began(Map.of(this, attempt));
         LifecycleCall call = attempt.call();
         try {
             // Walking the stored positions counts as part of starting the live delegate, so a walk that throws stops the
@@ -1395,7 +1412,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // In the turn of a start(..), once the live delegate's start(..) has returned or thrown
     private void resumeOnceTheLiveDelegateStarted(boolean resumeSubscriptionsAutomatically, StartResumes startResumes, StartAttempt attempt,
                                                   long shutdownsBegunBefore) {
-        liveStartEnded(attempt);
+        betweenTheLiveStartAndTheResumes.run();
         try {
             resumeAsTheStartAsked(resumeSubscriptionsAutomatically, startResumes, attempt, shutdownsBegunBefore);
         } finally {
@@ -1414,8 +1431,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         }
         List<Runnable> resumes = new ArrayList<>();
         // A start(true) runs every parked replay and resumes every subscription the live delegate holds paused, also
-        // those a resume from inside the live start left parked, but none a pause inside the live start, or a stop() or a
-        // stopReplay() since the start began, kept paused or parked
+        // those a resume from inside the live start left parked, but none a pause, a stop() or a stopReplay() since the
+        // start began kept paused or parked
         if (resumeSubscriptionsAutomatically) {
             resumes.add(() -> relaunchParkedReplays(subscriptionId -> startStillResumes(attempt, subscriptionId), startResumes));
             resumes.add(() -> resumeEach(subscriptionsTheLiveDelegateHoldsPaused(), id -> {
@@ -1442,13 +1459,15 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      */
     @FunctionalInterface
     interface ResumeAlone {
-        @Nullable Subscription resume(String subscriptionId, ResumeRead read, boolean mayStart, @Nullable OwedResume owed);
+        @Nullable Subscription resume(String subscriptionId, ResumeRead read, boolean mayStart, @Nullable OwedResume owed,
+                                      Map<AbstractCatchupSubscriptionModel, Long> pausesAsTheStartBegan, @Nullable BooleanSupplier registrationKept);
     }
 
     /**
      * The resume a {@code start(true)} defers for a subscription during its turn. The start installs its identity when
      * it defers and publishes it only while {@link #owedResumes} still holds it and the registration matches.
-     * A failed cancel can replace the record for the same registration. The resume checks again under the subscription's
+     * A failed cancel can replace the record for the same registration. A pause of the subscription since the start
+     * began ends the resume, also one that took effect before the start deferred it. The resume checks again under the subscription's
      * {@link #claim} and after calling a {@code StartAt.dynamic(..)} function or a {@link CatchupListener}, which can
      * pause or cancel the subscription on that same thread.
      */
@@ -1462,12 +1481,16 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         private final PreparedResumeSubscriptions.@Nullable Registration liveRegistration;
         // Per model, its stops and stopReplay() calls and the relaunchParkedReplays() calls begun, at the end of the turn
         private final IdentityHashMap<AbstractCatchupSubscriptionModel, long[]> atTheTurn = new IdentityHashMap<>();
+        // Per model, the pauses that had taken effect as the start began, see pausedSinceTheStartBegan
+        private final Map<AbstractCatchupSubscriptionModel, Long> pausesAsTheStartBegan;
         // Read and written under the owedResumes lock.
         private CompletableFuture<@Nullable AbstractCatchupSubscriptionModel> checkpointChanged = new CompletableFuture<>();
 
-        private OwedResume(String subscriptionId, @Nullable Subscribed made, SubscriptionModel liveDelegate) {
+        private OwedResume(String subscriptionId, @Nullable Subscribed made, SubscriptionModel liveDelegate,
+                           Map<AbstractCatchupSubscriptionModel, Long> pausesAsTheStartBegan) {
             this.subscriptionId = subscriptionId;
             this.made = made;
+            this.pausesAsTheStartBegan = pausesAsTheStartBegan;
             this.liveDelegate = made == null ? PreparedResumeSubscriptions.findIn(liveDelegate).orElse(null) : null;
             this.liveRegistration = this.liveDelegate == null ? null : this.liveDelegate.registrationOf(subscriptionId);
         }
@@ -1475,8 +1498,14 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         // Whether the resume still belongs to the start that left it, read through any of the models
         boolean stillOwed(AbstractCatchupSubscriptionModel model) {
             synchronized (model.owedResumes) {
-                return model.owedResumes.get(subscriptionId) == this && recordKept(model);
+                return model.owedResumes.get(subscriptionId) == this && recordKept(model) && !pausedSinceTheStartBegan();
             }
+        }
+
+        // A pause since the start began, also one that took effect before the start deferred this resume and so couldn't
+        // take it off
+        private boolean pausedSinceTheStartBegan() {
+            return AbstractCatchupSubscriptionModel.pausedSinceTheStartBegan(pausesAsTheStartBegan, subscriptionId);
         }
 
         boolean recordKept(AbstractCatchupSubscriptionModel model) {
@@ -1508,13 +1537,13 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     /**
      * The resumes a {@code start(true)} makes one at a time, of {@code models}, all of them children of {@code model}
      * when {@code model} is a dispatcher. Before its turn, outside the model lock, it reads what each resume reads from
-     * storage, as {@link ResumeRead} describes, for each subscription the live delegate lists or one of {@code models}
-     * made that has no parked replay. It waits for those reads up to {@link #LIFECYCLE_WAIT} and stops waiting for a
+     * storage, as {@link ResumeRead} describes, for each subscription that {@link #subscriptionsTheLiveDelegateHoldsPaused()}
+     * lists when the reads begin and that has no parked replay. It waits for those reads up to {@link #LIFECYCLE_WAIT} and stops waiting for a
      * subscription's read when its replay parks. In its turn it resumes each one
      * whose read is in time and still current and whose claim is available. It resumes every other one once its turn is over, also
      * when the turn threw, as {@link #resumeReadingFirst} does, unless a {@link #stop()} or a shutdown came since the
-     * turn, or a pause, a cancel or a new subscribe of that subscription came since the turn, as {@link OwedResume}
-     * describes. After a {@link #stopReplay()} since the turn it reads again and resumes the subscription without
+     * turn, a pause of that subscription came since the start began, or a cancel or a new subscribe of it came since
+     * the turn, as {@link OwedResume} describes. After a {@link #stopReplay()} since the turn it reads again and resumes the subscription without
      * starting the model again, and a replay it starts parks at once, as the replay the turn would have started was
      * parked by that {@link #stopReplay()}. It parks also after a {@link #resumeReplay()} or a {@code start(false)} that
      * came since, and runs once a {@code start(true)} or a {@link #resumeSubscription(String)} runs it again. The
@@ -1537,6 +1566,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         private final ResumeAlone alone;
         private Map<String, CompletableFuture<@Nullable ResumeRead>> reading = Map.of();
         private Map<String, ResumeRead> reads = Map.of();
+        // The registration under each id as the start read it for the resume, null for one made on the live delegate
+        private Map<String, @Nullable Subscribed> registrationsRead = Map.of();
         private final Map<String, AbstractCatchupSubscriptionModel> parkedForStart = new ConcurrentHashMap<>();
         private final Map<String, DeferredResume> afterTheTurn = new LinkedHashMap<>();
         private final List<Runnable> resumesAfterUnlock = new ArrayList<>();
@@ -1550,6 +1581,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         private long handedShutdownsReturnedAtTheTurn;
         // When the reads before the turn began, read on the thread that runs the turn and what follows it
         private @Nullable Long readsBegan;
+        // Per model, the pauses that had taken effect as the start began, set in the turn before any resume is left
+        private Map<AbstractCatchupSubscriptionModel, Long> pausesAsTheStartBegan = Map.of();
 
         StartResumes(Object model, List<AbstractCatchupSubscriptionModel> models, ResumeAlone alone) {
             this.model = model;
@@ -1557,8 +1590,18 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             this.alone = alone;
         }
 
+        // In the turn, once the start has begun on each model of attempts
+        void began(Map<AbstractCatchupSubscriptionModel, StartAttempt> attempts) {
+            IdentityHashMap<AbstractCatchupSubscriptionModel, Long> pauses = new IdentityHashMap<>();
+            attempts.forEach((child, attempt) -> pauses.put(child, attempt.pausesBefore()));
+            pausesAsTheStartBegan = pauses;
+        }
+
         // A nested start records parked replays too. It starts ordinary reads once it registers their resumes.
         void readBeforeTheTurn() {
+            // Every registration as the start began, so a parked replay registered under the id since then is not run again
+            Map<String, @Nullable Subscribed> registrations = new HashMap<>(subscribed);
+            registrationsRead = registrations;
             for (AbstractCatchupSubscriptionModel child : models) {
                 child.parkedReplays.keySet().forEach(id -> parkedForStart.put(id, child));
             }
@@ -1567,16 +1610,17 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             }
             readsBegan = System.nanoTime();
             SubscriptionModel liveDelegate = getWrappedSubscriptionModel();
-            Set<String> ids = new LinkedHashSet<>(IntrospectableSubscriptions.findIn(liveDelegate).map(IntrospectableSubscriptions::subscriptionIds).orElse(Set.of()));
-            for (AbstractCatchupSubscriptionModel child : models) {
-                child.subscribed.forEach((id, made) -> {
-                    if (made.owner() == child) {
-                        ids.add(id);
-                    }
-                });
+            // Only those the turn resumes, so a checkpoint read of a running subscription that doesn't answer holds up no resume
+            Set<String> ids;
+            try {
+                ids = subscriptionsTheLiveDelegateHoldsPaused();
+            } catch (Throwable e) {
+                // Every Throwable, and nothing is read before the turn. The turn lists them again and reports the failure.
+                return;
             }
             Map<String, CompletableFuture<@Nullable ResumeRead>> reading = new LinkedHashMap<>();
             for (String id : ids) {
+                registrations.putIfAbsent(id, subscribed.get(id));
                 if (!parkedForStart.containsKey(id)) {
                     reading.put(id, new CompletableFuture<>());
                 }
@@ -1653,14 +1697,16 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                     return;
                 }
             }
-            Subscribed made = subscribed.get(subscriptionId);
+            // The registration as the start read the id, so one made under the id since then is not resumed
+            Subscribed made = registrationRead(subscriptionId);
             ResumeRead read = reads.get(subscriptionId);
             if (parkedOn != null || read == null) {
                 defer(subscriptionId, made, parkedOn);
                 return;
             }
+            beforeAStartClaimsAResume.run();
             try {
-                Subscription resumed = alone.resume(subscriptionId, read, true, null);
+                Subscription resumed = alone.resume(subscriptionId, read, true, null, pausesAsTheStartBegan, () -> registrationKept(subscriptionId, made));
                 if (resumed != null) {
                     endResumeAndPreparation(subscriptionId);
                     recordLiveResume(subscriptionId, resumed);
@@ -1672,10 +1718,21 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             }
         }
 
+        private @Nullable Subscribed registrationRead(String subscriptionId) {
+            return registrationsRead.containsKey(subscriptionId) ? registrationsRead.get(subscriptionId) : subscribed.get(subscriptionId);
+        }
+
+        // Asked under the claim, which a cancel holds
+        private boolean registrationKept(String subscriptionId, @Nullable Subscribed registration) {
+            Subscribed now = subscribed.get(subscriptionId);
+            return registration == null ? now == null : now != null && now.isFromTheSameSubscribeAs(registration);
+        }
+
         private void defer(String subscriptionId, @Nullable Subscribed registration, @Nullable AbstractCatchupSubscriptionModel parkedOn) {
+            beforeAStartDefersAResume.run();
             // The turn for a subscription made directly on the live delegate, since a call made there takes none of this
             // model's locks
-            OwedResume reserve = new OwedResume(subscriptionId, registration, getWrappedSubscriptionModel());
+            OwedResume reserve = new OwedResume(subscriptionId, registration, getWrappedSubscriptionModel(), pausesAsTheStartBegan);
             CompletableFuture<@Nullable ResumeRead> nestedRead = readsBegan == null && parkedOn == null ? new CompletableFuture<>() : null;
             boolean checkLiveRegistration;
             synchronized (owedResumes) {
@@ -1839,7 +1896,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                                     if (lastCallSince(startCall).liveDelegateStopped()) {
                                         return null;
                                     }
-                                    Subscription resumed = alone.resume(subscriptionId, read, stopsOf(models) == stopsAtTheTurn, owedResume);
+                                    Subscription resumed = alone.resume(subscriptionId, read, stopsOf(models) == stopsAtTheTurn, owedResume, pausesAsTheStartBegan, null);
                                     if (resumed != null) {
                                         endResumeAndPreparation(subscriptionId, owedResume);
                                     }
@@ -2526,11 +2583,13 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // of stopped below and the start or the live delegate's resume they decide. Reads no storage, see ResumeRead
     private @Nullable Subscription resumeAlone(String subscriptionId, ResumeRead read) {
         refuseWhileAStartOwesTheResume(subscriptionId);
-        return resumeAlone(subscriptionId, read, true, null, false);
+        return resumeAlone(subscriptionId, read, true, null, null, null);
     }
 
-    private @Nullable Subscription resumeFromStart(String subscriptionId, ResumeRead read, boolean mayStart, @Nullable OwedResume owed) {
-        return resumeAlone(subscriptionId, read, mayStart, owed, true);
+    private @Nullable Subscription resumeFromStart(String subscriptionId, ResumeRead read, boolean mayStart, @Nullable OwedResume owed,
+                                                   Map<AbstractCatchupSubscriptionModel, Long> pausesAsTheStartBegan,
+                                                   @Nullable BooleanSupplier registrationKept) {
+        return resumeAlone(subscriptionId, read, mayStart, owed, pausesAsTheStartBegan, registrationKept);
     }
 
     /**
@@ -2557,8 +2616,12 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // With mayStart false a stopped model stays stopped, so a replay this starts parks itself. With owed set, see
     // ResumeAlone. Changes nothing when, by the time it holds the claim, a shutdown() is under way or has begun since this
     // resume began, since the wait for the claim counts as a wait for one subscription, and a shutdown() can shut the
-    // live delegate down meanwhile without the lock
-    private @Nullable Subscription resumeAlone(String subscriptionId, ResumeRead read, boolean mayStart, @Nullable OwedResume owed, boolean fromStart) {
+    // live delegate down meanwhile without the lock. pausesAsTheStartBegan is null unless a start(..) resumes. A
+    // registrationKept that answers false under the claim changes nothing either
+    private @Nullable Subscription resumeAlone(String subscriptionId, ResumeRead read, boolean mayStart, @Nullable OwedResume owed,
+                                               @Nullable Map<AbstractCatchupSubscriptionModel, Long> pausesAsTheStartBegan,
+                                               @Nullable BooleanSupplier registrationKept) {
+        boolean fromStart = pausesAsTheStartBegan != null;
         if (owed != null && !owed.stillOwed(this)) {
             return null;
         }
@@ -2580,8 +2643,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             boolean startedSoFar = started;
             try (Claim ignored = fromStart ? claimForStartResume(subscriptionId) : claim(subscriptionId, whatChanged,
                     () -> !startedSoFar && startsAsTheResumeGivesUp(subscriptionId, mayStart, shutdownsBegunBefore) ? STARTED_BUT_NOT_RESUMED : whatChanged)) {
-                // Asked again under the claim, which a pause or a cancel that takes the resume off holds
-                if (shutDownSince(this, shutdownsBegunBefore) || owed != null && !owed.stillOwed(this)) {
+                // Asked again under the claim, which a pause or a cancel that takes the resume off holds. A pause that
+                // returned after the start checked for one and before this claim keeps the subscription paused
+                if (shutDownSince(this, shutdownsBegunBefore) || owed != null && !owed.stillOwed(this)
+                        || registrationKept != null && !registrationKept.getAsBoolean()
+                        || pausesAsTheStartBegan != null && pausedSinceTheStartBegan(pausesAsTheStartBegan, subscriptionId)) {
                     return null;
                 }
                 forgetThePause(subscriptionId);
@@ -4467,6 +4533,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 throw e;
             }
         }
+        betweenAPauseAndItsCount.run();
         synchronized (lifecycleLock) {
             latestPauses.put(subscriptionId, ++pausesTakenEffect);
         }
@@ -5631,6 +5698,26 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         this.whenACallWaitsForTheHandoverLock = Objects.requireNonNull(hook, "hook cannot be null");
     }
 
+    // Package-private for the same reason as runBetweenHandoverLockAndAction
+    void runBetweenTheLiveStartAndTheResumes(Runnable hook) {
+        this.betweenTheLiveStartAndTheResumes = Objects.requireNonNull(hook, "hook cannot be null");
+    }
+
+    // Package-private for the same reason as runBetweenHandoverLockAndAction
+    void runBetweenAPauseAndItsCount(Runnable hook) {
+        this.betweenAPauseAndItsCount = Objects.requireNonNull(hook, "hook cannot be null");
+    }
+
+    // Package-private for the same reason as runBetweenHandoverLockAndAction
+    void runBeforeAStartDefersAResume(Runnable hook) {
+        this.beforeAStartDefersAResume = Objects.requireNonNull(hook, "hook cannot be null");
+    }
+
+    // Package-private for the same reason as runBetweenHandoverLockAndAction
+    void runBeforeAStartClaimsAResume(Runnable hook) {
+        this.beforeAStartClaimsAResume = Objects.requireNonNull(hook, "hook cannot be null");
+    }
+
     boolean hasParkedReplay(String subscriptionId) {
         return parkedReplays.containsKey(subscriptionId);
     }
@@ -5668,10 +5755,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // true for the id under its claim
     private void relaunchEach(List<String> subscriptionIds, Predicate<String> runs, @Nullable StartResumes startResumes) {
         runEach(subscriptionIds, subscriptionId -> {
-            Subscribed registered = subscribed.get(subscriptionId);
+            Subscribed registered = startResumes == null ? subscribed.get(subscriptionId) : startResumes.registrationRead(subscriptionId);
             try (Claim ignored = startResumes == null ? claim(subscriptionId, STARTED_BUT_NOT_RUN_AGAIN)
                     : claimForStartResume(subscriptionId, STARTED_BUT_NOT_RUN_AGAIN)) {
-                if (!runs.test(subscriptionId)) {
+                if (!runs.test(subscriptionId) || startResumes != null && !startResumes.registrationKept(subscriptionId, registered)) {
                     return;
                 }
                 if (relaunchForStart(subscriptionId, null, null) != null) {
@@ -5681,8 +5768,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                     }
                 }
             } catch (StartResumeClaimBusy busy) {
-                if (runs.test(subscriptionId)) {
-                    Objects.requireNonNull(startResumes).defer(subscriptionId, registered, this);
+                if (runs.test(subscriptionId) && Objects.requireNonNull(startResumes).registrationKept(subscriptionId, registered)) {
+                    startResumes.defer(subscriptionId, registered, this);
                 }
             }
         });
@@ -8782,11 +8869,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
 
     /**
      * The call of a start, whether it found this model stopped, where the lifecycle, the resumes of the live delegate,
-     * the stops asked and the pauses that took effect stood as it began, the thread that runs it, and the pauses that had
-     * taken effect once its live start returned or threw, see {@link #liveStartEnded(StartAttempt)}.
+     * the stops asked and the pauses that took effect stood as it began, and the thread that runs it.
      */
-    record StartAttempt(LifecycleCall call, boolean wasStopped, long generation, long liveDelegateResumes, long stopsAsked, Thread thread, long pausesBefore,
-                        AtomicLong pausesOnceTheLiveStartEnded) {
+    record StartAttempt(LifecycleCall call, boolean wasStopped, long generation, long liveDelegateResumes, long stopsAsked, Thread thread, long pausesBefore) {
     }
 
     /**
@@ -8808,7 +8893,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         synchronized (lifecycleLock) {
             boolean awaitsAnOuterLiveStart = awaitedLiveStart != null && awaitedLiveStart.stopsAsked() == stopsAsked;
             StartAttempt attempt = new StartAttempt(call, stopped && !awaitsAnOuterLiveStart, ++lifecycleGeneration, liveDelegateResumes, stopsAsked,
-                    Thread.currentThread(), pausesTakenEffect, new AtomicLong(Long.MAX_VALUE));
+                    Thread.currentThread(), pausesTakenEffect);
             if (attempt.wasStopped()) {
                 awaitedLiveStart = attempt;
             }
@@ -8868,27 +8953,28 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     }
 
     /**
-     * Whether the start of {@code attempt} still resumes {@code subscriptionId} once its live start has returned, which
-     * it does while no {@link #stop()} or {@link #stopReplay()} was asked since that start began, and the latest pause of
-     * the subscription didn't take effect while that live start ran. A pause after the live start returned is ordered
-     * against the start as {@link StartResumes} describes. Under the id's claim.
+     * Whether the start of {@code attempt} still resumes {@code subscriptionId} once its live start has returned. It does
+     * while no {@link #stop()} or {@link #stopReplay()} was asked since that start began, and no pause of the
+     * subscription has taken effect since then that a resume didn't undo. That covers a pause from inside the live start
+     * and a pause made after {@link #liveStartReturned(StartAttempt)} let replays run again. Under the id's claim.
      */
     boolean startStillResumes(StartAttempt attempt, String subscriptionId) {
         synchronized (lifecycleLock) {
-            Long pause = latestPauses.get(subscriptionId);
-            boolean pausedInside = pause != null && pause > attempt.pausesBefore() && pause <= attempt.pausesOnceTheLiveStartEnded().get();
-            return stopsAsked == attempt.stopsAsked() && !pausedInside;
+            return stopsAsked == attempt.stopsAsked() && !pausedSince(attempt.pausesBefore(), subscriptionId);
         }
     }
 
-    /**
-     * Records the pauses that have taken effect once the live start of {@code attempt} has returned or thrown, so
-     * {@link #startStillResumes} counts a later pause as one made after that start.
-     */
-    void liveStartEnded(StartAttempt attempt) {
-        synchronized (lifecycleLock) {
-            attempt.pausesOnceTheLiveStartEnded().compareAndSet(Long.MAX_VALUE, pausesTakenEffect);
-        }
+    // Under the lifecycle lock or the id's claim. Whether the latest pause of subscriptionId took effect after
+    // pausesBefore pauses had taken effect on this model
+    boolean pausedSince(long pausesBefore, String subscriptionId) {
+        Long pause = latestPauses.get(subscriptionId);
+        return pause != null && pause > pausesBefore;
+    }
+
+    // Under the id's claim. Whether a pause of subscriptionId took effect on any of the models after the pauses each had
+    // taken as a start began
+    static boolean pausedSinceTheStartBegan(Map<AbstractCatchupSubscriptionModel, Long> pausesAsTheStartBegan, String subscriptionId) {
+        return pausesAsTheStartBegan.entrySet().stream().anyMatch(began -> began.getKey().pausedSince(began.getValue(), subscriptionId));
     }
 
     // Under the id's claim, for a resume or a cancel, after which no start leaves the subscription paused for the pause

@@ -148,7 +148,7 @@ class SagaReleaseReadFailureTest {
 
     private void pollAfterTheInterval() {
         now.set(now.get().plus(CONFIG.timerPollInterval()).plusMillis(1));
-        execution.pollTimers();
+        execution.pollReleases();
     }
 
     private String evidence(@Nullable ReleaseResult result, @Nullable Throwable thrown) {
@@ -184,7 +184,7 @@ class SagaReleaseReadFailureTest {
         SagaEnvelope<Order> insideTheBudget = instance();
         String insideEvidence = evidence(null, null);
         now.set(now.get().plus(BUDGET));
-        execution.pollTimers();
+        execution.pollReleases();
 
         SagaEnvelope<Order> after = instance();
         String evidence = evidence(null, null);

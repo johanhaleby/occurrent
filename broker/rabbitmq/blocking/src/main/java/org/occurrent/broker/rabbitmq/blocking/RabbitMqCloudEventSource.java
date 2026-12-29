@@ -96,8 +96,8 @@ import static java.util.Objects.requireNonNull;
  * <strong>Order.</strong> While this source holds a delivery unacknowledged, it hands no later delivery from the same
  * queue to the model, at any {@link Builder#prefetchCount(int)}. The later ones wait unmapped behind the held one, and
  * the model gets them in the order the broker sent them once the held one is acknowledged. A held delivery is one that
- * failed under {@link DeliveryFailurePolicy#REDELIVER}, one whose park failed with no copy parked or was refused by
- * RabbitMQ with a negative acknowledgement (nack), and one the model
+ * failed under {@link DeliveryFailurePolicy#REDELIVER}, one whose park failed with no copy parked, was refused by
+ * RabbitMQ with a negative acknowledgement (nack) or got no confirm back, and one the model
  * answered {@link RoutingOutcome#DEFERRED} or {@link RoutingOutcome#UNAVAILABLE} for. When the held delivery and
  * everything behind it go back to the broker, the source first cancels its consumer, waits until the client reports the
  * cancel, then negatively acknowledges them with requeue in the order they arrived, and only then registers a new
@@ -197,12 +197,15 @@ import static java.util.Objects.requireNonNull;
  * {@code consumer_timeout}, and the broker delivers them again in order, unless the queue's delivery limit, described
  * below, prevents it.
  * <p>
- * With {@link DeliveryFailurePolicy#PARK}, a delivery whose park failed with no copy parked, or was refused with a
- * nack, is held too, but each retry only publishes to the parking destination and doesn't offer the delivery to the
- * model. Later deliveries wait behind it. Once a park succeeds, the source acknowledges the original without applying
- * it, so applying it takes a replay from the parking destination. A publish that was nacked may already have reached
- * some of the queues bound there. Deduplicating the parked copies is not enough, because the original can also have
- * been applied, by this source or by another consumer, so a replay is safe only when applying an event twice is safe.
+ * With {@link DeliveryFailurePolicy#PARK}, a delivery whose park failed with no copy parked, was refused with a
+ * nack, or was sent without its confirm coming back is held too, but each retry only publishes to the parking
+ * destination and doesn't offer the delivery to the model. Later deliveries wait behind it. Once a park succeeds, the
+ * source acknowledges the original without applying it, so applying it takes a replay from the parking destination.
+ * Once a park succeeds, the parking destination can hold more than one copy, since a publish that was nacked may
+ * already have reached some of the queues bound there, and one whose confirm never came may already be parked. Until a
+ * park succeeds, the parking destination can still hold copies and the original can remain on the source queue, so a
+ * recovery checks both. The original can also have been applied, by this source or by another consumer, so a replay is
+ * safe only when applying an event twice is safe.
  * <p>
  * <strong>Stop before the delivery limit.</strong> A quorum queue counts each return of a delivery in its
  * {@code x-delivery-count} header and deletes or dead-letters it once the count passes the queue's delivery limit. When
@@ -914,12 +917,14 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
     }
 
     // Stops the worker from starting another delivery, cancels this source's own consumer, forgets what it holds and
-    // closes the channel, in that order, all under the same lock, then stops the coarse poll for good. The channel close
+    // closes the channel, in that order, all under the same lock, then stops the coarse poll for good and closes the
+    // parking sink. The channel close
     // is what puts a held delivery back on the queue, since the poll this shuts down was the only thing that returned
     // one. Closing an already-closing or already-closed channel is tolerated the same as close() already tolerates it,
     // since an application may still call close() afterward.
     private void stopPermanently() {
         consumeLock.lock();
+        long[] waitEnd = new long[1];
         // Every step runs, also after one throws, since the channel close is what requeues a held delivery and the
         // poll and the worker still need stopping. The first failure is thrown with the later ones suppressed on it.
         new RabbitMqTeardown(null)
@@ -935,11 +940,19 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
                 .run(consumerRecovery::detach)
                 .run(failureAction::stopWatchingConnectionShutdowns)
                 .run(this::forgetHeld)
-                .run(() -> forgetConsumerAndCloseChannelUntil(
-                        RabbitMqTeardown.backgroundWaitEnd(System.nanoTime() + RabbitMqTeardown.timeoutNanos(closeTimeout)),
-                        this::closeChannelIgnoringFailure))
+                // One end for both waits, as in close()
+                .run(() -> {
+                    waitEnd[0] = RabbitMqTeardown.backgroundWaitEnd(System.nanoTime() + RabbitMqTeardown.timeoutNanos(closeTimeout));
+                    forgetConsumerAndCloseChannelUntil(waitEnd[0], this::closeChannelIgnoringFailure);
+                })
                 .run(consumeLock::unlock)
                 .run(scheduler::shutdown)
+                // The once-only close that close() runs too, so a later close() starts no second one
+                .run(() -> {
+                    if (!parkingClose.runUntil(failureAction::close, waitEnd[0])) {
+                        logStillClosing("the parking sink");
+                    }
+                })
                 .finish();
     }
 
@@ -1246,6 +1259,9 @@ public final class RabbitMqCloudEventSource implements AutoCloseable {
          * <p>
          * When the parking exchange routes to several queues, a park that RabbitMQ refuses with a negative
          * acknowledgement (nack) can still put a copy in some of them, and each new attempt can add one more.
+         * <p>
+         * Once a park succeeds, the parking destination can hold more than one copy.
+         * A park whose confirm never came is tried again, and the copy it sent may already be parked.
          */
         public Builder parkingDestination(RabbitMqDestination parkingDestination) {
             this.parkingDestination = requireNonNull(parkingDestination, "parkingDestination cannot be null");

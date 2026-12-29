@@ -320,28 +320,38 @@ class StreamCatchupStartThatThrowsRunsParkedReplaysTest {
 
     @Test
     void start_true_resumes_another_subscription_when_a_replay_parks_during_its_checkpoint_read() throws Exception {
+        // Given other and x paused, and an event written after the checkpoint of x
         String other = "other";
         model.subscribe(other, StartAt.now(), event -> {
         });
         model.pauseSubscription(other);
-        writeEvents(1);
         CountDownLatch inTheAction = new CountDownLatch(1);
         CountDownLatch releaseTheAction = new CountDownLatch(1);
-        releaseTheListener.countDown();
-        model.subscribe(X, StartAtTime.beginningOfTime(), event -> {
+        model.subscribe(X, StartAt.now(), event -> {
             inTheAction.countDown();
             awaitLatch(releaseTheAction);
         });
+        model.pauseSubscription(X);
+        writeEvents(1);
+        storage.save(X, TimeBasedCheckpoint.beginningOfTime());
+        releaseTheListener.countDown();
 
         CompletableFuture<Void> start;
         try {
+            // And the resume replay of x in its action while the live delegate still holds x paused
+            model.resumeSubscription(X);
             assertThat(inTheAction.await(5, TimeUnit.SECONDS)).as("the replay of x has entered its action").isTrue();
+            assertThat(wrapped.isPaused(X)).as("the live delegate still holds x paused").isTrue();
             holdCheckpointRead = true;
+
+            // When start(true) is held in its checkpoint read for x and a pause parks the replay of x
             start = CompletableFuture.runAsync(() -> model.start(true), daemonExecutor("start-of-the-model"));
             assertThat(checkpointReadEntered.await(5, TimeUnit.SECONDS)).as("the start has entered the checkpoint read for x").isTrue();
             try (AbstractCatchupSubscriptionModel.Claim ignored = model.claim(X)) {
                 model.pauseSubscription(X);
                 assertThat(model.hasParkedReplay(X)).as("the pause has parked the replay of x").isTrue();
+
+                // Then other resumes, and start(true) returns while that read is still held
                 eventually(5, () -> assertThat(wrapped.isRunning(other))
                         .as("the other subscription resumes while the checkpoint read for x is blocked").isTrue());
             }

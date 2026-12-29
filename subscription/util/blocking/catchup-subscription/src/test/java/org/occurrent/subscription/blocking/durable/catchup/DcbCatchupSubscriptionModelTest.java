@@ -2093,6 +2093,75 @@ class DcbCatchupSubscriptionModelTest {
         catchup.shutdown();
     }
 
+    @Test
+    @Timeout(60)
+    void a_start_resumes_a_paused_subscription_while_the_checkpoint_read_of_a_running_one_hangs() throws InterruptedException {
+        // Given a running subscription and a paused one, and a checkpoint read of the running one that doesn't answer
+        CountDownLatch readHeld = new CountDownLatch(1);
+        CountDownLatch releaseTheRead = new CountDownLatch(1);
+        InMemoryCheckpointStorage storage = new InMemoryCheckpointStorage() {
+            @Override
+            public @Nullable Checkpoint read(String id) {
+                if (id.equals("running")) {
+                    readHeld.countDown();
+                    awaitLatch(releaseTheRead);
+                }
+                return super.read(id);
+            }
+        };
+        AtomicBoolean started = new AtomicBoolean();
+        CountDownLatch takenBack = new CountDownLatch(1);
+        CheckpointAwareInMemorySubscriptionModel live = new CheckpointAwareInMemorySubscriptionModel(inMemorySubscriptionModel) {
+            @Override
+            public Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
+                Subscription subscription = super.subscribe(subscriptionId, filter, startAt, action);
+                if (started.get() && subscriptionId.equals("paused")) {
+                    takenBack.countDown();
+                }
+                return subscription;
+            }
+
+            @Override
+            public Subscription resumeSubscription(String subscriptionId) {
+                Subscription subscription = super.resumeSubscription(subscriptionId);
+                if (started.get() && subscriptionId.equals("paused")) {
+                    takenBack.countDown();
+                }
+                return subscription;
+            }
+        };
+        DcbCatchupSubscriptionModel catchup = new DcbCatchupSubscriptionModel(live, eventStore, DcbCriteria.tags(Tag.parse("name:1")), new CatchupSubscriptionModelConfig(100, useCheckpointStorage(storage)));
+        CountDownLatch received = new CountDownLatch(1);
+        NameDefined event = nameDefined("after the start");
+        catchup.subscribe("running", StartAt.now(), cloudEvent -> {
+        }).waitUntilStarted();
+        catchup.subscribe("paused", StartAt.now(), cloudEvent -> {
+            if (cloudEventConverter.toDomainEvent(cloudEvent).eventId().equals(event.eventId())) {
+                received.countDown();
+            }
+        }).waitUntilStarted();
+        catchup.pauseSubscription("paused");
+
+        try {
+            // When a start is made, and the event is appended once the live delegate has the paused subscription back or two seconds have passed
+            started.set(true);
+            Thread start = new Thread(() -> catchup.start(true), "start-under-test");
+            start.setDaemon(true);
+            start.start();
+            boolean pausedTakenBack = takenBack.await(2, TimeUnit.SECONDS);
+            appendTagged("name:1", event);
+
+            // Then the paused subscription receives the event within two seconds
+            assertThat(received.await(2, TimeUnit.SECONDS))
+                    .as(() -> "whether the paused subscription received the event, with a read of the running one " + (readHeld.getCount() == 0 ? "made and held back" : "never made")
+                            + " and the paused one " + (pausedTakenBack ? "" : "not ") + "taken back by the live delegate within two seconds")
+                    .isTrue();
+        } finally {
+            releaseTheRead.countDown();
+            catchup.shutdown();
+        }
+    }
+
     private static final class PoisonableCheckpointStorage extends InMemoryCheckpointStorage {
         final AtomicBoolean poisoned = new AtomicBoolean();
         final AtomicInteger callsWhilePoisoned = new AtomicInteger();
