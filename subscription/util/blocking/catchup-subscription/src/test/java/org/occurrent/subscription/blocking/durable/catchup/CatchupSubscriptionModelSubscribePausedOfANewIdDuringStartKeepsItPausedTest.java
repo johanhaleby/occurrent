@@ -25,6 +25,7 @@ import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
+import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
 
 import java.net.URI;
@@ -54,6 +55,7 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 class CatchupSubscriptionModelSubscribePausedOfANewIdDuringStartKeepsItPausedTest {
 
     private static final String Y = "y";
+    private static final String Z = "z";
     private static final long BOUND_SECONDS = 15;
 
     private final InMemorySubscriptionModel inMemory = new InMemorySubscriptionModel();
@@ -106,6 +108,55 @@ class CatchupSubscriptionModelSubscribePausedOfANewIdDuringStartKeepsItPausedTes
         model.resumeSubscription(Y);
         await().atMost(BOUND_SECONDS, TimeUnit.SECONDS).untilAsserted(() ->
                 assertThat(idsDeliveredToY).as("what y was delivered once resumed").containsExactlyElementsOf(history));
+    }
+
+    @Test
+    void a_subscription_registered_paused_under_a_new_id_while_the_start_reads_before_its_turn_gets_the_history_only_once_resumed() throws Exception {
+        // Given y is registered paused after start(true) copied the registrations and before its turn begins the start on each child
+        List<String> history = new ArrayList<>();
+        for (int i = 0; i < 3; i++) {
+            history.add(write(i));
+        }
+        List<String> idsDeliveredToY = new CopyOnWriteArrayList<>();
+        // A subscription the read before the turn asks the live delegate about, so the hook below runs
+        model.subscribe(Z, null, StartAt.now(), event -> {
+        });
+        model.stop();
+        AtomicBoolean registered = new AtomicBoolean();
+        AtomicReference<@Nullable String> registeredOnThread = new AtomicReference<>();
+        AtomicReference<@Nullable Throwable> registeringThrew = new AtomicReference<>();
+        liveDelegate.beforeIsPaused = id -> {
+            if (readsBeforeTheTurn() && registered.compareAndSet(false, true)) {
+                registeredOnThread.set(Thread.currentThread().getName());
+                try {
+                    CompletableFuture.runAsync(() -> model.subscribePaused(Y, null, StartAtTime.beginningOfTime(), event -> idsDeliveredToY.add(event.getId())),
+                            daemonExecutor("registration-of-y-during-the-start")).get(BOUND_SECONDS, TimeUnit.SECONDS);
+                } catch (Throwable e) {
+                    registeringThrew.set(e);
+                }
+            }
+        };
+
+        // When
+        CompletableFuture.runAsync(() -> model.start(true), daemonExecutor("start-of-the-model")).get(BOUND_SECONDS, TimeUnit.SECONDS);
+        // Gives a replay of y 500 ms to deliver
+        await().pollDelay(Duration.ofMillis(500)).atMost(Duration.ofSeconds(2)).until(() -> true);
+
+        // Then
+        assertThat(registered).as("whether y was registered while the start read before its turn").isTrue();
+        assertThat(registeredOnThread.get()).as("the thread that read before the turn as y was registered").isEqualTo("start-of-the-model");
+        assertThat(registeringThrew.get()).as("what registering y during the start threw").isNull();
+        assertAll(
+                () -> assertThat(idsDeliveredToY).as("what y was delivered before it was resumed").isEmpty(),
+                () -> assertThat(model.isPaused(Y)).as("whether y is paused once the start returned").isTrue());
+        model.resumeSubscription(Y);
+        await().atMost(BOUND_SECONDS, TimeUnit.SECONDS).untilAsserted(() ->
+                assertThat(idsDeliveredToY).as("what y was delivered once resumed").containsExactlyElementsOf(history));
+    }
+
+    // The read before the turn lists the subscriptions the live delegate holds paused after it copied the registrations
+    private static boolean readsBeforeTheTurn() {
+        return StackWalker.getInstance().walk(frames -> frames.map(StackWalker.StackFrame::getMethodName).anyMatch("readBeforeTheTurn"::equals));
     }
 
     private String write(int minute) {

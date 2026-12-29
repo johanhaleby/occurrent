@@ -22,6 +22,7 @@ import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.occurrent.subscription.StartAt;
 
 import java.time.Duration;
 import java.util.List;
@@ -46,6 +47,7 @@ import static org.occurrent.subscription.blocking.durable.catchup.OwedResumeStre
 class StreamCatchupSubscribePausedOfANewIdDuringStartKeepsItPausedTest {
 
     private static final String Y = "y";
+    private static final String Z = "z";
 
     private final OwedResumeStreamFixture fixture = new OwedResumeStreamFixture();
 
@@ -91,5 +93,51 @@ class StreamCatchupSubscribePausedOfANewIdDuringStartKeepsItPausedTest {
         fixture.model.resumeSubscription(Y);
         await().atMost(BOUND_SECONDS, TimeUnit.SECONDS).untilAsserted(() ->
                 assertThat(idsDeliveredToY).as("what y was delivered once resumed").containsExactlyElementsOf(history));
+    }
+
+    @Test
+    void a_subscription_registered_paused_under_a_new_id_while_the_start_reads_before_its_turn_gets_the_history_only_once_resumed() throws Exception {
+        // Given y is registered paused after start(true) copied the registrations and before its turn begins the start
+        List<String> history = List.copyOf(fixture.idsWritten);
+        List<String> idsDeliveredToY = new CopyOnWriteArrayList<>();
+        // A subscription the read before the turn asks the live delegate about, so the hook below runs
+        fixture.model.subscribe(Z, null, StartAt.now(), event -> {
+        });
+        fixture.model.stop();
+        AtomicBoolean registered = new AtomicBoolean();
+        AtomicReference<@Nullable String> registeredOnThread = new AtomicReference<>();
+        AtomicReference<@Nullable Throwable> registeringThrew = new AtomicReference<>();
+        fixture.wrapped.beforeIsPaused = id -> {
+            if (readsBeforeTheTurn() && registered.compareAndSet(false, true)) {
+                registeredOnThread.set(Thread.currentThread().getName());
+                try {
+                    CompletableFuture.runAsync(() -> fixture.model.subscribePaused(Y, null, StartAtTime.beginningOfTime(), event -> idsDeliveredToY.add(event.getId())),
+                            daemonExecutor("registration-of-y-during-the-start")).get(BOUND_SECONDS, TimeUnit.SECONDS);
+                } catch (Throwable e) {
+                    registeringThrew.set(e);
+                }
+            }
+        };
+
+        // When
+        CompletableFuture.runAsync(() -> fixture.model.start(true), daemonExecutor("start-of-the-model")).get(BOUND_SECONDS, TimeUnit.SECONDS);
+        // Gives a replay of y 500 ms to deliver
+        await().pollDelay(Duration.ofMillis(500)).atMost(Duration.ofSeconds(2)).until(() -> true);
+
+        // Then
+        assertThat(registered).as("whether y was registered while the start read before its turn").isTrue();
+        assertThat(registeredOnThread.get()).as("the thread that read before the turn as y was registered").isEqualTo("start-of-the-model");
+        assertThat(registeringThrew.get()).as("what registering y during the start threw").isNull();
+        assertAll(
+                () -> assertThat(idsDeliveredToY).as("what y was delivered before it was resumed").isEmpty(),
+                () -> assertThat(fixture.model.isPaused(Y)).as("whether y is paused once the start returned").isTrue());
+        fixture.model.resumeSubscription(Y);
+        await().atMost(BOUND_SECONDS, TimeUnit.SECONDS).untilAsserted(() ->
+                assertThat(idsDeliveredToY).as("what y was delivered once resumed").containsExactlyElementsOf(history));
+    }
+
+    // The read before the turn lists the subscriptions the live delegate holds paused after it copied the registrations
+    private static boolean readsBeforeTheTurn() {
+        return StackWalker.getInstance().walk(frames -> frames.map(StackWalker.StackFrame::getMethodName).anyMatch("readBeforeTheTurn"::equals));
     }
 }

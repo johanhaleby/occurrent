@@ -1369,7 +1369,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // The turn of a start(..). With unlessShutDownSince it marks the model started only when no shutdown() has begun
     // since shutdownsBegunBefore, and answers whether it did
     private boolean startInTurn(boolean resumeSubscriptionsAutomatically, StartResumes startResumes, long shutdownsBegunBefore, boolean unlessShutDownSince) {
-        Supplier<StartAttempt> begin = () -> beginStart(startBegins());
+        Supplier<StartAttempt> begin = () -> beginStart(startBegins(), startResumes.pausesBeforeTheRead(this));
         StartAttempt attempt = unlessShutDownSince ? beginUnlessShutDownSince(this, shutdownsBegunBefore, begin) : begin.get();
         if (attempt == null) {
             return false;
@@ -1588,11 +1588,18 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         private @Nullable Long readsBegan;
         // Per model, the pauses that had taken effect as the start began, set in the turn before any resume is left
         private Map<AbstractCatchupSubscriptionModel, Long> pausesAsTheStartBegan = Map.of();
+        // Per model, the pauses that had taken effect before the start read the registrations
+        private Map<AbstractCatchupSubscriptionModel, Long> pausesBeforeTheRead = Map.of();
 
         StartResumes(Object model, List<AbstractCatchupSubscriptionModel> models, ResumeAlone alone) {
             this.model = model;
             this.models = models;
             this.alone = alone;
+        }
+
+        // Long.MAX_VALUE for a model whose registrations the start didn't read
+        long pausesBeforeTheRead(AbstractCatchupSubscriptionModel child) {
+            return pausesBeforeTheRead.getOrDefault(child, Long.MAX_VALUE);
         }
 
         // In the turn, once the start has begun on each model of attempts
@@ -1604,6 +1611,14 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
 
         // A nested start records parked replays too. It starts ordinary reads once it registers their resumes.
         void readBeforeTheTurn() {
+            // Before the registrations, so a subscription registered paused after they are read counts as paused since the start began
+            IdentityHashMap<AbstractCatchupSubscriptionModel, Long> pauses = new IdentityHashMap<>();
+            for (AbstractCatchupSubscriptionModel child : models) {
+                synchronized (child.lifecycleLock) {
+                    pauses.put(child, child.pausesTakenEffect);
+                }
+            }
+            pausesBeforeTheRead = pauses;
             // Every registration as the start began, so a parked replay registered under the id since then is not run again
             Map<String, @Nullable Subscribed> registrations = new HashMap<>(subscribed);
             registrationsRead = registrations;
@@ -8314,7 +8329,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
 
     /**
      * Records that a {@code start(..)} of these children or of their dispatcher begins, and returns the call to hand to
-     * {@link #beginStart(LifecycleCall)} of each child it starts.
+     * {@link #beginStart(LifecycleCall, long)} of each child it starts.
      */
     LifecycleCall startBegins() {
         return lastLifecycleCall.updateAndGet(last -> last.next(false, false));
@@ -8872,13 +8887,15 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * {@link #startBegins()} returned. A stopped model stays stopped until {@link #liveStartReturned(StartAttempt)}, so a
      * call made while the live delegate starts acts as on a stopped model. A start made from inside that one, with no
      * stop since it began, finds the model started, as it would once the outer start took effect. Hand the result to
-     * {@link #undoStart(StartAttempt, boolean, Throwable)} when that start throws.
+     * {@link #undoStart(StartAttempt, boolean, Throwable)} when that start throws. The start counts the pauses from
+     * {@code pausesBeforeTheRead} when that is lower, the count {@link StartResumes#pausesBeforeTheRead} took before the
+     * start read the registrations.
      */
-    StartAttempt beginStart(LifecycleCall call) {
+    StartAttempt beginStart(LifecycleCall call, long pausesBeforeTheRead) {
         synchronized (lifecycleLock) {
             boolean awaitsAnOuterLiveStart = awaitedLiveStart != null && awaitedLiveStart.stopsAsked() == stopsAsked;
             StartAttempt attempt = new StartAttempt(call, stopped && !awaitsAnOuterLiveStart, ++lifecycleGeneration, liveDelegateResumes, stopsAsked,
-                    Thread.currentThread(), pausesTakenEffect);
+                    Thread.currentThread(), Math.min(pausesTakenEffect, pausesBeforeTheRead));
             if (attempt.wasStopped()) {
                 awaitedLiveStart = attempt;
             }

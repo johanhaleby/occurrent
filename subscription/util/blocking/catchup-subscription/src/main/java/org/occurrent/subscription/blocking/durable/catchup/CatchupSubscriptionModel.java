@@ -492,7 +492,7 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
         Supplier<Begun> begin = () -> {
             AbstractCatchupSubscriptionModel.LifecycleCall call = anyCatchupModel().startBegins();
             Map<AbstractCatchupSubscriptionModel, AbstractCatchupSubscriptionModel.StartAttempt> attempts = new LinkedHashMap<>();
-            presentCatchupModels().forEach(model -> attempts.put(model, model.beginStart(call)));
+            presentCatchupModels().forEach(model -> attempts.put(model, model.beginStart(call, startResumes.pausesBeforeTheRead(model))));
             return new Begun(call, attempts);
         };
         Begun begun = unlessShutDownSince ? anyCatchupModel().beginUnlessShutDownSince(this, shutdownsBegunBefore, begin) : begin.get();
