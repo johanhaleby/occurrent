@@ -931,6 +931,56 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
     }
 
     /**
+     * The wrapped model throws when asked where its feed is, and the one waiting for the start subscribes the same id
+     * again from inside the failure callback, on the thread that delivers the failure. That subscribe is not refused
+     * as a duplicate, since a start that has failed no longer holds its id.
+     */
+    @ParameterizedTest
+    @CsvSource({"false, runtime exception", "true, runtime exception", "false, error", "true, error", "false, checked exception", "true, checked exception"})
+    void a_subscribe_of_the_id_made_when_waiting_for_a_start_whose_feed_position_threw_fails_is_not_refused_as_a_duplicate(boolean dynamic, String kind) throws InterruptedException {
+        // Given
+        Feed feed = new Feed();
+        Throwable threw = ThrownAtTheCall.of(kind, POSITION_READ_FAILED);
+        feed.throwsAtTheCall = threw;
+        ReactorDurableSubscriptionModel model = new ReactorDurableSubscriptionModel(feed, new InMemoryCheckpointStorage());
+        AtomicReference<Throwable> seenByTheWaiter = new AtomicReference<>();
+        AtomicReference<Throwable> refusal = new AtomicReference<>();
+        CountDownLatch waiting = new CountDownLatch(1);
+        CountDownLatch subscribedAgain = new CountDownLatch(1);
+        // A dynamic start position is asked on another thread, so it answers only once the waiter waits
+        StartAt startAt = dynamic ? StartAt.dynamic(() -> {
+            try {
+                waiting.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                throw new IllegalStateException(e);
+            }
+            return StartAt.now();
+        }) : StartAt.now();
+
+        try {
+            // When
+            model.subscribe(SUBSCRIPTION_ID, null, startAt, __ -> Mono.empty())
+                    .waitUntilStarted()
+                    .subscribe(__ -> {
+                    }, error -> {
+                        seenByTheWaiter.set(error);
+                        feed.throwsAtTheCall = null;
+                        refusal.set(catchThrowable(() -> model.subscribe(SUBSCRIPTION_ID, null, startFromNow(dynamic), __ -> Mono.empty())));
+                        subscribedAgain.countDown();
+                    });
+            waiting.countDown();
+            boolean waiterWasTold = subscribedAgain.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+            // Then
+            assertThat(waiterWasTold).as("whether waiting for the start failed").isTrue();
+            assertThat(seenByTheWaiter.get()).as("what waiting for the start failed with").isSameAs(threw);
+            assertThat(refusal.get()).as("what the subscribe of the id made from the failure callback threw").isNull();
+        } finally {
+            model.shutdown();
+        }
+    }
+
+    /**
      * The wrapped model throws when asked where its feed is, for a subscription from StartAt.now() registered on a
      * stopped model. A start that resumes nothing keeps the subscription paused, so waiting for its start fails only
      * once it is resumed.

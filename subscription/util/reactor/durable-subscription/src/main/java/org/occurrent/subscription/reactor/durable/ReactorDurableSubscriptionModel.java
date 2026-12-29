@@ -2560,8 +2560,6 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
                                 return;
                             }
                             log.error("Subscription {} terminated with an unrecoverable error", subscriptionId, throwable);
-                            // Told before the id is removed below, so no handle is left waiting on an id that is gone
-                            boolean endedBeforeItStarted = endBeforeItStarted(internalSubscription, throwable);
                             // internalSubscription is the only entry this generation ever puts under its id, and retire
                             // takes out its writer only, so both are unambiguous whenever the error comes
                             boolean dropped = runningSubscriptions.remove(subscriptionId, internalSubscription);
@@ -2569,6 +2567,9 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
                             if (dropped) {
                                 endPresentRead(internalSubscription);
                             }
+                            // Told after the id is removed, as a start position that throws is, since a waiter told on
+                            // this thread can subscribe the id again before the failure returns
+                            boolean endedBeforeItStarted = endBeforeItStarted(internalSubscription, throwable);
                             // A generation that a pause put aside first keeps what it took over, for the resume
                             if (endedBeforeItStarted && dropped) {
                                 giveBackUnlessWritten(subscriptionId, internalSubscription);
