@@ -32,6 +32,7 @@ import org.occurrent.subscription.CheckpointAwareCloudEvent;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
+import org.occurrent.subscription.SubscriptionModelShutdownException;
 import org.occurrent.subscription.api.reactor.Subscription;
 import org.occurrent.subscription.inmemory.reactor.InMemoryCheckpointStorage;
 import reactor.core.publisher.Mono;
@@ -229,6 +230,62 @@ class ReactorDurableSubscriptionModelStoppedRegistrationStartedTest {
                         assertThat(checkpointStorage.read("unrelated").map(checkpoint -> checkpoint.asString()).block(TIMEOUT))
                                 .as("checkpoint the unrelated subscription saved while the callbacks block").isEqualTo("1"));
                 assertThat(callbackThreads).as("threads the callbacks run on").noneMatch(name -> name.startsWith("boundedElastic"));
+            } finally {
+                release.countDown();
+            }
+        }
+
+        @Test
+        @Timeout(30)
+        void callbacks_that_block_on_the_waits_ended_by_a_shutdown_run_on_virtual_threads_and_do_not_hold_back_another_model() throws Exception {
+            // Given
+            RecordingSubscriptionModel unrelatedDelegate = new RecordingSubscriptionModel("global");
+            Sinks.Many<CloudEvent> written = Sinks.many().replay().all();
+            unrelatedDelegate.events = written.asFlux();
+            InMemoryCheckpointStorage checkpointStorage = new InMemoryCheckpointStorage();
+            ReactorDurableSubscriptionModel unrelatedModel = new ReactorDurableSubscriptionModel(unrelatedDelegate, checkpointStorage);
+            List<String> delivered = new CopyOnWriteArrayList<>();
+            unrelatedModel.subscribe("unrelated", null, StartAt.subscriptionModelDefault(), __ -> Mono.fromRunnable(() -> delivered.add("unrelated")))
+                    .waitUntilStarted()
+                    .block(TIMEOUT);
+
+            ReactorDurableSubscriptionModel model = new ReactorDurableSubscriptionModel(new RecordingSubscriptionModel("global"), new InMemoryCheckpointStorage());
+            model.stop();
+            int subscriptions = 4;
+            int observersPerHandle = 3;
+            int callbacks = subscriptions * observersPerHandle;
+            List<Throwable> errors = new CopyOnWriteArrayList<>();
+            List<Boolean> ranOnVirtualThread = new CopyOnWriteArrayList<>();
+            CountDownLatch callbacksEntered = new CountDownLatch(callbacks);
+            CountDownLatch release = new CountDownLatch(1);
+
+            try {
+                for (int i = 0; i < subscriptions; i++) {
+                    Subscription handle = model.subscribe("blocked" + i, null, StartAt.subscriptionModelDefault(), __ -> Mono.empty());
+                    for (int observer = 0; observer < observersPerHandle; observer++) {
+                        handle.waitUntilStarted().subscribe(null, error -> {
+                            errors.add(error);
+                            ranOnVirtualThread.add(Thread.currentThread().isVirtual());
+                            block(callbacksEntered, release);
+                        });
+                    }
+                }
+
+                // When
+                model.shutdown();
+                assertThat(callbacksEntered.await(TIMEOUT.toMillis(), MILLISECONDS)).as("whether every error callback was reached").isTrue();
+                unrelatedModel.pauseSubscription("unrelated");
+                unrelatedModel.resumeSubscription("unrelated");
+                written.tryEmitNext(event());
+
+                // Then
+                await().atMost(TIMEOUT).untilAsserted(() ->
+                        assertThat(delivered).as("events the unrelated subscription received while the callbacks block").containsExactly("unrelated"));
+                await().atMost(TIMEOUT).untilAsserted(() ->
+                        assertThat(checkpointStorage.read("unrelated").map(checkpoint -> checkpoint.asString()).block(TIMEOUT))
+                                .as("checkpoint the unrelated subscription saved while the callbacks block").isEqualTo("1"));
+                assertThat(errors).as("errors the callbacks received").hasSize(callbacks).allMatch(SubscriptionModelShutdownException.class::isInstance);
+                assertThat(ranOnVirtualThread).as("whether each callback ran on a virtual thread").hasSize(callbacks).containsOnly(true);
             } finally {
                 release.countDown();
             }

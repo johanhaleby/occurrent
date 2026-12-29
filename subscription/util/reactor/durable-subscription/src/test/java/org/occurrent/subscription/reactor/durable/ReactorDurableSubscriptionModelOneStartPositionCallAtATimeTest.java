@@ -42,12 +42,14 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
@@ -67,7 +69,7 @@ class ReactorDurableSubscriptionModelOneStartPositionCallAtATimeTest {
     private static final Duration TIMEOUT = Duration.ofSeconds(5);
     // Longer than every wait of a test, so a stuck function returns only once a test releases it
     private static final Duration LONGEST_BLOCK = Duration.ofSeconds(15);
-    private static final String START_POSITION_THREAD = "occurrent-reactor-durable-dynamic-start-position";
+    private static final String START_POSITION_THREAD_PREFIX = "occurrent-reactor-durable-dynamic-start-position-";
 
     private final CountDownLatch release = new CountDownLatch(1);
     // Releases the first of two stuck calls alone
@@ -79,11 +81,11 @@ class ReactorDurableSubscriptionModelOneStartPositionCallAtATimeTest {
     private final WaitsLogged waitsLogged = new WaitsLogged();
     private final RecordingSubscriptionModel delegate = new RecordingSubscriptionModel("global");
     private final ReactorDurableSubscriptionModel model = new ReactorDurableSubscriptionModel(delegate, new InMemoryCheckpointStorage());
-    private Set<Thread> threadsBeforeTheTest;
+    // Virtual threads are not listed by the JVM, so each one records itself when it calls a function or logs a wait
+    private final Set<Thread> seenThreads = ConcurrentHashMap.newKeySet();
 
     @BeforeEach
-    void recordThreadsAndLogs() {
-        threadsBeforeTheTest = startPositionThreads();
+    void recordLogs() {
         waitsLogged.start();
         modelLogger.addAppender(waitsLogged);
     }
@@ -111,7 +113,7 @@ class ReactorDurableSubscriptionModelOneStartPositionCallAtATimeTest {
         awaitAskedOrWaiting();
 
         assertThat(calls.get()).as("calls of the start position before it returns").isEqualTo(1);
-        assertThat(newStartPositionThreads()).as("live threads asking a start position").hasSize(1);
+        assertThat(liveStartPositionThreads()).as("live threads asking a start position").hasSize(1);
 
         release.countDown();
         last.waitUntilStarted().block(TIMEOUT);
@@ -128,7 +130,7 @@ class ReactorDurableSubscriptionModelOneStartPositionCallAtATimeTest {
         model.subscribe("b", null, StartAt.checkpoint(new StringBasedCheckpoint("concrete")), __ -> Mono.empty()).waitUntilStarted().block(TIMEOUT);
 
         assertThat(model.isRunning("b")).isTrue();
-        assertThat(newStartPositionThreads()).as("live threads asking a start position").hasSize(1);
+        assertThat(liveStartPositionThreads()).as("live threads asking a start position").hasSize(1);
         assertThat(calls.get()).as("calls of the start position").isEqualTo(1);
     }
 
@@ -139,15 +141,22 @@ class ReactorDurableSubscriptionModelOneStartPositionCallAtATimeTest {
         model.pauseSubscription("a");
         model.resumeSubscription("a");
         awaitAskedOrWaiting();
+        List<Thread> stuckThreads = liveStartPositionThreads();
+        assertThat(stuckThreads).as("threads in the stuck call").hasSize(1);
 
         model.cancelSubscription("a").block(TIMEOUT);
         release.countDown();
         // A start position asked again after the stuck call returns gets a thread before that call's thread ends
-        for (Thread thread : newStartPositionThreads()) {
-            thread.join(TIMEOUT.toMillis());
-        }
+        stuckThreads.get(0).join(TIMEOUT.toMillis());
 
-        assertThat(newStartPositionThreads()).as("live threads asking a start position").isEmpty();
+        assertThat(liveStartPositionThreads()).as("live threads asking a start position").isEmpty();
+        // A thread asked again may not have called the function yet, but it has taken a number
+        AtomicReference<Thread> probe = new AtomicReference<>();
+        model.subscribe("probe", null, StartAt.dynamic(() -> {
+            probe.set(Thread.currentThread());
+            return StartAt.checkpoint(new StringBasedCheckpoint("probe"));
+        }), __ -> Mono.empty()).waitUntilStarted().block(TIMEOUT);
+        assertThat(threadNumber(probe.get())).as("number of the next thread to ask a start position").isEqualTo(threadNumber(stuckThreads.get(0)) + 1);
         assertThat(calls.get()).as("calls of the start position").isEqualTo(1);
     }
 
@@ -159,13 +168,10 @@ class ReactorDurableSubscriptionModelOneStartPositionCallAtATimeTest {
         List<String> deliveredToCancelled = new CopyOnWriteArrayList<>();
         BlockingQueue<String> deliveredToResubscribed = new LinkedBlockingQueue<>();
         AtomicInteger healthyCalls = new AtomicInteger();
-        StartAt healthy = StartAt.dynamic(() -> {
-            healthyCalls.incrementAndGet();
-            return StartAt.checkpoint(new StringBasedCheckpoint("healthy"));
-        });
+        StartAt healthy = healthyStartPosition(healthyCalls);
         model.subscribe("a", null, stuckUntilReleased(), event -> Mono.fromRunnable(() -> deliveredToCancelled.add(event.getId())));
         awaitAskedOrWaiting();
-        List<Thread> stuckThreads = newStartPositionThreads();
+        List<Thread> stuckThreads = liveStartPositionThreads();
 
         model.cancelSubscription("a").block(TIMEOUT);
         Subscription resubscribed = model.subscribe("a", null, healthy, event -> Mono.fromRunnable(() -> deliveredToResubscribed.add(event.getId())));
@@ -202,7 +208,7 @@ class ReactorDurableSubscriptionModelOneStartPositionCallAtATimeTest {
         assertThatThrownBy(() -> started.get(500, MILLISECONDS)).as("start of the subscription while both calls are outstanding").isInstanceOf(TimeoutException.class);
         assertThat(healthyCalls.get()).as("calls of the healthy start position").isZero();
         assertThat(calls.get()).as("calls of the stuck start positions").isEqualTo(2);
-        assertThat(newStartPositionThreads()).as("live threads asking a start position").hasSize(2);
+        assertThat(liveStartPositionThreads()).as("live threads asking a start position").hasSize(2);
     }
 
     @Test
@@ -278,7 +284,7 @@ class ReactorDurableSubscriptionModelOneStartPositionCallAtATimeTest {
     private Thread leaveTwoCallsOfAOutstanding() throws InterruptedException {
         model.subscribe("a", null, stuckUntil(releaseFirst), __ -> Mono.empty());
         awaitAskedOrWaiting();
-        List<Thread> firstCall = newStartPositionThreads();
+        List<Thread> firstCall = liveStartPositionThreads();
         assertThat(firstCall).as("thread of the first call").hasSize(1);
         model.cancelSubscription("a").block(TIMEOUT);
         model.subscribe("a", null, stuckUntilReleased(), __ -> Mono.empty());
@@ -287,8 +293,9 @@ class ReactorDurableSubscriptionModelOneStartPositionCallAtATimeTest {
         return firstCall.get(0);
     }
 
-    private static StartAt healthyStartPosition(AtomicInteger healthyCalls) {
+    private StartAt healthyStartPosition(AtomicInteger healthyCalls) {
         return StartAt.dynamic(() -> {
+            seenThreads.add(Thread.currentThread());
             healthyCalls.incrementAndGet();
             return StartAt.checkpoint(new StringBasedCheckpoint("healthy"));
         });
@@ -310,6 +317,7 @@ class ReactorDurableSubscriptionModelOneStartPositionCallAtATimeTest {
 
     private StartAt stuckUntil(CountDownLatch latch) {
         return StartAt.dynamic(() -> {
+            seenThreads.add(Thread.currentThread());
             calls.incrementAndGet();
             askedOrWaiting.release();
             long deadline = System.nanoTime() + LONGEST_BLOCK.toNanos();
@@ -329,14 +337,15 @@ class ReactorDurableSubscriptionModelOneStartPositionCallAtATimeTest {
         });
     }
 
-    private List<Thread> newStartPositionThreads() {
-        return startPositionThreads().stream().filter(thread -> !threadsBeforeTheTest.contains(thread)).toList();
+    private List<Thread> liveStartPositionThreads() {
+        return seenThreads.stream()
+                .filter(thread -> thread.isAlive() && thread.getName().startsWith(START_POSITION_THREAD_PREFIX))
+                .toList();
     }
 
-    private static Set<Thread> startPositionThreads() {
-        return Set.copyOf(Thread.getAllStackTraces().keySet().stream()
-                .filter(thread -> thread.isAlive() && thread.getName().equals(START_POSITION_THREAD))
-                .toList());
+    // Counted over the whole JVM, one number for each thread the model creates to ask a start position
+    private static long threadNumber(Thread thread) {
+        return Long.parseLong(thread.getName().substring(START_POSITION_THREAD_PREFIX.length()));
     }
 
     // Gives a permit for each WARN that a start waits for an earlier call of its start position
@@ -344,6 +353,8 @@ class ReactorDurableSubscriptionModelOneStartPositionCallAtATimeTest {
         @Override
         protected void append(ILoggingEvent event) {
             if (event.getLevel().equals(Level.WARN) && event.getFormattedMessage().startsWith("Subscription a waits for an earlier call of its start position")) {
+                // A start that waits on a thread of its own is counted with the threads asking
+                seenThreads.add(Thread.currentThread());
                 askedOrWaiting.release();
             }
         }

@@ -72,6 +72,7 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -333,23 +334,21 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
     // running, however long it takes.
     private static final Duration STILL_WAITING_FOR_A_POSITION_READ_EVERY = Duration.ofSeconds(10);
     private static final int START_POSITION_CALLS_PER_ID = 2;
-    // A new daemon thread for each dynamic start position asked, so a function that blocks holds up no other, however
-    // many block. A shared pool such as boundedElastic would queue later answers behind them once its cap is reached. A
-    // subscribe has at most one such call at a time, see startPositionCalls, and an id at most
-    // START_POSITION_CALLS_PER_ID, see outstandingStartPositionCalls.
-    private static final Scheduler DYNAMIC_START_POSITIONS = Schedulers.fromExecutor(task -> {
-        Thread thread = new Thread(task, "occurrent-reactor-durable-dynamic-start-position");
-        thread.setDaemon(true);
-        thread.start();
-    });
-    // A new daemon thread for each outcome of waitUntilStarted(), so a callback chained on it that blocks holds up no
-    // other callback and no work of this model, however many block. On boundedElastic they would take the workers that
-    // release events held while paused and read the generation a save needs.
-    private static final Scheduler HANDLE_OUTCOMES = Schedulers.fromExecutor(task -> {
-        Thread thread = new Thread(task, "occurrent-reactor-durable-handle-outcome");
-        thread.setDaemon(true);
-        thread.start();
-    });
+    // A new virtual thread for each dynamic start position asked, so a function that blocks holds up no other, however
+    // many block. Platform threads could run into the thread limit of the process, and a shared pool such as
+    // boundedElastic would queue later answers once its cap is reached. A subscribe has at most one such call at a time,
+    // see startPositionCalls, and an id at most START_POSITION_CALLS_PER_ID, see outstandingStartPositionCalls.
+    private static final Scheduler DYNAMIC_START_POSITIONS = virtualThreadPerTask("occurrent-reactor-durable-dynamic-start-position");
+    // A new virtual thread for each outcome of waitUntilStarted(), so a callback chained on it that blocks holds up no
+    // other callback and no work of this model, however many block. Platform threads could run into the thread limit of
+    // the process, and on boundedElastic the callbacks would take the workers that release events held while paused and
+    // read the generation a save needs.
+    private static final Scheduler HANDLE_OUTCOMES = virtualThreadPerTask("occurrent-reactor-durable-handle-outcome");
+
+    private static Scheduler virtualThreadPerTask(String threadName) {
+        ThreadFactory threads = Thread.ofVirtual().name(threadName + "-", 0).factory();
+        return Schedulers.fromExecutor(task -> threads.newThread(task).start());
+    }
 
     private final CheckpointAwareSubscriptionModel subscription;
     private final CheckpointStorage storage;
