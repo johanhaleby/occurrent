@@ -914,6 +914,12 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                     synchronized (subscribed) {
                         before = subscribed.put(subscriptionId, made);
                     }
+                    if (holdPaused) {
+                        // Counts as a pause, so a start that began before it runs no replay of the subscription until a resume
+                        synchronized (lifecycleLock) {
+                            latestPauses.put(subscriptionId, ++pausesTakenEffect);
+                        }
+                    }
                     if (before != null) {
                         waitForTheLiveCallsOf(subscriptionId, before);
                     }
@@ -927,6 +933,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                             putBack = subscribed.compute(subscriptionId, (id, now) -> now == made ? before : now);
                         }
                         if (putBack == before) {
+                            if (holdPaused) {
+                                forgetThePause(subscriptionId);
+                            }
                             forgetPositionMovesUnlessSubscribed(subscriptionId);
                             waitForTheLiveCallsOf(subscriptionId, made);
                         }
