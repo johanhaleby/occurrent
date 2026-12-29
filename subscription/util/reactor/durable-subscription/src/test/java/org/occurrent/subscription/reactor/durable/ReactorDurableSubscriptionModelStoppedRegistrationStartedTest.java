@@ -36,6 +36,7 @@ import org.occurrent.subscription.api.reactor.Subscription;
 import org.occurrent.subscription.inmemory.reactor.InMemoryCheckpointStorage;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
+import reactor.core.scheduler.Schedulers;
 
 import java.net.URI;
 import java.time.Duration;
@@ -183,6 +184,53 @@ class ReactorDurableSubscriptionModelStoppedRegistrationStartedTest {
                 if (start != null) {
                     start.get(TIMEOUT.toMillis(), MILLISECONDS);
                 }
+            }
+        }
+
+        @Test
+        @Timeout(30)
+        void callbacks_that_block_on_the_waits_of_many_handles_do_not_hold_back_the_pause_resume_delivery_and_checkpoint_of_another_subscription() throws Exception {
+            // Given
+            RecordingSubscriptionModel delegate = new RecordingSubscriptionModel("global");
+            Sinks.Many<CloudEvent> written = Sinks.many().replay().all();
+            delegate.events = written.asFlux();
+            InMemoryCheckpointStorage checkpointStorage = new InMemoryCheckpointStorage();
+            ReactorDurableSubscriptionModel model = new ReactorDurableSubscriptionModel(delegate, checkpointStorage);
+            List<String> delivered = new CopyOnWriteArrayList<>();
+            model.subscribe("unrelated", null, StartAt.subscriptionModelDefault(), __ -> Mono.fromRunnable(() -> delivered.add("unrelated")))
+                    .waitUntilStarted()
+                    .block(TIMEOUT);
+            // As many blocked callbacks as boundedElastic has workers at most
+            int blockedCallbacks = Schedulers.DEFAULT_BOUNDED_ELASTIC_SIZE;
+            List<String> callbackThreads = new CopyOnWriteArrayList<>();
+            CountDownLatch callbacksEntered = new CountDownLatch(blockedCallbacks);
+            CountDownLatch release = new CountDownLatch(1);
+
+            try {
+                for (int i = 0; i < blockedCallbacks; i++) {
+                    model.subscribe("blocked" + i, null, StartAt.subscriptionModelDefault(), __ -> Mono.empty())
+                            .waitUntilStarted()
+                            .subscribe(null, null, () -> {
+                                callbackThreads.add(Thread.currentThread().getName());
+                                block(callbacksEntered, release);
+                            });
+                }
+                assertThat(callbacksEntered.await(TIMEOUT.toMillis(), MILLISECONDS)).as("whether every callback was reached").isTrue();
+
+                // When
+                model.pauseSubscription("unrelated");
+                model.resumeSubscription("unrelated");
+                written.tryEmitNext(event());
+
+                // Then
+                await().atMost(TIMEOUT).untilAsserted(() ->
+                        assertThat(delivered).as("events the unrelated subscription received while the callbacks block").containsExactly("unrelated"));
+                await().atMost(TIMEOUT).untilAsserted(() ->
+                        assertThat(checkpointStorage.read("unrelated").map(checkpoint -> checkpoint.asString()).block(TIMEOUT))
+                                .as("checkpoint the unrelated subscription saved while the callbacks block").isEqualTo("1"));
+                assertThat(callbackThreads).as("threads the callbacks run on").noneMatch(name -> name.startsWith("boundedElastic"));
+            } finally {
+                release.countDown();
             }
         }
     }

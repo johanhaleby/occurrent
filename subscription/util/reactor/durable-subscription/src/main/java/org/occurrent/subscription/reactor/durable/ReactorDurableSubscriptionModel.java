@@ -342,6 +342,14 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
         thread.setDaemon(true);
         thread.start();
     });
+    // A new daemon thread for each outcome of waitUntilStarted(), so a callback chained on it that blocks holds up no
+    // other callback and no work of this model, however many block. On boundedElastic they would take the workers that
+    // release events held while paused and read the generation a save needs.
+    private static final Scheduler HANDLE_OUTCOMES = Schedulers.fromExecutor(task -> {
+        Thread thread = new Thread(task, "occurrent-reactor-durable-handle-outcome");
+        thread.setDaemon(true);
+        thread.start();
+    });
 
     private final CheckpointAwareSubscriptionModel subscription;
     private final CheckpointStorage storage;
@@ -2663,10 +2671,10 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
     // A shutdown ends waitUntilStarted() of a subscription that had not started by then. One that started, or that was
     // refused, keeps that outcome, since what it already signalled comes first. The outcome reaches the handle on a
     // thread of its own, so a callback chained on it never runs on the stack of the start, resume or shutdown that
-    // signalled it, and one that blocks holds up no other subscription.
+    // signalled it, and one that blocks holds up no other subscription, see HANDLE_OUTCOMES.
     private Mono<Void> untilStartedOrShutDown(Mono<Void> started) {
         return Mono.firstWithSignal(started, shutDown.asMono().then(Mono.error(SubscriptionModelShutdownException::new)))
-                .publishOn(Schedulers.boundedElastic());
+                .publishOn(HANDLE_OUTCOMES);
     }
 
     // Reads events from the wrapped model's cold primitive, applies the action, then persists the position after each
