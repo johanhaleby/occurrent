@@ -154,6 +154,49 @@ class CatchupSubscriptionModelSubscribePausedOfANewIdDuringStartKeepsItPausedTes
                 assertThat(idsDeliveredToY).as("what y was delivered once resumed").containsExactlyElementsOf(history));
     }
 
+    @Test
+    void a_subscription_paused_before_a_stop_while_the_start_reads_before_its_turn_is_resumed_by_that_start() throws Exception {
+        // Given a is paused and then the model is stopped after start(true) copied the registrations and before its turn begins the start on each child
+        String a = "a";
+        String b = "b";
+        List<String> idsDeliveredToA = new CopyOnWriteArrayList<>();
+        model.subscribe(a, null, StartAt.now(), event -> idsDeliveredToA.add(event.getId()));
+        model.subscribe(b, null, StartAt.now(), event -> {
+        });
+        model.pauseSubscription(b);
+        AtomicBoolean pausedAndStopped = new AtomicBoolean();
+        AtomicReference<@Nullable String> ranOnThread = new AtomicReference<>();
+        AtomicReference<@Nullable Throwable> pausingAndStoppingThrew = new AtomicReference<>();
+        liveDelegate.beforeIsPaused = id -> {
+            if (readsBeforeTheTurn() && pausedAndStopped.compareAndSet(false, true)) {
+                ranOnThread.set(Thread.currentThread().getName());
+                try {
+                    CompletableFuture.runAsync(() -> {
+                        model.pauseSubscription(a);
+                        model.stop();
+                    }, daemonExecutor("pause-of-a-and-stop-during-the-start")).get(BOUND_SECONDS, TimeUnit.SECONDS);
+                } catch (Throwable e) {
+                    pausingAndStoppingThrew.set(e);
+                }
+            }
+        };
+
+        // When
+        CompletableFuture.runAsync(() -> model.start(true), daemonExecutor("start-of-the-model")).get(BOUND_SECONDS, TimeUnit.SECONDS);
+
+        // Then
+        assertThat(pausedAndStopped).as("whether a was paused and the model stopped while the start read before its turn").isTrue();
+        assertThat(ranOnThread.get()).as("the thread that read before the turn as a was paused").isEqualTo("start-of-the-model");
+        assertThat(pausingAndStoppingThrew.get()).as("what pausing a and stopping the model during the start threw").isNull();
+        assertAll(
+                () -> assertThat(model.isRunning()).as("whether the model is running once the start returned").isTrue(),
+                () -> assertThat(model.isPaused(a)).as("whether a is paused once the start returned").isFalse(),
+                () -> assertThat(model.isPaused(b)).as("whether b is paused once the start returned").isFalse());
+        String writtenAfterTheStart = write(3);
+        await().atMost(BOUND_SECONDS, TimeUnit.SECONDS).untilAsserted(() ->
+                assertThat(idsDeliveredToA).as("what a was delivered after the start").containsExactly(writtenAfterTheStart));
+    }
+
     // The read before the turn lists the subscriptions the live delegate holds paused after it copied the registrations
     private static boolean readsBeforeTheTurn() {
         return StackWalker.getInstance().walk(frames -> frames.map(StackWalker.StackFrame::getMethodName).anyMatch("readBeforeTheTurn"::equals));
