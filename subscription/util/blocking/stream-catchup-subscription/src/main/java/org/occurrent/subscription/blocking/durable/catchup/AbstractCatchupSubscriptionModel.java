@@ -1595,6 +1595,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
 
         // A nested start records parked replays too. It starts ordinary reads once it registers their resumes.
         void readBeforeTheTurn() {
+            // Every registration as the start began, so a parked replay registered under the id since then is not run again
+            Map<String, @Nullable Subscribed> registrations = new HashMap<>(subscribed);
+            registrationsRead = registrations;
             for (AbstractCatchupSubscriptionModel child : models) {
                 child.parkedReplays.keySet().forEach(id -> parkedForStart.put(id, child));
             }
@@ -1612,15 +1615,13 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 return;
             }
             Map<String, CompletableFuture<@Nullable ResumeRead>> reading = new LinkedHashMap<>();
-            Map<String, @Nullable Subscribed> registrations = new HashMap<>();
             for (String id : ids) {
-                registrations.put(id, subscribed.get(id));
+                registrations.putIfAbsent(id, subscribed.get(id));
                 if (!parkedForStart.containsKey(id)) {
                     reading.put(id, new CompletableFuture<>());
                 }
             }
             this.reading = reading;
-            registrationsRead = registrations;
             // Register before the workers check for parked replays, so a replay that parks after that check releases its read.
             synchronized (owedResumes) {
                 startsReading.add(this);
@@ -1693,7 +1694,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 }
             }
             // The registration as the start read the id, so one made under the id since then is not resumed
-            Subscribed made = registrationsRead.containsKey(subscriptionId) ? registrationsRead.get(subscriptionId) : subscribed.get(subscriptionId);
+            Subscribed made = registrationRead(subscriptionId);
             ResumeRead read = reads.get(subscriptionId);
             if (parkedOn != null || read == null) {
                 defer(subscriptionId, made, parkedOn);
@@ -1711,6 +1712,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             } catch (IllegalStateException e) {
                 throw startTookEffect(e);
             }
+        }
+
+        private @Nullable Subscribed registrationRead(String subscriptionId) {
+            return registrationsRead.containsKey(subscriptionId) ? registrationsRead.get(subscriptionId) : subscribed.get(subscriptionId);
         }
 
         // Asked under the claim, which a cancel holds
@@ -5726,10 +5731,10 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // true for the id under its claim
     private void relaunchEach(List<String> subscriptionIds, Predicate<String> runs, @Nullable StartResumes startResumes) {
         runEach(subscriptionIds, subscriptionId -> {
-            Subscribed registered = subscribed.get(subscriptionId);
+            Subscribed registered = startResumes == null ? subscribed.get(subscriptionId) : startResumes.registrationRead(subscriptionId);
             try (Claim ignored = startResumes == null ? claim(subscriptionId, STARTED_BUT_NOT_RUN_AGAIN)
                     : claimForStartResume(subscriptionId, STARTED_BUT_NOT_RUN_AGAIN)) {
-                if (!runs.test(subscriptionId)) {
+                if (!runs.test(subscriptionId) || startResumes != null && !startResumes.registrationKept(subscriptionId, registered)) {
                     return;
                 }
                 if (relaunchForStart(subscriptionId, null, null) != null) {
@@ -5739,8 +5744,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                     }
                 }
             } catch (StartResumeClaimBusy busy) {
-                if (runs.test(subscriptionId)) {
-                    Objects.requireNonNull(startResumes).defer(subscriptionId, registered, this);
+                if (runs.test(subscriptionId) && Objects.requireNonNull(startResumes).registrationKept(subscriptionId, registered)) {
+                    startResumes.defer(subscriptionId, registered, this);
                 }
             }
         });
