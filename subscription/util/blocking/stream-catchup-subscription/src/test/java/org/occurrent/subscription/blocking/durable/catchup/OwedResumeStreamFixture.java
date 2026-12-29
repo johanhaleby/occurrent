@@ -23,6 +23,7 @@ import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
+import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.RepositionableSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
@@ -41,6 +42,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
@@ -168,8 +170,16 @@ final class OwedResumeStreamFixture {
 
     // A live delegate a catch-up can reposition, so a subscription whose replay has ended resumes in it
     static final class RepositionableHookedModel extends HookedSubscriptionModel implements RepositionableSubscriptions {
+        private final InMemorySubscriptionModel inMemoryDelegate;
+
         RepositionableHookedModel(InMemorySubscriptionModel delegate) {
             super(delegate);
+            this.inMemoryDelegate = delegate;
+        }
+
+        @Override
+        public Subscription subscribePaused(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
+            return inMemoryDelegate.subscribePaused(subscriptionId, filter, StartAt.now(), action);
         }
 
         @Override
