@@ -816,26 +816,32 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     // own. An attempt that no longer owns the id sends nothing, or its start would arrive after its replacement's.
     private void announceAndStart(String subscriptionId, FutureTask<Boolean> replay) {
         inListenerTurn(subscriptionId, () -> {
-            CatchupListener startListener = startCatchup(subscriptionId, replay);
-            if (startListener != null) {
-                try {
+            boolean started = false;
+            try {
+                CatchupListener startListener = startCatchup(subscriptionId, replay);
+                if (startListener != null) {
                     startListener.catchupStarted(replay);
-                } catch (RuntimeException | Error e) {
-                    // This replay never gets a thread, so it gives the id up for a later start or resume to relaunch
+                }
+                Thread.ofVirtual().name("occurrent-push-catchup-" + subscriptionId).start(replay);
+                started = true;
+            } finally {
+                // A replay that never gets a thread gives the id up for a later start or resume to relaunch
+                if (!started) {
                     synchronized (this) {
                         forget(subscriptionId, replay);
                     }
-                    throw e;
                 }
             }
             return null;
         });
-        Thread.ofVirtual().name("occurrent-push-catchup-" + subscriptionId).start(replay);
     }
 
-    // Null when the attempt no longer owns the id or no listener is registered
+    // Null when the attempt no longer owns the id or no listener is registered. After a stop or a shutdown the attempt
+    // gives the id up here, so its thread reads no history. A later start(true) or resumeSubscription(id) finds nothing
+    // replaying and relaunches the id with its own catchupStarted.
     private synchronized @Nullable CatchupListener startCatchup(String subscriptionId, Future<Boolean> replay) {
         if (!shouldKeepReplaying(subscriptionId, replay)) {
+            forget(subscriptionId, replay);
             return null;
         }
         catchupListeners.catchupStarting(subscriptionId);
@@ -1196,15 +1202,26 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         }
         // Every relaunched replay holds its id by now, so one whose listener throws doesn't stop the others from running
         Throwable firstFailure = null;
-        for (Map.Entry<String, FutureTask<Boolean>> replay : relaunched.entrySet()) {
-            try {
-                announceAndStart(replay.getKey(), replay.getValue());
-            } catch (RuntimeException | Error e) {
-                if (firstFailure == null) {
-                    firstFailure = e;
-                } else {
-                    firstFailure.addSuppressed(e);
+        var pending = relaunched.entrySet().iterator();
+        try {
+            while (pending.hasNext()) {
+                Map.Entry<String, FutureTask<Boolean>> replay = pending.next();
+                try {
+                    announceAndStart(replay.getKey(), replay.getValue());
+                } catch (RuntimeException | Error e) {
+                    if (firstFailure == null) {
+                        firstFailure = e;
+                    } else if (e != firstFailure) {
+                        // Two listeners can throw the same instance, and addSuppressed refuses to add an exception to itself
+                        firstFailure.addSuppressed(e);
+                    }
                 }
+            }
+        } finally {
+            // A listener written in Kotlin can throw a checked exception that ends the loop early. The ids the loop
+            // never reached are given up here, for a later start(true) or resumeSubscription(id) to relaunch
+            synchronized (this) {
+                pending.forEachRemaining(replay -> forget(replay.getKey(), replay.getValue()));
             }
         }
         if (firstFailure instanceof Error error) {
