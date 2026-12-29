@@ -37,6 +37,7 @@ import org.occurrent.subscription.api.blocking.SubscriptionModel;
 import org.occurrent.subscription.api.blocking.internal.BlockingHandover;
 import org.occurrent.subscription.api.blocking.internal.LiveFeedFence;
 import org.occurrent.subscription.CatchupListener;
+import org.occurrent.subscription.internal.CatchupListeners;
 import org.occurrent.subscription.internal.CatchupMarkers;
 import org.occurrent.subscription.internal.HandoverMessages;
 import org.occurrent.subscription.internal.LiveFeedKeepingShutdown;
@@ -266,10 +267,11 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     // not yet folding anything as running.
     private final ConcurrentMap<String, Future<Boolean>> replayingSubscriptions = new ConcurrentHashMap<>();
     // Who to tell about each id's catch-up boundaries, registered before the subscription that produces them. Kept
-    // until this model shuts down, since the registration outlives any one catch-up: a stop and start, a resume, or
-    // a cancel and re-subscribe all run another catch-up for the same id, and a recorder that stopped being told
-    // would record that catch-up's history as though it were live.
-    private final ConcurrentMap<String, CatchupListener> catchupListeners = new ConcurrentHashMap<>();
+    // until this model shuts down, removed or replaced by a listener registered for a later subscribe, since the
+    // registration outlives any one catch-up: a stop and start, a resume, or a cancel and re-subscribe all run another
+    // catch-up for the same id, and a recorder that stopped being told would record that catch-up's history as though
+    // it were live.
+    private final CatchupListeners catchupListeners = new CatchupListeners();
     // A pause asked for while a replay is in flight. The replay itself keeps running, since resuming it would mean
     // persisting the exact replay cursor, which this model does not do. Applied at the handover instead.
     private final ConcurrentMap<String, Boolean> pauseRequestedDuringReplay = new ConcurrentHashMap<>();
@@ -475,6 +477,8 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
                 }
                 throw e;
             }
+            // The id is this subscription's from here, and its catch-up has not started yet
+            catchupListeners.subscriptionAccepted(subscriptionId);
             if (pairedReader != null) {
                 // After the registration, so a refused subscribe never takes the wake of the subscription already
                 // there. A commit in between reaches pairedRoutingAction, and the replay or this reader reads it from the store.
@@ -781,6 +785,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
             whileHoldingMarkerLock(subscriptionId, () -> replayingSubscriptions.put(subscriptionId, replay));
             // Sent where the id is taken and before the replay below runs, so it always precedes anything this
             // attempt delivers. The replay itself is the episode, so a later attempt for the same id starts its own.
+            catchupListeners.catchupStarting(subscriptionId);
             CatchupListener startListener = catchupListeners.get(subscriptionId);
             if (startListener != null) {
                 try {
@@ -1137,8 +1142,16 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     public boolean listenForCatchup(String subscriptionId, CatchupListener listener) {
         Objects.requireNonNull(subscriptionId, "subscriptionId cannot be null");
         Objects.requireNonNull(listener, "listener cannot be null");
-        catchupListeners.put(subscriptionId, listener);
+        // A stopped or paused id counts as not running here, also while a replay from before the stop or the pause holds it
+        catchupListeners.add(subscriptionId, listener, !stopped && !isPaused(subscriptionId) && isRunning(subscriptionId));
         return true;
+    }
+
+    @Override
+    public void stopListeningForCatchup(String subscriptionId, CatchupListener listener) {
+        Objects.requireNonNull(subscriptionId, "subscriptionId cannot be null");
+        Objects.requireNonNull(listener, "listener cannot be null");
+        catchupListeners.remove(subscriptionId, listener);
     }
 
     @Override

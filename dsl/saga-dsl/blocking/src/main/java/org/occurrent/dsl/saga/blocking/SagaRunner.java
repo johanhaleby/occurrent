@@ -313,13 +313,22 @@ public final class SagaRunner<E, C> {
                 refuseHeldEventsWithoutAtomicTransitions(subscriptionId, skippedInputs);
             }
         }
+        SubscriptionFilter filter = toSubscriptionFilter.apply(SagaFilters.filterFor(cloudEventConverter, saga));
+        StartAt effectiveStartAt = startAt != null ? startAt : StartAt.subscriptionModelDefault();
         // Before the subscribe, since a catch-up tells the start point it began before it delivers anything
         SagaStartPoint startPoint = config.historyWithoutEffects() ? SagaStartPoint.open(subscriptionId, stateStore, subscriptionModel) : SagaStartPoint.alwaysLive(subscriptionId);
-        SagaExecution<E, S, C> execution = new SagaExecution<>(subscriptionId, saga, stateStore, commandDispatcher, cloudEventConverter, config, Instant::now, startPoint);
-        SubscriptionFilter filter = toSubscriptionFilter.apply(SagaFilters.filterFor(cloudEventConverter, saga));
-        Consumer<CloudEvent> action = execution::onCloudEvent;
-        StartAt effectiveStartAt = startAt != null ? startAt : StartAt.subscriptionModelDefault();
-        Subscription subscription = subscriptionModel.subscribe(subscriptionId, filter, effectiveStartAt, action);
+        SagaExecution<E, S, C> execution;
+        Subscription subscription;
+        try {
+            execution = new SagaExecution<>(subscriptionId, saga, stateStore, commandDispatcher, cloudEventConverter, config, Instant::now, startPoint);
+            Consumer<CloudEvent> action = execution::onCloudEvent;
+            subscription = subscriptionModel.subscribe(subscriptionId, filter, effectiveStartAt, action);
+        } catch (RuntimeException | Error e) {
+            // A run that fails or is refused here would otherwise leave its start point hearing the catch-ups of the
+            // saga that holds the id, or of the next one
+            startPoint.stopListening(subscriptionModel);
+            throw e;
+        }
         // Deliberately above the lease registration and the pollers' executors below. A replay failure thrown here
         // aborts before any of them is allocated, so nothing leaks and the caller never receives a SagaSubscription it
         // would have to close. Skipping the wait skips that protection too, which is what timersEnabled is for.

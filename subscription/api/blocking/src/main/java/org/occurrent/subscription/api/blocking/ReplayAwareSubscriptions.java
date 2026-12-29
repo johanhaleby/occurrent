@@ -50,8 +50,24 @@ public interface ReplayAwareSubscriptions extends SubscriptionModelCapability {
     boolean isCatchingUp(String subscriptionId);
 
     /**
-     * Registers {@code listener} for {@code subscriptionId}'s catch-up boundaries, replacing any listener already
-     * registered for that id, and answers whether this model sends them at all.
+     * Registers {@code listener} for {@code subscriptionId}'s catch-up boundaries, and answers whether this model
+     * sends them at all.
+     * <p>
+     * The listener waits, and hears nothing, until the next subscribe of the id that this model accepts or the next
+     * catch-up of the id that starts. A subscribe that listeners wait for tells them from then on instead of the ones
+     * registered before them, since those were told about a subscription of the id that's gone. A subscribe that no
+     * listener waits for keeps telling the ones registered before, so a listener registered once is still told after a
+     * cancel and a new subscribe.
+     * <p>
+     * A listener registered while the id doesn't run, because it was never subscribed or is stopped, paused or
+     * cancelled, is told from the id's next catch-up start instead of the listeners already told, as in 0.34.0. The id
+     * counts as stopped or paused from the moment the stop or the pause takes effect, also while a catch-up of the id
+     * that started before it is still finishing. So a caller that stops the id, registers a new listener and starts the id again doesn't have to remove
+     * the old listener first. A listener registered while the id runs never replaces the ones already told. A catch-up
+     * start other than an accepted subscribe, such as the replay of a start or a resume, tells it after them, and those
+     * stay told. Listeners are told in the order they were registered. A listener whose subscribe is refused because
+     * the id is taken is told the next catch-up of the subscription that holds the id, unless it's removed with
+     * {@link #stopListeningForCatchup(String, CatchupListener)} before that catch-up starts.
      * <p>
      * Told rather than asked, because a caller that samples this model has to work out what happened between two of
      * its own readings, and a catch-up that started and finished in between looks like no catch-up at all. A model
@@ -59,8 +75,8 @@ public interface ReplayAwareSubscriptions extends SubscriptionModelCapability {
      * {@link CatchupListener#historyRead(Object)} once the history it set out to read has been read, both naming
      * that catch-up.
      * <p>
-     * Register before subscribing. A listener registered after a catch-up has begun misses its start, and a
-     * recording projection behind it would then record the history that catch-up is replaying.
+     * Register before subscribing. A listener registered once a catch-up of the id has started hears nothing of that
+     * catch-up, and a recording projection behind it would record the history of that catch-up as though it were live.
      * <p>
      * The default answers {@code false} and registers nothing, which is the honest answer for a model that cannot
      * tell its catch-ups apart. A caller then falls back to polling {@link #isCatchingUp(String)}, which cannot tell
@@ -77,6 +93,26 @@ public interface ReplayAwareSubscriptions extends SubscriptionModelCapability {
         Objects.requireNonNull(subscriptionId, "subscriptionId cannot be null");
         Objects.requireNonNull(listener, "listener cannot be null");
         return false;
+    }
+
+    /**
+     * Removes {@code listener} from {@code subscriptionId}, so it's told no further catch-up boundaries. The listener
+     * is compared by identity, and a listener that isn't registered is ignored.
+     * <p>
+     * Call it as soon as the subscribe the listener was registered for is refused. Otherwise the listener stays
+     * registered and the next catch-up of that id tells it, also when that catch-up is a resume of the subscription
+     * that holds the id.
+     * <p>
+     * The default does nothing, which matches the default {@link #listenForCatchup(String, CatchupListener)} that
+     * registers nothing. A model that overrides {@code listenForCatchup} overrides both, and a wrapper that forwards
+     * one forwards both.
+     *
+     * @param subscriptionId The subscription the listener was registered for.
+     * @param listener       The listener to remove.
+     */
+    default void stopListeningForCatchup(String subscriptionId, CatchupListener listener) {
+        Objects.requireNonNull(subscriptionId, "subscriptionId cannot be null");
+        Objects.requireNonNull(listener, "listener cannot be null");
     }
 
     /**
