@@ -34,6 +34,7 @@ import java.time.Duration;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 
@@ -276,9 +277,9 @@ class ReactorDurableSubscriptionModelStoppedRegistrationTest {
         assertThat(delegate.globalCheckpointReads).hasValue(0);
         assertThat(startedAtCheckpoint(delegate)).isEqualTo("replay-from-here");
         assertThat(model.isRunning(SUBSCRIPTION_ID)).isTrue();
-        assertThatThrownBy(() -> registration.waitUntilStarted().block(Duration.ofMillis(200)))
-                .as("the handle from the registration keeps waiting rather than reporting a refusal that never happened")
-                .hasMessageContaining("Timeout on blocking read");
+        assertThatCode(() -> registration.waitUntilStarted().block(Duration.ofSeconds(2)))
+                .as("the handle from the registration completes, since the subscription started and nothing refused it")
+                .doesNotThrowAnyException();
     }
 
     @Test

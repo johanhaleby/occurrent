@@ -2507,6 +2507,7 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
             return handle;
         }
         Sinks.Empty<Void> startedSink = internalSubscription.signal;
+        Sinks.Empty<Void> heldSignal = internalSubscription.heldSignal;
         AtomicReference<StartAt> currentStartAt = internalSubscription.currentStartAt;
         @Nullable SubscriptionFilter filter = internalSubscription.filter;
         Function<CloudEvent, Mono<Void>> action = internalSubscription.action;
@@ -2532,12 +2533,12 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
         resolvedStartAt
                 .flatMapMany(resolved -> {
                     currentStartAt.set(resolved);
-                    return source(subscriptionId, filter, resolved, action, currentStartAt, true, writer, startedSink);
+                    return source(subscriptionId, filter, resolved, action, currentStartAt, true, writer, startedSink, heldSignal);
                 })
                 // An empty resolveStartAt means a dynamic StartAt opted out of starting (its function returned null),
                 // so read from the original StartAt without durable position handling, mirroring the blocking model's
                 // "delegate to the wrapped model" branch.
-                .switchIfEmpty(Flux.defer(() -> source(subscriptionId, filter, currentStartAt.get(), action, currentStartAt, false, writer, startedSink)))
+                .switchIfEmpty(Flux.defer(() -> source(subscriptionId, filter, currentStartAt.get(), action, currentStartAt, false, writer, startedSink, heldSignal)))
                 // Last, so a pause, cancel or shutdown that disposed the subscription before this subscribe cancels it
                 // before anything is requested, and one that comes after cancels it through the same swap
                 .doOnSubscribe(subscription -> internalSubscription.disposable.update(subscription::cancel))
@@ -2670,7 +2671,7 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
     // that pause/resume continues from the last delivered event rather than replaying or skipping. That is before the
     // position write, so a pause while that write runs does not resume from before an event whose action already ran.
     private Flux<Void> source(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Function<CloudEvent, Mono<Void>> action, AtomicReference<StartAt> currentStartAt, boolean persist,
-                              PositionWriter writer, Sinks.Empty<Void> startedSink) {
+                              PositionWriter writer, Sinks.Empty<Void> startedSink, Sinks.Empty<Void> heldSignal) {
         Function<CloudEvent, Mono<Void>> advancing = cloudEvent -> action.apply(cloudEvent)
                 .doOnSuccess(unused -> currentStartAt.set(StartAt.checkpoint(getCheckpointOrThrowIAE(cloudEvent))));
         Function<CloudEvent, Mono<Void>> delivery = persist ? persistingAction(subscriptionId, writer, advancing) : advancing;
@@ -2684,6 +2685,8 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
                 .doOnSubscribe(__ -> {
                     if (keepTakeOversUnlessRetired(writer)) {
                         startedSink.tryEmitEmpty();
+                        // The handle of the subscribe or resume that began this run reads it, and it may still wait
+                        heldSignal.tryEmitEmpty();
                     }
                 })
                 .concatMap(delivery));
@@ -5497,8 +5500,8 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
         final Sinks.Empty<Void> signal;
         final Mono<Void> started;
         // The signal that waitUntilStarted() of the subscribe or the resume that began this run of generations reads.
-        // A start of this model returns no handle, so a generation it begins tells a refusal or a cancel here too,
-        // where the caller still waits. The signal of the generation itself when nothing came before it.
+        // A start of this model returns no handle, so a generation it begins tells that it started, or a refusal or a
+        // cancel, here too, where the caller still waits. The signal of the generation itself when nothing came before it.
         final Sinks.Empty<Void> heldSignal;
         // Where the feed was when this subscription was registered, read before any other call could find it, so
         // that a first run records it when nothing is stored, whichever generation starts. Null for a registration
