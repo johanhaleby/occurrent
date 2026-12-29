@@ -999,8 +999,9 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         if (catchupOwners.get(subscriptionId) != replayDone) {
             return false;
         }
-        // A listener that the catchupStarting below stops telling doesn't get this historyRead
-        endUnfinishedEpisode(subscriptionId, catchupListeners.getUnlessReplaced(subscriptionId));
+        // A listener that the catchupStarting below stops telling doesn't get this historyRead. One that fails it still
+        // hears the catchupStarted below and the historyRead of the new episode.
+        endUnfinishedEpisode(subscriptionId, catchupListeners.getUnlessReplaced(subscriptionId), null);
         // After the unfinished episode ends, so a listener told from this catch-up on isn't told the end of a history
         // read whose start it never heard
         catchupListeners.catchupStarting(subscriptionId);
@@ -1015,12 +1016,13 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
 
     // Under the same monitor and owner check as announceCatchupStart, so an attempt that has lost the id cannot end the
     // episode of the attempt that replaced it. This attempt calls no catchupStarting, so every listener told so far
-    // stays told and hears the end.
+    // stays told and hears the end. Only a listener replaced while the id was stopped may fail it without stopping this
+    // restart, since no new episode follows for the others.
     private synchronized void endEpisodeStillReadingHistory(String subscriptionId, Sinks.One<Boolean> replayDone) {
         if (catchupOwners.get(subscriptionId) != replayDone) {
             return;
         }
-        endUnfinishedEpisode(subscriptionId, catchupListeners.get(subscriptionId));
+        endUnfinishedEpisode(subscriptionId, catchupListeners.getReplaced(subscriptionId), catchupListeners.getUnlessReplaced(subscriptionId));
     }
 
     // Sent only by whoever removes the episode, so a replay whose episode a later attempt ended first sends no
@@ -1036,17 +1038,22 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         }
     }
 
-    // Called only under this model's monitor, by an attempt that owns the id
-    private void endUnfinishedEpisode(String subscriptionId, @Nullable CatchupListener listener) {
+    // Called only under this model's monitor, by an attempt that owns the id. A historyRead failure of failureLogged
+    // is logged and the catch-up goes on, and one of failureThrown stops the catch-up.
+    private void endUnfinishedEpisode(String subscriptionId, @Nullable CatchupListener failureLogged, @Nullable CatchupListener failureThrown) {
         Sinks.One<Boolean> unfinished = episodesReadingHistory.remove(subscriptionId);
-        if (unfinished != null && listener != null) {
+        if (unfinished == null) {
+            return;
+        }
+        if (failureLogged != null) {
             try {
-                listener.historyRead(unfinished);
+                failureLogged.historyRead(unfinished);
             } catch (RuntimeException e) {
-                // historyRead must not throw, and a listener that does anyway must not stop this catch-up, which may
-                // be delivering to a listener registered in its place
                 log.warn("Could not end the history read of the listener of subscription {}, so the catch-up goes on", subscriptionId, e);
             }
+        }
+        if (failureThrown != null) {
+            failureThrown.historyRead(unfinished);
         }
     }
 

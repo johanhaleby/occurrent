@@ -381,6 +381,44 @@ class CatchupListenersTest {
     }
 
     @Test
+    void no_listener_is_returned_as_replaced_when_none_added_while_its_id_did_not_run_waits() {
+        listeners.add(ID, heard("first"), false);
+        listeners.subscriptionAccepted(ID);
+
+        listeners.add(ID, heard("second"), true);
+
+        assertThat(listeners.getReplaced(ID)).isNull();
+    }
+
+    @Test
+    void the_told_listener_is_returned_as_replaced_while_another_one_waits_to_replace_it() {
+        CatchupListener first = heard("first");
+        listeners.add(ID, first, false);
+        listeners.subscriptionAccepted(ID);
+
+        listeners.add(ID, heard("second"), false);
+
+        assertThat(listeners.getReplaced(ID)).isSameAs(first);
+    }
+
+    @Test
+    void the_told_listener_added_again_is_not_returned_as_replaced_while_another_one_waits_to_replace_it() {
+        CatchupListener first = heard("first");
+        listeners.add(ID, first, false);
+        listeners.subscriptionAccepted(ID);
+        listeners.add(ID, heard("second"), false);
+
+        listeners.add(ID, first, false);
+
+        assertThat(listeners.getReplaced(ID)).isNull();
+    }
+
+    @Test
+    void no_listener_is_returned_as_replaced_for_an_id_with_no_listeners() {
+        assertThat(listeners.getReplaced(ID)).isNull();
+    }
+
+    @Test
     void refusing_the_second_of_two_subscribes_racing_for_an_id_that_does_not_run_keeps_telling_the_first() {
         CatchupListener refused = heard("refused");
         listeners.add(ID, heard("first"), false);

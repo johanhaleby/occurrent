@@ -126,6 +126,18 @@ public final class CatchupListeners {
                 : registered.told.stream().filter(told -> contains(registered.waiting, told)).toList());
     }
 
+    /**
+     * The listeners told so far for {@code subscriptionId} that {@link #getUnlessReplaced(String)} leaves out, because
+     * {@link #catchupStarting(String)} stops telling them, or {@code null} when it leaves out none.
+     */
+    public @Nullable CatchupListener getReplaced(String subscriptionId) {
+        Registered registered = byId.get(subscriptionId);
+        if (registered == null || registered.replacing.isEmpty()) {
+            return null;
+        }
+        return toldOf(registered.told.stream().filter(told -> !contains(registered.waiting, told)).toList());
+    }
+
     public void clear() {
         byId.clear();
     }
