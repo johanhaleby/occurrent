@@ -17,14 +17,18 @@
 package org.occurrent.subscription.reactor.durable;
 
 import io.cloudevents.CloudEvent;
+import io.cloudevents.core.builder.CloudEventBuilder;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Named;
 import org.junit.jupiter.api.Nested;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.occurrent.subscription.CheckpointAwareCloudEvent;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
@@ -33,11 +37,20 @@ import org.occurrent.subscription.inmemory.reactor.InMemoryCheckpointStorage;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
 
+import java.net.URI;
 import java.time.Duration;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.stream.Stream;
 
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
 /**
  * The handle returned by a subscribe made while the model is stopped completes {@link Subscription#waitUntilStarted()}
@@ -91,6 +104,87 @@ class ReactorDurableSubscriptionModelStoppedRegistrationStartedTest {
             // Then
             assertThat(model.isRunning(SUBSCRIPTION_ID)).isTrue();
         }
+
+        @Test
+        @Timeout(30)
+        void a_callback_that_blocks_on_the_wait_of_a_handle_does_not_hold_back_the_events_of_any_subscription() throws Exception {
+            // Given
+            RecordingSubscriptionModel delegate = new RecordingSubscriptionModel("global");
+            Sinks.Many<CloudEvent> written = Sinks.many().replay().all();
+            delegate.events = written.asFlux();
+            ReactorDurableSubscriptionModel model = new ReactorDurableSubscriptionModel(delegate, new InMemoryCheckpointStorage());
+            model.stop();
+            List<String> delivered = new CopyOnWriteArrayList<>();
+            CountDownLatch callbackEntered = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            // Both handles block since the order in which a start opens the feeds is unspecified
+            for (String subscriptionId : List.of("first", "second")) {
+                model.subscribe(subscriptionId, null, StartAt.subscriptionModelDefault(), __ -> Mono.fromRunnable(() -> delivered.add(subscriptionId)))
+                        .waitUntilStarted()
+                        .subscribe(null, null, () -> block(callbackEntered, release));
+            }
+
+            CompletableFuture<Void> start = null;
+            try {
+                // When
+                start = CompletableFuture.runAsync(model::start);
+                assertThat(callbackEntered.await(TIMEOUT.toMillis(), MILLISECONDS)).as("whether a callback was reached").isTrue();
+                written.tryEmitNext(event());
+
+                // Then
+                await().atMost(TIMEOUT).untilAsserted(() ->
+                        assertThat(delivered).as("subscriptions that received the event while a callback blocks").containsExactlyInAnyOrder("first", "second"));
+            } finally {
+                release.countDown();
+                if (start != null) {
+                    start.get(TIMEOUT.toMillis(), MILLISECONDS);
+                }
+            }
+        }
+
+        @Test
+        @Timeout(30)
+        void a_callback_that_blocks_on_the_failed_wait_of_a_handle_does_not_hold_back_the_events_of_the_other_subscription() throws Exception {
+            // Given
+            RecordingSubscriptionModel delegate = new RecordingSubscriptionModel("global");
+            Sinks.Many<CloudEvent> written = Sinks.many().replay().all();
+            delegate.events = written.asFlux();
+            ReactorDurableSubscriptionModel model = new ReactorDurableSubscriptionModel(delegate, new InMemoryCheckpointStorage());
+            model.stop();
+            List<String> delivered = new CopyOnWriteArrayList<>();
+            AtomicReference<String> askedFirst = new AtomicReference<>();
+            CountDownLatch callbackEntered = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            for (String subscriptionId : List.of("first", "second")) {
+                StartAt startAt = StartAt.dynamic(() -> {
+                    if (askedFirst.compareAndSet(null, subscriptionId)) {
+                        throw new IllegalStateException("storage is unreachable");
+                    }
+                    return StartAt.checkpoint(new StringBasedCheckpoint("stored"));
+                });
+                model.subscribe(subscriptionId, null, startAt, __ -> Mono.fromRunnable(() -> delivered.add(subscriptionId)))
+                        .waitUntilStarted()
+                        .subscribe(null, __ -> block(callbackEntered, release));
+            }
+
+            CompletableFuture<Void> start = null;
+            try {
+                // When
+                start = CompletableFuture.runAsync(model::start);
+                assertThat(callbackEntered.await(TIMEOUT.toMillis(), MILLISECONDS)).as("whether the error callback was reached").isTrue();
+                written.tryEmitNext(event());
+
+                // Then
+                String startedOne = "first".equals(askedFirst.get()) ? "second" : "first";
+                await().atMost(TIMEOUT).untilAsserted(() ->
+                        assertThat(delivered).as("subscriptions that received the event while the error callback blocks").containsExactly(startedOne));
+            } finally {
+                release.countDown();
+                if (start != null) {
+                    start.get(TIMEOUT.toMillis(), MILLISECONDS);
+                }
+            }
+        }
     }
 
     @Nested
@@ -128,6 +222,21 @@ class ReactorDurableSubscriptionModelStoppedRegistrationStartedTest {
             // Then
             assertThat(model.isRunning(SUBSCRIPTION_ID)).isTrue();
         }
+    }
+
+    // Holds the calling thread until released, with a bound so that a failed test leaves no thread behind
+    private static void block(CountDownLatch entered, CountDownLatch release) {
+        entered.countDown();
+        try {
+            release.await(20, SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static CloudEvent event() {
+        CloudEvent event = CloudEventBuilder.v1().withId("1").withSource(URI.create("urn:test")).withType("Something").build();
+        return new CheckpointAwareCloudEvent(event, new StringBasedCheckpoint("1"));
     }
 
     // A named model whose handles complete their wait only once it is started or the subscription is resumed

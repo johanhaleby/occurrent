@@ -2661,9 +2661,12 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
     }
 
     // A shutdown ends waitUntilStarted() of a subscription that had not started by then. One that started, or that was
-    // refused, keeps that outcome, since what it already signalled comes first.
+    // refused, keeps that outcome, since what it already signalled comes first. The outcome reaches the handle on a
+    // thread of its own, so a callback chained on it never runs on the stack of the start, resume or shutdown that
+    // signalled it, and one that blocks holds up no other subscription.
     private Mono<Void> untilStartedOrShutDown(Mono<Void> started) {
-        return Mono.firstWithSignal(started, shutDown.asMono().then(Mono.error(SubscriptionModelShutdownException::new)));
+        return Mono.firstWithSignal(started, shutDown.asMono().then(Mono.error(SubscriptionModelShutdownException::new)))
+                .publishOn(Schedulers.boundedElastic());
     }
 
     // Reads events from the wrapped model's cold primitive, applies the action, then persists the position after each
