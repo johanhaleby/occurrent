@@ -58,13 +58,13 @@ import reactor.util.retry.Retry;
 
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.SequencedMap;
 import java.util.OptionalLong;
@@ -2669,8 +2669,10 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
 
     // A shutdown ends waitUntilStarted() of a subscription that had not started by then. One that started, or that was
     // refused, keeps that outcome, since what it already signalled comes first.
+    // The shutdown is heard on boundedElastic, since the thread that calls shutdown() still has to end the wait of an
+    // earlier cancel of the id for its delete decision, and an error callback that waits for that cancel would hold it
     private Mono<Void> untilStartedOrShutDown(Mono<Void> started) {
-        return Mono.firstWithSignal(started, shutDown.asMono().then(Mono.error(SubscriptionModelShutdownException::new)));
+        return Mono.firstWithSignal(started, shutDown.asMono().publishOn(Schedulers.boundedElastic()).then(Mono.error(SubscriptionModelShutdownException::new)));
     }
 
     // Reads events from the wrapped model's cold primitive, applies the action, then persists the position after each
@@ -3838,8 +3840,9 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
      * cancel of the id runs only once the write back answers, so that cancel's {@code Mono} does not complete until
      * then or until the model is shut down.
      * <p>
-     * The returned {@code Mono} is cached. Each failed try of the delete is also logged as a warning, whether or not
-     * anything subscribes to the {@code Mono}.
+     * The returned {@code Mono} is cached, and its subscribers are told that it ended on a Reactor {@code boundedElastic}
+     * thread, so a callback of it can wait for {@link Subscription#waitUntilStarted()} of the same id to fail. Each
+     * failed try of the delete is also logged as a warning, whether or not anything subscribes to the {@code Mono}.
      * <p>
      * When a shutdown stopped the tries, the subscription stays cancelled and the checkpoint stays stored, so call this
      * again once a model runs. Do the same after a restart when the process ended before the {@code Mono} completed.
@@ -3892,10 +3895,10 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
             }
             // Waits for the calls to the wrapped model of the id in flight once the rest has ended, also when it failed,
             // so a subscribe of the id made after this completes is not refused for one of them
-            return Mono.when(wrappedModelCancelled, delete, Mono.when(handOversEnded))
+            return completedApart(Mono.when(wrappedModelCancelled, delete, Mono.when(handOversEnded))
                     .onErrorResume(failure -> noWrappedCallInFlight(subscriptionId).then(Mono.error(failure)))
                     .then(Mono.defer(() -> noWrappedCallInFlight(subscriptionId)))
-                    .cache();
+                    .cache());
         } else {
             final @Nullable InternalSubscription runningSubscription;
             final @Nullable InternalSubscription pausedSubscription;
@@ -3916,13 +3919,13 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
             // Outside the monitor, since disposing cancels the subscription to the wrapped model's feed and starting the
             // delete calls the storage. The writers are retired already, so nothing the subscription delivers until it
             // is disposed writes a position, and no step toward starting it begins.
+            List<InternalSubscription> cancelledGenerations = Stream.of(runningSubscription, pausedSubscription).filter(Objects::nonNull).toList();
             try {
-                for (InternalSubscription cancelled : Arrays.asList(runningSubscription, pausedSubscription)) {
-                    if (cancelled != null) {
+                try {
+                    for (InternalSubscription cancelled : cancelledGenerations) {
                         try {
                             startPositionCalls.remove(cancelled.writer.subscribe);
                             cancelled.disposable.dispose();
-                            endBeforeItStarted(cancelled, cancelledBeforeItStarted(subscriptionId));
                             // After the dispose, so the generation it cancelled does not hear of the read ending
                             cancelled.readsAbandoned.tryEmitError(cancelledBeforeItStarted(subscriptionId));
                             endPresentRead(cancelled);
@@ -3933,15 +3936,26 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
                             giveBackTakeOvers(subscriptionId, cancelled);
                         }
                     }
+                } finally {
+                    // Also after a throw above, since an earlier cancel of the id can wait for this delete to end in
+                    // place of its own. The writers are retired already, so no position write starts meanwhile.
+                    startDelete(subscriptionId, delete);
                 }
             } finally {
-                // Also after a throw above, since an earlier cancel of the id can wait for this delete to end in place
-                // of its own. The writers are retired already, so no position write starts meanwhile.
-                startDelete(subscriptionId, delete);
+                // Told once the delete has started, since a waiter told on this thread can wait for an earlier cancel
+                // of the id, which ends only with that delete
+                cancelledGenerations.forEach(cancelled -> endBeforeItStarted(cancelled, cancelledBeforeItStarted(subscriptionId)));
             }
             wrappedModelCancelled = Mono.empty();
         }
-        return Mono.when(wrappedModelCancelled, delete).cache();
+        return completedApart(Mono.when(wrappedModelCancelled, delete).cache());
+    }
+
+    // A cancel can end on a thread that gives a delete back or runs one, and that thread may still owe a waiter of the
+    // id its start failure. Heard on boundedElastic, so a callback of the cancel that waits for that failure does not
+    // hold the thread that tells it
+    private static Mono<Void> completedApart(Mono<Void> cancelled) {
+        return cancelled.publishOn(Schedulers.boundedElastic());
     }
 
     // Started by startDelete rather than by whoever subscribes to the result, so the delete runs even when nobody waits
