@@ -45,6 +45,7 @@ import java.util.Optional;
 import java.util.StringJoiner;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -274,7 +275,7 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
     @Override
     public Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, @Nullable StartAt startAt, Consumer<CloudEvent> action) {
         Objects.requireNonNull(startAt, "Start at supplier cannot be null");
-        return route(subscriptionId, filter, startAt).subscribe(subscriptionId, filter, startAt, action);
+        return acceptedEverywhere(subscriptionId, route(subscriptionId, filter, startAt).subscribe(subscriptionId, filter, startAt, action));
     }
 
     /**
@@ -284,7 +285,13 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
     @Override
     public Subscription subscribePaused(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
         Objects.requireNonNull(startAt, "Start at supplier cannot be null");
-        return route(subscriptionId, filter, startAt).subscribePaused(subscriptionId, filter, startAt, action);
+        return acceptedEverywhere(subscriptionId, route(subscriptionId, filter, startAt).subscribePaused(subscriptionId, filter, startAt, action));
+    }
+
+    // listenForCatchup registers on every child, so every child takes the listeners, not only the one routed to
+    private Subscription acceptedEverywhere(String subscriptionId, Subscription subscription) {
+        presentCatchupModels().forEach(model -> model.catchupSubscriptionAcceptedBySibling(subscriptionId));
+        return subscription;
     }
 
     // Route to the DCB, stream, or capability-agnostic catch-up model. A single-mode model has only one inner model and
@@ -500,6 +507,7 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
         }
         AbstractCatchupSubscriptionModel.LifecycleCall call = begun.call();
         Map<AbstractCatchupSubscriptionModel, AbstractCatchupSubscriptionModel.StartAttempt> attempts = begun.attempts();
+        startResumes.began(attempts);
         try {
             // Walking the stored positions counts as part of starting the delegate, as a child's own start does. A failure
             // of one subscription doesn't throw here, its own resume throws it. What it answers decides nothing, since a
@@ -544,7 +552,6 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
     private void resumeOnceTheLiveDelegateStarted(boolean resumeSubscriptionsAutomatically, AbstractCatchupSubscriptionModel.StartResumes startResumes,
                                                   AbstractCatchupSubscriptionModel.LifecycleCall call,
                                                   Map<AbstractCatchupSubscriptionModel, AbstractCatchupSubscriptionModel.StartAttempt> attempts, long shutdownsBegunBefore) {
-        attempts.forEach(AbstractCatchupSubscriptionModel::liveStartEnded);
         try {
             resumeAsTheStartAsked(resumeSubscriptionsAutomatically, startResumes, call, attempts, shutdownsBegunBefore);
         } finally {
@@ -563,8 +570,8 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
         // Each also when an earlier one throws, so a parked replay whose claim fails holds up no other subscription
         List<Runnable> resumes = new ArrayList<>();
         // A start(true) runs every parked replay and resumes every subscription the delegate holds paused, also those a
-        // resume from inside the delegate's start left parked, but none a pause inside the delegate's start, or a stop()
-        // or a stopReplay() since the start began, kept paused or parked
+        // resume from inside the delegate's start left parked, but none a pause, a stop() or a stopReplay() since the
+        // start began kept paused or parked
         if (resumeSubscriptionsAutomatically) {
             resumes.add(() -> AbstractCatchupSubscriptionModel.runEach(presentCatchupModels().toList(),
                     model -> model.relaunchParkedReplays(subscriptionId -> startStillResumes(attempts, subscriptionId), startResumes)));
@@ -630,8 +637,17 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
     public boolean listenForCatchup(String subscriptionId, CatchupListener listener) {
         Objects.requireNonNull(subscriptionId, "subscriptionId cannot be null");
         Objects.requireNonNull(listener, "listener cannot be null");
-        return presentCatchupModels().map(model -> model.listenForCatchup(subscriptionId, listener))
+        // A paused id counts as not running here, as it does in each child
+        boolean idRunning = !isPaused(subscriptionId) && isRunning(subscriptionId);
+        return presentCatchupModels().map(model -> model.listenForCatchup(subscriptionId, listener, idRunning))
                 .reduce(Boolean.TRUE, (a1, b1) -> a1 && b1);
+    }
+
+    @Override
+    public void stopListeningForCatchup(String subscriptionId, CatchupListener listener) {
+        Objects.requireNonNull(subscriptionId, "subscriptionId cannot be null");
+        Objects.requireNonNull(listener, "listener cannot be null");
+        presentCatchupModels().forEach(model -> model.stopListeningForCatchup(subscriptionId, listener));
     }
 
     // Not paused while resumeSubscription(String, StartAt) runs for a subscription that ran, which reads as running until then
@@ -750,20 +766,26 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
     // Reads no storage, see AbstractCatchupSubscriptionModel.ResumeRead
     private @Nullable Subscription resumeAlone(String subscriptionId, AbstractCatchupSubscriptionModel.ResumeRead read) {
         anyCatchupModel().refuseWhileAStartOwesTheResume(subscriptionId);
-        return resumeAlone(subscriptionId, read, true, null, false);
+        return resumeAlone(subscriptionId, read, true, null, null, null);
     }
 
     private @Nullable Subscription resumeFromStart(String subscriptionId, AbstractCatchupSubscriptionModel.ResumeRead read, boolean mayStart,
-                                                   AbstractCatchupSubscriptionModel.@Nullable OwedResume owed) {
-        return resumeAlone(subscriptionId, read, mayStart, owed, true);
+                                                   AbstractCatchupSubscriptionModel.@Nullable OwedResume owed,
+                                                   Map<AbstractCatchupSubscriptionModel, Long> pausesAsTheStartBegan,
+                                                   @Nullable BooleanSupplier registrationKept) {
+        return resumeAlone(subscriptionId, read, mayStart, owed, pausesAsTheStartBegan, registrationKept);
     }
 
     // With mayStart false a stopped child stays stopped, so a replay this starts parks itself. With owed set, see
     // AbstractCatchupSubscriptionModel.ResumeAlone. Changes nothing when, by the time it holds the claim, a shutdown() is
     // under way or has begun since this resume began, since the wait for the claim counts as a wait for one subscription,
-    // and a shutdown() can shut the delegate down meanwhile without the lock
+    // and a shutdown() can shut the delegate down meanwhile without the lock. pausesAsTheStartBegan is null unless a
+    // start(..) resumes. A registrationKept that answers false under the claim changes nothing either
     private @Nullable Subscription resumeAlone(String subscriptionId, AbstractCatchupSubscriptionModel.ResumeRead read, boolean mayStart,
-                                               AbstractCatchupSubscriptionModel.@Nullable OwedResume owed, boolean fromStart) {
+                                               AbstractCatchupSubscriptionModel.@Nullable OwedResume owed,
+                                               @Nullable Map<AbstractCatchupSubscriptionModel, Long> pausesAsTheStartBegan,
+                                               @Nullable BooleanSupplier registrationKept) {
+        boolean fromStart = pausesAsTheStartBegan != null;
         if (owed != null && !owed.stillOwed(anyCatchupModel())) {
             return null;
         }
@@ -787,7 +809,9 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
                     : anyCatchupModel().claim(subscriptionId, whatChanged,
                     () -> !startedSoFar && startsAsTheResumeGivesUp(subscriptionId, mayStart, shutdownsBegunBefore) ? AbstractCatchupSubscriptionModel.STARTED_BUT_NOT_RESUMED : whatChanged)) {
                 // Asked again under the claim, which a pause or a cancel that takes the resume off holds
-                if (anyCatchupModel().shutDownSince(this, shutdownsBegunBefore) || owed != null && !owed.stillOwed(anyCatchupModel())) {
+                if (anyCatchupModel().shutDownSince(this, shutdownsBegunBefore) || owed != null && !owed.stillOwed(anyCatchupModel())
+                        || registrationKept != null && !registrationKept.getAsBoolean()
+                        || pausesAsTheStartBegan != null && AbstractCatchupSubscriptionModel.pausedSinceTheStartBegan(pausesAsTheStartBegan, subscriptionId)) {
                     return null;
                 }
                 presentCatchupModels().forEach(model -> model.forgetThePause(subscriptionId));

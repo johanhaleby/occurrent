@@ -199,10 +199,12 @@ class SagaReleaseTest {
     }
 
     // The poller leaves a releasing instance written within the last timerPollInterval to the release that wrote it, so a
-    // poll that goes on with a release comes a poll interval after that release's last write
+    // poll that goes on with a release comes a poll interval after that release's last write. One poll here is a tick
+    // of the timer thread and one of the release thread
     private void pollAfter(SagaRunnerConfig config) {
         now.set(now.get().plus(config.timerPollInterval()).plusMillis(1));
         execution.pollTimers();
+        execution.pollReleases();
     }
 
     private void pollAfterTheInterval() {
@@ -676,7 +678,7 @@ class SagaReleaseTest {
         void logs_that_it_could_not_list_the_instances_when_the_listing_fails_and_not_that_it_could_not_go_on_with_one() {
             store.listFailure = new IllegalStateException("the store is down");
 
-            execution.pollTimers();
+            execution.pollReleases();
 
             List<String> warnings = warnings();
             assertAll(

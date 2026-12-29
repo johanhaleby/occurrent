@@ -117,20 +117,27 @@ final class SagaStartPoint implements CatchupListener {
         // A model that doesn't say when its catch-ups begin and end never marks a delivery as history, so the first
         // delivery records the saga live, as in 0.34.0
         startPoint.catchupsDeliverHistory = ReplayAwareSubscriptions.findIn(subscriptionModel).map(model -> model.listenForCatchup(subscriptionId, startPoint)).orElse(false);
-        if (startPoint.catchupsDeliverHistory && holdsInstances(stateStore)) {
+        if (startPoint.catchupsDeliverHistory && holdsInstances(subscriptionId, stateStore)) {
             log.warn("Saga '{}' holds instances but its state store hasn't recorded it live, so its catch-up applies the events it reads without effects until the store records it. "
                      + "An event written before then gets no commands, so keep every writer of the saga's events stopped until SagaSubscription.isLive() returns true.", subscriptionId);
         }
         return startPoint;
     }
 
-    // An empty store is a saga's first start, so only a saga that applied something before warns
-    private static boolean holdsInstances(SagaStateStore<?> stateStore) {
+    // An empty store is a saga's first start, so only a saga that applied something before warns. Only the warning
+    // needs the answer, so a failed read doesn't stop the start
+    private static boolean holdsInstances(String subscriptionId, SagaStateStore<?> stateStore) {
         if (!(stateStore instanceof SagaStateStoreQueries<?> queries)) {
             return false;
         }
         Instant now = Instant.now();
-        return Stream.of(SagaStatus.values()).anyMatch(status -> !queries.findByStatus(status, now, 1).isEmpty());
+        try {
+            return Stream.of(SagaStatus.values()).anyMatch(status -> !queries.findByStatus(status, now, 1).isEmpty());
+        } catch (RuntimeException e) {
+            log.warn("Saga '{}' could not check whether its state store holds instances, and starts anyway. Its state store hasn't recorded it live, so if it applied events before, "
+                     + "keep every writer of the saga's events stopped until SagaSubscription.isLive() returns true.", subscriptionId, e);
+            return false;
+        }
     }
 
     /**
@@ -146,6 +153,14 @@ final class SagaStartPoint implements CatchupListener {
      */
     boolean awaitLive(Duration timeout) throws InterruptedException {
         return isLive() || wentLive.await(timeout.toNanos(), TimeUnit.NANOSECONDS);
+    }
+
+    /**
+     * Stops listening to the catch-ups of {@code subscriptionModel}, for a saga run that fails before its subscribe
+     * returns or whose subscribe was refused. Does nothing for a start point that never listened.
+     */
+    void stopListening(SubscriptionModelCapability subscriptionModel) {
+        ReplayAwareSubscriptions.findIn(subscriptionModel).ifPresent(model -> model.stopListeningForCatchup(subscriptionId, this));
     }
 
     @Override
@@ -166,6 +181,18 @@ final class SagaStartPoint implements CatchupListener {
         if (replayingHistory == episode) {
             historyWasRead = true;
             replayingHistory = null;
+            handOffGoingLive();
+        }
+    }
+
+    /**
+     * Starts recording the saga live, as {@link #historyRead} does, for a start that reads no history. Ignored while a
+     * catch-up reads history.
+     */
+    @Override
+    public void startedLive() {
+        if (!live && replayingHistory == null) {
+            historyWasRead = true;
             handOffGoingLive();
         }
     }

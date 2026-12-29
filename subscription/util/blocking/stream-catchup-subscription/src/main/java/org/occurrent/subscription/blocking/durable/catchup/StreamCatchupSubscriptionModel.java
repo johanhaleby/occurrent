@@ -439,13 +439,6 @@ public class StreamCatchupSubscriptionModel extends AbstractCatchupSubscriptionM
         deliverCatchupEvents(scope.query(catchupFilter, 0, Integer.MAX_VALUE, config.catchupPhaseSortBy), subscriptionId, action, null, persistDuringCatchup,
                 e -> watermark.updateAndGet(previous -> replayStart.watermarkAt(e, bulkReadPhase, previous)));
 
-        // Reconcile events written after the bulk replay started by reading the newest N in insertion order
-        // (SortBy.natural descending + limit, no skip) and reversing them for delivery. Live delivery from the live
-        // start delivers them too, so this pass is not what keeps them from being lost. It delivers them before the
-        // handover and fills the bounded cache that keeps live delivery from delivering them again.
-        //
-        // The count to read comes from a count query, but more events can be written before the read runs, shifting
-        // the window. Re-read until the matching count stops growing. Re-reads are deduped by the cache.
         // Everything the bulk replay was going to deliver has been delivered by now, so what follows is the events
         // written since it started. A recording projection records those and skips the history above it. Skipped when
         // the replay was truncated, since a history that stopped part way through is not a history that was read.
@@ -453,27 +446,28 @@ public class StreamCatchupSubscriptionModel extends AbstractCatchupSubscriptionM
             historyRead(subscriptionId);
         }
 
-        long reconciledThroughCount = numberOfEventsBeforeStartingCatchupSubscription;
-        long matchingEventCount = eventStoreQueries.count(catchupFilter);
-        while (matchingEventCount > reconciledThroughCount && shouldKeepReplaying(subscriptionId)) {
-            long numberOfEventsToReconcile = matchingEventCount - numberOfEventsBeforeStartingCatchupSubscription;
-            // Read the delta in bounded windows, newest-window-first (skip counts down from the full delta), instead
-            // of materializing the whole delta in one ArrayList, mirroring the position path's window delivery. Each
-            // window is still read and reversed in natural-order-descending, so events within and across windows are
-            // delivered oldest first.
-            long remaining = numberOfEventsToReconcile;
-            while (remaining > 0 && shouldKeepReplaying(subscriptionId)) {
-                long windowCountAsLong = Math.min(remaining, Math.min(config.dcbCatchupPositionWindowSize, Integer.MAX_VALUE));
-                int windowCount = (int) windowCountAsLong;
-                long skip = remaining - windowCount;
-                List<CloudEvent> window = new ArrayList<>(scope.query(catchupFilter, Math.toIntExact(skip), windowCount, SortBy.natural(DESCENDING)).toList());
-                Collections.reverse(window);
-                deliverCatchupEvents(window.stream(), subscriptionId, action, catchupPhaseCache, persistDuringCatchup,
-                        e -> watermark.updateAndGet(previous -> replayStart.watermarkAt(e, TimeReplayPhase.RECONCILE, previous)));
-                remaining -= windowCount;
-            }
-            reconciledThroughCount = matchingEventCount;
-            matchingEventCount = eventStoreQueries.count(catchupFilter);
+        // Reconcile the events written since the bulk replay started by reading the newest ones in insertion order
+        // (SortBy.natural descending) and reversing them for delivery. This delivers them before the handover
+        // and fills the bounded cache that keeps live delivery from delivering them again.
+        //
+        // How many to read comes from one count read here, so a writer that keeps appending can't keep the replay from
+        // handing over. Live delivery starts at the live start read before the bulk replay, so it delivers what is
+        // committed after this count, also when the start resolves to nothing for the wrapped model.
+        long numberOfEventsToReconcile = eventStoreQueries.count(catchupFilter) - numberOfEventsBeforeStartingCatchupSubscription;
+        // Read the delta in bounded windows, newest-window-first (skip counts down from the full delta), instead of
+        // materializing the whole delta in one ArrayList, mirroring the position path's window delivery. Each window is
+        // still read and reversed in natural-order-descending, so events within and across windows are delivered oldest
+        // first.
+        long remaining = numberOfEventsToReconcile;
+        while (remaining > 0 && shouldKeepReplaying(subscriptionId)) {
+            long windowCountAsLong = Math.min(remaining, Math.min(config.dcbCatchupPositionWindowSize, Integer.MAX_VALUE));
+            int windowCount = (int) windowCountAsLong;
+            long skip = remaining - windowCount;
+            List<CloudEvent> window = new ArrayList<>(scope.query(catchupFilter, Math.toIntExact(skip), windowCount, SortBy.natural(DESCENDING)).toList());
+            Collections.reverse(window);
+            deliverCatchupEvents(window.stream(), subscriptionId, action, catchupPhaseCache, persistDuringCatchup,
+                    e -> watermark.updateAndGet(previous -> replayStart.watermarkAt(e, TimeReplayPhase.RECONCILE, previous)));
+            remaining -= windowCount;
         }
     }
 

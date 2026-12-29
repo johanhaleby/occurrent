@@ -66,6 +66,17 @@ public interface CatchupListener {
     void historyRead(Object episode);
 
     /**
+     * A subscribe read no history and went straight to live, as a subscribe from {@code StartAt.now()} does, so
+     * none of the events the subscription delivers is history. It can come after the first delivery. No {@link #catchupStarted(Object)} or
+     * {@link #historyRead(Object)} is sent for that start.
+     * <p>
+     * Sent by the blocking catch-up models, and not for a subscribe held paused. It must return promptly and must not
+     * throw, as {@code historyRead} must. The default does nothing.
+     */
+    default void startedLive() {
+    }
+
+    /**
      * A live copy arrived of an event this catch-up's history read already delivered, so the model did not deliver it
      * a second time. This is not a delivery, and nothing here should apply the event again. Where it is sent at all,
      * it is the only chance the projection gets to write down the append that event came from, since the history read

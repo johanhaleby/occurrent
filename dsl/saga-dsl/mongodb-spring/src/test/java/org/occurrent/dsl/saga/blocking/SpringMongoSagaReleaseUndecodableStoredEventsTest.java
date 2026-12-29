@@ -251,7 +251,7 @@ class SpringMongoSagaReleaseUndecodableStoredEventsTest {
 
     private void pollAfterTheInterval() {
         now.set(now.get().plus(CONFIG.timerPollInterval()).plusMillis(1));
-        execution.pollTimers();
+        execution.pollReleases();
     }
 
     private String evidence(@Nullable Throwable thrown) {
@@ -295,7 +295,7 @@ class SpringMongoSagaReleaseUndecodableStoredEventsTest {
         Document insideTheBudget = raw();
         String insideEvidence = evidence(insideThrown);
         now.set(chargedAt.plus(BUDGET));
-        Throwable pastThrown = catchThrowable(execution::pollTimers);
+        Throwable pastThrown = catchThrowable(execution::pollReleases);
 
         Document after = raw();
         String evidence = evidence(pastThrown);

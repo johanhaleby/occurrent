@@ -1,0 +1,133 @@
+/*
+ * Copyright 2026 Johan Haleby
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *        http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.occurrent.subscription.blocking.durable.catchup;
+
+import io.cloudevents.core.builder.CloudEventBuilder;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.DisplayNameGeneration;
+import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.occurrent.eventstore.inmemory.InMemoryEventStore;
+import org.occurrent.subscription.CatchupListener;
+import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.api.blocking.Subscription;
+import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
+
+import java.net.URI;
+import java.time.Duration;
+import java.time.OffsetDateTime;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
+import static org.junit.jupiter.api.Assertions.assertAll;
+
+@DisplayName("CatchupSubscriptionModelListenerToldOfAStartThatWentStraightToLive")
+@DisplayNameGeneration(ReplaceUnderscores.class)
+@Timeout(10)
+class CatchupSubscriptionModelListenerToldOfAStartThatWentStraightToLiveTest {
+
+    private static final String X = "x";
+    private static final Duration WAIT = Duration.ofSeconds(2);
+
+    private final RecordingListener listener = new RecordingListener();
+    private final CopyOnWriteArrayList<String> received = new CopyOnWriteArrayList<>();
+    private InMemorySubscriptionModel inMemory;
+    private InMemoryEventStore eventStore;
+    private CatchupSubscriptionModel model;
+
+    @BeforeEach
+    void listen_to_the_catch_ups_of_x() {
+        inMemory = new InMemorySubscriptionModel();
+        eventStore = new InMemoryEventStore(inMemory).withoutStreamPosition();
+        model = new CatchupSubscriptionModel(new HookedSubscriptionModel(inMemory), eventStore, new CatchupSubscriptionModelConfig(100));
+        model.listenForCatchup(X, listener);
+    }
+
+    @AfterEach
+    void shut_down() {
+        model.shutdown();
+        inMemory.shutdown();
+    }
+
+    @Test
+    void a_start_at_now_tells_the_listener_once_that_it_started_live() {
+        // Given
+        write();
+
+        // When
+        Subscription subscription = model.subscribe(X, StartAt.now(), event -> received.add(event.getId()));
+
+        // Then
+        assertThat(subscription.waitUntilStarted(WAIT)).as("control: whether x started").isTrue();
+        assertAll(
+                () -> assertThat(listener.startedLive).as("startedLive() calls").hasValue(1),
+                () -> assertThat(listener.started).as("episodes the listener saw start").isEmpty()
+        );
+    }
+
+    @Test
+    void a_start_that_reads_the_history_never_tells_the_listener_that_it_started_live() {
+        // Given
+        String historic = write();
+
+        // When
+        model.subscribe(X, StartAtTime.beginningOfTime(), event -> received.add(event.getId()));
+        await().atMost(WAIT).untilAsserted(() -> assertThat(listener.historyRead).as("episodes whose history was read").hasSize(1));
+        String live = write();
+        await().atMost(WAIT).untilAsserted(() -> assertThat(received).as("events x received").contains(historic, live));
+
+        // Then
+        assertAll(
+                () -> assertThat(listener.started).as("episodes the listener saw start").containsExactlyElementsOf(listener.historyRead),
+                () -> assertThat(listener.startedLive).as("startedLive() calls").hasValue(0)
+        );
+    }
+
+    private String write() {
+        String id = UUID.randomUUID().toString();
+        eventStore.write(UUID.randomUUID().toString(), List.of(CloudEventBuilder.v1().withId(id).withSource(URI.create("urn:test")).withType("test.event").withTime(OffsetDateTime.now()).build()));
+        return id;
+    }
+
+    private static final class RecordingListener implements CatchupListener {
+        private final CopyOnWriteArrayList<Object> started = new CopyOnWriteArrayList<>();
+        private final CopyOnWriteArrayList<Object> historyRead = new CopyOnWriteArrayList<>();
+        private final AtomicInteger startedLive = new AtomicInteger();
+
+        @Override
+        public void catchupStarted(Object episode) {
+            started.add(episode);
+        }
+
+        @Override
+        public void historyRead(Object episode) {
+            historyRead.add(episode);
+        }
+
+        @Override
+        public void startedLive() {
+            startedLive.incrementAndGet();
+        }
+    }
+}

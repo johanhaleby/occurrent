@@ -931,6 +931,56 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
     }
 
     /**
+     * The wrapped model throws when asked where its feed is, and the one waiting for the start subscribes the same id
+     * again from inside the failure callback, on the thread that delivers the failure. That subscribe is not refused
+     * as a duplicate, since a start that has failed no longer holds its id.
+     */
+    @ParameterizedTest
+    @CsvSource({"false, runtime exception", "true, runtime exception", "false, error", "true, error", "false, checked exception", "true, checked exception"})
+    void a_subscribe_of_the_id_made_when_waiting_for_a_start_whose_feed_position_threw_fails_is_not_refused_as_a_duplicate(boolean dynamic, String kind) throws InterruptedException {
+        // Given
+        Feed feed = new Feed();
+        Throwable threw = ThrownAtTheCall.of(kind, POSITION_READ_FAILED);
+        feed.throwsAtTheCall = threw;
+        ReactorDurableSubscriptionModel model = new ReactorDurableSubscriptionModel(feed, new InMemoryCheckpointStorage());
+        AtomicReference<Throwable> seenByTheWaiter = new AtomicReference<>();
+        AtomicReference<Throwable> refusal = new AtomicReference<>();
+        CountDownLatch waiting = new CountDownLatch(1);
+        CountDownLatch subscribedAgain = new CountDownLatch(1);
+        // A dynamic start position is asked on another thread, so it answers only once the waiter waits
+        StartAt startAt = dynamic ? StartAt.dynamic(() -> {
+            try {
+                waiting.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                throw new IllegalStateException(e);
+            }
+            return StartAt.now();
+        }) : StartAt.now();
+
+        try {
+            // When
+            model.subscribe(SUBSCRIPTION_ID, null, startAt, __ -> Mono.empty())
+                    .waitUntilStarted()
+                    .subscribe(__ -> {
+                    }, error -> {
+                        seenByTheWaiter.set(error);
+                        feed.throwsAtTheCall = null;
+                        refusal.set(catchThrowable(() -> model.subscribe(SUBSCRIPTION_ID, null, startFromNow(dynamic), __ -> Mono.empty())));
+                        subscribedAgain.countDown();
+                    });
+            waiting.countDown();
+            boolean waiterWasTold = subscribedAgain.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+            // Then
+            assertThat(waiterWasTold).as("whether waiting for the start failed").isTrue();
+            assertThat(seenByTheWaiter.get()).as("what waiting for the start failed with").isSameAs(threw);
+            assertThat(refusal.get()).as("what the subscribe of the id made from the failure callback threw").isNull();
+        } finally {
+            model.shutdown();
+        }
+    }
+
+    /**
      * The wrapped model throws when asked where its feed is, for a subscription from StartAt.now() registered on a
      * stopped model. A start that resumes nothing keeps the subscription paused, so waiting for its start fails only
      * once it is resumed.
@@ -2252,12 +2302,12 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
     /**
      * A subscribe of the id comes on a thread where Reactor does not allow blocking while the delete of an earlier
      * cancel of the same id runs, and the storage still holds the checkpoint of the cancelled subscription. This model
-     * drives the subscription and the storage evaluates a condition on a delete, so nothing waits to be written back
-     * and the function of the dynamic start position is asked on the subscribing thread. Reactor refuses the read the
-     * function makes there. After the refused subscribe no subscription of the id exists, so the delete goes ahead and
+     * drives the subscription and the storage evaluates a condition on a delete, so nothing waits to be written back.
+     * The subscribe returns, and the function of the dynamic start position is asked on a thread of this model's own.
+     * The function makes its read on another thread where Reactor does not allow blocking, and Reactor refuses it, so
+     * the wait of the subscribe fails. After that no subscription of the id exists, so the delete goes ahead and
      * removes the checkpoint before the cancel completes, as it does with no subscribe. On a storage without that
-     * condition, the checkpoint waits to be written back and the function is asked on another thread once it is, so
-     * nothing refuses the subscribe.
+     * condition, the checkpoint waits to be written back and the function is asked once it is.
      */
     @Test
     void a_subscribe_that_reactor_refuses_while_a_delete_runs_leaves_the_delete_to_remove_the_checkpoint() throws Exception {
@@ -2269,18 +2319,21 @@ class ReactorDurableSubscriptionModelWrittenAfterTheCallTest {
         ReactorDurableSubscriptionModel model = new ReactorDurableSubscriptionModel(feed, storage);
         CompletableFuture<Void> cancelled = model.cancelSubscription(SUBSCRIPTION_ID).toFuture();
         await().atMost(TIMEOUT).until(() -> storage.deleteAttempts.get() >= 1);
-        StartAt startAt = StartAt.dynamic(() -> store.read(SUBSCRIPTION_ID).blockOptional().isPresent() ? StartAt.subscriptionModelDefault() : StartAt.now());
+        StartAt startAt = StartAt.dynamic(() -> Mono.fromCallable(() -> store.read(SUBSCRIPTION_ID).blockOptional().isPresent() ? StartAt.subscriptionModelDefault() : StartAt.now())
+                .subscribeOn(Schedulers.parallel())
+                .block(TIMEOUT));
 
         try {
             // When
-            Throwable thrown = catchThrowable(() -> Mono.fromCallable(() -> model.subscribe(SUBSCRIPTION_ID, null, startAt, __ -> Mono.empty()))
+            Subscription subscription = Mono.fromCallable(() -> model.subscribe(SUBSCRIPTION_ID, null, startAt, __ -> Mono.empty()))
                     .subscribeOn(Schedulers.parallel())
-                    .block(TIMEOUT));
+                    .block(TIMEOUT);
+            Throwable thrown = catchThrowable(() -> subscription.waitUntilStarted().block(TIMEOUT));
             storage.releaseDelete.countDown();
             cancelled.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
             // Then
-            assertThat(thrown).as("how the subscribe on a thread that may not block ended").isInstanceOf(IllegalStateException.class)
+            assertThat(thrown).as("how waiting for the start of the subscribe ended").isInstanceOf(IllegalStateException.class)
                     .hasMessageContaining("blocking");
             assertThat(store.read(SUBSCRIPTION_ID).map(Checkpoint::asString).blockOptional(TIMEOUT)).as("checkpoint stored once the cancel completed").isEmpty();
         } finally {

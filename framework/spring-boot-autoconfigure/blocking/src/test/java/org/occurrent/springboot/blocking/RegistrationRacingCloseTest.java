@@ -116,10 +116,10 @@ class RegistrationRacingCloseTest {
 
             // The poller's executor can count as terminated while its thread is still finishing, so a single check can see it alive
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-            while (!liveTimerPollerThreads().isEmpty() && System.nanoTime() < deadline) {
+            while (!livePollerThreads().isEmpty() && System.nanoTime() < deadline) {
                 Thread.sleep(10);
             }
-            assertThat(liveTimerPollerThreads()).describedAs("timer poller threads outliving the context").isEmpty();
+            assertThat(livePollerThreads()).describedAs("timer poller threads outliving the context").isEmpty();
         });
     }
 
@@ -387,11 +387,12 @@ class RegistrationRacingCloseTest {
         });
     }
 
-    private static List<String> liveTimerPollerThreads() {
+    // The timer poller runs timers on one thread and releases on another
+    private static List<String> livePollerThreads() {
         return Thread.getAllStackTraces().keySet().stream()
                 .filter(Thread::isAlive)
                 .map(Thread::getName)
-                .filter(name -> name.startsWith("occurrent-saga-timer-" + SAGA_ID))
+                .filter(name -> name.startsWith("occurrent-saga-timer-" + SAGA_ID) || name.startsWith("occurrent-saga-release-" + SAGA_ID))
                 .toList();
     }
 

@@ -192,9 +192,11 @@ public final class RabbitMqDeliveryFailureAction implements AutoCloseable {
      *
      * @return {@link RabbitMqHeldWindow.Outcome#TERMINAL} when the delivery was parked and acknowledged, or put back on
      * the queue. {@link RabbitMqHeldWindow.Outcome#FAILED} when the park is to be tried again, because no copy was
-     * parked or RabbitMQ refused the copy with a negative acknowledgement (nack). After a nack, queues with room can
-     * still have got a copy.
-     * {@link RabbitMqHeldWindow.Outcome#UNCERTAIN} when the publish may or may not have reached the broker.
+     * parked, RabbitMQ refused the copy with a negative acknowledgement (nack), or the copy was sent and its confirm
+     * never came. After a nack, queues with room can still have got a copy. After a lost confirm the copy may already
+     * be parked, so a retry can park a second one.
+     * {@link RabbitMqHeldWindow.Outcome#UNCERTAIN} when the RabbitMQ client failed on its own side after the copy may
+     * have been sent, such as a {@code MetricsCollector} hook that throws, or when the thread was interrupted.
      */
     public RabbitMqHeldWindow.Outcome apply(long deliveryTag, BasicProperties properties, byte[] body,
                                             BooleanSupplier acknowledgementSent) {
@@ -221,7 +223,10 @@ public final class RabbitMqDeliveryFailureAction implements AutoCloseable {
             return RabbitMqHeldWindow.Outcome.UNCERTAIN;
         }
         if (failure != null) {
-            if (failure.nacked()) {
+            if (failure.mayBeParked()) {
+                log.warn("Failed to park delivery tag {}, and the copy may already be parked. A retry can park a second copy. " +
+                        "The original was not acknowledged here.", deliveryTag, failure.cause());
+            } else if (failure.nacked()) {
                 log.warn("Failed to park delivery tag {}. RabbitMQ refused the copy, and queues with room can still have got one. " +
                         "The original was not acknowledged here.", deliveryTag, failure.cause());
             } else {

@@ -127,6 +127,10 @@ public final class ReactiveHandover<T, K> {
          * {@link #replayStarted()} and {@link #replay()}. So a source that replays after a stored position reads what
          * is stored when its turn comes. Only the first answer decides the skip. The second read is there for the
          * position it stores, and its answer is ignored.
+         * <p>
+         * A source whose read waits for something first can complete empty, without reading, when a stop ends that
+         * wait. The handover treats an empty completion of either read the same as {@link #awaitLiveFeed()} emitting
+         * {@code false}.
          */
         Mono<Boolean> isAlreadyCaughtUp();
 
@@ -227,7 +231,9 @@ public final class ReactiveHandover<T, K> {
          * point, a later catch-up replays the whole history, even when {@link #forgetCaughtUp()} could not delete what
          * was stored. Not awaited, and an error signal from the returned {@link Mono} is logged. A failure that starts after
          * this call still calls {@link #forgetCaughtUp()}, so a source orders the two the way it orders its other
-         * marker writes. The default emits nothing.
+         * marker writes. Subscribed before this catch-up gives back its replay turn, and a catch-up asked for before
+         * then calls {@link #isAlreadyCaughtUp()} again before its own replay. A source that orders that read after
+         * this save reads the confirmed form. The default emits nothing.
          */
         default Mono<Void> confirmCaughtUp() {
             return Mono.empty();
@@ -525,6 +531,9 @@ public final class ReactiveHandover<T, K> {
     // code asked for before a replay started that has since gone live does not replay the same history again.
     private final java.util.concurrent.atomic.AtomicLong replaysStarted = new java.util.concurrent.atomic.AtomicLong();
     private final java.util.concurrent.atomic.AtomicLong latestReplayGoneLive = new java.util.concurrent.atomic.AtomicLong();
+    // Counts the replay turns given back. A catch-up that confirms its marker does it after going live and before it
+    // gives back the turn, so a catch-up that read the marker before then reads it again on its own turn.
+    private final java.util.concurrent.atomic.AtomicLong replayTurnsGivenBack = new java.util.concurrent.atomic.AtomicLong();
     private static final Logger log = LoggerFactory.getLogger(ReactiveHandover.class);
     // Long enough that a producer holding the serialization claim finishes its own offer and releases it, short
     // enough that a caller's accept does not wait on it for long. Waiting happens on a scheduler, not on the
@@ -1428,8 +1437,9 @@ public final class ReactiveHandover<T, K> {
     private Mono<Boolean> startCountedCatchUp(Source<T> source, Throwable failedForGoodBefore, AtomicBoolean counted) {
         Sinks.One<Boolean> catchupDone = Sinks.one();
 
-        // Taken before the read below, so a catch-up that goes live after it is known and the marker is read again
-        long goneLiveWhenAsked = latestReplayGoneLive.get();
+        // Taken before the read below, so a catch-up that gives back the replay turn after it is known and the marker is
+        // read again
+        long turnsGivenBackWhenAsked = replayTurnsGivenBack.get();
         // Read once when the catch-up is asked and reused, so the replay and the marker write agree, and the marker is
         // written only when the replay ran. Read again only on this catch-up's turn, below.
         // The marker and the head are read only once whatever feeds this handover is in place. With the feed in place
@@ -1527,12 +1537,13 @@ public final class ReactiveHandover<T, K> {
                         answeredByAnotherReplay.set(true);
                         return Mono.<Void>empty();
                     }
-                    if (latestReplayGoneLive.get() == goneLiveWhenAsked) {
+                    if (replayTurnsGivenBack.get() == turnsGivenBackWhenAsked) {
                         return pauseLiveDelivery(pause);
                     }
-                    // A catch-up went live after this one read the marker, so the stored marker can be newer than
-                    // the one read. Read again, so this replay starts from what is stored now. Only the position the
-                    // read stores in the source matters here, not its answer.
+                    // Another catch-up held the turn after this catch-up read the marker, so the stored marker can be
+                    // newer than the one read, also when the other went live before this catch-up was asked and
+                    // confirmed its marker after the read. Read again, so this replay starts from what is stored now.
+                    // Only the position the read stores in the source matters here, not its answer.
                     return readMarker(source.isAlreadyCaughtUp(), markerReadSucceeded).then(Mono.defer(() -> pauseLiveDelivery(pause)));
                 }
                 refusedForAnotherFailure.set(true);
@@ -2042,6 +2053,8 @@ public final class ReactiveHandover<T, K> {
         if (!holdsTurn.compareAndSet(true, false)) {
             return;
         }
+        // Counted before a waiting catch-up is let through, so it sees the count when it takes the turn
+        replayTurnsGivenBack.incrementAndGet();
         Sinks.Empty<Void> released;
         synchronized (replayTurn) {
             released = replayTurnReleased;
@@ -2553,9 +2566,12 @@ public final class ReactiveHandover<T, K> {
         failedForGood.tryEmitError(FailedForGood.INSTANCE);
     }
 
-    // Cleared when a read starts and set once it succeeds, so a read again on a catch-up's turn that fails counts too
+    // Cleared when a read starts and set once it succeeds, so a read again on a catch-up's turn that fails counts too.
+    // A read that completes empty read nothing, because a stop ended its wait, so the catch-up unwinds as stopped
     private static Mono<Boolean> readMarker(Mono<Boolean> read, AtomicBoolean succeeded) {
-        return read.doOnSubscribe(ignored -> succeeded.set(false)).doOnSuccess(ignored -> succeeded.set(true));
+        return read.doOnSubscribe(ignored -> succeeded.set(false))
+                .doOnNext(ignored -> succeeded.set(true))
+                .switchIfEmpty(Mono.error(CatchupStopped.INSTANCE));
     }
 
     // Retried, since a catch-up that reads a marker left in place resumes after it, so a failed payload at or below

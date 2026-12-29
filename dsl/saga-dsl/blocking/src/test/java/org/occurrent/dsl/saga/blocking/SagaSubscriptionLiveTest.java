@@ -38,12 +38,19 @@ import org.occurrent.dsl.saga.SagaStateStore;
 import org.occurrent.dsl.saga.SagaStateStoreActivations;
 import org.occurrent.dsl.saga.SagaStateStoreQueries;
 import org.occurrent.dsl.saga.SagaStateStoreSkippedInputs;
+import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import org.occurrent.subscription.CatchupListener;
+import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
+import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
 import org.occurrent.subscription.api.blocking.ReplayAwareSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscribable;
 import org.occurrent.subscription.api.blocking.Subscription;
+import org.occurrent.subscription.blocking.durable.catchup.CatchupSubscriptionModelConfig;
+import org.occurrent.subscription.blocking.durable.catchup.StreamCatchupSubscriptionModel;
+import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
 import org.slf4j.LoggerFactory;
 
 import java.lang.reflect.InvocationTargetException;
@@ -58,6 +65,8 @@ import java.util.function.Consumer;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.occurrent.cloudevents.OccurrentCloudEventExtension.occurrent;
 
 /**
@@ -80,6 +89,7 @@ class SagaSubscriptionLiveTest {
             .idMapper(OrderPlaced::eventId).build();
     private final SagaStateStore<String> store = SagaStateStore.inMemory();
     private final List<SagaSubscription> subscriptionsToClose = new ArrayList<>();
+    private final List<Runnable> modelsToShutDown = new ArrayList<>();
     private final CountDownLatch firstGoLiveReached = new CountDownLatch(1);
     private final CountDownLatch firstProcessDown = new CountDownLatch(1);
     private final CountDownLatch restartedGoLiveReached = new CountDownLatch(1);
@@ -98,6 +108,7 @@ class SagaSubscriptionLiveTest {
         firstProcessDown.countDown();
         restartedGoLiveMayLand.countDown();
         subscriptionsToClose.forEach(SagaSubscription::close);
+        modelsToShutDown.forEach(Runnable::run);
         startPointLog.detachAppender(appender);
         appender.stop();
     }
@@ -208,6 +219,50 @@ class SagaSubscriptionLiveTest {
         }
     }
 
+    @Nested
+    @DisplayName("when the saga starts at now over a stream catch-up subscription model")
+    class When_the_saga_starts_at_now_over_a_stream_catch_up_subscription_model {
+
+        @Test
+        void is_live_without_any_event_written() throws InterruptedException {
+            // Given
+            StreamCatchupSubscriptionModel model = streamCatchupModel();
+
+            // When
+            SagaSubscription subscription = start(model, store, StartAt.now(), CONFIG);
+
+            // Then
+            boolean liveWithinTheWait = subscription.awaitLive(WAIT);
+            assertAll(
+                    () -> assertThat(liveWithinTheWait).as("awaitLive(%s)", WAIT).isTrue(),
+                    () -> assertThat(subscription.isLive()).as("isLive()").isTrue()
+            );
+        }
+    }
+
+    @Nested
+    @DisplayName("when the state store cannot be asked whether it holds instances")
+    class When_the_state_store_cannot_be_asked_whether_it_holds_instances {
+
+        @Test
+        void starts_the_saga() {
+            // When
+            Throwable thrown = catchThrowable(() -> start(new ManualCatchUpModel(), storeWhoseFindByStatusThrows(), CONFIG));
+
+            // Then
+            assertThat(thrown).isNull();
+        }
+
+        @Test
+        void warns_that_it_could_not_check() {
+            // When
+            start(new ManualCatchUpModel(), storeWhoseFindByStatusThrows(), CONFIG);
+
+            // Then
+            assertThat(warnings()).anySatisfy(warning -> assertThat(warning).contains("'" + SAGA_ID + "'", "could not check whether"));
+        }
+    }
+
     // A first run reads its history and dies before its write recording it live reaches the store, and the restarted
     // run reads the history again and holds its own write until restartedGoLiveMayLand opens
     private SagaSubscription restartAfterACrashBeforeGoingLive() throws InterruptedException {
@@ -226,10 +281,39 @@ class SagaSubscriptionLiveTest {
     }
 
     private SagaSubscription start(Subscribable model, SagaStateStore<String> stateStore, SagaRunnerConfig config) {
+        return start(model, stateStore, null, config);
+    }
+
+    private SagaSubscription start(Subscribable model, SagaStateStore<String> stateStore, StartAt startAt, SagaRunnerConfig config) {
         SagaSubscription subscription = SagaRunner.<OrderPlaced, String>agnostic(model, converter).run(SAGA_ID, saga(), stateStore, command -> {
-        }, null, config);
+        }, startAt, config);
         subscriptionsToClose.add(subscription);
         return subscription;
+    }
+
+    private StreamCatchupSubscriptionModel streamCatchupModel() {
+        InMemorySubscriptionModel inMemory = new InMemorySubscriptionModel();
+        InMemoryEventStore eventStore = new InMemoryEventStore(inMemory);
+        StreamCatchupSubscriptionModel model = new StreamCatchupSubscriptionModel(new CheckpointAwareInMemoryModel(inMemory), eventStore, new CatchupSubscriptionModelConfig(100));
+        modelsToShutDown.add(model::shutdown);
+        modelsToShutDown.add(inMemory::shutdown);
+        return model;
+    }
+
+    @SuppressWarnings("unchecked")
+    private SagaStateStore<String> storeWhoseFindByStatusThrows() {
+        return (SagaStateStore<String>) Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class<?>[]{SagaStateStore.class, SagaStateStoreQueries.class, SagaStateStoreActivations.class, SagaStateStoreSkippedInputs.class},
+                (proxy, method, args) -> {
+                    if (method.getName().equals("findByStatus")) {
+                        throw new IllegalStateException("findByStatus is unavailable");
+                    }
+                    try {
+                        return method.invoke(store, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
     }
 
     private static void awaitControl(CountDownLatch latch, String control) throws InterruptedException {
@@ -274,6 +358,64 @@ class SagaSubscriptionLiveTest {
                         throw e.getCause();
                     }
                 });
+    }
+
+    // The in-memory model has no global checkpoint, which a catch-up wrapper requires of the model it wraps
+    private record CheckpointAwareInMemoryModel(InMemorySubscriptionModel delegate) implements CheckpointAwareSubscriptionModel {
+        @Override
+        public Subscription subscribe(String subscriptionId, SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
+            return delegate.subscribe(subscriptionId, filter, startAt, action);
+        }
+
+        @Override
+        public Checkpoint globalCheckpoint() {
+            return new StringBasedCheckpoint("in-memory-global-position");
+        }
+
+        @Override
+        public void stop() {
+            delegate.stop();
+        }
+
+        @Override
+        public void start(boolean resumeSubscriptionsAutomatically) {
+            delegate.start(resumeSubscriptionsAutomatically);
+        }
+
+        @Override
+        public boolean isRunning() {
+            return delegate.isRunning();
+        }
+
+        @Override
+        public boolean isRunning(String subscriptionId) {
+            return delegate.isRunning(subscriptionId);
+        }
+
+        @Override
+        public boolean isPaused(String subscriptionId) {
+            return delegate.isPaused(subscriptionId);
+        }
+
+        @Override
+        public Subscription resumeSubscription(String subscriptionId) {
+            return delegate.resumeSubscription(subscriptionId);
+        }
+
+        @Override
+        public void pauseSubscription(String subscriptionId) {
+            delegate.pauseSubscription(subscriptionId);
+        }
+
+        @Override
+        public void cancelSubscription(String subscriptionId) {
+            delegate.cancelSubscription(subscriptionId);
+        }
+
+        @Override
+        public void shutdown() {
+            delegate.shutdown();
+        }
     }
 
     private static final class ManualCatchUpModel implements Subscribable, ReplayAwareSubscriptions {

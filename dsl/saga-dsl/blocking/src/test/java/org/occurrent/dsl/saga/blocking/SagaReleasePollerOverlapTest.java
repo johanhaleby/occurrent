@@ -273,7 +273,7 @@ class SagaReleasePollerOverlapTest {
         CompletableFuture<ReleaseResult> release = CompletableFuture.supplyAsync(() -> execution.release(ORDER));
         await(dispatchingA);
         List<Object> beforeThePoll = List.copyOf(dispatched);
-        execution.pollTimers();
+        execution.pollReleases();
         List<Object> afterThePoll = List.copyOf(dispatched);
         mayFinishA.countDown();
         ReleaseResult result = release.get(10, TimeUnit.SECONDS);
@@ -299,14 +299,14 @@ class SagaReleasePollerOverlapTest {
         Instant lastWrite = instance().updatedAt();
 
         now.set(lastWrite);
-        execution.pollTimers();
+        execution.pollReleases();
         List<String> afterAPollAtTheLastWrite = instance().state().items();
         now.set(lastWrite.plus(POLL_INTERVAL).minusMillis(1));
-        execution.pollTimers();
+        execution.pollReleases();
         List<String> afterAPollJustInsideTheInterval = instance().state().items();
         boolean stillReleasing = instance().isReleasing();
         now.set(lastWrite.plus(POLL_INTERVAL).plusMillis(1));
-        execution.pollTimers();
+        execution.pollReleases();
 
         assertAll(
                 () -> assertThat(stopped).as("control: the release stopped on 'a'").isEqualTo(ReleaseResult.STILL_RELEASING),
@@ -328,7 +328,7 @@ class SagaReleasePollerOverlapTest {
         Instant lastWrite = instance().updatedAt();
 
         now.set(lastWrite.plus(POLL_INTERVAL));
-        execution.pollTimers();
+        execution.pollReleases();
 
         assertAll(
                 () -> assertThat(instance().status()).as("a poll exactly one interval after the last write").isEqualTo(SagaStatus.ACTIVE),

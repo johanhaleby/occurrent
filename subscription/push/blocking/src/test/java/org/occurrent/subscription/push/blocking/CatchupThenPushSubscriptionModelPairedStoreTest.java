@@ -232,6 +232,42 @@ class CatchupThenPushSubscriptionModelPairedStoreTest {
     }
 
     @Test
+    void a_later_write_returns_while_the_handler_of_a_subscription_made_directly_on_a_paired_feed_is_blocked_and_its_event_follows_once_released() throws Exception {
+        // Given
+        PushSubscriptionModel feed = readyFeed();
+        InMemoryEventStore store = new InMemoryEventStore(feed::accept);
+        paired(store, feed, null);
+        CountDownLatch blockedAtFirstEvent = new CountDownLatch(1);
+        CountDownLatch releaseBlocked = latchReleasedOnTeardown();
+        List<String> handled = new CopyOnWriteArrayList<>();
+        feed.subscribe("direct", e -> {
+            if (e.getId().equals("1")) {
+                blockedAtFirstEvent.countDown();
+                awaitLatch(releaseBlocked);
+            }
+            handled.add(e.getId());
+        }).waitUntilStarted();
+        Thread firstWriter = new Thread(() -> store.write("s1", List.of(cloudEvent("1", "Created"))));
+        firstWriter.setDaemon(true);
+        firstWriter.start();
+        assertThat(blockedAtFirstEvent.await(2, TimeUnit.SECONDS)).as("the blocked handler is inside event 1").isTrue();
+
+        // When
+        FutureTask<Void> secondWrite = new FutureTask<>(() -> store.write("s2", List.of(cloudEvent("2", "Created"))), null);
+        Thread secondWriter = new Thread(secondWrite);
+        secondWriter.setDaemon(true);
+        secondWriter.start();
+        Throwable secondWriteOutcome = catchThrowable(() -> secondWrite.get(2, TimeUnit.SECONDS));
+        List<String> handledWhileBlocked = List.copyOf(handled);
+        releaseBlocked.countDown();
+
+        // Then
+        assertThat(secondWriteOutcome).as("the write of event 2 while the handler is inside event 1").isNull();
+        assertThat(handledWhileBlocked).as("handled while the handler is inside event 1").isEmpty();
+        await().atMost(Duration.ofSeconds(2)).untilAsserted(() -> assertThat(handled).as("handled once released").containsExactly("1", "2"));
+    }
+
+    @Test
     void an_event_written_while_the_model_is_stopped_is_handled_once_it_starts_again() {
         PushSubscriptionModel feed = readyFeed();
         InMemoryEventStore store = new InMemoryEventStore(feed::accept);

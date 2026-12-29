@@ -277,6 +277,9 @@ other sections compile fine and behave differently, so read them first.
 - [A dynamic `StartAt.now()` that the wrapped model refuses fails `waitUntilStarted()` instead of `subscribe(..)`](#a-dynamic-startatnow-that-the-wrapped-model-refuses-fails-waituntilstarted-instead-of-subscribe).
   A refusal of the subscribe, for an unsupported filter for example, no longer throws from `subscribe(..)`. Compiles
   unchanged.
+- [A dynamic start position that throws fails `waitUntilStarted()` instead of the call](#a-dynamic-start-position-that-throws-fails-waituntilstarted-instead-of-the-call).
+  What a `StartAt.dynamic(..)` function throws no longer comes out of `subscribe(..)`, `resumeSubscription(..)` or
+  `start(boolean)` of a `ReactorDurableSubscriptionModel` that drives its subscriptions itself. Compiles unchanged.
 - [A resumed MongoDB subscription waits for the action that ran when it was paused](#a-resumed-mongodb-subscription-waits-for-the-action-that-ran-when-it-was-paused).
   A resumed `NativeMongoSubscriptionModel` or `SpringMongoSubscriptionModel` subscription calls its action only once the
   call from before the pause has returned. Compiles unchanged.
@@ -5208,6 +5211,47 @@ Nothing, unless the action can't take the events after the last stored position 
 often during the replay with `PersistCheckpointDuringCatchupPhase`, or make the action skip an event it has already
 handled.
 
+## A catch-up listener registered while its id runs joins the listeners already told
+
+In 0.34.0 `listenForCatchup(id, listener)` on a replay-aware subscription model replaced any listener already
+registered for `id`, at once. Now a listener registered while `id` runs waits until the next catch-up of `id` starts,
+and from then on it's told as well as the listeners already told. That keeps a saga run refused with
+`DuplicateSubscriptionIdException` from taking the catch-ups of the saga already running, which would then dispatch no
+commands for live events, or dispatch them for its history. See [#2124](https://github.com/johanhaleby/occurrent/issues/2124).
+
+### Who is affected
+
+Code that calls `listenForCatchup` for an id that runs and already has a listener, and code that wraps a replay-aware
+subscription model and forwards `listenForCatchup` to it.
+
+### What changes
+
+* A listener registered while `id` runs hears nothing of a catch-up of `id` that has already started. The next
+  catch-up of `id` that starts, such as the replay of a `start(true)` or a `resumeSubscription(id)`, tells it after
+  the listeners already told, and those are still told.
+* A listener registered while `id` doesn't run, because it was never subscribed or is stopped, paused or cancelled,
+  is told from the next catch-up of `id` instead of the listeners already told, as in 0.34.0. `id` counts as stopped
+  or paused from the moment the stop or the pause takes effect, also while a catch-up of `id` that started before it
+  is still finishing. So code that stops `id`, registers a new listener and starts `id` again doesn't have to remove
+  the old listener. A listener already told that's registered again replaces nothing and is still told.
+* The next subscribe of `id` that the model accepts tells the listeners waiting for it instead of the ones told
+  before, since the subscription those were told about is gone. When no listener waits, that subscribe keeps telling
+  the ones told before, so a listener registered once is still told after a cancel and a new subscribe.
+* Listeners are told in the order they were registered, and a listener registered twice is told once.
+* A listener whose subscribe is refused stays registered until it's removed, and the next catch-up of the id tells
+  it, also when that catch-up is a resume of the subscription that holds the id.
+* `ReplayAwareSubscriptions`, blocking and reactor, has a new `stopListeningForCatchup(id, listener)` that removes a
+  listener, compared by identity. Its default does nothing.
+
+### What to do
+
+* Register a listener before the subscribe it's for. To replace the listener of a subscription, cancel the
+  subscription, register the new listener, and subscribe again.
+* Call `stopListeningForCatchup` as soon as the subscribe you registered a listener for is refused. `SagaRunner` does
+  this for a saga run that's refused or fails before its subscribe returns.
+* A wrapper that forwards `listenForCatchup` forwards `stopListeningForCatchup` too. Otherwise the listener of a
+  subscribe refused through the wrapper stays registered, and the next catch-up of the id tells it.
+
 ## A blocking catch-up's `start(true)` starts the wrapped model with `start(false)`
 
 In 0.34.0 `start(true)` on the blocking `StreamCatchupSubscriptionModel`, `DcbCatchupSubscriptionModel` and
@@ -5529,6 +5573,38 @@ for a checkpoint that a cancel of the id deleted to be written back was handed o
 Handle the refusal where you wait for `waitUntilStarted()`, as 0.34.0 already required for a subscription from the
 subscription-model default. Keep handling `DuplicateSubscriptionIdException` at the call too, since it can come from
 either place.
+
+## A dynamic start position that throws fails `waitUntilStarted()` instead of the call
+
+Where `ReactorDurableSubscriptionModel` drives a subscription itself, over a wrapped model that offers only the plain
+`subscribe(filter, startAt)` primitive, it now asks a `StartAt.dynamic(..)` function on a thread of its own, after
+`subscribe(..)`, `resumeSubscription(..)` or `start(boolean)` has returned. So what the function throws no longer comes
+out of those calls. It fails `waitUntilStarted()` of the subscription, and an `ERROR` is logged. After a subscribe the
+id is free to subscribe again, and after a resume or a start the subscription stays paused and can be resumed again.
+A resume of a subscription whose function has not returned since an earlier start waits for that call to return
+before it asks the function again, so `waitUntilStarted()` stays pending until then. Only the subscription that made
+the call waits for it. After `cancelSubscription(..)`, a new `subscribe(..)` of the same id asks its own function at
+once. `ReactorMongoSubscriptionModel` waits the same way for a subscription with an id. Both models log a `WARN` when a subscription starts to wait, and
+again every 10 seconds while it waits. An id has at most two calls of its function that haven't returned, and the call
+of a cancelled subscription counts until its function returns or throws. A `subscribe(..)` that finds two calls of its id that
+haven't returned starts no thread. `ReactorDurableSubscriptionModel` keeps the subscription and waits, with the same
+`WARN`, until one of those calls returns or throws, and then asks the function, so `waitUntilStarted()` stays pending
+until then. A cancel of the subscription ends the wait. `ReactorMongoSubscriptionModel` fails the start with an
+`IllegalStateException` that names the id, and restarts the subscription after a backoff, as it does when the function
+throws.
+
+### Who is affected
+
+Code that catches what a dynamic start position throws around `subscribe(..)`, `resumeSubscription(..)` or
+`start(boolean)` of such a model. A subscription that the model hands to a wrapped model that manages named
+subscriptions is not affected, since the function is still asked during the call there.
+
+### What to do
+
+Call `waitUntilStarted()` on the subscription and handle the error there, as for a dynamic `StartAt.now()` that the
+wrapped model refuses. After `resumeSubscription(..)` that is the subscription the resume returned, and after
+`start(boolean)` it is the one `subscribe(..)` returned for the id. That one fails with what the function threw, and
+as in 0.34.0 it doesn't complete when `start(boolean)` starts the subscription.
 
 ## A resumed MongoDB subscription waits for the action that ran when it was paused
 
@@ -6643,6 +6719,8 @@ In 0.35.0 the listener gets one commit at a time, in the order the commits were 
 | Made by the listener, on the same store | Calls the listener again before the outer call returns | Returns at once. The listener gets its events after the outer call has returned |
 | One of the two above, with a listener that throws for its events | The write throws | The write returns. The store logs the exception at `ERROR` and goes on with the next commit |
 
+An `InMemorySubscriptionModel` you pass to the store itself, as in `new InMemoryEventStore(model)`, is called while the store commits, on the writing thread and in commit order. Every write to that store returns only once the model has admitted its events, as in 0.34.0, and the writer gets what the model throws. Pausing a subscription after a write returned doesn't keep that write's events from it. Passed as `model::accept`, or inside a lambda, the model is called like any other listener, and a write can return before the model has admitted its events. A subclass that overrides `accept` is called like any other listener too. When the override calls `super.accept` with the list it was given, on the thread the store calls it on, the events go to the subscriptions that weren't paused when the write was committed, so a pause after the write doesn't keep them from a subscription.
+
 `InMemorySubscriptionModel` now runs each subscription's filter on that subscription's own thread, so a filter that blocks holds up only its own subscription. While a subscription holds an event whose action failed, the filter still runs on the events written meanwhile, and only those it accepts wait behind the held event. A filter that keeps throwing is called once less than in 0.34.0, since the writing thread no longer makes the first call.
 
 What to do:
@@ -6650,6 +6728,7 @@ What to do:
 1. Replace a check that expects a handler's effect as soon as a write returns with a wait, for example with Awaitility, when other threads write at the same time or the write comes from a handler.
 2. Look for a handler exception of such a write in the log. The write that made the commit doesn't throw it.
 3. Make a handler that depends on the writing thread, for example through a `ThreadLocal` or a transaction bound to that thread, get what it needs from the event.
+4. Pass an `InMemorySubscriptionModel` to the store itself, not as `model::accept`, so that a pause after a write returned can't take that write's events from a subscription.
 
 ## A blocking catch-up waits for its live feed before it replays
 
@@ -7110,14 +7189,14 @@ Both RabbitMQ sources hand no later delivery from a queue to the model or the fe
 A delivery is held when:
 
 * it fails under `DeliveryFailurePolicy.REDELIVER`
-* parking it under `DeliveryFailurePolicy.PARK` fails and no copy was parked, or RabbitMQ refuses the copy with a negative acknowledgement (nack)
+* parking it under `DeliveryFailurePolicy.PARK` fails and no copy was parked, RabbitMQ refuses the copy with a negative acknowledgement (nack), or the copy was sent and its confirm never came
 * the model or the feed answers `DEFERRED` or `UNAVAILABLE`
 
-The source retries a held delivery on each poll, once per second by default, without a negative acknowledgement, so a local attempt doesn't count toward RabbitMQ's delivery limit. Under `REDELIVER`, and after `DEFERRED` or `UNAVAILABLE`, the retry offers the delivery to the model or the feed again. In 0.34.0 a failed delivery under `REDELIVER` and a `DEFERRED` one went back to the queue on the next poll. A park that fails with an unknown outcome, a publish that timed out say, stops the source, since a retry could park a second copy.
+The source retries a held delivery on each poll, once per second by default, without a negative acknowledgement, so a local attempt doesn't count toward RabbitMQ's delivery limit. Under `REDELIVER`, and after `DEFERRED` or `UNAVAILABLE`, the retry offers the delivery to the model or the feed again. In 0.34.0 a failed delivery under `REDELIVER` and a `DEFERRED` one went back to the queue on the next poll. A park whose confirm never came, because the wait timed out, the channel or the connection shut down, or the send failed, is retried the same way, even though the copy may already be parked. A park that fails in the RabbitMQ client itself after the copy may have been sent, such as a `MetricsCollector` that throws, stops the source, since every retry could park another copy.
 
-When a park leaves no copy, or RabbitMQ refuses the copy with a nack, each retry only publishes to the parking destination again, and the model or the feed doesn't get the delivery. A projection that failed on a temporary error therefore doesn't run again while the source retries the park, even if the error clears, and the delivery and everything behind it wait. Once a park succeeds, the source acknowledges the original without applying it. Restoring the parking route can let the queue continue, but to apply that event you have to replay it from the parking destination, and Occurrent has no tool for that.
+When a park leaves no copy, RabbitMQ refuses the copy with a nack, or the confirm never came, each retry only publishes to the parking destination again, and the model or the feed doesn't get the delivery. A projection that failed on a temporary error therefore doesn't run again while the source retries the park, even if the error clears, and the delivery and everything behind it wait. Once a park succeeds, the source acknowledges the original without applying it. Restoring the parking route can let the queue continue, but to apply that event you have to replay it from the parking destination, and Occurrent has no tool for that.
 
-A publish that was nacked may already have reached some of the bound queues. Deduplicating the parked copies is not enough, because the original can also have been applied, by this source or by another consumer, so a replay is safe only when applying an event twice is safe.
+A publish that was nacked may already have reached some of the bound queues, and one whose confirm never came may already be parked, so once a park succeeds, the parking destination can hold more than one copy of the delivery. Until a park succeeds, the parking destination can still hold copies and the original can remain on the source queue, so a recovery checks both. The original can also have been applied, by this source or by another consumer, so a replay from the parking destination is safe only when applying an event twice is safe.
 
 The source holds a delivery until `localRetryWindow(Duration)` on the builder has passed since it arrived, 15 minutes by default. Then it cancels its consumer, waits until the client reports the cancel, returns the held delivery and every delivery behind it with a negative acknowledgement and requeue, in the order they arrived, and registers a new consumer. That return counts once toward the delivery limit of every delivery it returns.
 

@@ -56,6 +56,7 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -152,6 +153,131 @@ class RabbitMqConfirmPublisherTest {
 
     private interface ChannelReplacement {
         void arrange(Connection connection, Channel replacement) throws IOException;
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("lostConfirms")
+    void publishForParking_returns_a_failure_that_may_be_parked_and_retires_the_channel_when_the_confirm_is_lost(
+            String name, ChannelFailure failure, Class<? extends RuntimeException> expectedCause) throws Exception {
+        // Given
+        Connection connection = mock(Connection.class);
+        Channel channel = mock(Channel.class);
+        Channel replacement = mock(Channel.class);
+        when(connection.openChannel()).thenReturn(Optional.of(channel), Optional.of(replacement));
+        when(channel.isOpen()).thenReturn(true);
+        failure.arrange(channel);
+        var publisher = new RabbitMqConfirmPublisher(connection, Duration.ofSeconds(5));
+        var result = new AtomicReference<Object>();
+
+        // When
+        Throwable thrown = catchThrowable(() ->
+                result.set(publisher.publishForParking("exchange", "routingKey", new BasicProperties(), new byte[0])));
+
+        // Then
+        assertAll(
+                () -> assertThat(thrown).as("thrown, which a source takes as an unknown outcome").isNull(),
+                () -> assertThat(result.get()).as("retryable failure").isNotNull()
+                        .extracting("cause", as(InstanceOfAssertFactories.THROWABLE))
+                        .isInstanceOf(expectedCause),
+                () -> assertThat(result.get()).extracting("mayBeParked").isEqualTo(true),
+                () -> assertThat(result.get()).extracting("nacked").isEqualTo(false),
+                () -> verify(channel).basicPublish(eq("exchange"), eq("routingKey"), eq(true), any(BasicProperties.class), any(byte[].class)),
+                () -> verify(channel, timeout(2000)).close(),
+                () -> verify(connection, times(2)).openChannel(),
+                () -> verify(replacement, never()).close());
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("lostConfirms")
+    void publish_throws_the_cause_of_a_lost_confirm_to_a_sink(
+            String name, ChannelFailure failure, Class<? extends RuntimeException> expectedCause) throws Exception {
+        // Given
+        Connection connection = mock(Connection.class);
+        Channel channel = mock(Channel.class);
+        when(connection.openChannel()).thenReturn(Optional.of(channel), Optional.of(mock(Channel.class)));
+        when(channel.isOpen()).thenReturn(true);
+        failure.arrange(channel);
+        var publisher = new RabbitMqConfirmPublisher(connection, Duration.ofSeconds(5));
+
+        // When
+        Throwable thrown = catchThrowable(() -> publisher.publish("exchange", "routingKey", new BasicProperties(), new byte[0]));
+
+        // Then
+        assertThat(thrown).isExactlyInstanceOf(expectedCause);
+    }
+
+    private static Stream<Arguments> lostConfirms() {
+        return Stream.of(
+                arguments("the confirm wait times out",
+                        (ChannelFailure) channel -> when(channel.waitForConfirms(anyLong())).thenThrow(new TimeoutException("expected, no confirm came")),
+                        RabbitMqPublishTimeoutException.class),
+                arguments("the channel shuts down during the confirm wait",
+                        (ChannelFailure) channel -> when(channel.waitForConfirms(anyLong()))
+                                .thenThrow(new ShutdownSignalException(false, false, null, channel)),
+                        RabbitMqPublishException.class),
+                arguments("the connection shuts down during the send",
+                        (ChannelFailure) channel -> doThrow(new ShutdownSignalException(true, false, null, channel))
+                                .when(channel).basicPublish(any(), any(), anyBoolean(), any(), any(byte[].class)),
+                        RabbitMqPublishException.class),
+                arguments("the send fails with an IOException",
+                        (ChannelFailure) channel -> doThrow(new IOException("expected, the socket write failed"))
+                                .when(channel).basicPublish(any(), any(), anyBoolean(), any(), any(byte[].class)),
+                        RabbitMqPublishException.class));
+    }
+
+    private interface ChannelFailure {
+        void arrange(Channel channel) throws Exception;
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("clientSideSendFailures")
+    void publishForParking_rethrows_what_the_client_throws_on_its_own_side_of_the_send_and_retires_the_channel(
+            String name, Throwable clientFailure) throws Exception {
+        // Given
+        Connection connection = mock(Connection.class);
+        Channel channel = mock(Channel.class);
+        when(connection.openChannel()).thenReturn(Optional.of(channel), Optional.of(mock(Channel.class)));
+        when(channel.isOpen()).thenReturn(true);
+        doThrow(clientFailure).when(channel).basicPublish(any(), any(), anyBoolean(), any(), any(byte[].class));
+        var publisher = new RabbitMqConfirmPublisher(connection, Duration.ofSeconds(5));
+
+        // When
+        Throwable thrown = catchThrowable(() -> publisher.publishForParking("exchange", "routingKey", new BasicProperties(), new byte[0]));
+
+        // Then
+        assertAll(
+                () -> assertThat(thrown).isSameAs(clientFailure),
+                () -> verify(channel, timeout(2000)).close(),
+                () -> verify(connection, times(2)).openChannel());
+    }
+
+    private static Stream<Arguments> clientSideSendFailures() {
+        return Stream.of(
+                arguments("a metrics hook throws a RuntimeException", new IllegalStateException("expected, a MetricsCollector hook threw")),
+                arguments("a metrics hook throws an Error", new Error("expected, a MetricsCollector hook threw")));
+    }
+
+    @Test
+    void throws_RabbitMqPublishException_from_publishForParking_when_interrupted_waiting_for_the_confirm() throws Exception {
+        // Given
+        Connection connection = mock(Connection.class);
+        Channel channel = mock(Channel.class);
+        when(connection.openChannel()).thenReturn(Optional.of(channel), Optional.of(mock(Channel.class)));
+        when(channel.isOpen()).thenReturn(true);
+        when(channel.waitForConfirms(anyLong())).thenThrow(new InterruptedException("expected, the source is closing"));
+        var publisher = new RabbitMqConfirmPublisher(connection, Duration.ofSeconds(5));
+
+        // When
+        Throwable thrown = catchThrowable(() -> publisher.publishForParking("exchange", "routingKey", new BasicProperties(), new byte[0]));
+        boolean interruptRestored = Thread.interrupted();
+
+        // Then
+        assertAll(
+                () -> assertThat(thrown).isExactlyInstanceOf(RabbitMqPublishException.class)
+                        .hasMessageContaining("Interrupted while waiting")
+                        .hasCauseInstanceOf(InterruptedException.class),
+                () -> assertThat(interruptRestored).as("interrupt status set again").isTrue(),
+                () -> verify(channel, timeout(2000)).close());
     }
 
     @ParameterizedTest
