@@ -1000,15 +1000,12 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     // Answers whether a listener heard the start.
     private boolean announceCatchupStart(String subscriptionId, Sinks.One<Boolean> replayDone) {
         return inListenerTurn(subscriptionId, () -> {
-            CatchupStart start = startCatchup(subscriptionId, replayDone);
-            if (start == null) {
-                return false;
-            }
-            UnfinishedEpisode unfinished = start.unfinished();
+            UnfinishedEpisode unfinished = takeUnfinishedEpisodeOfOwner(subscriptionId, replayDone);
             if (unfinished != null) {
                 unfinished.tell();
             }
-            CatchupListener startListener = start.listener();
+            // Looked up after the historyRead above returns, so a listener that unregistered inside it hears no start
+            CatchupListener startListener = startCatchup(subscriptionId, replayDone);
             if (startListener == null) {
                 return false;
             }
@@ -1017,14 +1014,21 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         });
     }
 
-    // Null when the attempt no longer owns the id
-    private synchronized @Nullable CatchupStart startCatchup(String subscriptionId, Sinks.One<Boolean> replayDone) {
+    // Null when the attempt no longer owns the id or no episode is unfinished. A listener that the catchupStarting in
+    // startCatchup stops telling doesn't get this historyRead. One that fails it still hears the catchupStarted and the
+    // historyRead of the new episode.
+    private synchronized @Nullable UnfinishedEpisode takeUnfinishedEpisodeOfOwner(String subscriptionId, Sinks.One<Boolean> replayDone) {
         if (catchupOwners.get(subscriptionId) != replayDone) {
             return null;
         }
-        // A listener that the catchupStarting below stops telling doesn't get this historyRead. One that fails it still
-        // hears the catchupStarted and the historyRead of the new episode.
-        UnfinishedEpisode unfinished = takeUnfinishedEpisode(subscriptionId, catchupListeners.getUnlessReplaced(subscriptionId), null);
+        return takeUnfinishedEpisode(subscriptionId, catchupListeners.getUnlessReplaced(subscriptionId), null);
+    }
+
+    // Null when the attempt no longer owns the id or no listener is registered
+    private synchronized @Nullable CatchupListener startCatchup(String subscriptionId, Sinks.One<Boolean> replayDone) {
+        if (catchupOwners.get(subscriptionId) != replayDone) {
+            return null;
+        }
         // After the unfinished episode is taken, so a listener told from this catch-up on isn't told the end of a
         // history read whose start it never heard
         catchupListeners.catchupStarting(subscriptionId);
@@ -1032,7 +1036,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         if (startListener != null) {
             episodesReadingHistory.put(subscriptionId, replayDone);
         }
-        return new CatchupStart(unfinished, startListener);
+        return startListener;
     }
 
     // The same owner check as announceCatchupStart, so an attempt that has lost the id cannot end the episode of the
@@ -1110,9 +1114,6 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         private boolean leave() {
             return --calls == 0;
         }
-    }
-
-    private record CatchupStart(@Nullable UnfinishedEpisode unfinished, @Nullable CatchupListener listener) {
     }
 
     // A historyRead failure of failureLogged is logged and the catch-up goes on, and one of failureThrown stops the

@@ -32,6 +32,7 @@ import java.net.URI;
 import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -92,6 +93,42 @@ class CatchupThenPushSubscriptionModelHeldCatchupListenerDoesNotBlockOtherSubscr
             releaseLastEvent.countDown();
             releaseHistoryRead.countDown();
             pauseNext.join(TIMEOUT.toMillis());
+            model.shutdown();
+        }
+    }
+
+    @Test
+    void a_listener_that_unregisters_itself_in_the_history_read_of_an_unfinished_catch_up_hears_no_start_for_the_next_one() throws Exception {
+        CatchupThenPushSubscriptionModel model = new CatchupThenPushSubscriptionModel(reader(), ReadyFeeds.pushModel(), new InMemoryCheckpointStorage());
+        AtomicInteger catchupsStarted = new AtomicInteger();
+        AtomicInteger historiesRead = new AtomicInteger();
+        CountDownLatch firstReachedHistory = new CountDownLatch(1);
+        CountDownLatch nextReceivedItsEvent = new CountDownLatch(1);
+        model.listenForCatchup("rebuilt", new CatchupListener() {
+            @Override
+            public void catchupStarted(Object episode) {
+                catchupsStarted.incrementAndGet();
+            }
+
+            @Override
+            public void historyRead(Object episode) {
+                historiesRead.incrementAndGet();
+                model.stopListeningForCatchup("rebuilt", this);
+            }
+        });
+        try {
+            // A handler that never completes keeps the first catch-up from reaching the end of its history
+            model.subscribe("rebuilt", null, StartAt.subscriptionModelDefault(), ce -> Mono.<Void>never()
+                    .doOnSubscribe(__ -> firstReachedHistory.countDown()));
+            assertThat(firstReachedHistory.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)).as("the first catch-up is reading its history").isTrue();
+            model.cancelSubscription("rebuilt").block(TIMEOUT);
+
+            model.subscribe("rebuilt", null, StartAt.subscriptionModelDefault(), ce -> Mono.fromRunnable(nextReceivedItsEvent::countDown));
+            assertThat(nextReceivedItsEvent.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)).as("the next catch-up replays its event").isTrue();
+
+            assertThat(catchupsStarted).as("catchupStarted calls").hasValue(1);
+            assertThat(historiesRead).as("historyRead calls").hasValue(1);
+        } finally {
             model.shutdown();
         }
     }
