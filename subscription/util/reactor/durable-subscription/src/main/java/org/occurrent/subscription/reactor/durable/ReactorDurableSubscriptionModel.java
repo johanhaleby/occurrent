@@ -343,6 +343,13 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
         thread.setDaemon(true);
         thread.start();
     });
+    // A new daemon thread for each signal moved off the thread that emits it. A caller that blocks on a worker of
+    // boundedElastic could hold the worker that signal is queued on, and the signal would never arrive.
+    private static final Scheduler APART_FROM_THE_EMITTING_THREAD = Schedulers.fromExecutor(task -> {
+        Thread thread = new Thread(task, "occurrent-reactor-durable-signal");
+        thread.setDaemon(true);
+        thread.start();
+    });
 
     private final CheckpointAwareSubscriptionModel subscription;
     private final CheckpointStorage storage;
@@ -2669,10 +2676,10 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
 
     // A shutdown ends waitUntilStarted() of a subscription that had not started by then. One that started, or that was
     // refused, keeps that outcome, since what it already signalled comes first.
-    // The shutdown is heard on boundedElastic, since the thread that calls shutdown() still has to end the wait of an
-    // earlier cancel of the id for its delete decision, and an error callback that waits for that cancel would hold it
+    // The shutdown is heard on a thread of its own, since the thread that calls shutdown() still has to end the wait of
+    // an earlier cancel of the id for its delete decision, and an error callback that waits for that cancel would hold it
     private Mono<Void> untilStartedOrShutDown(Mono<Void> started) {
-        return Mono.firstWithSignal(started, shutDown.asMono().publishOn(Schedulers.boundedElastic()).then(Mono.error(SubscriptionModelShutdownException::new)));
+        return Mono.firstWithSignal(started, shutDown.asMono().publishOn(APART_FROM_THE_EMITTING_THREAD).then(Mono.error(SubscriptionModelShutdownException::new)));
     }
 
     // Reads events from the wrapped model's cold primitive, applies the action, then persists the position after each
@@ -3840,8 +3847,9 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
      * cancel of the id runs only once the write back answers, so that cancel's {@code Mono} does not complete until
      * then or until the model is shut down.
      * <p>
-     * The returned {@code Mono} is cached, and its subscribers are told that it ended on a Reactor {@code boundedElastic}
-     * thread, so a callback of it can wait for {@link Subscription#waitUntilStarted()} of the same id to fail. Each
+     * The returned {@code Mono} is cached, and each subscriber is told that it ended on a new daemon thread named
+     * {@code occurrent-reactor-durable-signal}, so a callback of it can wait for {@link Subscription#waitUntilStarted()}
+     * of the same id to fail, and a caller that blocks on it from a Reactor {@code boundedElastic} thread gets its answer. Each
      * failed try of the delete is also logged as a warning, whether or not anything subscribes to the {@code Mono}.
      * <p>
      * When a shutdown stopped the tries, the subscription stays cancelled and the checkpoint stays stored, so call this
@@ -3952,10 +3960,10 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
     }
 
     // A cancel can end on a thread that gives a delete back or runs one, and that thread may still owe a waiter of the
-    // id its start failure. Heard on boundedElastic, so a callback of the cancel that waits for that failure does not
-    // hold the thread that tells it
+    // id its start failure. Heard on a thread of its own, so a callback of the cancel that waits for that failure does
+    // not hold the thread that tells it
     private static Mono<Void> completedApart(Mono<Void> cancelled) {
-        return cancelled.publishOn(Schedulers.boundedElastic());
+        return cancelled.publishOn(APART_FROM_THE_EMITTING_THREAD);
     }
 
     // Started by startDelete rather than by whoever subscribes to the result, so the delete runs even when nobody waits
