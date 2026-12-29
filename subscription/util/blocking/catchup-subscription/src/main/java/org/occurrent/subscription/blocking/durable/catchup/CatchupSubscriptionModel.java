@@ -45,6 +45,7 @@ import java.util.Optional;
 import java.util.StringJoiner;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -750,23 +751,25 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
     // Reads no storage, see AbstractCatchupSubscriptionModel.ResumeRead
     private @Nullable Subscription resumeAlone(String subscriptionId, AbstractCatchupSubscriptionModel.ResumeRead read) {
         anyCatchupModel().refuseWhileAStartOwesTheResume(subscriptionId);
-        return resumeAlone(subscriptionId, read, true, null, null);
+        return resumeAlone(subscriptionId, read, true, null, null, null);
     }
 
     private @Nullable Subscription resumeFromStart(String subscriptionId, AbstractCatchupSubscriptionModel.ResumeRead read, boolean mayStart,
                                                    AbstractCatchupSubscriptionModel.@Nullable OwedResume owed,
-                                                   Map<AbstractCatchupSubscriptionModel, Long> pausesAsTheStartBegan) {
-        return resumeAlone(subscriptionId, read, mayStart, owed, pausesAsTheStartBegan);
+                                                   Map<AbstractCatchupSubscriptionModel, Long> pausesAsTheStartBegan,
+                                                   @Nullable BooleanSupplier registrationKept) {
+        return resumeAlone(subscriptionId, read, mayStart, owed, pausesAsTheStartBegan, registrationKept);
     }
 
     // With mayStart false a stopped child stays stopped, so a replay this starts parks itself. With owed set, see
     // AbstractCatchupSubscriptionModel.ResumeAlone. Changes nothing when, by the time it holds the claim, a shutdown() is
     // under way or has begun since this resume began, since the wait for the claim counts as a wait for one subscription,
     // and a shutdown() can shut the delegate down meanwhile without the lock. pausesAsTheStartBegan is null unless a
-    // start(..) resumes
+    // start(..) resumes. A registrationKept that answers false under the claim changes nothing either
     private @Nullable Subscription resumeAlone(String subscriptionId, AbstractCatchupSubscriptionModel.ResumeRead read, boolean mayStart,
                                                AbstractCatchupSubscriptionModel.@Nullable OwedResume owed,
-                                               @Nullable Map<AbstractCatchupSubscriptionModel, Long> pausesAsTheStartBegan) {
+                                               @Nullable Map<AbstractCatchupSubscriptionModel, Long> pausesAsTheStartBegan,
+                                               @Nullable BooleanSupplier registrationKept) {
         boolean fromStart = pausesAsTheStartBegan != null;
         if (owed != null && !owed.stillOwed(anyCatchupModel())) {
             return null;
@@ -792,6 +795,7 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
                     () -> !startedSoFar && startsAsTheResumeGivesUp(subscriptionId, mayStart, shutdownsBegunBefore) ? AbstractCatchupSubscriptionModel.STARTED_BUT_NOT_RESUMED : whatChanged)) {
                 // Asked again under the claim, which a pause or a cancel that takes the resume off holds
                 if (anyCatchupModel().shutDownSince(this, shutdownsBegunBefore) || owed != null && !owed.stillOwed(anyCatchupModel())
+                        || registrationKept != null && !registrationKept.getAsBoolean()
                         || pausesAsTheStartBegan != null && AbstractCatchupSubscriptionModel.pausedSinceTheStartBegan(pausesAsTheStartBegan, subscriptionId)) {
                     return null;
                 }
