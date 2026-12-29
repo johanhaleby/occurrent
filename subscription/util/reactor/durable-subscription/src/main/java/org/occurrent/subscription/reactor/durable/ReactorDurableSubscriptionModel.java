@@ -48,6 +48,7 @@ import org.slf4j.LoggerFactory;
 import reactor.core.Disposable;
 import reactor.core.Disposables;
 import reactor.core.Exceptions;
+import reactor.core.Scannable;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
@@ -2566,29 +2567,35 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
                             retire(subscriptionId, internalSubscription);
                             if (dropped) {
                                 endPresentRead(internalSubscription);
+                                // A generation that a pause put aside first keeps what it took over, for the resume.
+                                // Given back before the waiter is told, since a failure callback that waits for a
+                                // cancel of the id would otherwise hold the thread that gives the cancel's delete back.
+                                if (!startedOrEnded(internalSubscription)) {
+                                    giveBackUnlessWritten(subscriptionId, internalSubscription);
+                                }
                             }
                             // Told after the id is removed, as a start position that throws is, since a waiter told on
                             // this thread can subscribe the id again before the failure returns
-                            boolean endedBeforeItStarted = endBeforeItStarted(internalSubscription, throwable);
-                            // A generation that a pause put aside first keeps what it took over, for the resume
-                            if (endedBeforeItStarted && dropped) {
-                                giveBackUnlessWritten(subscriptionId, internalSubscription);
-                            }
+                            endBeforeItStarted(internalSubscription, throwable);
                         });
         return handle;
     }
 
     // Fails the generation's own handle with throwable, and the handle of the call that began its run when that one
     // still waits, which is the only handle there is for a generation a start of this model began. A generation that
-    // had already started keeps that outcome, and so does the handle of its run. Answers whether the generation ended
-    // here, which only one that never subscribed to the feed and was not ended before does, since subscribing
-    // completes the signal.
-    private static boolean endBeforeItStarted(InternalSubscription generation, Throwable throwable) {
+    // had already started keeps that outcome, and so does the handle of its run.
+    private static void endBeforeItStarted(InternalSubscription generation, Throwable throwable) {
         boolean ended = generation.signal.tryEmitError(throwable).isSuccess();
         if (ended && generation.heldSignal != generation.signal) {
             generation.heldSignal.tryEmitError(throwable);
         }
-        return ended;
+    }
+
+    // Whether the generation subscribed to the feed or was ended already, since subscribing completes the signal. Only
+    // the call that took the generation out of runningSubscriptions ends it, and subscribing comes before the feed can
+    // fail, so nothing changes the answer for that call.
+    private static boolean startedOrEnded(InternalSubscription generation) {
+        return Boolean.TRUE.equals(generation.signal.scan(Scannable.Attr.TERMINATED));
     }
 
     // Gives back the deletes of the id that a generation which ended before it started took over, and those the
