@@ -114,8 +114,9 @@ class StreamCatchupStartDoesNotHoldAPausedSubscriptionBehindAnotherSubscriptions
     }
 
     private boolean startAndWriteAnEvent() throws InterruptedException {
-        hooked.beforeResume = () -> {
-            if (hooked.resumed.contains(PAUSED)) {
+        // After the resume, since the in-memory model gives a subscription that is still paused no event
+        hooked.afterResume = id -> {
+            if (PAUSED.equals(id)) {
                 pausedTakenBackByTheLiveDelegate.countDown();
             }
         };

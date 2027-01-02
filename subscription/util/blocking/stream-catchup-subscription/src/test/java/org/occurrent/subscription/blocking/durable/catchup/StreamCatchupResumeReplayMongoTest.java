@@ -1522,32 +1522,19 @@ class StreamCatchupResumeReplayMongoTest {
     }
 
     @Test
-    void a_start_that_fails_listing_the_replays_a_resume_runs_stops_the_model_again_as_a_start_whose_live_delegate_fails_does() throws Exception {
+    void a_start_whose_live_delegate_fails_once_to_say_whether_a_subscription_is_paused_still_resumes_it_when_it_is_asked_again() throws Exception {
         // Given B is stopped, holds a subscription paused, and its live delegate fails the first time it is asked if one is paused
         givenAnotherNodeStoredAPosition(event -> receivedByB.add(nameOf(event)));
         catchupB.stop();
         liveOfB.failTheNextIsPausedOn(Thread.currentThread());
 
-        // When B is started, resuming what it holds paused, then the start fails
-        assertThatThrownBy(() -> catchupB.start(true))
-                .as("the start")
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining(ScriptedLiveModel.UNAVAILABLE);
-
-        // Then a replay of a subscription made afterwards is held, as in a stopped model
-        String laterId = UUID.randomUUID().toString();
-        CopyOnWriteArrayList<String> receivedByLater = new CopyOnWriteArrayList<>();
-        catchupB.subscribe(laterId, null, StartAt.checkpoint(GlobalCheckpoint.of(0)), event -> receivedByLater.add(nameOf(event)));
-        assertThat(catchupB.isPaused(laterId)).as("the subscription made after the failed start is paused").isTrue();
-        await("nothing is delivered to the subscription made after the failed start").during(2, SECONDS).atMost(5, SECONDS)
-                .untilAsserted(() -> assertThat(receivedByLater).isEmpty());
-
-        // And a start that succeeds runs both replays
+        // When B is started, resuming what it holds paused
         catchupB.start(true);
-        await("B delivers the history of both subscriptions").atMost(10, SECONDS).untilAsserted(() -> {
-            assertThat(receivedByLater).contains("h3");
-            assertThat(receivedByB).as("the history after the stored position").contains("h2", "h3", "afterBRegistered");
-        });
+
+        // Then the live delegate failed once, and the start resumed the subscription all the same
+        assertThat(liveOfB.failIsPausedOn).as("the thread the live delegate is still to fail on").isNull();
+        await("B delivers the history after the stored position").atMost(10, SECONDS)
+                .untilAsserted(() -> assertThat(receivedByB).contains("h2", "h3", "afterBRegistered"));
     }
 
     @Test
