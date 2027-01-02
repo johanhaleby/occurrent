@@ -274,6 +274,7 @@ class CatchupProjectionFeedResumePositionTest {
     void a_failed_catch_up_forgets_the_marker_its_own_read_found_when_another_catch_up_on_the_feed_read_a_foreign_checkpoint_while_it_forgot() throws Exception {
         log.append("1", "2");
         AtomicInteger reads = new AtomicInteger();
+        CountDownLatch thirdReadStarted = new CountDownLatch(1);
         CompletableFuture<Void> releaseThirdRead = new CompletableFuture<>();
         CountDownLatch firstDeleteApplied = new CountDownLatch(1);
         CompletableFuture<Void> releaseFirstDelete = new CompletableFuture<>();
@@ -283,7 +284,13 @@ class CatchupProjectionFeedResumePositionTest {
         InMemoryCheckpointStorage ordered = new InMemoryCheckpointStorage() {
             @Override
             public Mono<Checkpoint> read(String subscriptionId) {
-                return reads.incrementAndGet() == 3 ? Mono.fromFuture(releaseThirdRead).then(Mono.defer(() -> super.read(subscriptionId))) : super.read(subscriptionId);
+                if (reads.incrementAndGet() != 3) {
+                    return super.read(subscriptionId);
+                }
+                return Mono.defer(() -> {
+                    thirdReadStarted.countDown();
+                    return Mono.fromFuture(releaseThirdRead).then(Mono.defer(() -> super.read(subscriptionId)));
+                });
             }
 
             @Override
@@ -305,6 +312,9 @@ class CatchupProjectionFeedResumePositionTest {
         CatchupProjectionFeed<Counted> feed = ReadyFeeds.create("counter", fold, Filter.all(), log, converter, Counted::eventId, ordered);
         // Reads no marker, stores one and goes live, so it is the catch-up that delivers live when the next one fails.
         feed.catchUp().block(TIMEOUT);
+        // Its catchUp() can complete just before it starts to deliver live, and only a catch-up that delivers live has
+        // its marker forgotten when another one fails. A live event is folded once it has started.
+        feed.acceptAndWait(new Counted("live")).block(TIMEOUT);
         log.append("3");
 
         // Reads that marker and holds in the fold of 3.
@@ -312,6 +322,9 @@ class CatchupProjectionFeedResumePositionTest {
         assertThat(foldingThree.await(5, TimeUnit.SECONDS)).as("the second catch-up is folding 3").isTrue();
         // Asked before the first one fails, so it is let in, but its read has not answered yet.
         CompletableFuture<Void> reading = feed.catchUp().toFuture();
+        // A marker read waits for the deletes queued before it. Without this wait the delete below can be queued first,
+        // and the third catch-up then waits for the delete the test holds until that catch-up has failed.
+        assertThat(thirdReadStarted.await(5, TimeUnit.SECONDS)).as("the third catch-up is reading the marker").isTrue();
 
         failTheFold.complete(null);
         assertThat(firstDeleteApplied.await(5, TimeUnit.SECONDS)).as("the failing catch-up has deleted the marker it read").isTrue();
