@@ -37,7 +37,8 @@ import java.util.function.Consumer;
  * A live delegate over the in-memory model that runs a hook of the test before each of its {@code start(..)},
  * {@code stop()}, {@code shutdown()}, {@code cancelSubscription(id)}, {@code pauseSubscription(id)} and {@code resumeSubscription(id)}, and counts them, so a test can hold, fail or look at a call from inside it. It
  * records each id passed to {@code resumeSubscription(..)}. It also runs a hook before each {@code isPaused(id)}, which
- * it doesn't count, and a hook on each side of the delegate's {@code subscribe(..)}.
+ * it doesn't count, and a hook on each side of the delegate's {@code subscribe(..)} and
+ * {@code resumeSubscription(..)}.
  */
 class HookedSubscriptionModel implements CheckpointAwareSubscriptionModel {
     private final InMemorySubscriptionModel delegate;
@@ -52,6 +53,8 @@ class HookedSubscriptionModel implements CheckpointAwareSubscriptionModel {
     volatile Runnable beforeShutdown = () -> {
     };
     volatile Runnable beforeResume = () -> {
+    };
+    volatile Consumer<String> afterResume = id -> {
     };
     volatile Consumer<String> beforeSubscribe = id -> {
     };
@@ -129,7 +132,9 @@ class HookedSubscriptionModel implements CheckpointAwareSubscriptionModel {
     public Subscription resumeSubscription(String subscriptionId) {
         resumed.add(subscriptionId);
         beforeResume.run();
-        return delegate.resumeSubscription(subscriptionId);
+        Subscription subscription = delegate.resumeSubscription(subscriptionId);
+        afterResume.accept(subscriptionId);
+        return subscription;
     }
 
     @Override
