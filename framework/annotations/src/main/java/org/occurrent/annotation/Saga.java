@@ -255,7 +255,9 @@ public @interface Saga {
      * {@code DcbCatchupSubscriptionModel} and {@code CatchupSubscriptionModel}.
      * <p>
      * A saga paused in the middle of that history and resumed at {@code StartAt.now()} is live from the resume, and every
-     * event it receives after that runs with its effects. The rest of the history is never applied.
+     * event it receives after that runs with its effects. The resume
+     * skips the rest of the history, and a start from the stored position doesn't read it either. A later start from the
+     * beginning reads it again, and then applies each event the saga hasn't applied yet with its effects.
      * <p>
      * A rebuild under it needs every writer of the events the saga handles stopped from when the old id stops until
      * {@code isLive()} on the new id's {@code SagaSubscription} bean returns {@code true}. An event written in between
