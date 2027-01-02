@@ -47,6 +47,7 @@ import reactor.core.publisher.Flux;
 import reactor.core.publisher.Hooks;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
+import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
 
 import java.lang.reflect.Field;
@@ -61,6 +62,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -200,6 +202,42 @@ class ReactorDurableSubscriptionModelCancelCompletionTest {
         assertThat(cancelled.isDone()).as("cancel reported as complete while the wrapped model is still cancelling").isFalse();
         wrappedCancel.tryEmitEmpty();
         await().atMost(TIMEOUT).untilAsserted(() -> assertThat(cancelled).isCompleted());
+    }
+
+    @Test
+    void completes_for_a_caller_that_blocks_on_the_only_bounded_elastic_worker() {
+        Schedulers.setFactory(new Schedulers.Factory() {
+            @Override
+            public Scheduler newBoundedElastic(int threadCap, int queuedTaskCap, ThreadFactory threadFactory, int ttlSeconds) {
+                return Schedulers.Factory.super.newBoundedElastic(1, queuedTaskCap, threadFactory, ttlSeconds);
+            }
+        });
+        try {
+            // Given
+            InMemoryCheckpointStorage storage = new InMemoryCheckpointStorage();
+            ReactorDurableSubscriptionModel model = new ReactorDurableSubscriptionModel(new RecordingSubscriptionModel(WHERE_THE_FEED_IS_NOW), storage);
+            runningFromAStoredPosition(model, storage);
+            CompletableFuture<Void> cancelled = new CompletableFuture<>();
+
+            // When
+            Schedulers.boundedElastic().schedule(() -> {
+                try {
+                    model.cancelSubscription(SUBSCRIPTION_ID).block();
+                    cancelled.complete(null);
+                } catch (Throwable t) {
+                    cancelled.completeExceptionally(t);
+                }
+            });
+
+            // Then
+            assertThat(cancelled)
+                    .as("cancel awaited with block() on the only boundedElastic worker")
+                    .succeedsWithin(TIMEOUT);
+            assertThat(hasPosition(storage)).as("position in storage once the cancel has completed").isFalse();
+        } finally {
+            // Shuts down the one-worker pool, which interrupts a worker still blocked in the cancel
+            Schedulers.resetFactory();
+        }
     }
 
     /**
