@@ -73,6 +73,7 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -334,22 +335,29 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
     // running, however long it takes.
     private static final Duration STILL_WAITING_FOR_A_POSITION_READ_EVERY = Duration.ofSeconds(10);
     private static final int START_POSITION_CALLS_PER_ID = 2;
-    // A new daemon thread for each dynamic start position asked, so a function that blocks holds up no other, however
-    // many block. A shared pool such as boundedElastic would queue later answers behind them once its cap is reached. A
-    // subscribe has at most one such call at a time, see startPositionCalls, and an id at most
-    // START_POSITION_CALLS_PER_ID, see outstandingStartPositionCalls.
-    private static final Scheduler DYNAMIC_START_POSITIONS = Schedulers.fromExecutor(task -> {
-        Thread thread = new Thread(task, "occurrent-reactor-durable-dynamic-start-position");
-        thread.setDaemon(true);
-        thread.start();
-    });
-    // A new daemon thread for each signal moved off the thread that emits it. A caller that blocks on a worker of
-    // boundedElastic could hold the worker that signal is queued on, and the signal would never arrive.
-    private static final Scheduler APART_FROM_THE_EMITTING_THREAD = Schedulers.fromExecutor(task -> {
-        Thread thread = new Thread(task, "occurrent-reactor-durable-signal");
-        thread.setDaemon(true);
-        thread.start();
-    });
+    // A new thread for each dynamic start position asked, so a function that blocks holds up no other, however many
+    // block. Java 24 and later use a virtual thread, since platform threads could run into the thread limit of the
+    // process. Java 21 to 23 use a platform daemon thread, since a virtual thread that blocks inside synchronized keeps
+    // its carrier thread there, and a few such functions would stall all other virtual threads. A shared pool such as
+    // boundedElastic would queue later answers once its cap is reached. A subscribe has at most one such call at a time,
+    // see startPositionCalls, and an id at most START_POSITION_CALLS_PER_ID, see outstandingStartPositionCalls.
+    private static final Scheduler DYNAMIC_START_POSITIONS = threadPerTask("occurrent-reactor-durable-dynamic-start-position");
+    // A new thread for each outcome of waitUntilStarted(), so a callback chained on it that blocks holds up no other
+    // callback and no work of this model, however many block. Java 24 and later use a virtual thread, since platform
+    // threads could run into the thread limit of the process. Java 21 to 23 use a platform daemon thread, since a virtual
+    // thread that blocks inside synchronized keeps its carrier thread there. On boundedElastic the callbacks would take
+    // the workers that release events held while paused and read the generation a save needs.
+    private static final Scheduler HANDLE_OUTCOMES = threadPerTask("occurrent-reactor-durable-handle-outcome");
+    // A new thread for each subscriber told that a cancel has ended, so a callback that waits for waitUntilStarted() of
+    // the id doesn't hold the thread that still has to fail it, see completedApart. Virtual or platform for the reasons
+    // above. On boundedElastic a caller that blocks on the cancel could hold the worker its completion is queued on.
+    private static final Scheduler CANCEL_OUTCOMES = threadPerTask("occurrent-reactor-durable-cancel-outcome");
+
+    private static Scheduler threadPerTask(String threadName) {
+        Thread.Builder builder = Runtime.version().feature() >= 24 ? Thread.ofVirtual() : Thread.ofPlatform().daemon();
+        ThreadFactory threads = builder.name(threadName + "-", 0).factory();
+        return Schedulers.fromExecutor(task -> threads.newThread(task).start());
+    }
 
     private final CheckpointAwareSubscriptionModel subscription;
     private final CheckpointStorage storage;
@@ -2515,6 +2523,7 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
             return handle;
         }
         Sinks.Empty<Void> startedSink = internalSubscription.signal;
+        Sinks.Empty<Void> heldSignal = internalSubscription.heldSignal;
         AtomicReference<StartAt> currentStartAt = internalSubscription.currentStartAt;
         @Nullable SubscriptionFilter filter = internalSubscription.filter;
         Function<CloudEvent, Mono<Void>> action = internalSubscription.action;
@@ -2540,12 +2549,12 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
         resolvedStartAt
                 .flatMapMany(resolved -> {
                     currentStartAt.set(resolved);
-                    return source(subscriptionId, filter, resolved, action, currentStartAt, true, writer, startedSink);
+                    return source(subscriptionId, filter, resolved, action, currentStartAt, true, writer, startedSink, heldSignal);
                 })
                 // An empty resolveStartAt means a dynamic StartAt opted out of starting (its function returned null),
                 // so read from the original StartAt without durable position handling, mirroring the blocking model's
                 // "delegate to the wrapped model" branch.
-                .switchIfEmpty(Flux.defer(() -> source(subscriptionId, filter, currentStartAt.get(), action, currentStartAt, false, writer, startedSink)))
+                .switchIfEmpty(Flux.defer(() -> source(subscriptionId, filter, currentStartAt.get(), action, currentStartAt, false, writer, startedSink, heldSignal)))
                 // Last, so a pause, cancel or shutdown that disposed the subscription before this subscribe cancels it
                 // before anything is requested, and one that comes after cancels it through the same swap
                 .doOnSubscribe(subscription -> internalSubscription.disposable.update(subscription::cancel))
@@ -2575,14 +2584,14 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
                             if (dropped) {
                                 endPresentRead(internalSubscription);
                                 // A generation that a pause put aside first keeps what it took over, for the resume.
-                                // Given back before the waiter is told, since a failure callback that waits for a
-                                // cancel of the id would otherwise hold the thread that gives the cancel's delete back.
+                                // Given back before the waiter is told, so the cancel whose delete this is ends
+                                // whatever a callback of the waiter does
                                 if (!startedOrEnded(internalSubscription)) {
                                     giveBackUnlessWritten(subscriptionId, internalSubscription);
                                 }
                             }
-                            // Told after the id is removed, as a start position that throws is, since a waiter told on
-                            // this thread can subscribe the id again before the failure returns
+                            // Told after the id is removed, as a start position that throws is, since a waiter can
+                            // subscribe the id again as soon as it is told
                             endBeforeItStarted(internalSubscription, throwable);
                         });
         return handle;
@@ -2675,11 +2684,12 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
     }
 
     // A shutdown ends waitUntilStarted() of a subscription that had not started by then. One that started, or that was
-    // refused, keeps that outcome, since what it already signalled comes first.
-    // The shutdown is heard on a thread of its own, since the thread that calls shutdown() still has to end the wait of
-    // an earlier cancel of the id for its delete decision, and an error callback that waits for that cancel would hold it
+    // refused, keeps that outcome, since what it already signalled comes first. The outcome reaches the handle on a
+    // thread of its own, so a callback chained on it never runs on the stack of the start, resume or shutdown that
+    // signalled it, and one that blocks holds up no other subscription, see HANDLE_OUTCOMES.
     private Mono<Void> untilStartedOrShutDown(Mono<Void> started) {
-        return Mono.firstWithSignal(started, shutDown.asMono().publishOn(APART_FROM_THE_EMITTING_THREAD).then(Mono.error(SubscriptionModelShutdownException::new)));
+        return Mono.firstWithSignal(started, shutDown.asMono().then(Mono.error(SubscriptionModelShutdownException::new)))
+                .publishOn(HANDLE_OUTCOMES);
     }
 
     // Reads events from the wrapped model's cold primitive, applies the action, then persists the position after each
@@ -2687,7 +2697,7 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
     // that pause/resume continues from the last delivered event rather than replaying or skipping. That is before the
     // position write, so a pause while that write runs does not resume from before an event whose action already ran.
     private Flux<Void> source(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Function<CloudEvent, Mono<Void>> action, AtomicReference<StartAt> currentStartAt, boolean persist,
-                              PositionWriter writer, Sinks.Empty<Void> startedSink) {
+                              PositionWriter writer, Sinks.Empty<Void> startedSink, Sinks.Empty<Void> heldSignal) {
         Function<CloudEvent, Mono<Void>> advancing = cloudEvent -> action.apply(cloudEvent)
                 .doOnSuccess(unused -> currentStartAt.set(StartAt.checkpoint(getCheckpointOrThrowIAE(cloudEvent))));
         Function<CloudEvent, Mono<Void>> delivery = persist ? persistingAction(subscriptionId, writer, advancing) : advancing;
@@ -2701,6 +2711,8 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
                 .doOnSubscribe(__ -> {
                     if (keepTakeOversUnlessRetired(writer)) {
                         startedSink.tryEmitEmpty();
+                        // The handle of the subscribe or resume that began this run reads it, and it may still wait
+                        heldSignal.tryEmitEmpty();
                     }
                 })
                 .concatMap(delivery));
@@ -3847,9 +3859,10 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
      * cancel of the id runs only once the write back answers, so that cancel's {@code Mono} does not complete until
      * then or until the model is shut down.
      * <p>
-     * The returned {@code Mono} is cached, and each subscriber is told that it ended on a new daemon thread named
-     * {@code occurrent-reactor-durable-signal}, so a callback of it can wait for {@link Subscription#waitUntilStarted()}
-     * of the same id to fail, and a caller that blocks on it from a Reactor {@code boundedElastic} thread gets its answer. Each
+     * The returned {@code Mono} is cached, and each subscriber is told that it ended on a new thread whose name starts
+     * with {@code occurrent-reactor-durable-cancel-outcome-}, a virtual thread on Java 24 and later and a platform
+     * daemon thread on Java 21 to 23. So a callback of it can wait for {@link Subscription#waitUntilStarted()} of the
+     * same id to fail, and a caller that blocks on it from a Reactor {@code boundedElastic} thread gets its answer. Each
      * failed try of the delete is also logged as a warning, whether or not anything subscribes to the {@code Mono}.
      * <p>
      * When a shutdown stopped the tries, the subscription stays cancelled and the checkpoint stays stored, so call this
@@ -3950,8 +3963,8 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
                     startDelete(subscriptionId, delete);
                 }
             } finally {
-                // Told once the delete has started, since a waiter told on this thread can wait for an earlier cancel
-                // of the id, which ends only with that delete
+                // Told once the delete has started, so an earlier cancel of the id, which can end only with that
+                // delete, ends whatever a callback of the waiter does
                 cancelledGenerations.forEach(cancelled -> endBeforeItStarted(cancelled, cancelledBeforeItStarted(subscriptionId)));
             }
             wrappedModelCancelled = Mono.empty();
@@ -3963,7 +3976,7 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
     // id its start failure. Heard on a thread of its own, so a callback of the cancel that waits for that failure does
     // not hold the thread that tells it
     private static Mono<Void> completedApart(Mono<Void> cancelled) {
-        return cancelled.publishOn(APART_FROM_THE_EMITTING_THREAD);
+        return cancelled.publishOn(CANCEL_OUTCOMES);
     }
 
     // Started by startDelete rather than by whoever subscribes to the result, so the delete runs even when nobody waits
@@ -5527,8 +5540,8 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
         final Sinks.Empty<Void> signal;
         final Mono<Void> started;
         // The signal that waitUntilStarted() of the subscribe or the resume that began this run of generations reads.
-        // A start of this model returns no handle, so a generation it begins tells a refusal or a cancel here too,
-        // where the caller still waits. The signal of the generation itself when nothing came before it.
+        // A start of this model returns no handle, so a generation it begins tells that it started, or a refusal or a
+        // cancel, here too, where the caller still waits. The signal of the generation itself when nothing came before it.
         final Sinks.Empty<Void> heldSignal;
         // Where the feed was when this subscription was registered, read before any other call could find it, so
         // that a first run records it when nothing is stored, whichever generation starts. Null for a registration

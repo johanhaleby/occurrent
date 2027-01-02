@@ -45,6 +45,7 @@ import org.occurrent.subscription.api.reactor.internal.ReadGates;
 import org.occurrent.subscription.api.reactor.internal.RunBoundHistoryLossListener;
 import org.occurrent.subscription.internal.AcknowledgedCheckpoint;
 import org.occurrent.subscription.internal.AcknowledgedEvidence;
+import org.occurrent.subscription.internal.CatchupListeners;
 import org.occurrent.subscription.internal.AcknowledgingSubscriptions;
 import org.occurrent.subscription.internal.CatchupCheckpoints;
 import org.occurrent.subscription.internal.GoverningCheckpoint;
@@ -192,10 +193,10 @@ final class NamedCatchupSupport {
     // Held by start(..) while it starts the wrapped model and by beginShutdown() while it sets shutdown, so the
     // wrapped model gets no start after the shutdown this model sends it
     private final Object startLock = new Object();
-    // Who to tell about each id's catch-up boundaries. Kept until this model shuts down, since the registration
-    // outlives any one catch-up and a recorder that stopped being told would record the next one's history as
-    // though it were live.
-    private final ConcurrentMap<String, CatchupListener> catchupListeners = new ConcurrentHashMap<>();
+    // Who to tell about each id's catch-up boundaries. Kept until this model shuts down, removed or replaced by a
+    // listener registered for a later subscribe, since the registration outlives any one catch-up and a recorder
+    // that stopped being told would record the next one's history as though it were live.
+    private final CatchupListeners catchupListeners = new CatchupListeners();
     // Present when the wrapped model reports lost history and resumes a subscription at a given position, so this
     // model takes over a subscription whose live start the wrapped model loses as it opens
     private final @Nullable HistoryLossReportingSubscriptions historyLossReporting;
@@ -305,9 +306,18 @@ final class NamedCatchupSupport {
     }
 
     // Who to tell about an id's catch-up boundaries, registered before the subscription that produces them.
-    boolean listenForCatchup(String subscriptionId, CatchupListener listener) {
-        catchupListeners.put(subscriptionId, listener);
+    boolean listenForCatchup(String subscriptionId, CatchupListener listener, boolean idRunning) {
+        catchupListeners.add(subscriptionId, listener, idRunning);
         return true;
+    }
+
+    void stopListeningForCatchup(String subscriptionId, CatchupListener listener) {
+        catchupListeners.remove(subscriptionId, listener);
+    }
+
+    // For a model that registers each listener on every catch-up model it holds and routes a subscribe to one of them
+    void catchupSubscriptionAcceptedBySibling(String subscriptionId) {
+        catchupListeners.subscriptionAccepted(subscriptionId);
     }
 
     /**
@@ -434,6 +444,8 @@ final class NamedCatchupSupport {
                 owned.remove(subscriptionId, record);
                 throw new DuplicateSubscriptionIdException(subscriptionId);
             }
+            // The id is this subscription's from here, and its catch-up has not started yet
+            catchupListeners.subscriptionAccepted(subscriptionId);
             return null;
         });
         // A shutdown() between the check at the top and the puts above read the ids it cancels before this id was
@@ -731,6 +743,7 @@ final class NamedCatchupSupport {
     private void announceCatchupStarted(String subscriptionId, CatchupState state, Object launched) {
         catchingUp.computeIfPresent(subscriptionId, (id, owner) -> {
             if (owner == state && state.episode.get() == launched) {
+                catchupListeners.catchupStarting(subscriptionId);
                 CatchupListener startListener = catchupListeners.get(subscriptionId);
                 if (startListener != null) {
                     startListener.catchupStarted(launched);
@@ -786,6 +799,8 @@ final class NamedCatchupSupport {
                 throw new DuplicateSubscriptionIdException(subscriptionId);
             }
             record.subscribing = true;
+            // Runs no catch-up, and still takes the listeners registered for it, as a subscribe with one does
+            catchupListeners.subscriptionAccepted(subscriptionId);
             return null;
         });
         // With no lock held, since the wrapped model can run a dynamic start of the caller's on this thread

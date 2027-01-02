@@ -62,6 +62,7 @@ import org.occurrent.subscription.blocking.durable.catchup.CheckpointStorageConf
 import org.occurrent.subscription.blocking.durable.catchup.CheckpointStorageConfig.UseCheckpointInStorage;
 import org.occurrent.subscription.internal.BoundedIdCache;
 import org.occurrent.subscription.internal.CatchupCheckpoints;
+import org.occurrent.subscription.internal.CatchupListeners;
 import org.occurrent.subscription.internal.HistoryLossMessages;
 import org.occurrent.subscription.internal.SharedStorageMessages;
 import org.occurrent.subscription.internal.LongestReplay;
@@ -276,10 +277,11 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // so it returns once this has passed, with a WARN, and the replay lets no further event through.
     static final Duration ACTION_WAIT = Duration.ofSeconds(1);
     // Who to tell about each id's catch-up boundaries, registered before the subscription that produces them.
-    // Kept until this model shuts down, since the registration outlives any one catch-up: a stop and start, a
-    // resume, or a cancel and re-subscribe all run another catch-up for the same id, and a recorder that stopped
-    // being told would record that catch-up's history as though it were live.
-    private final ConcurrentMap<String, CatchupListener> catchupListeners = new ConcurrentHashMap<>();
+    // Kept until this model shuts down, removed or replaced by a listener registered for a later subscribe, since the
+    // registration outlives any one catch-up: a stop and start, a resume, or a cancel and re-subscribe all run another
+    // catch-up for the same id, and a recorder that stopped being told would record that catch-up's history as though
+    // it were live.
+    private final CatchupListeners catchupListeners = new CatchupListeners();
     // Told when this model holds a subscription paused because the live delegate lost the live start of its replay
     private final List<StartRefusalListener> heldPausedListeners = new CopyOnWriteArrayList<>();
     // One lock per subscriptionId, taken for a fresh attempt's registration (startCatchupAsync), each event a replay
@@ -691,14 +693,16 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      *                                so a later subscribe of the id waits for them once a cancel has forgotten it.
      * @param live                    The handle the last handover of the subscription returned, which stands for the
      *                                subscription the live delegate runs, and {@code null} before the first handover.
+     * @param madePaused              Set when a {@code subscribePaused(..)} made the subscription, so a {@code start(true)}
+     *                                that didn't read it resumes none of it.
      */
     record Subscribed(AbstractCatchupSubscriptionModel owner, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action,
                       CompletableFuture<Void> cancelledReplayReturned, AtomicReference<@Nullable Checkpoint> lostLiveStart,
-                      HistoryLost historyLost, AtomicBoolean didNotGoLive, LiveCalls liveCalls, AtomicReference<@Nullable Subscription> live) {
+                      HistoryLost historyLost, AtomicBoolean didNotGoLive, LiveCalls liveCalls, AtomicReference<@Nullable Subscription> live, boolean madePaused) {
 
-        private Subscribed(AbstractCatchupSubscriptionModel owner, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
+        private Subscribed(AbstractCatchupSubscriptionModel owner, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action, boolean madePaused) {
             this(owner, filter, startAt, action, CompletableFuture.completedFuture(null), new AtomicReference<>(), new HistoryLost(), new AtomicBoolean(), new LiveCalls(),
-                    new AtomicReference<>());
+                    new AtomicReference<>(), madePaused);
         }
 
         // Put by the same subscribe as made, also as the copy a cancel that threw kept in its place, which takes over
@@ -908,11 +912,19 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                     if (isInUse(subscriptionId)) {
                         throw new DuplicateSubscriptionIdException(subscriptionId);
                     }
+                    // The id is this subscription's from here, and its catch-up has not started yet
+                    catchupListeners.subscriptionAccepted(subscriptionId);
                     // Before the live delegate opens, since it can report a loss from another thread before subscribe returns
-                    Subscribed made = new Subscribed(this, filter, startAt, action);
+                    Subscribed made = new Subscribed(this, filter, startAt, action, holdPaused);
                     Subscribed before;
                     synchronized (subscribed) {
                         before = subscribed.put(subscriptionId, made);
+                    }
+                    if (holdPaused) {
+                        // Counts as a pause, so a start that began before it runs no replay of the subscription until a resume
+                        synchronized (lifecycleLock) {
+                            latestPauses.put(subscriptionId, ++pausesTakenEffect);
+                        }
                     }
                     if (before != null) {
                         waitForTheLiveCallsOf(subscriptionId, before);
@@ -927,6 +939,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                             putBack = subscribed.compute(subscriptionId, (id, now) -> now == made ? before : now);
                         }
                         if (putBack == before) {
+                            if (holdPaused) {
+                                forgetThePause(subscriptionId);
+                            }
                             forgetPositionMovesUnlessSubscribed(subscriptionId);
                             waitForTheLiveCallsOf(subscriptionId, made);
                         }
@@ -1579,6 +1594,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         private @Nullable Long readsBegan;
         // Per model, the pauses that had taken effect as the start began, set in the turn before any resume is left
         private Map<AbstractCatchupSubscriptionModel, Long> pausesAsTheStartBegan = Map.of();
+        // Every registration as the start read them, before the read adds those the live delegate holds paused
+        private Map<String, @Nullable Subscribed> registrationsAsTheStartBegan = Map.of();
 
         StartResumes(Object model, List<AbstractCatchupSubscriptionModel> models, ResumeAlone alone) {
             this.model = model;
@@ -1597,6 +1614,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         void readBeforeTheTurn() {
             // Every registration as the start began, so a parked replay registered under the id since then is not run again
             Map<String, @Nullable Subscribed> registrations = new HashMap<>(subscribed);
+            registrationsAsTheStartBegan = new HashMap<>(registrations);
             registrationsRead = registrations;
             for (AbstractCatchupSubscriptionModel child : models) {
                 child.parkedReplays.keySet().forEach(id -> parkedForStart.put(id, child));
@@ -1683,7 +1701,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
 
         // Queue the resume if the read is late or out of date or the claim is busy.
         void resumeAsReadOrAfterTheTurn(String subscriptionId) {
-            if (afterTheTurn.containsKey(subscriptionId)) {
+            if (afterTheTurn.containsKey(subscriptionId) || madePausedSinceTheRead(subscriptionId)) {
                 return;
             }
             AbstractCatchupSubscriptionModel parkedOn = parkedOn(subscriptionId);
@@ -1721,7 +1739,14 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         // Asked under the claim, which a cancel holds
         private boolean registrationKept(String subscriptionId, @Nullable Subscribed registration) {
             Subscribed now = subscribed.get(subscriptionId);
-            return registration == null ? now == null : now != null && now.isFromTheSameSubscribeAs(registration);
+            return registration == null ? now == null : now != null && now.isFromTheSameSubscribeAs(registration) && !madePausedSinceTheRead(subscriptionId);
+        }
+
+        // Made by a subscribePaused(..) since the start read the registrations, so the start resumes none of it
+        private boolean madePausedSinceTheRead(String subscriptionId) {
+            Subscribed now = subscribed.get(subscriptionId);
+            Subscribed read = registrationsAsTheStartBegan.get(subscriptionId);
+            return now != null && now.madePaused() && (read == null || !now.isFromTheSameSubscribeAs(read));
         }
 
         private void defer(String subscriptionId, @Nullable Subscribed registration, @Nullable AbstractCatchupSubscriptionModel parkedOn) {
@@ -2420,8 +2445,28 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     public boolean listenForCatchup(String subscriptionId, CatchupListener listener) {
         Objects.requireNonNull(subscriptionId, "subscriptionId cannot be null");
         Objects.requireNonNull(listener, "listener cannot be null");
-        catchupListeners.put(subscriptionId, listener);
+        // A paused id counts as not running here, also while a replay the pause held reads as running until its action
+        // returns. A stop parks every replay, and a parked replay reads as paused
+        return listenForCatchup(subscriptionId, listener, !isPaused(subscriptionId) && isRunning(subscriptionId));
+    }
+
+    // For a model that registers each listener on every catch-up model it holds, since only that model knows whether
+    // the id runs in any of them
+    boolean listenForCatchup(String subscriptionId, CatchupListener listener, boolean idRunning) {
+        catchupListeners.add(subscriptionId, listener, idRunning);
         return true;
+    }
+
+    @Override
+    public void stopListeningForCatchup(String subscriptionId, CatchupListener listener) {
+        Objects.requireNonNull(subscriptionId, "subscriptionId cannot be null");
+        Objects.requireNonNull(listener, "listener cannot be null");
+        catchupListeners.remove(subscriptionId, listener);
+    }
+
+    // For a model that registers each listener on every catch-up model it holds and routes a subscribe to one of them
+    void catchupSubscriptionAcceptedBySibling(String subscriptionId) {
+        catchupListeners.subscriptionAccepted(subscriptionId);
     }
 
     /**
@@ -6905,7 +6950,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             if (made != null) {
                 // Before the cancel under way is removed, so one of them always has the replay. Kept in place, also when
                 // a cancel the live delegate's cancel made for the same id on this thread went through.
-                Subscribed kept = new Subscribed(made.owner(), made.filter(), made.startAt(), made.action(), current.replaysReturned, made.lostLiveStart(), made.historyLost(), made.didNotGoLive(), made.liveCalls(), made.live());
+                Subscribed kept = new Subscribed(made.owner(), made.filter(), made.startAt(), made.action(), current.replaysReturned, made.lostLiveStart(), made.historyLost(), made.didNotGoLive(), made.liveCalls(), made.live(), made.madePaused());
                 Subscribed now;
                 synchronized (subscribed) {
                     now = subscribed.compute(subscriptionId, (id, was) -> was == null || was == made ? kept : was);
@@ -9489,6 +9534,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * runs again. Called with the handover lock held.
      */
     private boolean tellCatchupStarted(String subscriptionId, CatchupAttempt attempt) {
+        catchupListeners.catchupStarting(subscriptionId);
         CatchupListener listener = catchupListeners.get(subscriptionId);
         if (listener == null) {
             return true;

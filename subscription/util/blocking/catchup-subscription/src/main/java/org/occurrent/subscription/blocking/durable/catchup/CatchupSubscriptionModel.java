@@ -275,7 +275,7 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
     @Override
     public Subscription subscribe(String subscriptionId, @Nullable SubscriptionFilter filter, @Nullable StartAt startAt, Consumer<CloudEvent> action) {
         Objects.requireNonNull(startAt, "Start at supplier cannot be null");
-        return route(subscriptionId, filter, startAt).subscribe(subscriptionId, filter, startAt, action);
+        return acceptedEverywhere(subscriptionId, route(subscriptionId, filter, startAt).subscribe(subscriptionId, filter, startAt, action));
     }
 
     /**
@@ -285,7 +285,13 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
     @Override
     public Subscription subscribePaused(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
         Objects.requireNonNull(startAt, "Start at supplier cannot be null");
-        return route(subscriptionId, filter, startAt).subscribePaused(subscriptionId, filter, startAt, action);
+        return acceptedEverywhere(subscriptionId, route(subscriptionId, filter, startAt).subscribePaused(subscriptionId, filter, startAt, action));
+    }
+
+    // listenForCatchup registers on every child, so every child takes the listeners, not only the one routed to
+    private Subscription acceptedEverywhere(String subscriptionId, Subscription subscription) {
+        presentCatchupModels().forEach(model -> model.catchupSubscriptionAcceptedBySibling(subscriptionId));
+        return subscription;
     }
 
     // Route to the DCB, stream, or capability-agnostic catch-up model. A single-mode model has only one inner model and
@@ -631,8 +637,17 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
     public boolean listenForCatchup(String subscriptionId, CatchupListener listener) {
         Objects.requireNonNull(subscriptionId, "subscriptionId cannot be null");
         Objects.requireNonNull(listener, "listener cannot be null");
-        return presentCatchupModels().map(model -> model.listenForCatchup(subscriptionId, listener))
+        // A paused id counts as not running here, as it does in each child
+        boolean idRunning = !isPaused(subscriptionId) && isRunning(subscriptionId);
+        return presentCatchupModels().map(model -> model.listenForCatchup(subscriptionId, listener, idRunning))
                 .reduce(Boolean.TRUE, (a1, b1) -> a1 && b1);
+    }
+
+    @Override
+    public void stopListeningForCatchup(String subscriptionId, CatchupListener listener) {
+        Objects.requireNonNull(subscriptionId, "subscriptionId cannot be null");
+        Objects.requireNonNull(listener, "listener cannot be null");
+        presentCatchupModels().forEach(model -> model.stopListeningForCatchup(subscriptionId, listener));
     }
 
     // Not paused while resumeSubscription(String, StartAt) runs for a subscription that ran, which reads as running until then

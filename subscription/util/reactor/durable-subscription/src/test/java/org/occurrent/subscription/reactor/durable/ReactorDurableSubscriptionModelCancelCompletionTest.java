@@ -82,7 +82,7 @@ class ReactorDurableSubscriptionModelCancelCompletionTest {
     private static final Duration TIMEOUT = Duration.ofSeconds(5);
     private static final String PAUSE_HOOK = "pause-for-" + ReactorDurableSubscriptionModelCancelCompletionTest.class.getSimpleName();
     private static final String HELD_DYNAMIC_START_POSITIONS = "held-dynamic-start-positions-for-" + ReactorDurableSubscriptionModelCancelCompletionTest.class.getSimpleName();
-    private static final String DYNAMIC_START_POSITION_THREAD = "occurrent-reactor-durable-dynamic-start-position";
+    private static final String DYNAMIC_START_POSITION_THREAD_PREFIX = "occurrent-reactor-durable-dynamic-start-position-";
     private static final String SUBSCRIPTION_ID = "sub";
     private static final StringBasedCheckpoint REACHED_BEFORE_THE_CANCEL = new StringBasedCheckpoint("reached-before-the-cancel");
     private static final StringBasedCheckpoint ANOTHER_STARTS_AT = new StringBasedCheckpoint("another-starts-at");
@@ -1839,7 +1839,7 @@ class ReactorDurableSubscriptionModelCancelCompletionTest {
         // Holds each task on the threads that ask a dynamic start position once Reactor has checked that it was not
         // disposed and runs it, so neither function is asked before the end below
         Schedulers.onScheduleHook(HELD_DYNAMIC_START_POSITIONS, task -> () -> {
-            boolean asksStartPosition = Thread.currentThread().getName().equals(DYNAMIC_START_POSITION_THREAD);
+            boolean asksStartPosition = Thread.currentThread().getName().startsWith(DYNAMIC_START_POSITION_THREAD_PREFIX);
             if (asksStartPosition) {
                 asksBegun.countDown();
                 awaitLatch(releaseAsks);

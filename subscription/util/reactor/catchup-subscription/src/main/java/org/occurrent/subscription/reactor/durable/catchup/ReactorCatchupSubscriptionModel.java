@@ -263,6 +263,9 @@ public class ReactorCatchupSubscriptionModel implements CheckpointAwareSubscript
             subscriptionOwners.remove(subscriptionId, route);
             throw e;
         }
+        // listenForCatchup registers on every inner model, so every one of them takes the listeners, not only the one
+        // routed to
+        namedSupports().forEach(support -> support.catchupSubscriptionAcceptedBySibling(subscriptionId));
         return subscription;
     }
 
@@ -316,17 +319,16 @@ public class ReactorCatchupSubscriptionModel implements CheckpointAwareSubscript
     public boolean listenForCatchup(String subscriptionId, CatchupListener listener) {
         Objects.requireNonNull(subscriptionId, "subscriptionId cannot be null");
         Objects.requireNonNull(listener, "listener cannot be null");
-        boolean all = true;
-        if (streamCatchupSubscriptionModel != null) {
-            all = streamCatchupSubscriptionModel.listenForCatchup(subscriptionId, listener) && all;
-        }
-        if (dcbCatchupSubscriptionModel != null) {
-            all = dcbCatchupSubscriptionModel.listenForCatchup(subscriptionId, listener) && all;
-        }
-        if (agnosticCatchupSubscriptionModel != null) {
-            all = agnosticCatchupSubscriptionModel.listenForCatchup(subscriptionId, listener) && all;
-        }
-        return all;
+        boolean idRunning = isRunning(subscriptionId);
+        return namedSupports().map(support -> support.listenForCatchup(subscriptionId, listener, idRunning))
+                .reduce(Boolean.TRUE, (a, b) -> a && b);
+    }
+
+    @Override
+    public void stopListeningForCatchup(String subscriptionId, CatchupListener listener) {
+        Objects.requireNonNull(subscriptionId, "subscriptionId cannot be null");
+        Objects.requireNonNull(listener, "listener cannot be null");
+        namedSupports().forEach(support -> support.stopListeningForCatchup(subscriptionId, listener));
     }
 
     private @Nullable SubscriptionModel innerModelCatchingUp(String subscriptionId) {
