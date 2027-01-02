@@ -309,8 +309,8 @@ public class InMemorySubscriptionModel implements SubscriptionModel, Introspecta
      * The calling thread runs no filter. Each subscription's own thread applies its filter to an event once that event
      * is first in line, under the subscription's retry strategy, so a filter that blocks holds up only its own
      * subscription. An event the filter rejects settles there and never reaches the action. While a subscription holds
-     * an event whose action failed, its filter still runs on the events behind it. While it holds one whose filter
-     * failed, the events behind it wait unfiltered until the hold is recovered.
+     * an event whose action failed, its filter still runs on the events behind it, until the filter's own retries give
+     * up on one of them. While it holds one whose filter failed, the events behind it wait unfiltered until the hold is recovered.
      */
     @Override
     public void accept(List<CloudEvent> cloudEvents) {

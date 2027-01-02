@@ -121,7 +121,7 @@ and the builder javadoc says so.
 * A RabbitMQ `build()` that throws after its source's call was accepted leaves that source consuming, as in 0.34.0,
   and gives the caller nothing to close it with.
 * `declareTopology(false)` with a missing queue fails `build()`, where 0.34.0 returned. The user of the `Connection`
-  needs whatever permission RabbitMQ asks for a passive declare. Which permission RabbitMQ 4.3.1 asks for is not
-  checked.
+  needs no permission for the passive declare on RabbitMQ 4.2.5 and earlier, the configure permission on 4.2.6 and
+  4.3.0, and any of configure, write and read on 4.2.7, 4.3.1 and later.
 * A subclass that overrides `liveFeedReady()` or `isLiveFeedReady()` stops compiling. Both methods are new in 0.35.0.
 * There is no OpenRewrite recipe, since a recipe can't change the order in which an application builds its sources.

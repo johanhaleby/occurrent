@@ -2860,8 +2860,8 @@ What is new:
   read, with no limit, skip or position bound, and criteria other than `MatchAll`.
 - A conditional append with a consistency token reports the same in `DcbAppendResult.markerVersions()`.
 - `read(criteria, DcbReadOptions.afterVersions(saved))` returns the matching events appended after `saved`, including
-  one that committed late below a position an earlier read saw. A failover can make it miss an event, as [What else a
-  token holds on MongoDB](#what-else-a-token-holds-on-mongodb) says. When the store can't compare `saved` with its own
+  one that committed late below a position an earlier read saw. A failover can make it miss an event.
+  When the store can't compare `saved` with its own
   markers, for example after they were pruned, it throws `DcbSnapshotInvalidException`, and you read the boundary in
   full. The versions hold the criteria they were read with, and a read on other criteria throws the same exception.
   Criteria are the same when they hold the same alternatives in any order, the rule a consistency token uses, so
@@ -3132,8 +3132,8 @@ describes it.
 
 - A conditional append on criteria with tags is still refused when an event that matches them committed after the
   read. On a replica set and through a mongos the check reads the events as they are when the append runs, so an event deleted by then, or
-  changed so that it no longer matches, may not fail it. A read can also miss such an event and let the append through,
-  as [What else a token holds on MongoDB](#what-else-a-token-holds-on-mongodb) says.
+  changed so that it no longer matches, may not fail it. After a failover a read can also miss such an
+  event and let the append through.
 - Every append still increments a marker for each type and each tag of its events, so by default two appends of one
   type still can't commit at the same time on MongoDB, whatever their tags.
   [Appends of one type can spread over eight marker documents](#appends-of-one-type-can-spread-over-eight-marker-documents)
