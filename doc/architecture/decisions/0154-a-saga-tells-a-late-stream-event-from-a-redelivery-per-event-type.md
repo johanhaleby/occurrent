@@ -18,6 +18,10 @@ Amended in place again on 2026-11-16, before 0.35.0 shipped, by
 [ADR 180](0180-occurrent-owns-the-stored-form-of-a-saga-instance.md). The defaulting `SagaEnvelope` constructors are
 removed, so a call to one of them stops compiling.
 
+Note added on 2027-01-02, before 0.35.0 shipped. This ADR names the RabbitMQ `prefetchCount` as a cause of reordering. Since
+[ADR 195](0195-rabbitmq-sources-retry-failed-deliveries-locally.md) the RabbitMQ sources keep the order of a queue at any
+`prefetchCount`, so it no longer is one.
+
 ## Context
 
 A saga recognises a redelivered event by its `streamid` with its `streamversion`. Up to this decision it kept one

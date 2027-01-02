@@ -25,6 +25,8 @@ Before the deploy:
   [A handler method the bean inherits is registered](#a-handler-method-the-bean-inherits-is-registered).
 - MongoDB event stores: repair the position counter if you copied or renamed the event collection without it. See
   [A MongoDB event store that writes positions checks its counter at startup](#a-mongodb-event-store-that-writes-positions-checks-its-counter-at-startup).
+- DCB on MongoDB: run the position backfill if the event collection holds an event with no `position`. See
+  [the position backfill runbook](../runbooks/position-backfill.md).
 - DCB: remove whitespace around a type in a criterion. See
   [A DCB criterion matches a type as written](#a-dcb-criterion-matches-a-type-as-written).
 
@@ -85,6 +87,8 @@ Before a rollback to 0.34.0:
   and an implementation compiled against 0.34.0 throws `AbstractMethodError`.
 - [A record pattern over `NativeMongoSubscription` stops compiling](#a-record-pattern-over-nativemongosubscription-stops-compiling).
   `NativeMongoSubscription` gains a third record component. **Breaks the build** if you use a record pattern over it.
+- [A record pattern over `PositionBackfillResult` stops compiling](#a-record-pattern-over-positionbackfillresult-stops-compiling).
+  `PositionBackfillResult` gains a 4th record component. **Breaks the build** if you use a record pattern over it.
 - [A consistency token holds the criteria it was read with](#a-consistency-token-holds-the-criteria-it-was-read-with).
   `DcbConsistencyToken` becomes a class, and `DcbEventStream(List, long)` and `DcbDomainEventStream(List, long)` are
   removed. **Breaks the build** if you create a token, call one of those constructors or call `value()`, which a
@@ -570,6 +574,10 @@ Before a rollback to 0.34.0:
   `SpringMongoSnapshotStore`, `ReactiveSpringMongoSnapshotStore` and `PositionBackfill` retry a transient failure by
   default, where 0.34.0 failed on the first one. Compiles unchanged.
 
+- [A record pattern over `PositionBackfillResult` stops compiling](#a-record-pattern-over-positionbackfillresult-stops-compiling).
+  `PositionBackfillResult` gains the component `streamsReordered`. **Breaks the build** if you use a record pattern
+  over it.
+
 ### CloudEvent type mapping
 
 - [A simple `ReflectionCloudEventTypeMapper` refuses a class it can't map back](#a-simple-reflectioncloudeventtypemapper-refuses-a-class-it-cant-map-back).
@@ -613,6 +621,8 @@ the dependency is 0.35.0 no type has that name, so they change nothing.
   `SagaRunnerConfig`, for the reason in [this section](#why-there-is-no-recipe-1), and none changes how quarantine is
   configured. See
   [A quarantined saga instance can be released, and quarantine is on by default](#a-quarantined-saga-instance-can-be-released-and-quarantine-is-on-by-default).
+- No recipe rewrites a record pattern over `PositionBackfillResult`. See
+  [A record pattern over `PositionBackfillResult` stops compiling](#a-record-pattern-over-positionbackfillresult-stops-compiling).
 - No recipe ports a `SagaStateStore` of your own, or adds the components the removed `SagaEnvelope` and `SagaFailure`
   constructors filled in. See [A `SagaStateStore` stores an encoded saga](#a-sagastatestore-stores-an-encoded-saga)
   and
@@ -2845,7 +2855,7 @@ describes.
 
 What is new:
 
-- `read(criteria, DcbReadOptions.withVersions())` reports `DcbEventStream.markerVersions()`, the epoch and version of
+- `read(criteria, DcbReadOptions.fromBeginning().withVersions())` reports `DcbEventStream.markerVersions()`, the epoch and version of
   each marker of the criteria, read at the same point in time as the events. It reports them only for a full forward
   read, with no limit, skip or position bound, and criteria other than `MatchAll`.
 - A conditional append with a consistency token reports the same in `DcbAppendResult.markerVersions()`.
@@ -5325,9 +5335,12 @@ handled.
 
 In 0.34.0 `listenForCatchup(id, listener)` on a replay-aware subscription model replaced any listener already
 registered for `id`, at once. Now a listener registered while `id` runs waits until the next catch-up of `id` starts,
-and from then on it's told as well as the listeners already told. That keeps a saga run refused with
-`DuplicateSubscriptionIdException` from taking the catch-ups of the saga already running, which would then dispatch no
-commands for live events, or dispatch them for its history. See [#2124](https://github.com/johanhaleby/occurrent/issues/2124).
+and from then on it's told as well as the listeners already told.
+
+In 0.34.0 the listener of a second subscribe that was refused with `DuplicateSubscriptionIdException` had already
+replaced the one of the subscription that runs. When the running subscription belonged to a projection that records its
+applied appends and was still replaying, the projection never heard that its history had been read. It then recorded no
+append, so `waitUntilApplied` timed out for each of them. See [#2124](https://github.com/johanhaleby/occurrent/issues/2124).
 
 ### Who is affected
 
@@ -6515,6 +6528,23 @@ and the health response wait as long as `hasLock` does.
 
 The code compiles unchanged, there is no OpenRewrite recipe, and nothing stored changes.
 
+## A record pattern over `PositionBackfillResult` stops compiling
+
+`PositionBackfillResult`, which `PositionBackfill.run()` returns, gains `streamsReordered` as its 4th component. It is
+the number of streams whose positions the backfill has put back in stream version order, as
+[the runbook](../runbooks/position-backfill.md) describes.
+
+```java
+// Before, stops compiling
+case PositionBackfillResult(var eventsPositioned, var seededCounterTo, var completed) -> ...
+
+// After
+case PositionBackfillResult(var eventsPositioned, var seededCounterTo, var completed, var streamsReordered) -> ...
+```
+
+Add the 4th binding by hand, in an `instanceof` pattern too. There is no OpenRewrite recipe for this. The three-argument
+constructor still compiles and sets `streamsReordered` to 0.
+
 ## The snapshot stores and PositionBackfill retry a failing MongoDB call
 
 `SpringMongoSnapshotStore`, `ReactiveSpringMongoSnapshotStore` and `PositionBackfill` accepted no retry strategy in 0.34.0, so the
@@ -6930,8 +6960,9 @@ With `declareTopology(false)` on a RabbitMQ source, the source doesn't create th
 them before the source is built. `build()` checks that the queue exists with a passive declare, which creates nothing,
 and throws a `RabbitMqSourceException` when it doesn't. In 0.34.0 `build()` returned. The default retry strategy
 doesn't retry that failure, so create the queue first, or pass a `retryStrategy(..)` that retries it. The user the
-`Connection` was opened with needs whatever permission RabbitMQ asks for a passive declare of the queue. I haven't
-checked which permission RabbitMQ 4.3.1 asks for.
+`Connection` was opened with needs no permission for the passive declare on RabbitMQ 4.2.5 and earlier. RabbitMQ 4.2.6
+and 4.3.0 ask for the configure permission on the queue. RabbitMQ 4.2.7 and 4.3.1, and the versions after them, accept
+any of configure, write and read, and the source needs read anyway to consume.
 
 The code compiles unchanged, and there is no OpenRewrite recipe, since the call goes in your feeder. See
 [ADR 189](../architecture/decisions/0189-a-blocking-catch-up-replays-only-once-its-live-feed-is-in-place.md).
