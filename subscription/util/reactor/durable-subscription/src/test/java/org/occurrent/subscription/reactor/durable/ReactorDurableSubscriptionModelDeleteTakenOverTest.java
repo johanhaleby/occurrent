@@ -1495,16 +1495,21 @@ class ReactorDurableSubscriptionModelDeleteTakenOverTest {
         PausableFeed feed = new PausableFeed(false);
         ReactorDurableSubscriptionModel model = new ReactorDurableSubscriptionModel(feed, storage);
         CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch releaseRead = new CountDownLatch(1);
         Throwable pauseFailed = ThrownAtTheCall.of("checked exception", PAUSE_FAILED);
         try {
             Mono<Void> cancelled = cancelWithCheckpointStored(model, storage, feed, release);
+            // Held until the wrapped model has the id and the pause is made, since the subscribe is handed over once the read answers
+            storage.readGate = releaseRead;
             Subscription takingOver = model.subscribe(SUBSCRIPTION_ID, null, StartAt.subscriptionModelDefault(), action(new CopyOnWriteArrayList<>()));
+            assertThat(storage.readEntered.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)).as("read of the subscribe held").isTrue();
             feed.subscribe(SUBSCRIPTION_ID, null, StartAt.now(), action(new CopyOnWriteArrayList<>()));
             model.pauseSubscription(SUBSCRIPTION_ID);
             feed.pauseFails = pauseFailed;
 
             // When
             release.countDown();
+            releaseRead.countDown();
             Throwable notStarted = catchThrowable(() -> takingOver.waitUntilStarted(TIMEOUT).block());
             Throwable cancelEnded = catchThrowable(() -> cancelled.block(TIMEOUT));
 
@@ -1517,6 +1522,7 @@ class ReactorDurableSubscriptionModelDeleteTakenOverTest {
             });
         } finally {
             release.countDown();
+            releaseRead.countDown();
             model.shutdown();
         }
     }
