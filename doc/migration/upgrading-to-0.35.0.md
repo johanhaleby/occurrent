@@ -455,7 +455,8 @@ Before a rollback to 0.34.0:
   On the reactive stack a restart no longer replays the history of a `BEGINNING_OF_TIME` `@StreamSubscription`, and a
   `NOW` subscription no longer misses the events written while the application was down. On the blocking stack `NOW` with
   `SAME_AS_START_AT` starts at the present on every restart and no longer competes with the other instances, so every
-  instance is delivered every event. A reactive `NOW` subscription with the default `resumeBehavior` also asks the
+  instance is delivered every event. If you supply your own durable blocking model without competing consumers, `NOW`
+  with the default `resumeBehavior` now continues from its checkpoint. A reactive `NOW` subscription with the default `resumeBehavior` also asks the
   server where the feed is each time it registers and needs the answer only when no checkpoint is stored, so when it
   waits for its start, which is the default in `auto` subscription mode, the application does not start when no
   checkpoint is stored and the MongoDB server cannot answer. Compiles unchanged.
@@ -4262,11 +4263,15 @@ any position other than the beginning could skip that event.
     `@DcbSubscription`, a `@Projection` that returns a `DcbProjection` and a `@Snapshot` that returns a
     `DcbSnapshotView`, under the default `resumeBehavior`, `startAt = BEGINNING` reads it too, and so do
     `startAtDcbPosition` on `@DcbSubscription` and `startAtGlobalPosition` on the other two.
-  - Every start, `NOW` and `DEFAULT` included, when a `SubscriptionResumePoints` bean answers a resume token for the
-    subscription.
+  - `startAt = NOW` on every annotation, under the default `resumeBehavior`.
+  - Every start, when a `SubscriptionResumePoints` bean answers a resume token for the subscription.
 
-  A `NOW` start that no `SubscriptionResumePoints` bean answers for doesn't read the stored token and opens at the
-  present. Every reactive subscription is paused as above.
+  The exception comes from the catch-up subscription model. If your application supplies its own durable subscription
+  model over MongoDB with no catch-up subscription model around it, such a start throws MongoDB's
+  `MongoCommandException` instead.
+
+  A `NOW` start with `resumeBehavior = SAME_AS_START_AT` that no `SubscriptionResumePoints` bean answers for doesn't
+  read the stored token and opens at the present. Every reactive subscription is paused as above.
 
   A subscription with `startupMode = BACKGROUND` on the annotation whose stored resume token is gone is paused
   instead, with an error in the log that names it, and the rest of the application starts. With
@@ -4445,6 +4450,9 @@ starters now do what the javadoc and the documentation say.
   `startAt`, or sets `resumeBehavior = SAME_AS_START_AT`, is not affected.
 - Every application on the blocking starter with `startAt = NOW` and `resumeBehavior = SAME_AS_START_AT` on a
   `@Subscription`, `@StreamSubscription`, `@DcbSubscription`, `@Projection`, `@Saga` or `@Snapshot`.
+- Every application on the blocking starter that supplies its own durable `SubscriptionModel` without competing
+  consumers and sets `startAt = NOW` with the default `resumeBehavior` on one of those annotations. Such a subscription
+  started at the present on every restart. It now continues from its stored checkpoint.
 
 ### What changes
 
@@ -4490,7 +4498,14 @@ subscription starts can still be delivered, and a `SubscriptionResumePoints` bea
 still decides where it starts.
 It also no longer competes with the other instances of the application, so every instance is delivered every event, as the
 documentation says for `SAME_AS_START_AT`. A checkpoint it stored before the upgrade stays in storage and is not used.
-`NOW` with `DEFAULT` is unchanged.
+
+On the blocking starter, a normal restart of `NOW` with `DEFAULT` is unchanged when you use the starter's own
+subscription model. It continues from the stored checkpoint, as before. It changes when your application supplies its
+own durable `SubscriptionModel` without competing consumers. In 0.34.0 that subscription started at the present on every
+restart. Now it continues from the stored checkpoint, so the handler receives every event written while the application
+was down. If the position in that checkpoint has left the oplog, the subscription fails to start with a
+`MongoCommandException`, where it started at the present in 0.34.0. Set `resumeBehavior = SAME_AS_START_AT` to keep
+starting at the present.
 
 ### What to do
 
@@ -4506,7 +4521,9 @@ registers with no stored checkpoint, and refuses the registration when it cannot
 
 On the blocking starter, set `resumeBehavior = DEFAULT` on a `NOW` subscription that relied on resuming from its
 checkpoint after a restart, or on competing with the other instances. Without it the subscription now misses the events
-written while the application was down, and runs on every instance. If you later switch to `DEFAULT`, check whether
+written while the application was down, and runs on every instance. If your application supplies its own durable
+`SubscriptionModel` without competing consumers, set `resumeBehavior = SAME_AS_START_AT` on a `NOW` subscription that
+has to skip the events written during downtime. If you later switch to `DEFAULT`, check whether
 the subscription will read an old checkpoint. If it would skip work, see the
 [recovery runbook](../runbooks/mongodb-subscription-refused-rewind.md).
 

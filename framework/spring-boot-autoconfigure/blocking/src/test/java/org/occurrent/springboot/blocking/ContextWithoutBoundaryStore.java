@@ -17,6 +17,7 @@
 package org.occurrent.springboot.blocking;
 
 import org.occurrent.springboot.common.OccurrentProperties;
+import org.occurrent.subscription.api.blocking.CheckpointStorage;
 import org.occurrent.subscription.api.blocking.CompetingConsumerStrategy;
 import org.springframework.beans.factory.NoSuchBeanDefinitionException;
 import org.springframework.beans.factory.ObjectProvider;
@@ -31,7 +32,7 @@ import static org.mockito.Mockito.when;
 
 /**
  * Makes a mocked {@link ApplicationContext} answer what a real one does when no event store bean has recorded a start
- * boundary. It gives the default {@link OccurrentProperties} and finds no event store to pick.
+ * boundary. It gives the default {@link OccurrentProperties} and finds no event store and no checkpoint storage to pick.
  */
 final class ContextWithoutBoundaryStore {
 
@@ -47,6 +48,7 @@ final class ContextWithoutBoundaryStore {
         when(beanFactory.resolveNamedBean(any(Class.class))).thenThrow(new NoSuchBeanDefinitionException("event store"));
         when(applicationContext.getAutowireCapableBeanFactory()).thenReturn(beanFactory);
         when(applicationContext.getBeanProvider(CompetingConsumerStrategy.class)).thenReturn(mock(ObjectProvider.class));
+        when(applicationContext.getBeanProvider(CheckpointStorage.class)).thenReturn(mock(ObjectProvider.class));
         TypeMapperBean.on(applicationContext, null);
         return applicationContext;
     }

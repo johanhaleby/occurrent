@@ -47,8 +47,9 @@ import static org.mockito.Mockito.when;
 /**
  * What a {@code NOW} start answers per subscription model layer. Under {@link ResumeBehavior#SAME_AS_START_AT} every
  * start is {@code NOW}, so the durable and competing consumer layers answer {@code null} to delegate to their parent
- * and keep no position, while the layers beneath them start now. Under {@link ResumeBehavior#DEFAULT} the start is the
- * plain now start, which leaves a restart to the durable layer.
+ * and keep no position, while the layers beneath them start now. Under {@link ResumeBehavior#DEFAULT} every
+ * layer starts now while no checkpoint is stored. {@link StartPositionSupportCheckpointStoredAfterRegistrationTest}
+ * shows what it does once one is.
  */
 @DisplayNameGeneration(ReplaceUnderscores.class)
 class NowStartResumeBehaviorStartAtTest {
@@ -123,7 +124,7 @@ class NowStartResumeBehaviorStartAtTest {
 
     @ParameterizedTest
     @MethodSource("allLayers")
-    void default_resume_behavior_makes_a_now_start_the_plain_now_start_whatever_the_layer(Class<?> subscriptionModelType) {
+    void default_resume_behavior_makes_a_now_start_answer_now_whatever_the_layer_while_no_checkpoint_is_stored(Class<?> subscriptionModelType) {
         // Given
         StartPositionSupport support = support();
 
@@ -131,8 +132,6 @@ class NowStartResumeBehaviorStartAtTest {
         StartAt start = support.generateAgnosticStartAt(ID, StartPosition.NOW, NO_POSITION, ResumeBehavior.DEFAULT);
 
         // Then
-        assertThat(start.isNow()).isTrue();
-        assertThat(start.isDynamic()).isFalse();
         @Nullable StartAt answer = start.get(contextOf(subscriptionModelType));
         assertThat(answer).isNotNull();
         assertThat(answer.isNow()).isTrue();
@@ -167,7 +166,7 @@ class NowStartResumeBehaviorStartAtTest {
 
     @ParameterizedTest
     @MethodSource("allLayers")
-    void default_resume_behavior_makes_a_dcb_now_start_the_plain_now_start_whatever_the_layer(Class<?> subscriptionModelType) {
+    void default_resume_behavior_makes_a_dcb_now_start_answer_now_whatever_the_layer_while_no_checkpoint_is_stored(Class<?> subscriptionModelType) {
         // Given
         StartPositionSupport support = support();
 
@@ -175,7 +174,6 @@ class NowStartResumeBehaviorStartAtTest {
         DcbStartAt start = support.generateDcbStartAt(ID, StartPosition.NOW, NO_POSITION, ResumeBehavior.DEFAULT);
 
         // Then
-        assertThat(start).isSameAs(DcbStartAt.now());
         assertThat(resolve(start, subscriptionModelType)).isSameAs(DcbStartAt.now());
     }
 
@@ -210,7 +208,7 @@ class NowStartResumeBehaviorStartAtTest {
 
     @ParameterizedTest
     @MethodSource("allLayers")
-    void default_resume_behavior_makes_a_stream_subscription_now_start_the_plain_now_start_whatever_the_layer(Class<?> subscriptionModelType) {
+    void default_resume_behavior_makes_a_stream_subscription_now_start_answer_now_whatever_the_layer_while_no_checkpoint_is_stored(Class<?> subscriptionModelType) {
         // Given
         StartPositionSupport support = support();
 
@@ -218,8 +216,6 @@ class NowStartResumeBehaviorStartAtTest {
         StartAt start = streamNowStart(support, ResumeBehavior.DEFAULT);
 
         // Then
-        assertThat(start.isNow()).isTrue();
-        assertThat(start.isDynamic()).isFalse();
         @Nullable StartAt answer = start.get(contextOf(subscriptionModelType));
         assertThat(answer).isNotNull();
         assertThat(answer.isNow()).isTrue();

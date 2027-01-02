@@ -65,7 +65,7 @@ class StartPositionSupportResumePointsTest {
 
     @ParameterizedTest
     @EnumSource(Annotation.class)
-    void without_a_bean_a_now_start_is_the_plain_now_start_and_nothing_is_asked(Annotation annotation) {
+    void without_a_bean_a_now_start_resolves_to_now_and_nothing_is_asked(Annotation annotation) {
         // Given
         StartPositionSupport support = supportWithout();
 

@@ -267,7 +267,7 @@ class StartPositionSupport {
                 return StartAt.subscriptionModelDefault();
             }
         }
-        return now ? nowThenResume(resumeBehavior) : StartAt.subscriptionModelDefault();
+        return now ? nowThenResume(subscriptionId, resumeBehavior) : StartAt.subscriptionModelDefault();
     }
 
     private DcbStartAt dcbLiveOnlyStart(String subscriptionId, boolean now, ResumeBehavior resumeBehavior) {
@@ -281,7 +281,7 @@ class StartPositionSupport {
                 return DcbStartAt.subscriptionModelDefault();
             }
         }
-        return now ? dcbNowThenResume(resumeBehavior) : DcbStartAt.subscriptionModelDefault();
+        return now ? dcbNowThenResume(subscriptionId, resumeBehavior) : DcbStartAt.subscriptionModelDefault();
     }
 
     // Null when there is no boundary, when the store starter cannot turn it into a checkpoint, and when the
@@ -363,22 +363,30 @@ class StartPositionSupport {
         };
     }
 
-    // NOW is where the subscription starts the first time. Under DEFAULT a restart continues from the stored position,
-    // which a plain StartAt.now() leaves to the durable layer. Under SAME_AS_START_AT every start is NOW, so the
-    // competing consumer and durable layers are told to stay out, as replayThenResumeAgnostic does for a replay start.
-    // The catch-up layer stays out too, since a resume there replays from a catch-up position found in storage.
-    private StartAt nowThenResume(ResumeBehavior resumeBehavior) {
+    // NOW is where the subscription starts the first time. Under DEFAULT every later start continues from the stored
+    // position, so it is the model default once a checkpoint is stored. That is asked each time the subscription starts,
+    // since a standby node registers its handler long before it takes over from the node that stored the checkpoint.
+    // Under SAME_AS_START_AT every start is NOW, so the competing consumer and durable layers are told to stay out, as
+    // replayThenResumeAgnostic does for a replay start. The catch-up layer stays out too, since a resume there replays
+    // from a catch-up position found in storage.
+    private StartAt nowThenResume(String subscriptionId, ResumeBehavior resumeBehavior) {
         return switch (resumeBehavior) {
-            case DEFAULT -> StartAt.now();
+            case DEFAULT -> StartAt.dynamic(ctx -> checkpointIsStored(subscriptionId) ? StartAt.subscriptionModelDefault() : StartAt.now());
             case SAME_AS_START_AT -> StartAt.dynamic(ctx -> leavesNowToTheLiveModel(ctx) ? null : StartAt.now());
         };
     }
 
-    private DcbStartAt dcbNowThenResume(ResumeBehavior resumeBehavior) {
+    private DcbStartAt dcbNowThenResume(String subscriptionId, ResumeBehavior resumeBehavior) {
         return switch (resumeBehavior) {
-            case DEFAULT -> DcbStartAt.now();
+            case DEFAULT -> DcbStartAt.dynamic(ctx -> checkpointIsStored(subscriptionId) ? DcbStartAt.subscriptionModelDefault() : DcbStartAt.now());
             case SAME_AS_START_AT -> DcbStartAt.dynamic(ctx -> leavesNowToTheLiveModel(ctx) ? null : DcbStartAt.now());
         };
+    }
+
+    // An application with a subscription model of its own may have no checkpoint storage
+    private boolean checkpointIsStored(String subscriptionId) {
+        @Nullable CheckpointStorage checkpointStorage = applicationContext.getBeanProvider(CheckpointStorage.class).getIfUnique();
+        return checkpointStorage != null && checkpointStorage.exists(subscriptionId);
     }
 
     private static boolean leavesNowToTheLiveModel(SubscriptionModelContext ctx) {
@@ -469,31 +477,7 @@ class StartPositionSupport {
                 yield streamStartAt(subscriptionId, new StartPositionToUse.StartAtISO8601(offsetDateTime), resumeBehavior);
             }
             case StartPositionToUse.StartAtStartPosition startAtStartPosition -> switch (startAtStartPosition.startPosition) {
-                case BEGINNING_OF_TIME -> switch (resumeBehavior) {
-                    case SAME_AS_START_AT -> StartAt.dynamic(ctx -> {
-                        if (delegatesItsStart(ctx)) {
-                            // The subscription always starts and resumes at the same place, so it is in-memory only. The competing
-                            // consumer must not kick in and the durable model has no position to store, so both delegate to the parent.
-                            return null;
-                        }
-                        return StartAt.checkpoint(TimeBasedCheckpoint.beginningOfTime());
-                    });
-                    case DEFAULT -> {
-                        // Here we want to start the beginning of time the first time the subscription is started,
-                        // but then return from the lastest stored checkpoint. To figure this out, we load the
-                        // default CheckpointStorage bean and check if a checkpoint exists for this subscription.
-                        // If it does, we know that it was not the first time the subscription was started, and thus we just let the
-                        // subscription model operate according to its default. Otherwise, we explicitly specify "beginning of time" as
-                        // start date.
-                        CheckpointStorage checkpointStorage = applicationContext.getBean(CheckpointStorage.class);
-                        boolean checkpointExistsForSubscription = checkpointStorage.exists(subscriptionId);
-                        if (checkpointExistsForSubscription) {
-                            yield StartAt.subscriptionModelDefault();
-                        } else {
-                            yield StartAt.checkpoint(TimeBasedCheckpoint.beginningOfTime());
-                        }
-                    }
-                };
+                case BEGINNING_OF_TIME -> replayThenResumeAgnostic(subscriptionId, StartAt.checkpoint(TimeBasedCheckpoint.beginningOfTime()), resumeBehavior);
                 case NOW -> liveOnlyStart(subscriptionId, true, resumeBehavior);
                 // The model default at every layer, as in agnosticStartAt
                 case DEFAULT -> liveOnlyStart(subscriptionId, false, resumeBehavior);
