@@ -25,8 +25,13 @@ import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
+import org.occurrent.filter.Filter;
+import org.occurrent.subscription.AgnosticSubscriptionFilter;
 import org.occurrent.subscription.CatchupListener;
 import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.StreamSubscriptionFilter;
+import org.occurrent.subscription.SubscriptionFilter;
+import org.occurrent.subscription.api.blocking.RepositionableSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
 
@@ -37,6 +42,7 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -64,7 +70,7 @@ class CatchupSubscriptionModelListenerToldOfAStartThatWentStraightToLiveTest {
     void listen_to_the_catch_ups_of_x() {
         inMemory = new InMemorySubscriptionModel();
         eventStore = new InMemoryEventStore(inMemory).withoutStreamPosition();
-        model = new CatchupSubscriptionModel(new HookedSubscriptionModel(inMemory), eventStore, new CatchupSubscriptionModelConfig(100));
+        model = new CatchupSubscriptionModel(new RepositionableLiveModel(inMemory), eventStore, new CatchupSubscriptionModelConfig(100));
         model.listenForCatchup(X, listener);
     }
 
@@ -219,10 +225,75 @@ class CatchupSubscriptionModelListenerToldOfAStartThatWentStraightToLiveTest {
         assertThat(pauseFailed.get()).as("what the pause threw").isNull();
     }
 
+    @Test
+    void a_resume_at_now_in_the_middle_of_a_history_read_ends_that_read_and_tells_the_listener_that_it_started_live() throws InterruptedException {
+        // Given
+        holdXInTheMiddleOfItsHistory(AgnosticSubscriptionFilter.filter(Filter.all()));
+
+        // When
+        model.resumeSubscription(X, StartAt.now());
+
+        // Then
+        assertTheHistoryReadEndedAndXStartedLive();
+    }
+
+    @Test
+    void a_subscribe_at_now_through_another_catch_up_model_ends_the_history_read_a_cancel_cut_short() throws InterruptedException {
+        // Given
+        holdXInTheMiddleOfItsHistory(AgnosticSubscriptionFilter.filter(Filter.all()));
+        model.cancelSubscription(X);
+
+        // When
+        model.subscribe(X, StreamSubscriptionFilter.filter(Filter.all()), StartAt.now(), event -> received.add(event.getId()));
+
+        // Then
+        assertTheHistoryReadEndedAndXStartedLive();
+    }
+
+    private void assertTheHistoryReadEndedAndXStartedLive() {
+        assertAll(
+                () -> assertThat(listener.started).as("episodes the listener saw start").hasSize(1),
+                () -> assertThat(listener.historyRead).as("episodes whose history read ended").containsExactlyElementsOf(listener.started),
+                () -> assertThat(listener.startedLive).as("startedLive() calls").hasValue(1)
+        );
+    }
+
+    // The pause returns once it has held the replay, after it has waited a second for the action
+    private void holdXInTheMiddleOfItsHistory(SubscriptionFilter filter) throws InterruptedException {
+        write();
+        write();
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch mayReturn = new CountDownLatch(1);
+        model.subscribe(X, filter, StartAtTime.beginningOfTime(), event -> {
+            entered.countDown();
+            try {
+                if (!mayReturn.await(5, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("control failed: the action was never released");
+                }
+            } catch (InterruptedException e) {
+                throw new IllegalStateException(e);
+            }
+        });
+        assertThat(entered.await(WAIT.toMillis(), TimeUnit.MILLISECONDS)).as("control: whether the replay reached its first event").isTrue();
+        model.pauseSubscription(X);
+        mayReturn.countDown();
+    }
+
     private String write() {
         String id = UUID.randomUUID().toString();
         eventStore.write(UUID.randomUUID().toString(), List.of(CloudEventBuilder.v1().withId(id).withSource(URI.create("urn:test")).withType("test.event").withTime(OffsetDateTime.now()).build()));
         return id;
+    }
+
+    private static final class RepositionableLiveModel extends HookedSubscriptionModel implements RepositionableSubscriptions {
+        private RepositionableLiveModel(InMemorySubscriptionModel inMemory) {
+            super(inMemory);
+        }
+
+        @Override
+        public Subscription resumeSubscription(String subscriptionId, StartAt startAt) {
+            return resumeSubscription(subscriptionId);
+        }
     }
 
     private static final class RecordingListener implements CatchupListener {

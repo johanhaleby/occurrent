@@ -228,7 +228,9 @@ public final class SagaSubscription implements AutoCloseable {
      * Whether the saga applies every event it receives with its effects, on this run and after a restart. It's
      * {@code true} from the start unless the saga applies its history without effects and its state store and
      * subscription model support that, see {@link SagaRunnerConfig#applyHistoryWithoutEffects()}. Such a saga is live
-     * once its state store has recorded it live, a moment after its first catch-up has read the history. Until then an
+     * once its state store has recorded it live, a moment after its first catch-up has read the history, or after it
+     * started without reading any. When another node recorded it, as when this one waits for a competing consumer's
+     * lease, this returns {@code true} once the next poll of the saga's timers here has asked the store. Until then an
      * event the saga reads can update its instance without dispatching any command, on this run or after a restart, so
      * keep every writer of the saga's events stopped until this returns {@code true}.
      */

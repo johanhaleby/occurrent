@@ -44,15 +44,17 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
 /**
  * Tells the events a saga's subscription delivers before the saga's start point from the live ones, as
  * {@link SagaStateStoreActivations} describes. A delivery between a catch-up's start and the end of its history read is
- * history while the store records {@link SagaActivation#HISTORY}. Every other delivery is live. The end of the history
- * read starts the write of {@link SagaActivation#LIVE} on the executor {@link #goLiveOn} names, and a delivery outside a
- * history read records it too if nothing has yet, so every catch-up after that delivers live events only, whether or
- * not a live event arrived before a restart.
+ * history while the store records {@link SagaActivation#HISTORY}. Every other delivery is live. A
+ * history read also ends when the model starts live delivery in its place. The end of the history read starts the write
+ * of {@link SagaActivation#LIVE} on the executor {@link #goLiveOn} names, and a delivery outside a history read records
+ * it too if nothing has yet, so every catch-up after that delivers live events only, whether or not a live event arrived
+ * before a restart. {@link #pollLive} finds the record another node wrote.
  * <p>
  * A held or skipped record keeps an event of the history with {@link #HISTORY_EXTENSION} on it, so the runner still
  * applies it as history when it applies the record long after the start point. {@link #classify} takes the extension
@@ -78,7 +80,7 @@ final class SagaStartPoint implements CatchupListener {
     // False behind a subscription model that never says when a catch-up begins, since no delivery is history then
     private volatile boolean catchupsDeliverHistory = true;
     // The catch-up whose history read is still delivering, null outside one
-    private volatile @Nullable Object replayingHistory;
+    private final AtomicReference<@Nullable Object> replayingHistory = new AtomicReference<>();
     private volatile boolean historyWasRead;
     // Where the go-live write runs once the history is read, null until the runner wires its poller in
     private volatile @Nullable Executor goLiveExecutor;
@@ -168,7 +170,7 @@ final class SagaStartPoint implements CatchupListener {
     @Override
     public void catchupStarted(Object episode) {
         if (!live) {
-            replayingHistory = episode;
+            replayingHistory.set(episode);
         }
     }
 
@@ -180,9 +182,9 @@ final class SagaStartPoint implements CatchupListener {
      */
     @Override
     public void historyRead(Object episode) {
-        if (replayingHistory == episode) {
+        // Compared and set, so a catch-up that starts meanwhile still delivers history
+        if (replayingHistory.compareAndSet(episode, null)) {
             historyWasRead = true;
-            replayingHistory = null;
             handOffGoingLive();
         }
     }
@@ -193,7 +195,7 @@ final class SagaStartPoint implements CatchupListener {
      */
     @Override
     public void startedLive() {
-        if (!live && replayingHistory == null) {
+        if (!live && replayingHistory.get() == null) {
             historyWasRead = true;
             handOffGoingLive();
         }
@@ -215,25 +217,32 @@ final class SagaStartPoint implements CatchupListener {
             return;
         }
         try {
-            executor.execute(this::retryGoingLive);
+            executor.execute(this::pollLive);
         } catch (RejectedExecutionException e) {
             log.debug("Saga '{}' is closed, so it records that it went live on its next start instead.", subscriptionId);
         }
     }
 
     /**
-     * Records the saga live when the history is read and the record is still missing. Never throws, so the timer poller
-     * can call it on every tick, and a failed write is tried again on the next tick and the next delivery.
+     * Records the saga live when the history is read and the record is still missing, and otherwise asks the state store
+     * whether another node has recorded it. Never throws, so the timer poller can call it on every tick, and a failed
+     * call is tried again on the next one.
      */
-    void retryGoingLive() {
-        // Not before a history read ends, since a catch-up can tell this it started after the first tick
-        if (live || !historyWasRead || replayingHistory != null) {
+    void pollLive() {
+        if (isLive()) {
             return;
         }
         try {
-            goLive();
+            // Not before a history read ends, since a catch-up can tell this it started after the first tick
+            if (historyWasRead && replayingHistory.get() == null) {
+                goLive();
+            } else if (activations != null && activations.activate(subscriptionId) == SagaActivation.LIVE) {
+                // Also in the middle of a history read here, as after a restart, since the rest of it can hold events
+                // written after the other node went live, whose commands are owed
+                recordedLive();
+            }
         } catch (RuntimeException e) {
-            log.warn("Saga '{}' could not record that it went live, so it tries again on its next delivery and its next timer poll.", subscriptionId, e);
+            log.warn("Saga '{}' could not record that it went live, or ask its state store whether another node has, so it tries again on its next timer poll.", subscriptionId, e);
         }
     }
 
@@ -246,7 +255,7 @@ final class SagaStartPoint implements CatchupListener {
         if (live) {
             return false;
         }
-        if (replayingHistory != null) {
+        if (replayingHistory.get() != null) {
             return true;
         }
         goLive();
@@ -258,9 +267,13 @@ final class SagaStartPoint implements CatchupListener {
             if (activations != null) {
                 activations.goLive(subscriptionId);
             }
-            live = true;
-            wentLive.countDown();
+            recordedLive();
         }
+    }
+
+    private void recordedLive() {
+        live = true;
+        wentLive.countDown();
     }
 
     /**

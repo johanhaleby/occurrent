@@ -41,17 +41,21 @@ import org.occurrent.dsl.saga.SagaStateStoreSkippedInputs;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import org.occurrent.subscription.CatchupListener;
 import org.occurrent.subscription.Checkpoint;
+import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
 import org.occurrent.subscription.api.blocking.CompetingConsumerStrategy;
 import org.occurrent.subscription.api.blocking.ReplayAwareSubscriptions;
+import org.occurrent.subscription.api.blocking.RepositionableSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscribable;
 import org.occurrent.subscription.api.blocking.Subscription;
 import org.occurrent.subscription.blocking.competingconsumers.CompetingConsumerSubscriptionModel;
 import org.occurrent.subscription.blocking.durable.catchup.CatchupSubscriptionModelConfig;
+import org.occurrent.subscription.blocking.durable.catchup.StartAtTime;
 import org.occurrent.subscription.blocking.durable.catchup.StreamCatchupSubscriptionModel;
+import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
 import org.slf4j.LoggerFactory;
 
@@ -64,13 +68,16 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.occurrent.cloudevents.OccurrentCloudEventExtension.occurrent;
+import static org.occurrent.subscription.blocking.durable.catchup.CheckpointStorageConfig.useCheckpointStorage;
 
 /**
  * A saga that applies its history without effects is live once the state store records it live, which happens on its
@@ -308,6 +315,164 @@ class SagaSubscriptionLiveTest {
         }
     }
 
+    @Nested
+    @DisplayName("when a saga paused in the middle of its history is resumed at now")
+    class When_a_saga_paused_in_the_middle_of_its_history_is_resumed_at_now {
+        private final InMemoryCheckpointStorage checkpoints = new InMemoryCheckpointStorage();
+        private final InMemorySubscriptionModel inMemory = new InMemorySubscriptionModel();
+        private final InMemoryEventStore eventStore = new InMemoryEventStore(inMemory);
+        private final StreamCatchupSubscriptionModel model = new StreamCatchupSubscriptionModel(new CheckpointAwareInMemoryModel(inMemory), eventStore,
+                new CatchupSubscriptionModelConfig(100, useCheckpointStorage(checkpoints)));
+        private final List<String> commands = new CopyOnWriteArrayList<>();
+        private final CountDownLatch readingHistory = new CountDownLatch(1);
+        private final CountDownLatch historyMayGoOn = new CountDownLatch(1);
+
+        @BeforeEach
+        void write_the_history() {
+            modelsToShutDown.add(model::shutdown);
+            modelsToShutDown.add(inMemory::shutdown);
+            write("old1");
+            write("old2");
+        }
+
+        @Test
+        void dispatches_the_command_of_a_live_event_when_the_subscribe_started_the_history_read() throws InterruptedException {
+            // Given
+            SagaSubscription subscription = startWithoutWaiting(StartAtTime.beginningOfTime());
+            pauseInTheMiddleOfTheHistory();
+
+            // When
+            model.resumeSubscription(SAGA_ID, StartAt.now());
+            write("new");
+
+            // Then
+            assertLiveWithOnlyTheCommandOfTheNewEvent(subscription);
+        }
+
+        @Test
+        void dispatches_the_command_of_a_live_event_when_a_resume_started_the_history_read() throws InterruptedException {
+            // Given
+            model.stop();
+            SagaSubscription subscription = startWithoutWaiting(StartAt.subscriptionModelDefault());
+            checkpoints.save(SAGA_ID, GlobalCheckpoint.of(0));
+            model.resumeSubscription(SAGA_ID);
+            pauseInTheMiddleOfTheHistory();
+
+            // When
+            model.resumeSubscription(SAGA_ID, StartAt.now());
+            write("new");
+
+            // Then
+            assertLiveWithOnlyTheCommandOfTheNewEvent(subscription);
+        }
+
+        @Test
+        void is_live_without_any_event_written_after_the_resume() throws InterruptedException {
+            // Given
+            SagaSubscription subscription = startWithoutWaiting(StartAtTime.beginningOfTime());
+            pauseInTheMiddleOfTheHistory();
+            boolean liveBeforeTheResume = subscription.isLive();
+
+            // When
+            model.resumeSubscription(SAGA_ID, StartAt.now());
+
+            // Then
+            boolean liveWithinTheWait = subscription.awaitLive(WAIT);
+            assertAll(
+                    () -> assertThat(liveBeforeTheResume).as("isLive() before the resume").isFalse(),
+                    () -> assertThat(liveWithinTheWait).as("awaitLive(%s)", WAIT).isTrue()
+            );
+        }
+
+        private void assertLiveWithOnlyTheCommandOfTheNewEvent(SagaSubscription subscription) throws InterruptedException {
+            boolean liveWithinTheWait = subscription.awaitLive(WAIT);
+            assertAll(
+                    () -> await().atMost(WAIT).untilAsserted(() -> assertThat(commands).as("commands dispatched").containsExactly("placed new")),
+                    () -> assertThat(liveWithinTheWait).as("awaitLive(%s)", WAIT).isTrue()
+            );
+        }
+
+        private SagaSubscription startWithoutWaiting(StartAt startAt) {
+            SagaSubscription subscription = SagaRunner.<OrderPlaced, String>agnostic(model, converter)
+                    .run(SAGA_ID, sagaHeldInItsHistory(), store, commands::add, startAt, CONFIG, () -> true, false);
+            subscriptionsToClose.add(subscription);
+            return subscription;
+        }
+
+        // The pause returns once it has held the replay, after it has waited a second for the event being applied
+        private void pauseInTheMiddleOfTheHistory() throws InterruptedException {
+            awaitControl(readingHistory, "the saga reached its history");
+            model.pauseSubscription(SAGA_ID);
+            historyMayGoOn.countDown();
+        }
+
+        private Saga<OrderPlaced, String, String> sagaHeldInItsHistory() {
+            return Saga.<OrderPlaced, String, String>builder(null)
+                    .correlateAll(OrderPlaced::orderId)
+                    .startsOn(OrderPlaced.class)
+                    .evolve(OrderPlaced.class, (state, e) -> {
+                        readingHistory.countDown();
+                        try {
+                            if (!historyMayGoOn.await(5, TimeUnit.SECONDS)) {
+                                throw new IllegalStateException("control failed: the history was never let go on");
+                            }
+                        } catch (InterruptedException interrupted) {
+                            throw new IllegalStateException(interrupted);
+                        }
+                        return e.orderId();
+                    })
+                    .react(OrderPlaced.class, (state, e) -> List.of(SagaEffect.issue("placed " + e.orderId())))
+                    .build();
+        }
+
+        private void write(String orderId) {
+            eventStore.write(orderId, List.of(converter.toCloudEvent(new OrderPlaced("event-" + orderId, orderId))));
+        }
+    }
+
+    @Nested
+    @DisplayName("when another node records the saga live")
+    class When_another_node_records_the_saga_live {
+
+        @Test
+        void a_node_that_waits_for_the_lease_is_live_too() throws InterruptedException {
+            // Given
+            SagaSubscription standby = start(competingConsumersOverAStreamCatchupModel(new SwitchableLease()), store, StartAt.now(), CONFIG);
+            boolean liveBefore = standby.isLive();
+
+            // When
+            ((SagaStateStoreActivations) store).goLive(SAGA_ID);
+
+            // Then
+            boolean liveWithinTheWait = standby.awaitLive(WAIT);
+            assertAll(
+                    () -> assertThat(liveBefore).as("isLive() before the other node recorded it").isFalse(),
+                    () -> assertThat(liveWithinTheWait).as("awaitLive(%s)", WAIT).isTrue(),
+                    () -> assertThat(standby.isLive()).as("isLive()").isTrue()
+            );
+        }
+
+        @Test
+        void a_node_that_waits_for_the_lease_is_live_once_a_state_store_that_failed_answers_again() throws InterruptedException {
+            // Given
+            AtomicInteger failuresLeft = new AtomicInteger();
+            CountDownLatch failed = new CountDownLatch(2);
+            SagaSubscription standby = start(competingConsumersOverAStreamCatchupModel(new SwitchableLease()), storeWhoseActivateFails(failuresLeft, failed), StartAt.now(), CONFIG);
+
+            // When
+            failuresLeft.set(2);
+            boolean twoPollsFailed = failed.await(WAIT.toMillis(), TimeUnit.MILLISECONDS);
+            ((SagaStateStoreActivations) store).goLive(SAGA_ID);
+
+            // Then
+            boolean liveWithinTheWait = standby.awaitLive(WAIT);
+            assertAll(
+                    () -> assertThat(twoPollsFailed).as("whether two polls asked the store and failed").isTrue(),
+                    () -> assertThat(liveWithinTheWait).as("awaitLive(%s)", WAIT).isTrue()
+            );
+        }
+    }
+
     // A first run reads its history and dies before its write recording it live reaches the store, and the restarted
     // run reads the history again and holds its own write until restartedGoLiveMayLand opens
     private SagaSubscription restartAfterACrashBeforeGoingLive() throws InterruptedException {
@@ -367,6 +532,23 @@ class SagaSubscriptionLiveTest {
                 });
     }
 
+    @SuppressWarnings("unchecked")
+    private SagaStateStore<String> storeWhoseActivateFails(AtomicInteger failuresLeft, CountDownLatch failed) {
+        return (SagaStateStore<String>) Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class<?>[]{SagaStateStore.class, SagaStateStoreQueries.class, SagaStateStoreActivations.class, SagaStateStoreSkippedInputs.class},
+                (proxy, method, args) -> {
+                    if (method.getName().equals("activate") && failuresLeft.getAndUpdate(left -> Math.max(0, left - 1)) > 0) {
+                        failed.countDown();
+                        throw new IllegalStateException("activate is unavailable");
+                    }
+                    try {
+                        return method.invoke(store, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+    }
+
     private static void awaitControl(CountDownLatch latch, String control) throws InterruptedException {
         if (!latch.await(WAIT.toMillis(), TimeUnit.MILLISECONDS)) {
             throw new IllegalStateException("control failed: " + control);
@@ -412,7 +594,7 @@ class SagaSubscriptionLiveTest {
     }
 
     // The in-memory model has no global checkpoint, which a catch-up wrapper requires of the model it wraps
-    private record CheckpointAwareInMemoryModel(InMemorySubscriptionModel delegate) implements CheckpointAwareSubscriptionModel {
+    private record CheckpointAwareInMemoryModel(InMemorySubscriptionModel delegate) implements CheckpointAwareSubscriptionModel, RepositionableSubscriptions {
         @Override
         public Subscription subscribe(String subscriptionId, SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
             return delegate.subscribe(subscriptionId, filter, startAt, action);
@@ -455,6 +637,12 @@ class SagaSubscriptionLiveTest {
 
         @Override
         public Subscription resumeSubscription(String subscriptionId) {
+            return delegate.resumeSubscription(subscriptionId);
+        }
+
+        // The in-memory model delivers what is written from now on, whatever position it is given
+        @Override
+        public Subscription resumeSubscription(String subscriptionId, StartAt startAt) {
             return delegate.resumeSubscription(subscriptionId);
         }
 

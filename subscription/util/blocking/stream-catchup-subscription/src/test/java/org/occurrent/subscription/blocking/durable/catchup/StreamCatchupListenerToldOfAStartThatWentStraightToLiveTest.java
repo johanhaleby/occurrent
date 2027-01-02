@@ -16,6 +16,7 @@
 
 package org.occurrent.subscription.blocking.durable.catchup;
 
+import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -26,9 +27,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
 import org.occurrent.subscription.CatchupListener;
+import org.occurrent.subscription.GlobalCheckpoint;
 import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.api.blocking.RepositionableSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscription;
+import org.occurrent.subscription.inmemory.InMemoryCheckpointStorage;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
 
 import java.net.URI;
@@ -38,14 +41,17 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.occurrent.subscription.blocking.durable.catchup.CheckpointStorageConfig.useCheckpointStorage;
 
 @DisplayName("StreamCatchupListenerToldOfAStartThatWentStraightToLive")
 @DisplayNameGeneration(ReplaceUnderscores.class)
@@ -53,19 +59,22 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 class StreamCatchupListenerToldOfAStartThatWentStraightToLiveTest {
 
     private static final String X = "x";
+    private static final String Y = "y";
     private static final Duration WAIT = Duration.ofSeconds(2);
 
     private final RecordingListener listener = new RecordingListener();
     private final CopyOnWriteArrayList<String> received = new CopyOnWriteArrayList<>();
     private InMemorySubscriptionModel inMemory;
     private InMemoryEventStore eventStore;
+    private RepositionableLiveModel live;
     private StreamCatchupSubscriptionModel model;
 
     @BeforeEach
     void listen_to_the_catch_ups_of_x() {
         inMemory = new InMemorySubscriptionModel();
         eventStore = new InMemoryEventStore(inMemory).withoutStreamPosition();
-        model = new StreamCatchupSubscriptionModel(new RepositionableLiveModel(inMemory), eventStore, new CatchupSubscriptionModelConfig(100));
+        live = new RepositionableLiveModel(inMemory);
+        model = new StreamCatchupSubscriptionModel(live, eventStore, new CatchupSubscriptionModelConfig(100));
         model.listenForCatchup(X, listener);
     }
 
@@ -250,6 +259,215 @@ class StreamCatchupListenerToldOfAStartThatWentStraightToLiveTest {
         );
     }
 
+    @Test
+    void a_resume_at_now_in_place_of_a_history_read_a_pause_held_ends_that_read_before_the_first_live_delivery() throws InterruptedException {
+        // Given
+        write();
+        write();
+        List<Integer> endedReadsAtADelivery = new CopyOnWriteArrayList<>();
+        HeldAction action = new HeldAction(endedReadsAtADelivery);
+        model.subscribe(X, StartAtTime.beginningOfTime(), action);
+        action.pauseInTheFirstEvent();
+        List<Integer> readsEndedBeforeTheResume = List.of(listener.historyRead.size());
+        endedReadsAtADelivery.clear();
+
+        // When
+        live.afterSubscribe = id -> deliverALiveEventBeforeTheModelGoesOn();
+        model.resumeSubscription(X, StartAt.now());
+
+        // Then
+        assertAll(
+                () -> assertThat(readsEndedBeforeTheResume).as("control: history reads ended before the resume").containsExactly(0),
+                () -> assertThat(endedReadsAtADelivery).as("history reads ended when the live event was delivered").containsExactly(1),
+                () -> assertThat(listener.historyRead).as("episodes whose history read ended").containsExactlyElementsOf(listener.started),
+                () -> assertThat(listener.startedLive).as("startedLive() calls").hasValue(1)
+        );
+    }
+
+    @Test
+    void a_resume_at_now_in_place_of_a_history_read_a_resume_started_ends_that_read_before_the_first_live_delivery() throws InterruptedException {
+        // Given
+        InMemoryCheckpointStorage storage = new InMemoryCheckpointStorage();
+        useAStoreWithPositionsAnd(storage);
+        write();
+        write();
+        List<Integer> endedReadsAtADelivery = new CopyOnWriteArrayList<>();
+        HeldAction action = new HeldAction(endedReadsAtADelivery);
+        model.subscribePaused(X, null, StartAt.subscriptionModelDefault(), action);
+        storage.save(X, GlobalCheckpoint.of(0));
+        model.resumeSubscription(X);
+        action.pauseInTheFirstEvent();
+        List<Integer> readsEndedBeforeTheResume = List.of(listener.historyRead.size());
+        endedReadsAtADelivery.clear();
+
+        // When
+        live.afterResumeAtAPosition = this::deliverALiveEventBeforeTheModelGoesOn;
+        model.resumeSubscription(X, StartAt.now());
+
+        // Then
+        assertAll(
+                () -> assertThat(readsEndedBeforeTheResume).as("control: history reads ended before the resume").containsExactly(0),
+                () -> assertThat(endedReadsAtADelivery).as("history reads ended when the live event was delivered").containsExactly(1),
+                () -> assertThat(listener.historyRead).as("episodes whose history read ended").containsExactlyElementsOf(listener.started),
+                () -> assertThat(listener.startedLive).as("startedLive() calls").hasValue(1)
+        );
+    }
+
+    @Test
+    void a_resume_at_now_that_throws_leaves_the_history_read_it_was_to_replace_open() throws InterruptedException {
+        // Given
+        write();
+        write();
+        HeldAction action = new HeldAction(new CopyOnWriteArrayList<>());
+        model.subscribe(X, StartAtTime.beginningOfTime(), action);
+        action.pauseInTheFirstEvent();
+        live.beforeSubscribe = id -> {
+            throw new IllegalStateException("the live delegate refused");
+        };
+
+        // When
+        Throwable thrown = catchThrowable(() -> model.resumeSubscription(X, StartAt.now()));
+
+        // Then
+        assertAll(
+                () -> assertThat(thrown).as("what the resume threw").hasMessage("the live delegate refused"),
+                () -> assertThat(listener.historyRead).as("episodes whose history read ended").isEmpty(),
+                () -> assertThat(listener.startedLive).as("startedLive() calls").hasValue(0)
+        );
+    }
+
+    @Test
+    void a_subscribe_at_now_after_a_cancel_in_the_middle_of_a_history_read_ends_that_read() throws InterruptedException {
+        // Given
+        write();
+        write();
+        HeldAction action = new HeldAction(new CopyOnWriteArrayList<>());
+        model.subscribe(X, StartAtTime.beginningOfTime(), action);
+        action.pauseInTheFirstEvent();
+        model.cancelSubscription(X);
+
+        // When
+        model.subscribe(X, StartAt.now(), event -> received.add(event.getId()));
+
+        // Then
+        assertAll(
+                () -> assertThat(listener.started).as("episodes the listener saw start").hasSize(1),
+                () -> assertThat(listener.historyRead).as("episodes whose history read ended").containsExactlyElementsOf(listener.started),
+                () -> assertThat(listener.startedLive).as("startedLive() calls").hasValue(1)
+        );
+    }
+
+    @Test
+    void a_subscribe_at_now_from_the_replay_action_of_another_subscription_tells_its_listener_that_it_started_live() {
+        // Given
+        write();
+        RecordingListener listenerOfY = new RecordingListener();
+        model.listenForCatchup(Y, listenerOfY);
+
+        // When
+        model.subscribe(X, StartAtTime.beginningOfTime(), event -> model.subscribe(Y, StartAt.now(), ignored -> {
+        }));
+
+        // Then
+        await().atMost(WAIT).untilAsserted(() -> assertThat(listener.historyRead).as("control: episodes of x whose history was read").hasSize(1));
+        assertAll(
+                () -> assertThat(listenerOfY.startedLive).as("startedLive() calls for y").hasValue(1),
+                () -> assertThat(listener.startedLive).as("startedLive() calls for x").hasValue(0)
+        );
+    }
+
+    @Test
+    void a_subscribe_at_now_from_the_listener_of_another_subscriptions_history_read_tells_its_listener_that_it_started_live() {
+        // Given
+        write();
+        RecordingListener listenerOfY = new RecordingListener();
+        model.listenForCatchup(Y, listenerOfY);
+        listener.whenHistoryRead = () -> model.subscribe(Y, StartAt.now(), ignored -> {
+        });
+
+        // When
+        model.subscribe(X, StartAtTime.beginningOfTime(), event -> received.add(event.getId()));
+
+        // Then
+        await().atMost(WAIT).untilAsserted(() -> assertThat(listenerOfY.startedLive).as("startedLive() calls for y").hasValue(1));
+    }
+
+    @Test
+    void a_start_whose_subscription_was_cancelled_and_made_again_before_the_listener_was_told_is_not_told() {
+        // Given
+        write();
+        AtomicReference<Integer> toldBeforeTheNewSubscribe = new AtomicReference<>();
+        StartAt startAt = StartAt.dynamic(() -> {
+            if (toldBeforeTheNewSubscribe.get() == null) {
+                // The calls to listeners wait while this thread is asked for the start of y
+                model.subscribe(X, StartAt.now(), event -> received.add(event.getId()));
+                toldBeforeTheNewSubscribe.set(listener.startedLive.get());
+                model.cancelSubscription(X);
+                model.subscribe(X, StartAtTime.beginningOfTime(), event -> received.add(event.getId()));
+            }
+            return StartAt.now();
+        });
+
+        // When
+        model.subscribe(Y, startAt, ignored -> {
+        });
+
+        // Then
+        await().atMost(WAIT).untilAsserted(() -> assertThat(listener.historyRead).as("episodes whose history was read").hasSize(1));
+        assertAll(
+                () -> assertThat(toldBeforeTheNewSubscribe).as("control: startedLive() calls before the cancel").hasValue(0),
+                () -> assertThat(listener.startedLive).as("startedLive() calls").hasValue(0)
+        );
+    }
+
+    private void useAStoreWithPositionsAnd(InMemoryCheckpointStorage storage) {
+        model.shutdown();
+        inMemory.shutdown();
+        inMemory = new InMemorySubscriptionModel();
+        eventStore = new InMemoryEventStore(inMemory);
+        live = new RepositionableLiveModel(inMemory);
+        model = new StreamCatchupSubscriptionModel(live, eventStore, new CatchupSubscriptionModelConfig(100, useCheckpointStorage(storage)));
+        model.listenForCatchup(X, listener);
+    }
+
+    // Called inside the live delegate's subscribe or resume, so the delivery comes before that call returns
+    private void deliverALiveEventBeforeTheModelGoesOn() {
+        String id = write();
+        await().atMost(WAIT).untilAsserted(() -> assertThat(received).as("events x received").contains(id));
+    }
+
+    // Keeps the replay in its first event until x is paused, and notes how many history reads had ended at each delivery
+    private final class HeldAction implements Consumer<CloudEvent> {
+        private final List<Integer> endedReadsAtADelivery;
+        private final CountDownLatch entered = new CountDownLatch(1);
+        private final CountDownLatch mayReturn = new CountDownLatch(1);
+
+        private HeldAction(List<Integer> endedReadsAtADelivery) {
+            this.endedReadsAtADelivery = endedReadsAtADelivery;
+        }
+
+        @Override
+        public void accept(CloudEvent event) {
+            endedReadsAtADelivery.add(listener.historyRead.size());
+            entered.countDown();
+            try {
+                if (!mayReturn.await(5, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("control failed: the action was never released");
+                }
+            } catch (InterruptedException e) {
+                throw new IllegalStateException(e);
+            }
+            received.add(event.getId());
+        }
+
+        // The pause returns once it has held the replay, after it has waited a second for this action
+        private void pauseInTheFirstEvent() throws InterruptedException {
+            assertThat(entered.await(WAIT.toMillis(), TimeUnit.MILLISECONDS)).as("control: whether the replay reached its first event").isTrue();
+            model.pauseSubscription(X);
+            mayReturn.countDown();
+        }
+    }
+
     private String write() {
         String id = UUID.randomUUID().toString();
         eventStore.write(UUID.randomUUID().toString(), List.of(CloudEventBuilder.v1().withId(id).withSource(URI.create("urn:test")).withType("test.event").withTime(OffsetDateTime.now()).build()));
@@ -257,13 +475,18 @@ class StreamCatchupListenerToldOfAStartThatWentStraightToLiveTest {
     }
 
     private static final class RepositionableLiveModel extends HookedSubscriptionModel implements RepositionableSubscriptions {
+        private volatile Runnable afterResumeAtAPosition = () -> {
+        };
+
         private RepositionableLiveModel(InMemorySubscriptionModel inMemory) {
             super(inMemory);
         }
 
         @Override
         public Subscription resumeSubscription(String subscriptionId, StartAt startAt) {
-            return resumeSubscription(subscriptionId);
+            Subscription subscription = resumeSubscription(subscriptionId);
+            afterResumeAtAPosition.run();
+            return subscription;
         }
     }
 
@@ -272,6 +495,8 @@ class StreamCatchupListenerToldOfAStartThatWentStraightToLiveTest {
         private final CopyOnWriteArrayList<Object> historyRead = new CopyOnWriteArrayList<>();
         private final AtomicInteger startedLive = new AtomicInteger();
         private volatile Runnable whenStartedLive = () -> {
+        };
+        private volatile Runnable whenHistoryRead = () -> {
         };
 
         @Override
@@ -282,6 +507,7 @@ class StreamCatchupListenerToldOfAStartThatWentStraightToLiveTest {
         @Override
         public void historyRead(Object episode) {
             historyRead.add(episode);
+            whenHistoryRead.run();
         }
 
         @Override

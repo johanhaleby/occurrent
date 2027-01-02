@@ -362,8 +362,9 @@ public final class SagaRunner<E, C> {
             mayPoll = timersEnabled;
         }
         Runnable pollTask = () -> {
-            // Ungated, since the start point is this node's subscription and costs no store query once live
-            startPoint.retryGoingLive();
+            // Ungated, so a node that waits for the lease learns that another one recorded the saga live. Costs no store
+            // query once live
+            startPoint.pollLive();
             if (mayPoll.getAsBoolean()) {
                 execution.pollTimers(poller::isShutdown);
             }

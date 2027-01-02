@@ -70,6 +70,9 @@ public interface SagaStateStoreActivations {
      * that ran before the store recorded activations, and its catch-up may deliver events it owes commands for. When two
      * callers record at once, both return what the first recorded. A call that returns has made its write survive a
      * failover, as the writes of {@link SagaStateStoreSkippedInputs} do.
+     * <p>
+     * The runner calls it as the saga starts, and then on each poll of the saga's timers until the saga is live, so a
+     * node learns that another one recorded it.
      *
      * @param subscriptionId the id the saga subscribes under
      * @return the activation recorded for {@code subscriptionId}

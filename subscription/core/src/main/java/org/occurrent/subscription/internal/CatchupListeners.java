@@ -85,7 +85,8 @@ public final class CatchupListeners {
     /**
      * Call where the model starts a catch-up for {@code subscriptionId}, whether a subscribe, a start, a resume or a
      * takeover runs it, before it tells the catch-up's start. Call it too on the first resume of a subscription
-     * registered paused that reads no history. The listeners waiting for the id are told from now on.
+     * registered paused that reads no history, and on a resume that replaces a history read with live delivery. The
+     * listeners waiting for the id are told from now on.
      * When one of them was added while the id didn't run, they're told instead of those told before. Otherwise
      * they're told after those told before, and a listener already told is told once.
      */
