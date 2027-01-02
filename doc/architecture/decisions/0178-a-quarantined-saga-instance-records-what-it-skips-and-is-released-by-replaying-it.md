@@ -28,8 +28,10 @@ event back can't have both instance isolation and no lost events. A record now h
 and the write that quarantines an instance records the input it was quarantined on as the first record. So a release
 replays the held events in order and reads nothing from the event store, and every push saga quarantines and releases
 like any other saga. The runner refuses quarantine only for a store that can't write a transition
-atomically, and since [#1317](https://github.com/johanhaleby/occurrent/issues/1317) refuses any saga on a store that
-doesn't implement `SagaStateStoreSkippedInputs`, with quarantine on or off. A release reads the instance and its
+atomically or doesn't implement `SagaStateStoreSkippedInputs`. Since
+[#1317](https://github.com/johanhaleby/occurrent/issues/1317) a saga can keep the events that reach an instance before
+its start event in that store, and the runner then refuses such a store with quarantine off too. Keeping is off by
+default since [#2183](https://github.com/johanhaleby/occurrent/issues/2183), as point 7 says. A release reads the instance and its
 first record with `findWithFirstSkippedInput`, as one write left them, instead of reading the instance and then its
 records. Points 1 to 5 and 7 to 9, the
 consequences and the rejected alternatives are corrected in place. Point 6 points at
@@ -96,6 +98,11 @@ a quarantined instance, and all three record it:
 
 - the quarantined skip in `SagaExecutionSupport.process`.
 - the skip for an instance that never started, which runs first when the instance was quarantined on its start event.
+  It records under the quarantine id also when the saga keeps the events that come before the start event, so the
+  release applies them in the order they arrived even when that setting was changed in between. What the instance held
+  before it was quarantined is applied first. An event it holds already isn't recorded again. A release that meets a
+  record of such an event while the instance still hasn't started, as when it was quarantined on that event, holds it
+  until the start event comes.
 - `SagaExecution`'s load-failure path, which skips an input when the state no longer decodes and the instance is
   quarantined. It records through `compareAndSaveSkipped`, which changes the skip counter or the status but not the
   state, so the state that no longer decodes is never written back.
@@ -554,21 +561,29 @@ shipped it, and 0.35.0 removes it with nothing in its place.
 The default applies to a `SagaRunner.run` given no config or `SagaRunnerConfig.defaults()`, and to every `@Saga` in
 Spring Boot. The 3- and 4-argument `SagaRunnerConfig` constructors keep quarantine off.
 
-`SagaRunner.run` throws an `IllegalStateException` when the saga's state store doesn't implement
-`SagaStateStoreSkippedInputs`, with quarantine on or off. The message names the interface. Such a store would
+`SagaRunner.run` throws an `IllegalStateException` when quarantine is on and the saga's state store doesn't implement
+`SagaStateStoreSkippedInputs`. The message names the interface. Such a store would
 quarantine an instance and skip its inputs without recording any of them, so `SagaStateStore.delete(sagaId)` would be
 the only way out, which is the situation ADR 134 turned quarantine off for. Since
-[#1317](https://github.com/johanhaleby/occurrent/issues/1317) an instance that hasn't started also keeps in that store
-every event that reaches it before its start event, so the runner needs the interface with quarantine off too. The
-Spring Boot starter refuses a `@Saga` on such a store at startup, with quarantine on or off, on every subscription model.
+[#1317](https://github.com/johanhaleby/occurrent/issues/1317) a saga can also keep in that store every event that
+reaches an instance before its start event, and such a saga needs the interface with quarantine off too. The Spring Boot
+starter refuses a `@Saga` on such a store at startup under the same conditions, on every subscription model.
+
+Keeping those events is off by default ([#2183](https://github.com/johanhaleby/occurrent/issues/2183)).
+`SagaRunnerConfig.withKeepEventsBeforeTheStart(true)` and `occurrent.saga.keep-events-before-the-start=true` turn it on.
+Most feeds deliver the start event first, and an event with no instance then belongs to nothing the saga follows. Kept
+by default, each one would store an instance that never starts and a copy of the event, and nothing removes those, since
+the saga can't know that no start event will come. An event of another stream would also be applied after the start
+however old it is. A saga whose feed reorders events, or whose instance needs an event of another stream that can come
+before the start event, turns it on. With it off such an event is acknowledged and skipped for good, as in 0.34.0. An
+instance that kept events before the saga turned it off applies them after its start event, since each one was
+acknowledged when it was kept.
 
 Right after that check, `SagaRunner.run` calls `requireAtomicTransitions()` on the store, which throws when the store
-can't write a transition atomically in the database it is connected to, unless the saga turns off both quarantine and
-keeping the events that reach an instance before its start event. `SpringMongoSagaStateStore` throws on a standalone
-MongoDB server, which refuses transactions, and the message names `occurrent.saga.quarantine-enabled=false`,
-`occurrent.saga.keep-events-before-the-start=false`, `SagaRunnerConfig.disableQuarantine()` and
-`SagaRunnerConfig.dropEventsBeforeTheStart()`. A saga on a standalone server runs with both off, and an event that
-reaches an instance before its start event is then acknowledged and never applied, as in 0.34.0.
+can't write a transition atomically in the database it is connected to. Neither refusal applies to a saga with both
+quarantine and keeping off. `SpringMongoSagaStateStore` throws on a standalone MongoDB server, which refuses
+transactions, and the message names `occurrent.saga.quarantine-enabled=false`, `SagaRunnerConfig.disableQuarantine()`
+and the two settings that turn keeping on. A saga on a standalone server runs with both off.
 [ADR 182](0182-a-saga-instance-and-its-skipped-input-records-change-in-one-atomic-write.md) has the details. Both
 refusals happen at startup, so a saga fails before it receives its first input rather than when an instance is first
 quarantined or first keeps an event.
@@ -798,21 +813,20 @@ The upgrade guide has the procedure for operators, in
 - An application that never configured quarantine starts quarantining on upgrade. One that set
   `occurrent.saga.quarantine-after` blank to keep it off fails at startup instead, with a message that names
   `occurrent.saga.quarantine-enabled=false`.
-- A saga fails at startup when its state store doesn't implement `SagaStateStoreSkippedInputs`, with quarantine on or
-  off, and with quarantine or keeping on when the store can't write a transition atomically. That includes a `SagaRunner` built in plain Java on the defaults, from
+- A saga with quarantine or keeping on fails at startup when its state store doesn't implement
+  `SagaStateStoreSkippedInputs` or can't write a transition atomically. That includes a `SagaRunner` built in plain Java on the defaults, from
   `SagaRunnerConfig.defaults()` or from a `run` overload without a config, which started in 0.34.0, and a saga on a
   standalone MongoDB server on the defaults. The changelog and the upgrade guide name
-  `disableQuarantine().dropEventsBeforeTheStart()`, and `occurrent.saga.quarantine-enabled=false` with
-  `occurrent.saga.keep-events-before-the-start=false`, as the ways to turn both off, which lets a saga on a standalone
-  server start, losing every event that reaches an instance before its start event, but not a store without the
-  interface.
+  `disableQuarantine()` and `occurrent.saga.quarantine-enabled=false`, which let both start, since keeping is off by
+  default.
 - `HistoryRetainingSubscriptions`, which 0.34.0 shipped, is removed. A subscription model of your own that implements
   it stops compiling until the `implements` clause goes, together with its `retains` and `retainsEveryEvent`
   overrides.
 - `SagaFailure` gains two components, so a record pattern over it stops compiling. `SagaEnvelope` changes in 0.35.0
   already, and gains one more component.
 - A custom `SagaStateStore` has to implement `SagaStateStoreSkippedInputs`, keep each record's event
-  and return it unchanged, and delete the records in `delete(sagaId)`, with quarantine on or off. Without the interface the runner refuses to start, see point 7. The new
+  and return it unchanged, and delete the records in `delete(sagaId)`. Without the interface the runner refuses to start with quarantine or keeping on,
+  see point 7. The new
   fields ask nothing of the store once ADR 180 has Occurrent encode them with the rest of the instance.
 
 ## Rejected alternatives

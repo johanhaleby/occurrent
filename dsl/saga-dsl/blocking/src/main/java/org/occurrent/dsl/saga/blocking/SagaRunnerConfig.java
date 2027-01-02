@@ -70,8 +70,9 @@ import static java.util.Objects.requireNonNull;
  *                             refusal logs is paced on this budget when it is set and on a fixed five-minute interval
  *                             when it is not
  * @param keepEventsBeforeTheStart whether an event that reaches an instance that has not started is kept and applied
- *                             once the instance starts, true by default. {@link #dropEventsBeforeTheStart()} turns it
- *                             off, and says what that loses
+ *                             once the instance starts, false by default.
+ *                             {@link #withKeepEventsBeforeTheStart(boolean)} turns it on, and says when to and what it
+ *                             costs
  * @param historyWithoutEffects whether the history a saga replays before it first goes live updates its state without
  *                             dispatching a command or arming a timer, false by default.
  *                             {@link #applyHistoryWithoutEffects()} turns it on, and says what a rebuild under it needs
@@ -106,10 +107,10 @@ public record SagaRunnerConfig(Duration timerPollInterval, int timerBatchLimit, 
         }
     }
 
-    /** A configuration that keeps the events that reach an instance before its start. */
+    /** A configuration that skips the events that reach an instance before its start event. */
     public SagaRunnerConfig(Duration timerPollInterval, int timerBatchLimit, int maxCasAttempts,
                             RedeliveryDetection redeliveryDetection, Optional<Duration> quarantineAfter, int reorderWindow) {
-        this(timerPollInterval, timerBatchLimit, maxCasAttempts, redeliveryDetection, quarantineAfter, reorderWindow, true, false);
+        this(timerPollInterval, timerBatchLimit, maxCasAttempts, redeliveryDetection, quarantineAfter, reorderWindow, false, false);
     }
 
     /** A configuration with the default reorder window. */
@@ -142,7 +143,7 @@ public record SagaRunnerConfig(Duration timerPollInterval, int timerBatchLimit, 
      */
     public static SagaRunnerConfig defaults() {
         return new SagaRunnerConfig(Duration.ofSeconds(15), 100, 50, RedeliveryDetection.REQUIRED, Optional.of(DEFAULT_QUARANTINE_AFTER),
-                SagaExecutionSupport.DEFAULT_REORDER_WINDOW, true, false);
+                SagaExecutionSupport.DEFAULT_REORDER_WINDOW, false, false);
     }
 
     /** A copy of this configuration with a different poll interval. */
@@ -160,8 +161,8 @@ public record SagaRunnerConfig(Duration timerPollInterval, int timerBatchLimit, 
     /**
      * A copy of this configuration that quarantines an instance once it has kept failing for {@code quarantineAfter}.
      * {@link #defaults()} quarantines after five minutes. It applies on every subscription model. A runner with a state
-     * store that does not implement {@link org.occurrent.dsl.saga.SagaStateStoreSkippedInputs} refuses to start, with
-     * quarantine on or off, see {@link SagaRunner}.
+     * store that does not implement {@link org.occurrent.dsl.saga.SagaStateStoreSkippedInputs} refuses to start while
+     * quarantine is on, see {@link SagaRunner}.
      * <p>
      * Five minutes is a reasonable budget. Once a MongoDB subscription model's backoff saturates it retries every two
      * seconds, so five minutes is about a hundred and fifty attempts. A replica-set election takes seconds and a
@@ -204,18 +205,39 @@ public record SagaRunnerConfig(Duration timerPollInterval, int timerBatchLimit, 
     }
 
     /**
-     * A copy of this configuration that drops an event that reaches an instance before its start event, as every
-     * version up to 0.34.0 did. Such an event is acknowledged and never applied, so it is lost, on every state store.
-     * A saga works out the instance from each event, so a payment for order 42 can arrive before the order that starts
-     * instance 42, and with this the instance starts without it.
+     * A copy of this configuration that keeps, or doesn't keep, an event that reaches an instance before its start
+     * event. Off by default, and such an event is then acknowledged and skipped for good, as in 0.34.0. With
+     * {@code true} the event is stored with the instance and applied right after the start event.
+     * <p>
+     * Turn it on when
+     * <ul>
+     *   <li>the feed can deliver events out of order, such as a Kafka topic with several partitions, several RabbitMQ
+     *       consumers on a queue, or a source that parks a start event that keeps failing and goes on with the next
+     *       event</li>
+     *   <li>an event of another stream can come before the start event and has to count. A payment in a stream of its
+     *       own can be written before the order that starts the instance.</li>
+     * </ul>
+     * Leave it off when the saga handles events that often belong to no instance. With it on, each of those stores an
+     * instance that has not started and a copy of the event, and nothing removes them until the start event comes or you
+     * delete the instance with {@code SagaStateStore.delete(sagaId)}. {@code SagaInstances} lists such an instance as
+     * {@code ACTIVE}. An event of another stream is applied after the start however old it is, since its order against
+     * the start event isn't known. An event of the start event's own stream that is older than the start event is never
+     * applied. It is removed once the instance starts, and a WARN names it.
+     * <p>
+     * That is also what happens when the source parks one start event and a later start event of the same stream starts
+     * the instance. The events kept between the two are older than the start event that applied, so they are removed
+     * and not applied.
      * <p>
      * Keeping such an event writes it and the instance in one atomic write. A store that cannot write atomically, such
-     * as MongoDB on a standalone server, makes a runner that keeps them refuse to start. Turning quarantine off with
-     * {@link #disableQuarantine()} and calling this lets the saga run there, or run MongoDB as a replica set, which can
-     * have a single member.
+     * as MongoDB on a standalone server, makes a runner that keeps them refuse to start, with quarantine on or off. Run
+     * MongoDB as a replica set, which can have a single member.
+     * <p>
+     * When you turn it off again, an instance that holds events still applies them after its start event. An instance
+     * that is quarantined before it has started records each event that reaches it, with this on or off, and a release
+     * applies them after the start event in the order they arrived.
      */
-    public SagaRunnerConfig dropEventsBeforeTheStart() {
-        return new SagaRunnerConfig(timerPollInterval, timerBatchLimit, maxCasAttempts, redeliveryDetection, quarantineAfter, reorderWindow, false,
+    public SagaRunnerConfig withKeepEventsBeforeTheStart(boolean keepEventsBeforeTheStart) {
+        return new SagaRunnerConfig(timerPollInterval, timerBatchLimit, maxCasAttempts, redeliveryDetection, quarantineAfter, reorderWindow, keepEventsBeforeTheStart,
                 historyWithoutEffects);
     }
 

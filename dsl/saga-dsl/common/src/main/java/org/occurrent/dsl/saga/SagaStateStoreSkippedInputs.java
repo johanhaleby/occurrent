@@ -27,7 +27,8 @@ import java.util.Optional;
  * starts. A quarantined instance records here every input it skips, together with the skipped event, and a release
  * replays those events and deletes the records. The runner checks for this with {@code instanceof} on the saga's store,
  * the way {@link SagaInstances} checks for {@link SagaStateStoreQueries}, and refuses to start a saga when its store does
- * not implement it, with quarantine on or off.
+ * not implement it, unless the saga turns off both quarantine, which is on by default, and keeping the events that reach
+ * an instance before its start event, which is off by default.
  * <p>
  * A store persists the {@link SkippedInput#event() event} of a record with it and returns it from
  * {@link #findSkippedInputs(String, String, int)}, for a release to replay. A release converts the event again, so a
@@ -87,11 +88,13 @@ import java.util.Optional;
  * The interface takes no state type parameter, since its members take an instance as a {@link StoredSaga}, which holds
  * the state encoded already.
  * <p>
- * An instance that has not started keeps here every other event it receives before its start event, under
+ * When the saga keeps the events that reach an instance before its start event, an instance that has not started keeps
+ * here every other event it receives, under
  * {@link #HOLD_ID} in place of a quarantine id, with the same methods and under the same rules. The source acknowledges
  * such an event only once its record is written. Once the start event is applied, the runner applies the records of
- * each stream in stream version order and deletes each with {@link #compareAndSaveReplayed}. So the runner needs this interface for every saga,
- * whether quarantine is on or off, and refuses to start a saga on a store that does not implement it.
+ * each stream in stream version order and deletes each with {@link #compareAndSaveReplayed}.
+ * While such an instance is quarantined, a new event goes under its quarantine id instead, and a release applies those
+ * in the order they arrived, after the ones under {@link #HOLD_ID}.
  * {@link SagaStateStore#delete(String)} removes the records under {@link #HOLD_ID} of the instance it deletes too, in the
  * same atomic write as the instance.
  */

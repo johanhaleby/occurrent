@@ -24,6 +24,8 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.occurrent.application.converter.CloudEventConverter;
 import org.occurrent.application.converter.jackson.JacksonCloudEventConverter;
 import org.occurrent.cloudevents.OccurrentCloudEventExtension;
@@ -217,17 +219,19 @@ class SagaReleaseConcurrentCallersTest {
         );
     }
 
-    @Test
-    void a_release_call_reading_the_instance_before_the_start_event_is_replayed_does_not_discard_the_input_held_after_it() throws Exception {
+    @ParameterizedTest(name = "events before the start are kept: {0}")
+    @ValueSource(booleans = {true, false})
+    void a_release_call_reading_the_instance_before_the_start_event_is_replayed_does_not_discard_the_input_that_came_after_it(boolean keepEventsBeforeTheStart) throws Exception {
         PollerRacingStore store = new PollerRacingStore();
-        SagaExecution<OrderEvent, Order, Object> execution = execution(store);
+        SagaExecution<OrderEvent, Order, Object> execution = new SagaExecution<>("orders", saga(), store, dispatched::add, converter,
+                CONFIG.withKeepEventsBeforeTheStart(keepEventsBeforeTheStart), now::get);
         placedFails = true;
         quarantineOn(execution, append(new OrderPlaced(nextEventId(), ORDER)));
         String quarantineId = instance().quarantineId();
         execution.onCloudEvent(append(new ItemAdded(nextEventId(), ORDER, "r1")));
         assertAll(
-                () -> assertThat(inMemory.findSkippedInputs(ORDER, quarantineId, Integer.MAX_VALUE)).as("the input it was quarantined on").hasSize(1),
-                () -> assertThat(inMemory.findSkippedInputs(ORDER, SagaStateStoreSkippedInputs.HOLD_ID, Integer.MAX_VALUE)).as("r1, held until the instance starts").hasSize(1)
+                () -> assertThat(inMemory.findSkippedInputs(ORDER, quarantineId, Integer.MAX_VALUE)).as("the input it was quarantined on and r1").hasSize(2),
+                () -> assertThat(inMemory.findSkippedInputs(ORDER, SagaStateStoreSkippedInputs.HOLD_ID, Integer.MAX_VALUE)).as("nothing is held").isEmpty()
         );
         placedFails = false;
 
@@ -251,7 +255,7 @@ class SagaReleaseConcurrentCallersTest {
         assertAll(
                 () -> assertThat(rResult).as("R. " + evidence).isEqualTo(ReleaseResult.RELEASED),
                 () -> assertThat(pResult).as("P. " + evidence).isEqualTo(ReleaseResult.RELEASED),
-                () -> assertThat(after.state().items()).as("the input held after the start event is applied once. " + evidence).containsExactly("r1"),
+                () -> assertThat(after.state().items()).as("the input that came after the start event is applied once. " + evidence).containsExactly("r1"),
                 () -> assertThat(dispatched).as("its command is dispatched once and only its command. " + evidence).containsExactly(new Pack(ORDER, "r1")),
                 () -> assertThat(inMemory.findSkippedInputs(ORDER, quarantineId, Integer.MAX_VALUE)).as("no record is left. " + evidence).isEmpty(),
                 () -> assertThat(inMemory.findSkippedInputs(ORDER, SagaStateStoreSkippedInputs.HOLD_ID, Integer.MAX_VALUE)).as("no held record is left. " + evidence).isEmpty()

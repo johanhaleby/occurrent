@@ -189,12 +189,12 @@ class SagaAnnotationPushManualStartTest {
     }
 
     @Test
-    void a_withheld_push_saga_whose_store_cannot_guarantee_atomic_transitions_starts_when_quarantine_and_keeping_are_off() {
+    void a_withheld_push_saga_whose_store_cannot_guarantee_atomic_transitions_starts_when_quarantine_is_off_and_keeping_is_not_turned_on() {
         new ApplicationContextRunner()
                 .withBean(OccurrentBlockingAnnotationBeanPostProcessor.class,
                         OccurrentBlockingAnnotationBeanPostProcessor::new)
                 .withBean(ManualStartPushSources.class, ManualStartPushSources::new)
-                .withUserConfiguration(ManualPushSagaWithoutQuarantineOrKeepingOnRefusingStoreConfiguration.class)
+                .withUserConfiguration(ManualPushSagaWithoutQuarantineOnRefusingStoreConfiguration.class)
                 .run(context -> assertThat(context).hasNotFailed());
     }
 
@@ -300,14 +300,13 @@ class SagaAnnotationPushManualStartTest {
     }
 
     @Configuration(proxyBeanMethods = false)
-    static class ManualPushSagaWithoutQuarantineOrKeepingOnRefusingStoreConfiguration
+    static class ManualPushSagaWithoutQuarantineOnRefusingStoreConfiguration
             extends ManualPushSagaOnRefusingStoreConfiguration {
         @Override
         @Bean
         OccurrentProperties occurrentProperties() {
             OccurrentProperties properties = super.occurrentProperties();
             properties.getSaga().setQuarantineEnabled(false);
-            properties.getSaga().setKeepEventsBeforeTheStart(false);
             return properties;
         }
     }

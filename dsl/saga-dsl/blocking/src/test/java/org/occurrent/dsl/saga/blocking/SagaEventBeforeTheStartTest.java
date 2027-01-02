@@ -16,6 +16,10 @@
 
 package org.occurrent.dsl.saga.blocking;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
@@ -34,7 +38,9 @@ import org.occurrent.dsl.saga.codec.StoredSaga;
 import org.occurrent.dsl.saga.internal.SagaEnvelopes;
 import org.occurrent.dsl.saga.internal.SkippedInputKey;
 import org.occurrent.eventstore.inmemory.InMemoryEventStore;
+import org.slf4j.LoggerFactory;
 
+import java.lang.reflect.Proxy;
 import java.net.URI;
 import java.time.Duration;
 import java.time.Instant;
@@ -63,7 +69,8 @@ class SagaEventBeforeTheStartTest {
     private static final String EXTRAS = "extras-o1";
     private static final Duration BUDGET = Duration.ofMinutes(1);
     private static final SagaRunnerConfig CONFIG = SagaRunnerConfig.defaults().withQuarantineAfter(BUDGET)
-            .withRedeliveryDetection(RedeliveryDetection.BEST_EFFORT);
+            .withRedeliveryDetection(RedeliveryDetection.BEST_EFFORT).withKeepEventsBeforeTheStart(true);
+    private static final SagaRunnerConfig NOT_KEEPING = CONFIG.withKeepEventsBeforeTheStart(false);
 
     sealed interface OrderEvent permits OrderPlaced, ItemAdded {
         String eventId();
@@ -106,6 +113,7 @@ class SagaEventBeforeTheStartTest {
     // Reads without the state still work
     private boolean stateUndecodable = false;
     private boolean writesAreNotAtomic = false;
+    private boolean holdFails = false;
     private final AtomicReference<Instant> now = new AtomicReference<>(Instant.parse("2026-01-01T00:00:00Z"));
     private final InMemoryEventStore eventStore = new InMemoryEventStore();
     private final CloudEventConverter<OrderEvent> converter = new JacksonCloudEventConverter.Builder<OrderEvent>(new ObjectMapper(), URI.create("urn:orders"))
@@ -219,20 +227,163 @@ class SagaEventBeforeTheStartTest {
     }
 
     @Test
-    void a_held_event_with_a_lower_stream_version_than_the_start_event_still_applies_once() {
+    void a_held_event_older_than_the_start_event_of_the_same_stream_is_removed_without_being_applied() {
         SagaExecution<OrderEvent, Order, Object> execution = execution(inMemory);
-        CloudEvent item = append(ORDER, added("a"));
+        CloudEvent older = append(ORDER, added("old"));
         CloudEvent placed = append(ORDER, placed());
+        CloudEvent newer = append(ORDER, added("new"));
 
-        execution.onCloudEvent(item);
+        execution.onCloudEvent(older);
+        execution.onCloudEvent(newer);
         List<String> heldBeforeTheStart = heldKeys();
         execution.onCloudEvent(placed);
 
         assertAll(
-                () -> assertThat(heldBeforeTheStart).containsExactly(keyOf(item)),
-                () -> assertThat(items()).containsExactly("a"),
-                () -> assertThat(dispatched).containsExactly(open(), pack("a")),
+                () -> assertThat(heldBeforeTheStart).containsExactlyInAnyOrder(keyOf(older), keyOf(newer)),
+                () -> assertThat(items()).containsExactly("new"),
+                () -> assertThat(dispatched).containsExactly(open(), pack("new")),
+                () -> assertThat(pendingVersions()).isEmpty(),
                 () -> assertThat(heldKeys()).isEmpty());
+    }
+
+    @Test
+    void a_held_event_of_another_stream_applies_after_the_start_whatever_its_stream_version() {
+        SagaExecution<OrderEvent, Order, Object> execution = execution(inMemory);
+        append(ORDER, added("never delivered"));
+        CloudEvent placed = append(ORDER, placed());
+        CloudEvent line = append(LINES, added("line"));
+
+        execution.onCloudEvent(line);
+        execution.onCloudEvent(placed);
+
+        assertAll(
+                () -> assertThat(items()).containsExactly("line"),
+                () -> assertThat(dispatched).containsExactly(open(), pack("line")),
+                () -> assertThat(heldKeys()).isEmpty());
+    }
+
+    @Test
+    void a_held_event_older_than_the_start_is_removed_unapplied_after_a_crash_before_the_fold_and_later_events() {
+        SagaExecution<OrderEvent, Order, Object> execution = execution(new FaultyStore(), CONFIG.withReorderWindow(1));
+        CloudEvent older = append(ORDER, added("old"));
+        CloudEvent placed = append(ORDER, placed());
+        execution.onCloudEvent(older);
+        stopBeforeTheNextFold = true;
+        Throwable stop = catchThrowable(() -> execution.onCloudEvent(placed));
+        List<String> heldAfterTheStop = heldKeys();
+        // Each of these moves the watermark of the stream before its delivery gets to the fold, which stops again
+        stopBeforeTheNextFold = true;
+        catchThrowable(() -> execution.onCloudEvent(append(ORDER, added("b"))));
+        stopBeforeTheNextFold = true;
+        catchThrowable(() -> execution.onCloudEvent(append(ORDER, added("c"))));
+        List<String> heldAfterTheLaterEvents = heldKeys();
+
+        execution.onCloudEvent(placed);
+
+        assertAll(
+                () -> assertThat(stop).hasMessage("stopped before the fold"),
+                () -> assertThat(heldAfterTheStop).containsExactly(keyOf(older)),
+                () -> assertThat(heldAfterTheLaterEvents).containsExactly(keyOf(older)),
+                () -> assertThat(items()).containsExactly("b", "c"),
+                () -> assertThat(dispatched).containsExactly(open(), pack("b"), pack("c")),
+                () -> assertThat(pendingVersions()).isEmpty(),
+                () -> assertThat(heldKeys()).isEmpty());
+    }
+
+    @Test
+    void a_held_event_older_than_the_start_is_removed_unapplied_by_a_release() {
+        SagaExecution<OrderEvent, Order, Object> execution = execution(inMemory);
+        CloudEvent older = append(ORDER, added("old"));
+        CloudEvent placed = append(ORDER, placed());
+        CloudEvent newer = append(ORDER, added("new"));
+        execution.onCloudEvent(older);
+        quarantineOn(execution, placed);
+        execution.onCloudEvent(newer);
+        List<String> heldWhenQuarantined = heldKeys();
+
+        ReleaseResult released = execution.release(ORDER);
+
+        assertAll(
+                () -> assertThat(heldWhenQuarantined).containsExactly(keyOf(older)),
+                () -> assertThat(released).isEqualTo(ReleaseResult.RELEASED),
+                () -> assertThat(items()).containsExactly("new"),
+                () -> assertThat(dispatched).containsExactly(open(), pack("new")),
+                () -> assertThat(pendingVersions()).isEmpty(),
+                () -> assertThat(heldKeys()).isEmpty());
+    }
+
+    @Test
+    void an_event_older_than_the_start_that_arrives_after_it_is_not_applied_whether_or_not_early_events_are_kept() {
+        for (SagaRunnerConfig config : List.of(NOT_KEEPING, CONFIG)) {
+            dispatched.clear();
+            inMemory.delete(ORDER);
+            SagaExecution<OrderEvent, Order, Object> execution = execution(inMemory, config);
+            CloudEvent older = append(ORDER, added("old"));
+            CloudEvent neverDeliveredBefore = append(ORDER, added("late"));
+            CloudEvent placed = append(ORDER, placed());
+
+            // A subscription that resumes from an older position delivers the event again, and a feed that reorders
+            // delivers the other one for the first time
+            execution.onCloudEvent(older);
+            execution.onCloudEvent(placed);
+            execution.onCloudEvent(older);
+            execution.onCloudEvent(neverDeliveredBefore);
+
+            assertAll(
+                    () -> assertThat(items()).isEmpty(),
+                    () -> assertThat(dispatched).containsExactly(open()),
+                    () -> assertThat(heldKeys()).isEmpty());
+        }
+    }
+
+    @Test
+    void an_event_older_than_the_start_whose_state_cannot_be_loaded_is_acknowledged_without_being_applied() {
+        SagaExecution<OrderEvent, Order, Object> execution = execution(new FaultyStore());
+        CloudEvent older = append(ORDER, added("old"));
+        execution.onCloudEvent(append(ORDER, placed()));
+        stateUnreadable = true;
+
+        Throwable delivery = catchThrowable(() -> execution.onCloudEvent(older));
+
+        assertAll(
+                () -> assertThat(delivery).isNull(),
+                () -> assertThat(items()).isEmpty(),
+                () -> assertThat(instance().failure()).isNull());
+    }
+
+    @Test
+    void an_event_older_than_the_start_that_reaches_a_quarantined_instance_is_not_applied_by_the_release() {
+        SagaExecution<OrderEvent, Order, Object> execution = execution(inMemory);
+        CloudEvent older = append(ORDER, added("old"));
+        execution.onCloudEvent(append(ORDER, placed()));
+        CloudEvent failing = append(ORDER, added("new"));
+        itemFails = true;
+        catchThrowable(() -> execution.onCloudEvent(failing));
+        now.set(now.get().plus(BUDGET.multipliedBy(2)));
+        execution.onCloudEvent(failing);
+        boolean quarantined = instance().isQuarantined();
+        execution.onCloudEvent(older);
+        itemFails = false;
+
+        ReleaseResult released = execution.release(ORDER);
+
+        assertAll(
+                () -> assertThat(quarantined).isTrue(),
+                () -> assertThat(released).isEqualTo(ReleaseResult.RELEASED),
+                () -> assertThat(items()).containsExactly("new"),
+                () -> assertThat(dispatched).containsExactly(open(), pack("new")));
+    }
+
+    @Test
+    void a_start_event_older_than_the_one_that_started_the_instance_still_applies_when_it_arrives_late() {
+        SagaExecution<OrderEvent, Order, Object> execution = execution(inMemory);
+        CloudEvent first = append(ORDER, placed());
+        CloudEvent second = append(ORDER, placed());
+
+        execution.onCloudEvent(second);
+        execution.onCloudEvent(first);
+
+        assertThat(dispatched).containsExactly(open(), open());
     }
 
     @Test
@@ -521,7 +672,7 @@ class SagaEventBeforeTheStartTest {
     @Test
     void a_store_that_cannot_write_atomically_fails_every_delivery_of_an_early_event_and_holds_nothing() {
         // The fake stands for a store that cannot write transitions atomically. A runner refuses such a store at startup
-        // unless quarantine is off
+        // unless quarantine and keeping are off
         writesAreNotAtomic = true;
         SagaExecution<OrderEvent, Order, Object> execution = new SagaExecution<>("orders", saga(), new FaultyStore(), dispatched::add,
                 converter, CONFIG.disableQuarantine(), now::get);
@@ -559,8 +710,8 @@ class SagaEventBeforeTheStartTest {
     }
 
     @Test
-    void an_early_event_is_dropped_and_never_applies_when_events_before_the_start_are_dropped() {
-        SagaExecution<OrderEvent, Order, Object> execution = execution(inMemory, CONFIG.dropEventsBeforeTheStart());
+    void an_early_event_is_skipped_for_good_when_events_before_the_start_are_not_kept() {
+        SagaExecution<OrderEvent, Order, Object> execution = execution(inMemory, NOT_KEEPING);
         CloudEvent placed = append(ORDER, placed());
         CloudEvent item = append(ORDER, added("a"));
 
@@ -577,8 +728,8 @@ class SagaEventBeforeTheStartTest {
     }
 
     @Test
-    void an_event_reaching_an_unstarted_instance_whose_state_cannot_be_loaded_is_dropped_and_recorded_nowhere_when_events_before_the_start_are_dropped() {
-        SagaExecution<OrderEvent, Order, Object> execution = execution(new FaultyStore(), CONFIG.dropEventsBeforeTheStart());
+    void an_event_reaching_an_unstarted_instance_whose_state_cannot_be_loaded_is_skipped_and_recorded_nowhere_when_events_before_the_start_are_not_kept() {
+        SagaExecution<OrderEvent, Order, Object> execution = execution(new FaultyStore(), NOT_KEEPING);
         CloudEvent placed = append(ORDER, placed());
         CloudEvent item = append(ORDER, added("a"));
         // A start that fails once leaves a stored instance that has not started
@@ -600,6 +751,243 @@ class SagaEventBeforeTheStartTest {
                 () -> assertThat(items()).isEmpty(),
                 () -> assertThat(dispatched).containsExactly(open()),
                 () -> assertThat(heldKeys()).isEmpty());
+    }
+
+    @Test
+    void an_event_that_reaches_an_instance_quarantined_on_its_start_event_applies_after_the_start_in_the_release_when_events_before_the_start_are_not_kept() {
+        SagaExecution<OrderEvent, Order, Object> execution = execution(inMemory, NOT_KEEPING);
+        CloudEvent placed = append(ORDER, placed());
+        CloudEvent item = append(ORDER, added("a"));
+        quarantineOn(execution, placed);
+
+        execution.onCloudEvent(item);
+        List<String> recordedWhenQuarantined = recordedKeys();
+        ReleaseResult released = execution.release(ORDER);
+
+        assertAll(
+                () -> assertThat(recordedWhenQuarantined).containsExactly(keyOf(placed), keyOf(item)),
+                () -> assertThat(released).isEqualTo(ReleaseResult.RELEASED),
+                () -> assertThat(items()).containsExactly("a"),
+                () -> assertThat(dispatched).containsExactly(open(), pack("a")),
+                () -> assertThat(heldKeys()).isEmpty());
+    }
+
+    @Test
+    void an_event_that_reaches_an_instance_quarantined_on_its_start_event_whose_state_cannot_be_loaded_applies_in_the_release_when_events_before_the_start_are_not_kept() {
+        SagaExecution<OrderEvent, Order, Object> execution = execution(new FaultyStore(), NOT_KEEPING);
+        CloudEvent placed = append(ORDER, placed());
+        CloudEvent item = append(ORDER, added("a"));
+        quarantineOn(execution, placed);
+        stateUnreadable = true;
+
+        Throwable delivery = catchThrowable(() -> execution.onCloudEvent(item));
+        List<String> recordedWhenQuarantined = recordedKeys();
+        stateUnreadable = false;
+        ReleaseResult released = execution.release(ORDER);
+
+        assertAll(
+                () -> assertThat(delivery).isNull(),
+                () -> assertThat(recordedWhenQuarantined).containsExactly(keyOf(placed), keyOf(item)),
+                () -> assertThat(released).isEqualTo(ReleaseResult.RELEASED),
+                () -> assertThat(items()).containsExactly("a"),
+                () -> assertThat(dispatched).containsExactly(open(), pack("a")));
+    }
+
+    @Test
+    void events_recorded_in_a_quarantine_before_and_after_keeping_is_turned_on_apply_in_the_order_they_arrived() {
+        for (boolean stateCannotBeLoaded : List.of(false, true)) {
+            dispatched.clear();
+            inMemory.delete(ORDER);
+            FaultyStore store = new FaultyStore();
+            CloudEvent placed = append(ORDER, placed());
+            CloudEvent first = append(ORDER, added("a"));
+            CloudEvent second = append(ORDER, added("b"));
+            SagaExecution<OrderEvent, Order, Object> notKeeping = execution(store, NOT_KEEPING);
+            quarantineOn(notKeeping, placed);
+            notKeeping.onCloudEvent(first);
+
+            // The process restarts with keeping on
+            SagaExecution<OrderEvent, Order, Object> keeping = execution(store, CONFIG);
+            stateUnreadable = stateCannotBeLoaded;
+            keeping.onCloudEvent(second);
+            stateUnreadable = false;
+            ReleaseResult released = keeping.release(ORDER);
+
+            assertAll("state cannot be loaded: " + stateCannotBeLoaded,
+                    () -> assertThat(released).isEqualTo(ReleaseResult.RELEASED),
+                    () -> assertThat(items()).containsExactly("a", "b"),
+                    () -> assertThat(dispatched).containsExactly(open(), pack("a"), pack("b")),
+                    () -> assertThat(heldKeys()).isEmpty());
+        }
+    }
+
+    @Test
+    void an_event_held_before_the_quarantine_applies_ahead_of_one_recorded_in_it_after_keeping_is_turned_off() {
+        CloudEvent placed = append(ORDER, placed());
+        CloudEvent first = append(ORDER, added("a"));
+        CloudEvent second = append(ORDER, added("b"));
+        SagaExecution<OrderEvent, Order, Object> keeping = execution(inMemory);
+        keeping.onCloudEvent(first);
+        quarantineOn(keeping, placed);
+
+        // The process restarts with keeping off
+        SagaExecution<OrderEvent, Order, Object> notKeeping = execution(inMemory, NOT_KEEPING);
+        notKeeping.onCloudEvent(second);
+        ReleaseResult released = notKeeping.release(ORDER);
+
+        assertAll(
+                () -> assertThat(released).isEqualTo(ReleaseResult.RELEASED),
+                () -> assertThat(items()).containsExactly("a", "b"),
+                () -> assertThat(dispatched).containsExactly(open(), pack("a"), pack("b")),
+                () -> assertThat(heldKeys()).isEmpty());
+    }
+
+    @Test
+    void a_release_of_an_instance_quarantined_on_an_early_event_keeps_its_recorded_events_until_the_start_event_comes() {
+        SagaExecution<OrderEvent, Order, Object> execution = execution(new FaultyStore());
+        CloudEvent placed = append(ORDER, placed());
+        CloudEvent first = append(ORDER, added("a"));
+        CloudEvent second = append(ORDER, added("b"));
+        holdFails = true;
+        catchThrowable(() -> execution.onCloudEvent(first));
+        now.set(now.get().plus(BUDGET.multipliedBy(2)));
+        execution.onCloudEvent(first);
+        holdFails = false;
+        execution.onCloudEvent(second);
+        List<String> recordedWhenQuarantined = recordedKeys();
+
+        ReleaseResult released = execution.release(ORDER);
+        List<String> heldAfterTheRelease = heldKeys();
+        execution.onCloudEvent(placed);
+
+        assertAll(
+                () -> assertThat(recordedWhenQuarantined).containsExactly(keyOf(first), keyOf(second)),
+                () -> assertThat(released).isEqualTo(ReleaseResult.RELEASED),
+                () -> assertThat(heldAfterTheRelease).containsExactlyInAnyOrder(keyOf(first), keyOf(second)),
+                () -> assertThat(items()).containsExactly("a", "b"),
+                () -> assertThat(dispatched).containsExactly(open(), pack("a"), pack("b")),
+                () -> assertThat(heldKeys()).isEmpty());
+    }
+
+    @Test
+    void an_event_without_a_stream_held_before_the_quarantine_and_delivered_again_in_it_applies_once() {
+        for (SagaRunnerConfig config : List.of(CONFIG, NOT_KEEPING)) {
+            dispatched.clear();
+            inMemory.delete(ORDER);
+            CloudEvent placed = append(ORDER, placed());
+            CloudEvent item = withoutStream(append(ORDER, added("a")));
+            SagaExecution<OrderEvent, Order, Object> keeping = execution(inMemory);
+            keeping.onCloudEvent(item);
+            quarantineOn(keeping, placed);
+
+            SagaExecution<OrderEvent, Order, Object> restarted = execution(inMemory, config);
+            restarted.onCloudEvent(item);
+            ReleaseResult released = restarted.release(ORDER);
+
+            assertAll(
+                    () -> assertThat(released).isEqualTo(ReleaseResult.RELEASED),
+                    () -> assertThat(items()).containsExactly("a"),
+                    () -> assertThat(dispatched).containsExactly(open(), pack("a")),
+                    () -> assertThat(heldKeys()).isEmpty());
+        }
+    }
+
+    @Test
+    void a_kept_event_is_removed_unapplied_with_a_warning_when_a_later_start_event_of_its_stream_starts_the_instance() {
+        SagaExecution<OrderEvent, Order, Object> execution = execution(inMemory);
+        CloudEvent parked = append(ORDER, placed());
+        CloudEvent kept = append(ORDER, added("a"));
+        CloudEvent laterStart = append(ORDER, placed());
+        // The source parks the start event and goes on
+        startFailsOnce = true;
+        catchThrowable(() -> execution.onCloudEvent(parked));
+        execution.onCloudEvent(kept);
+
+        List<String> warnings = warningsDuring(() -> execution.onCloudEvent(laterStart));
+
+        assertAll(
+                () -> assertThat(items()).isEmpty(),
+                () -> assertThat(dispatched).containsExactly(open()),
+                () -> assertThat(heldKeys()).isEmpty(),
+                () -> assertThat(warnings).singleElement().asString().contains(ORDER, keyOf(kept), "without applying it"));
+    }
+
+    @Test
+    void an_event_recorded_in_a_quarantine_is_removed_unapplied_with_a_warning_when_the_start_event_is_a_later_one_of_its_stream() {
+        for (SagaRunnerConfig config : List.of(CONFIG, NOT_KEEPING)) {
+            dispatched.clear();
+            inMemory.delete(ORDER);
+            CloudEvent older = append(ORDER, added("old"));
+            CloudEvent placed = append(ORDER, placed());
+            SagaExecution<OrderEvent, Order, Object> execution = execution(inMemory, config);
+            quarantineOn(execution, placed);
+            execution.onCloudEvent(older);
+
+            List<String> warnings = warningsDuring(() -> execution.release(ORDER));
+
+            assertAll(
+                    () -> assertThat(instance().isQuarantined()).isFalse(),
+                    () -> assertThat(items()).isEmpty(),
+                    () -> assertThat(warnings).singleElement().asString().contains(ORDER, keyOf(older), "without applying it"));
+        }
+    }
+
+    @Test
+    void a_kept_event_that_applies_logs_no_warning() {
+        SagaExecution<OrderEvent, Order, Object> execution = execution(inMemory);
+        CloudEvent placed = append(ORDER, placed());
+        execution.onCloudEvent(append(ORDER, added("a")));
+
+        List<String> warnings = warningsDuring(() -> execution.onCloudEvent(placed));
+
+        assertAll(
+                () -> assertThat(items()).containsExactly("a"),
+                () -> assertThat(warnings).isEmpty());
+    }
+
+    @Test
+    void an_event_kept_before_keeping_was_turned_off_still_applies_after_the_start_and_a_later_one_is_skipped() {
+        CloudEvent placed = append(ORDER, placed());
+        CloudEvent kept = append(ORDER, added("kept"));
+        CloudEvent skipped = append(ORDER, added("skipped"));
+        execution(inMemory).onCloudEvent(kept);
+
+        // The process restarts with keeping off
+        SagaExecution<OrderEvent, Order, Object> restarted = execution(inMemory, NOT_KEEPING);
+        restarted.onCloudEvent(skipped);
+        List<String> heldBeforeTheStart = heldKeys();
+        restarted.onCloudEvent(placed);
+
+        assertAll(
+                () -> assertThat(heldBeforeTheStart).containsExactly(keyOf(kept)),
+                () -> assertThat(items()).containsExactly("kept"),
+                () -> assertThat(dispatched).containsExactly(open(), pack("kept")),
+                () -> assertThat(pendingVersions()).isEmpty(),
+                () -> assertThat(heldKeys()).isEmpty());
+    }
+
+    @Test
+    void a_store_that_cannot_hold_events_runs_the_saga_and_skips_an_early_event_when_quarantine_is_off_and_early_events_are_not_kept() {
+        @SuppressWarnings("unchecked")
+        SagaStateStore<Order> withoutSkippedInputs = (SagaStateStore<Order>) Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[]{SagaStateStore.class},
+                (proxy, method, args) -> method.invoke(inMemory, args));
+        SagaExecution<OrderEvent, Order, Object> execution = execution(withoutSkippedInputs, NOT_KEEPING.disableQuarantine());
+        CloudEvent early = append(EXTRAS, added("early"));
+        CloudEvent placed = append(ORDER, placed());
+        CloudEvent item = append(ORDER, added("a"));
+
+        execution.onCloudEvent(early);
+        execution.onCloudEvent(placed);
+        itemFails = true;
+        Throwable failed = catchThrowable(() -> execution.onCloudEvent(item));
+        itemFails = false;
+        execution.onCloudEvent(item);
+
+        assertAll(
+                () -> assertThat(withoutSkippedInputs).isNotInstanceOf(SagaStateStoreSkippedInputs.class),
+                () -> assertThat(failed).hasMessageContaining("cannot pack a"),
+                () -> assertThat(items()).containsExactly("a"),
+                () -> assertThat(dispatched).containsExactly(open(), pack("a")));
     }
 
     private SagaExecution<OrderEvent, Order, Object> execution(SagaStateStore<Order> store) {
@@ -646,8 +1034,44 @@ class SagaEventBeforeTheStartTest {
         return envelopes.find(ORDER).orElseThrow();
     }
 
+    private List<Long> pendingVersions() {
+        return instance().streamMarks().values().stream()
+                .flatMap(marks -> marks.pending().values().stream())
+                .flatMap(List::stream)
+                .toList();
+    }
+
+    // Delivers the start event until its failures have used up the budget, and lets it work from then on
+    private void quarantineOn(SagaExecution<OrderEvent, Order, Object> execution, CloudEvent start) {
+        startFailsOnce = true;
+        catchThrowable(() -> execution.onCloudEvent(start));
+        now.set(now.get().plus(BUDGET.multipliedBy(2)));
+        startFailsOnce = true;
+        execution.onCloudEvent(start);
+        assertThat(instance().isQuarantined()).isTrue();
+    }
+
     private List<String> items() {
         return instance().state().items();
+    }
+
+    private static List<String> warningsDuring(Runnable action) {
+        Logger executionLog = (Logger) LoggerFactory.getLogger(SagaExecution.class);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        executionLog.addAppender(appender);
+        try {
+            action.run();
+        } finally {
+            executionLog.detachAppender(appender);
+        }
+        return appender.list.stream().filter(e -> e.getLevel() == Level.WARN).map(ILoggingEvent::getFormattedMessage).toList();
+    }
+
+    private List<String> recordedKeys() {
+        return inMemory.findSkippedInputs(ORDER, instance().quarantineId(), Integer.MAX_VALUE).stream()
+                .map(SkippedInput::key)
+                .toList();
     }
 
     private List<String> heldKeys() {
@@ -876,6 +1300,9 @@ class SagaEventBeforeTheStartTest {
             // A store without atomic transitions cannot write an instance and a record together either
             if (writesAreNotAtomic) {
                 throw new IllegalStateException("no transactions");
+            }
+            if (holdFails && SagaStateStoreSkippedInputs.HOLD_ID.equals(quarantineId)) {
+                throw new IllegalStateException("cannot hold " + input.key());
             }
             return inMemory.compareAndSaveSkipped(saga, expectedVersion, quarantineId, input);
         }

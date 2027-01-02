@@ -704,11 +704,12 @@ class SagaRunnerTest {
 
         @Test
         void an_event_held_until_a_start_event_also_in_history_dispatches_nothing() {
-            // Given a payment that precedes its start event
-            writeHistory("early", new PaymentReserved("e1", "early"), new OrderPlaced("e2", "early"));
+            // Given a payment of another stream that comes before the start event
+            writeHistory("payment-of-early", new PaymentReserved("e1", "early"));
+            writeHistory("early", new OrderPlaced("e2", "early"));
 
             // When
-            startOverCatchUp(history);
+            startOverCatchUp(SAGA_ID, history, FAST_POLL_CONFIG.applyHistoryWithoutEffects().withKeepEventsBeforeTheStart(true));
 
             // Then
             assertAll(
@@ -721,8 +722,8 @@ class SagaRunnerTest {
         @Test
         void an_event_held_from_history_stays_without_effects_when_a_live_start_event_folds_it() {
             // Given
-            writeHistory("early", new PaymentReserved("e1", "early"));
-            startOverCatchUp(history);
+            writeHistory("payment-of-early", new PaymentReserved("e1", "early"));
+            startOverCatchUp(SAGA_ID, history, FAST_POLL_CONFIG.applyHistoryWithoutEffects().withKeepEventsBeforeTheStart(true));
 
             // When
             writeHistory("early", new OrderPlaced("e2", "early"));

@@ -165,7 +165,7 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
     // quarantine budget without sleeping out real minutes.
     private final Supplier<Instant> clock;
     // The state store's skip records, or null when it does not implement SagaStateStoreSkippedInputs. The runner refuses
-    // quarantine on without it, so with null the poller has nothing to continue and release refuses
+    // or keeping on without it, so with null the poller has nothing to continue and release refuses
     private final @Nullable SagaStateStoreSkippedInputs skippedInputs;
     // True when the store has skip records but cannot write a skip and its record in one atomic write, as
     // SpringMongoSagaStateStore on a standalone server. The runner refuses quarantine or keeping on there, yet an instance quarantined
@@ -1061,11 +1061,14 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
                     if (appliedByKey(current, held)) {
                         // Deleted by its seq and key before its event is read, as foldHeld deletes it, and checked the
                         // way a recorded input applied already is
-                        SagaEnvelope<S> deleted = SagaExecutionSupport.oneVersionUp(current);
+                        SagaEnvelope<S> deleted = SagaExecutionSupport.withoutRecord(current, held.key());
                         if (!envelopes.fits(records, deleted)) {
                             return writesNothing(records, sagaId, held.key(), "the instance with the record deleted", dispatches.said(held));
                         }
                         folded = envelopes.compareAndSaveReplayed(records, deleted, current.version(), SagaStateStoreSkippedInputs.HOLD_ID, held);
+                        if (folded) {
+                            warnIfOlderThanTheStart(current, held.key());
+                        }
                     } else {
                         SkippedInput heldRecord = records.findSkippedInput(sagaId, SagaStateStoreSkippedInputs.HOLD_ID, held.key()).orElse(null);
                         if (heldRecord == null || !isSameRecord(RecordKey.of(heldRecord), held)) {
@@ -1143,10 +1146,13 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
                             && envelopes.compareAndSaveSkipped(records, holding, current.version(), SagaStateStoreSkippedInputs.HOLD_ID, SagaExecutionSupport.heldInput(current, meta, cloudEvent))
                             && envelopes.compareAndSaveReplayed(records, deleted, holding.version(), quarantineId, record);
                 } else {
-                    // Applied already, so it is only deleted
-                    SagaEnvelope<S> deleted = SagaExecutionSupport.oneVersionUp(current);
+                    // Applied already, or older than the start and never applied, so it is only deleted
+                    SagaEnvelope<S> deleted = SagaExecutionSupport.withoutRecord(current, record.key());
                     deleteTooLarge = !envelopes.fits(records, deleted);
                     saved = !deleteTooLarge && envelopes.compareAndSaveReplayed(records, deleted, current.version(), quarantineId, record);
+                    if (saved && !SagaExecutionSupport.isStartEvent(saga, input)) {
+                        warnIfOlderThanTheStart(current, record.key());
+                    }
                 }
             } catch (Throwable failure) {
                 rethrowIfNotTheInstances(failure);
@@ -1640,7 +1646,10 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
                     if (!outcome.processed()) {
                         SkipToRecord toRecord = outcome.skipToRecord();
                         if (toRecord == null) {
-                            warnIfBehindTheReorderWindow(sagaId, current, meta);
+                            // An event older than the start is skipped for that, however far behind the window it is
+                            if (current == null || !SagaExecutionSupport.isOlderThanTheStart(saga, current, input, meta)) {
+                                warnIfBehindTheReorderWindow(sagaId, current, meta);
+                            }
                             return null;
                         }
                         // A quarantined instance recording the input it skips. A lost write is retried like any other
@@ -1689,9 +1698,9 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
     // subscription may move past one of those. The redelivery answer reuses SagaExecutionSupport's own rule rather than
     // restating it, and a timer carries EventMeta.NONE, which that rule answers no for.
     // Asked through findWithoutState, which never decodes the state, so the state that failed to load isn't read again
-    // here. An instance that has not started holds a non-start event as process does, through a write that leaves the
-    // undecodable state alone, or with keeping off skips it unrecorded, and skips nothing else, since it has applied
-    // nothing an input could be a redelivery of.
+    // here. An instance that has not started records a non-start event while it is quarantined, and otherwise holds it with
+    // keeping on and skips it with keeping off, as process does. Each write leaves the undecodable state alone. It skips
+    // nothing else, since it has applied nothing an input could be a redelivery of.
     private boolean wouldHaveSkippedThisInput(String sagaId, SagaInput<E> input, EventMeta meta, @Nullable CloudEvent cloudEvent, Throwable loadFailure) {
         try {
             SagaEnvelope<S> withoutState = envelopes.findWithoutState(sagaId).orElse(null);
@@ -1702,9 +1711,15 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
                 if (cloudEvent == null || SagaExecutionSupport.isStartEvent(saga, input)) {
                     return false;
                 }
+                if (SagaExecutionSupport.recordsSkips(withoutState)) {
+                    return recordedTheSkip(sagaId, withoutState, meta, cloudEvent);
+                }
                 return !config.keepEventsBeforeTheStart() || heldWithoutState(sagaId, withoutState, cloudEvent);
             }
             if (withoutState.isCompleted()) {
+                return true;
+            }
+            if (SagaExecutionSupport.isOlderThanTheStart(saga, withoutState, input, meta)) {
                 return true;
             }
             if (withoutState.isQuarantined()) {
@@ -1756,8 +1771,8 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
     }
 
     // The hold of event by the instance unstarted, read without its state, in a write that leaves the state alone. True
-    // once the event is held. False when the write kept losing, or the instance went or started meanwhile, so the load
-    // failure propagates rather than the event being acknowledged unheld
+    // once the event is held. False when the write kept losing, or the instance went, started or was quarantined
+    // meanwhile, so the load failure propagates rather than the event being acknowledged unheld
     private boolean heldWithoutState(String sagaId, SagaEnvelope<S> unstarted, CloudEvent event) {
         SagaEnvelope<S> current = unstarted;
         for (int attempt = 1; attempt <= config.maxCasAttempts(); attempt++) {
@@ -1765,7 +1780,7 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
                 return true;
             }
             SagaEnvelope<S> reread = envelopes.findWithoutState(sagaId).orElse(null);
-            if (reread == null || reread.started()) {
+            if (reread == null || reread.started() || SagaExecutionSupport.recordsSkips(reread)) {
                 return false;
             }
             current = reread;
@@ -1776,7 +1791,9 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
     // The skip of an input by the quarantined instance current, in one write that leaves the state alone. It raises the
     // skip count, which takes toRecord's seq for it alone, and records toRecord under the quarantine id. A key recorded
     // already keeps its first record, so its new seq goes unused. False when the write lost, and the caller decides
-    // again on what it reads. Throws when the store cannot record the skip, so the input is not acknowledged
+    // again on what it reads. Throws when the store cannot record the skip, so the input is not acknowledged. An event the
+    // instance held before it was quarantined keeps that record and gets no second one, since a redelivery without a
+    // stream version leaves no mark that would stop the release from applying both
     private boolean recordedSkip(SagaEnvelope<S> current, SkippedInput toRecord) {
         if (cannotRecordSkips) {
             throw new IllegalStateException(("Saga '%s' instance '%s' is quarantined and cannot skip the input '%s', because its state store cannot write a skip and its record in one atomic write, "
@@ -1785,6 +1802,10 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
                     .formatted(subscriptionId, current.sagaId(), toRecord.key()));
         }
         SagaStateStoreSkippedInputs records = skippedInputs(current.sagaId());
+        if (!current.started() && records.findSkippedInputKeys(current.sagaId(), SagaStateStoreSkippedInputs.HOLD_ID, Integer.MAX_VALUE).stream()
+                .anyMatch(held -> held.key().equals(toRecord.key()))) {
+            return true;
+        }
         String quarantineId = Objects.requireNonNull(current.quarantineId());
         return envelopes.compareAndSaveSkipped(records, SagaExecutionSupport.withSkipCounted(current), current.version(), quarantineId, toRecord);
     }
@@ -1800,7 +1821,7 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
             throw new IllegalStateException(("Saga '%s' instance '%s' has not started and cannot hold the event '%s' that arrived before its start event, because its state store %s cannot write the event and the instance in one atomic write, "
                                              + "and an event it does not hold never folds once the instance starts. The event is not acknowledged, so it is delivered again. "
                                              + "Run the saga on a store that implements SagaStateStoreSkippedInputs and writes atomically, such as MongoDB on a replica set, "
-                                             + "or drop such events with SagaRunnerConfig.dropEventsBeforeTheStart() or occurrent.saga.keep-events-before-the-start=false, which loses them.")
+                                             + "or stop keeping such events, with SagaRunnerConfig.withKeepEventsBeforeTheStart(false) or occurrent.saga.keep-events-before-the-start=false, which skips them for good.")
                     .formatted(subscriptionId, sagaId, event.getId(), stateStore.getClass().getName()));
         }
         long expectedVersion = current == null ? 0 : current.version();
@@ -1812,8 +1833,8 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
     // Folds every event sagaId held before it started, once it has started, the events of each stream in stream order.
     // Each fold dispatches the commands of its event and then deletes its record in one write with the instance, which
     // expects the version it read, so a fold that lost reads again and a record another fold deleted is not folded twice.
-    // A record the instance counts as applied, and every record of a completed instance, is deleted without a fold, told
-    // by its seq and key before its event is read, see appliedByKey. An
+    // A record the instance counts as applied, one of an event older than the start, and every record of a completed
+    // instance, is deleted without a fold, told by its seq and key before its event is read, see appliedByKey. An
     // instance that has not started, or is quarantined, folds nothing here, and a release folds what a quarantined one
     // held. A fold that fails, or a record whose event doesn't read, goes through letTheHeldFoldPast with the record's
     // seq and key. Once that quarantines the instance this returns. Otherwise it throws what the fold threw, so the
@@ -1840,7 +1861,10 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
                 if (appliedByKey(current, held)) {
                     // Deleted by its seq and key before its event is read, so a record a live delivery applied and whose
                     // event no longer reads is not charged with a failure of an input that applied
-                    folded = envelopes.compareAndSaveReplayed(records, SagaExecutionSupport.oneVersionUp(current), current.version(), SagaStateStoreSkippedInputs.HOLD_ID, held);
+                    folded = envelopes.compareAndSaveReplayed(records, SagaExecutionSupport.withoutRecord(current, held.key()), current.version(), SagaStateStoreSkippedInputs.HOLD_ID, held);
+                    if (folded) {
+                        warnIfOlderThanTheStart(current, held.key());
+                    }
                 } else {
                     // Read alone and inside the try, so a record whose event no longer reads is charged with its own
                     // failure, and the records ahead of it have folded
@@ -1876,7 +1900,7 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
         E event = converter.toDomainEvent(asDelivered);
         Outcome<S, C> outcome = SagaExecutionSupport.replayHeld(applying(record.event()), sagaId, current, record, SagaInput.event(event, EventMetadata.from(asDelivered)),
                 meta, clock.get(), config.reorderWindow());
-        SagaEnvelope<S> write = outcome.processed() ? Objects.requireNonNull(outcome.envelope()) : SagaExecutionSupport.oneVersionUp(current);
+        SagaEnvelope<S> write = outcome.processed() ? Objects.requireNonNull(outcome.envelope()) : SagaExecutionSupport.withoutRecord(current, record.key());
         if (outcome.processed() && !envelopes.fits(records, write)) {
             throw new IllegalStateException("Saga '" + subscriptionId + "' instance '" + sagaId + "' cannot fold the event '" + record.event().getId()
                                             + "' it held before it started, because its state store " + records.getClass().getName() + " cannot write the instance with it applied.");
@@ -1894,7 +1918,7 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
         E event = converter.toDomainEvent(asDelivered);
         Outcome<S, C> outcome = SagaExecutionSupport.replayHeldInRelease(applying(cloudEvent), sagaId, current, held, SagaInput.event(event, EventMetadata.from(asDelivered)),
                 meta, now, config.reorderWindow());
-        SagaEnvelope<S> write = outcome.processed() ? Objects.requireNonNull(outcome.envelope()) : SagaExecutionSupport.oneVersionUp(current);
+        SagaEnvelope<S> write = outcome.processed() ? Objects.requireNonNull(outcome.envelope()) : SagaExecutionSupport.withoutRecord(current, held.key());
         if (!envelopes.fits(records, write)) {
             throw new IllegalStateException("Saga '" + subscriptionId + "' instance '" + sagaId + "' cannot fold the event '" + cloudEvent.getId()
                                             + "' it held before it started, because its state store " + records.getClass().getName() + " cannot write the instance with it applied.");
@@ -1940,6 +1964,22 @@ final class SagaExecution<E, S extends @Nullable Object, C> {
         }
         return key instanceof SkippedInputKey.StreamKey(String streamId, long streamVersion)
                && SagaExecutionSupport.heldApplied(current, new EventMeta(streamId, streamVersion, null, null));
+    }
+
+    // Said once the record key names is deleted. Its event was acknowledged when it was recorded, so the source doesn't
+    // deliver it again, and the log is the only place that says it wasn't applied
+    private void warnIfOlderThanTheStart(SagaEnvelope<S> current, String key) {
+        SkippedInputKey parsed;
+        try {
+            parsed = SkippedInputKey.parse(key);
+        } catch (IllegalArgumentException notAKeyTheSagaWrote) {
+            return;
+        }
+        if (parsed instanceof SkippedInputKey.StreamKey(String streamId, long streamVersion)
+            && SagaExecutionSupport.isBelowTheStart(current, new EventMeta(streamId, streamVersion, null, null))) {
+            log.warn("Saga '{}' instance '{}' removed the event '{}' it had stored, without applying it, because the event that started the instance has a higher version of the same stream, {}. That is expected when the event happened before the start event. It is a lost event when an earlier start event of the stream was parked and this later one started the instance.",
+                    subscriptionId, current.sagaId(), key, Objects.requireNonNull(current.streamMarks().get(streamId)).startVersion());
+        }
     }
 
     // The store's answer to requireAtomicTransitions, whose contract is to throw IllegalStateException when it cannot

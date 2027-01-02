@@ -193,7 +193,7 @@ class SpringMongoSagaStateStoreHeldEventTest {
     @Test
     void a_held_event_with_data_a_time_and_extensions_reads_back_equal_and_is_applied_by_a_release() {
         subscription = SagaRunner.<OrderEvent, Pack>agnostic(subscriptionModel, converter)
-                .run("orders", saga(), stateStore, dispatched::add, null, SagaRunnerConfig.defaults().withTimerPollInterval(Duration.ofHours(1)).withQuarantineAfter(Duration.ofMillis(300)));
+                .run("orders", saga(), stateStore, dispatched::add, null, SagaRunnerConfig.defaults().withKeepEventsBeforeTheStart(true).withTimerPollInterval(Duration.ofHours(1)).withQuarantineAfter(Duration.ofMillis(300)));
         write(new OrderPlaced(ORDER));
         failing.add("book");
         write(new ItemAdded(ORDER, "book", 2));
@@ -228,7 +228,7 @@ class SpringMongoSagaStateStoreHeldEventTest {
     @Test
     void a_release_that_quarantines_the_instance_again_on_a_held_event_can_be_followed_by_a_release_that_applies_it() {
         subscription = SagaRunner.<OrderEvent, Pack>agnostic(subscriptionModel, converter)
-                .run("orders", saga(), stateStore, dispatched::add, null, SagaRunnerConfig.defaults().withTimerPollInterval(Duration.ofHours(1)).withQuarantineAfter(Duration.ofMillis(300)));
+                .run("orders", saga(), stateStore, dispatched::add, null, SagaRunnerConfig.defaults().withKeepEventsBeforeTheStart(true).withTimerPollInterval(Duration.ofHours(1)).withQuarantineAfter(Duration.ofMillis(300)));
         write(new OrderPlaced(ORDER));
         failing.add("book");
         write(new ItemAdded(ORDER, "book", 2));
@@ -260,7 +260,7 @@ class SpringMongoSagaStateStoreHeldEventTest {
     @Test
     void a_release_that_fails_every_time_on_a_held_event_with_a_byte_array_extension_runs_out_of_its_budget_and_quarantines_the_instance_again() {
         subscription = SagaRunner.<OrderEvent, Pack>agnostic(subscriptionModel, converter)
-                .run("orders", saga(), stateStore, dispatched::add, null, SagaRunnerConfig.defaults().withTimerPollInterval(Duration.ofHours(1)).withQuarantineAfter(Duration.ofMillis(300)));
+                .run("orders", saga(), stateStore, dispatched::add, null, SagaRunnerConfig.defaults().withKeepEventsBeforeTheStart(true).withTimerPollInterval(Duration.ofHours(1)).withQuarantineAfter(Duration.ofMillis(300)));
         write(new OrderPlaced(ORDER));
         failing.add("book");
         eventStore.write(STREAM, List.of(CloudEventBuilder.v1(converter.toCloudEvent(new ItemAdded(ORDER, "book", 2))).withExtension("blob", new byte[]{1, 2}).build()));
@@ -290,7 +290,7 @@ class SpringMongoSagaStateStoreHeldEventTest {
         new Random(7).nextBytes(data);
         String blob = blobItem(data);
         subscription = SagaRunner.<OrderEvent, Pack>agnostic(subscriptionModel, withBinaryEvents())
-                .run("orders", saga(), stateStore, dispatched::add, null, SagaRunnerConfig.defaults().withTimerPollInterval(Duration.ofHours(1)).withQuarantineAfter(Duration.ofMillis(300)));
+                .run("orders", saga(), stateStore, dispatched::add, null, SagaRunnerConfig.defaults().withKeepEventsBeforeTheStart(true).withTimerPollInterval(Duration.ofHours(1)).withQuarantineAfter(Duration.ofMillis(300)));
         write(new OrderPlaced(ORDER));
         failing.add(blob);
         eventStore.write(STREAM, List.of(binaryEvent(data)));
@@ -384,7 +384,7 @@ class SpringMongoSagaStateStoreHeldEventTest {
         byte[] data = "{\"orderId\":\"order-1\",\"value\":{\"$numberLong\": \"42\"}}".getBytes(UTF_8);
         List<CloudEvent> converted = new CopyOnWriteArrayList<>();
         subscription = SagaRunner.<OrderEvent, Pack>agnostic(subscriptionModel, recording("extended-1", converted, event -> new ItemAdded(requireNonNull(event.getSubject()), "extended", 1)))
-                .run("orders", saga(), stateStore, dispatched::add, null, SagaRunnerConfig.defaults().withTimerPollInterval(Duration.ofHours(1)).withQuarantineAfter(Duration.ofMillis(300)));
+                .run("orders", saga(), stateStore, dispatched::add, null, SagaRunnerConfig.defaults().withKeepEventsBeforeTheStart(true).withTimerPollInterval(Duration.ofHours(1)).withQuarantineAfter(Duration.ofMillis(300)));
         write(new OrderPlaced(ORDER));
         failing.add("extended");
         eventStore.write(STREAM, List.of(CloudEventBuilder.v1().withId("extended-1").withSource(URI.create("urn:test")).withType(converter.getCloudEventType(ItemAdded.class))
@@ -415,7 +415,7 @@ class SpringMongoSagaStateStoreHeldEventTest {
         OffsetDateTime stamp = OffsetDateTime.parse("2026-03-04T05:06:07.123456789+05:30");
         List<CloudEvent> converted = new CopyOnWriteArrayList<>();
         subscription = SagaRunner.<OrderEvent, Pack>agnostic(subscriptionModel, recording("typed-1", converted, event -> new ItemAdded(requireNonNull(event.getSubject()), "typed", 1)))
-                .run("orders", saga(), stateStore, dispatched::add, null, SagaRunnerConfig.defaults().withTimerPollInterval(Duration.ofHours(1)).withQuarantineAfter(Duration.ofMillis(300)));
+                .run("orders", saga(), stateStore, dispatched::add, null, SagaRunnerConfig.defaults().withKeepEventsBeforeTheStart(true).withTimerPollInterval(Duration.ofHours(1)).withQuarantineAfter(Duration.ofMillis(300)));
         write(new OrderPlaced(ORDER));
         failing.add("typed");
         eventStore.write(STREAM, List.of(CloudEventBuilder.v1().withId("typed-1").withSource(URI.create("urn:test")).withType(converter.getCloudEventType(ItemAdded.class))
@@ -456,7 +456,7 @@ class SpringMongoSagaStateStoreHeldEventTest {
                     converted.add(domainEvent);
                     return domainEvent;
                 }))
-                .run("orders", saga(), stateStore, dispatched::add, null, SagaRunnerConfig.defaults().withTimerPollInterval(Duration.ofHours(1)).withQuarantineAfter(Duration.ofMillis(300)));
+                .run("orders", saga(), stateStore, dispatched::add, null, SagaRunnerConfig.defaults().withKeepEventsBeforeTheStart(true).withTimerPollInterval(Duration.ofHours(1)).withQuarantineAfter(Duration.ofMillis(300)));
         write(new OrderPlaced(ORDER));
         failing.add("stamped");
         eventStore.write(STREAM, List.of(delivered));
@@ -536,7 +536,8 @@ class SpringMongoSagaStateStoreHeldEventTest {
     void deleting_a_started_instance_whose_held_events_are_not_yet_applied_removes_them_so_a_new_instance_never_applies_them() {
         failing.add("book");
         runSaga();
-        write(new ItemAdded(ORDER, "book", 2));
+        // Of another stream, since an item older than the start event of its own stream is removed once the instance starts
+        eventStore.write("items", converter.toCloudEvents(List.of(new ItemAdded(ORDER, "book", 2))));
         write(new OrderPlaced(ORDER));
         await().atMost(Duration.ofSeconds(20)).untilAsserted(() -> assertThat(instance().started()).isTrue());
         assertAll(
@@ -643,7 +644,7 @@ class SpringMongoSagaStateStoreHeldEventTest {
 
     private void runSaga() {
         subscription = SagaRunner.<OrderEvent, Pack>agnostic(subscriptionModel, converter)
-                .run("orders", saga(), stateStore, dispatched::add, null, SagaRunnerConfig.defaults().withTimerPollInterval(Duration.ofHours(1)));
+                .run("orders", saga(), stateStore, dispatched::add, null, SagaRunnerConfig.defaults().withKeepEventsBeforeTheStart(true).withTimerPollInterval(Duration.ofHours(1)));
     }
 
     private List<SkippedInput> heldBeforeTheStart(String sagaId) {

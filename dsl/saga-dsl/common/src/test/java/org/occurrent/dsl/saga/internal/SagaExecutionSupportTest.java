@@ -189,6 +189,60 @@ class SagaExecutionSupportTest {
     }
 
     @Nested
+    class AnEventOlderThanTheStart {
+
+        private static final String STREAM = "s1";
+        private static final EventMeta OLDER = new EventMeta(STREAM, 2L, null, "PaymentReserved");
+        private static final EventMeta START = new EventMeta(STREAM, 4L, null, "OrderPlaced");
+
+        @Test
+        void that_failed_before_the_start_applied_is_taken_off_the_instance_without_being_applied_when_it_comes_again() {
+            // Given an event that could not be kept before the start, so its failure is all the instance has of it
+            SagaEnvelope<OrderState> failed = SagaExecutionSupport.onFailure(orderFulfillment(), "o1", null, OLDER,
+                    new IllegalStateException("store down"), NOW, Duration.ofMinutes(5)).envelope();
+            SagaEnvelope<OrderState> started = start(failed);
+
+            // When
+            Outcome<OrderState, OrderCommand> again = deliver(started);
+
+            // Then
+            SagaEnvelope<OrderState> settled = again.envelope();
+            assertAll(
+                    () -> assertThat(started.failure()).isNotNull(),
+                    () -> assertThat(again.commands()).isEmpty(),
+                    () -> assertThat(settled.state()).isEqualTo(new AwaitingPayment("o1")),
+                    () -> assertThat(settled.timers()).isEqualTo(started.timers()),
+                    () -> assertThat(settled.version()).isEqualTo(started.version() + 1),
+                    () -> assertThat(settled.failure()).isNull(),
+                    () -> assertThat(settled.streamMarks().get(STREAM).pending()).isEmpty(),
+                    () -> assertThat(settled.streamMarks().get(STREAM).pendingSince()).isEmpty(),
+                    () -> assertThat(deliver(settled).processed()).isFalse());
+        }
+
+        @Test
+        void is_not_recorded_by_a_quarantined_instance() {
+            SagaEnvelope<OrderState> started = start(null);
+            SagaEnvelope<OrderState> quarantined = SagaExecutionSupport.onFailure(orderFulfillment(), "o1", started,
+                    new EventMeta(STREAM, 5L, null, "PaymentFailed"), new IllegalStateException("fails"), NOW, Duration.ZERO).envelope();
+
+            Outcome<OrderState, OrderCommand> outcome = deliver(quarantined);
+
+            assertAll(
+                    () -> assertThat(quarantined.isQuarantined()).isTrue(),
+                    () -> assertThat(outcome.processed()).isFalse(),
+                    () -> assertThat(outcome.skipToRecord()).isNull());
+        }
+
+        private SagaEnvelope<OrderState> start(@Nullable SagaEnvelope<OrderState> current) {
+            return SagaExecutionSupport.process(orderFulfillment(), "o1", current, SagaInput.event(new OrderPlaced("o1", 100)), START, NOW).envelope();
+        }
+
+        private Outcome<OrderState, OrderCommand> deliver(SagaEnvelope<OrderState> current) {
+            return SagaExecutionSupport.process(orderFulfillment(), "o1", current, SagaInput.event(new PaymentReserved("o1")), OLDER, NOW);
+        }
+    }
+
+    @Nested
     @TestInstance(TestInstance.Lifecycle.PER_CLASS)
     class AnInstanceThatHasNotStarted {
 
@@ -227,6 +281,19 @@ class SagaExecutionSupportTest {
             Outcome<OrderState, OrderCommand> outcome = deliver(current, meta);
 
             assertHeld(outcome);
+        }
+
+        @Test
+        void skips_a_non_start_event_when_events_before_the_start_are_not_kept() {
+            EventMeta meta = new EventMeta(STREAM, 5L, null, TYPE);
+
+            Outcome<OrderState, OrderCommand> noInstance = deliver(null, meta, false);
+            Outcome<OrderState, OrderCommand> unstarted = deliver(unstarted(SagaStatus.ACTIVE, null, Map.of()), meta, false);
+
+            assertAll(Stream.of(noInstance, unstarted).map(outcome -> () -> assertAll(
+                    () -> assertThat(outcome.processed()).isFalse(),
+                    () -> assertThat(outcome.held()).isFalse(),
+                    () -> assertThat(outcome.skipToRecord()).isNull())));
         }
 
         @Test
@@ -372,7 +439,12 @@ class SagaExecutionSupportTest {
         }
 
         private Outcome<OrderState, OrderCommand> deliver(@Nullable SagaEnvelope<OrderState> current, EventMeta meta) {
-            return SagaExecutionSupport.process(orderFulfillment(), "o1", current, SagaInput.event(new PaymentReserved("o1")), meta, NOW);
+            return deliver(current, meta, true);
+        }
+
+        private static Outcome<OrderState, OrderCommand> deliver(@Nullable SagaEnvelope<OrderState> current, EventMeta meta, boolean keepEventsBeforeTheStart) {
+            return SagaExecutionSupport.process(orderFulfillment(), "o1", current, SagaInput.event(new PaymentReserved("o1")), meta, NOW,
+                    SagaExecutionSupport.DEFAULT_REORDER_WINDOW, keepEventsBeforeTheStart);
         }
 
         private Outcome<OrderState, OrderCommand> replayHeld(SagaEnvelope<OrderState> current, EventMeta meta) {

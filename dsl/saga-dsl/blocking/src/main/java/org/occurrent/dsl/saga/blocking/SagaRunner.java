@@ -168,12 +168,21 @@ import static java.util.Objects.requireNonNull;
  * event, at most once per quarantine budget for each event. With quarantine off, a pending listing the store can't take
  * isn't written, and an ERROR names the instance and the event, at most once every 5 minutes for each event.
  * <p>
- * An event that reaches an instance before the instance's start event is kept until the start event is applied. A feed
- * that reorders the events of a stream can deliver such an event, and so can a retry, when a later event overtakes a
- * start event that failed. The runner writes the event under
+ * An event that reaches an instance before the instance's start event is acknowledged and skipped for good, unless
+ * {@link SagaRunnerConfig#withKeepEventsBeforeTheStart(boolean)} keeps it until the start event is applied, which is off
+ * by default. An instance quarantined before it has started records such an event either way, and its release applies
+ * the recorded events after the start event, in the order they arrived.
+ * <p>
+ * The rest of this section is for a saga that keeps them. A feed that reorders events can deliver an event before the
+ * start event, and so can a retry, when a later event overtakes a start event that failed. The runner writes the event
+ * under
  * {@link org.occurrent.dsl.saga.SagaStateStoreSkippedInputs#HOLD_ID} before the subscription moves past it. Once the
- * start event is applied, the runner applies every kept event, the events of each stream in stream version order,
- * whatever versions the start event applied. When the subscription delivers the start event again, the runner applies
+ * start event is applied, the runner applies every kept event, the events of each stream in stream version order. The
+ * exception is an event of the start event's own stream with a lower version, which happened before the start. It is
+ * removed without being applied, which logs a WARN, and one that arrives after the start is skipped. So when the source
+ * parks one start event and a later one of the same stream starts the instance, the events kept between the two are
+ * not applied. An event of another stream is applied,
+ * since its order against the start event isn't known. When the subscription delivers the start event again, the runner applies
  * whatever the instance still keeps, so a crash between the start event and the kept events loses none of them. A later
  * event of the instance with a stream id and version does the same while the instance lists a kept event's stream
  * version as pending. So the kept events still apply when the subscription's source parks the start event and
@@ -184,12 +193,12 @@ import static java.util.Objects.requireNonNull;
  * kept event applies or the instance is quarantined, each later event of the instance with a stream id and version is
  * applied and then fails its delivery the same way. A release applies what the instance kept right after it applies
  * the start event.
- * The runner refuses a store that doesn't implement {@code SagaStateStoreSkippedInputs}, with quarantine on or off. It
- * refuses a store that can't write a record atomically, such as {@code SpringMongoSagaStateStore} on a standalone
- * server, unless {@link SagaRunnerConfig#disableQuarantine()} and {@link SagaRunnerConfig#dropEventsBeforeTheStart()}
- * turn off both quarantine and keeping. With keeping off, an event that reaches an instance before its start event is
- * acknowledged and never applied, so it is lost. With both off it still refuses such a store while it holds an event an
- * instance held before its start event, as data restored from a replica set can, since the store never applies it.
+ * <p>
+ * With quarantine or keeping on, the runner refuses a store that doesn't implement {@code SagaStateStoreSkippedInputs},
+ * and one that can't write a record atomically, such as {@code SpringMongoSagaStateStore} on a standalone server.
+ * Quarantine is on by default, and {@link SagaRunnerConfig#disableQuarantine()} turns it off. With both off it still
+ * refuses a store that can't write a record atomically while it holds an event an instance held before its start event,
+ * as data restored from a replica set can, since the store never applies it.
  *
  * @param <E> the domain event type
  * @param <C> the command type
@@ -305,13 +314,10 @@ public final class SagaRunner<E, C> {
         requireNonNull(config, "config cannot be null");
         requireNonNull(timersEnabled, "timersEnabled cannot be null");
 
-        refuseWithoutSkippedInputs(subscriptionId, stateStore);
-        if (stateStore instanceof SagaStateStoreSkippedInputs skippedInputs) {
-            if (config.quarantineAfter().isPresent() || config.keepEventsBeforeTheStart()) {
-                skippedInputs.requireAtomicTransitions();
-            } else {
-                refuseHeldEventsWithoutAtomicTransitions(subscriptionId, skippedInputs);
-            }
+        if (config.quarantineAfter().isPresent() || config.keepEventsBeforeTheStart()) {
+            skippedInputsOrRefuse(subscriptionId, stateStore).requireAtomicTransitions();
+        } else if (stateStore instanceof SagaStateStoreSkippedInputs skippedInputs) {
+            refuseHeldEventsWithoutAtomicTransitions(subscriptionId, skippedInputs);
         }
         SubscriptionFilter filter = toSubscriptionFilter.apply(SagaFilters.filterFor(cloudEventConverter, saga));
         StartAt effectiveStartAt = startAt != null ? startAt : StartAt.subscriptionModelDefault();
@@ -382,18 +388,20 @@ public final class SagaRunner<E, C> {
     }
 
     /**
-     * Every saga needs a state store that implements {@link SagaStateStoreSkippedInputs}, since that is where an instance
-     * that has not started holds the events it receives before its start event, and where a quarantined instance records
-     * the events it skips. Without it this throws, with quarantine on or off, because the saga would acknowledge an
-     * event it never applies.
+     * The store as a {@link SagaStateStoreSkippedInputs}, which a saga with quarantine or keeping on needs, since that is
+     * where a quarantined instance records the events it skips, and where an instance that has not started holds the
+     * events it receives before its start event. Throws when the store does not implement it, because the saga would
+     * acknowledge an event it never applies.
      */
-    private static void refuseWithoutSkippedInputs(String subscriptionId, SagaStateStore<?> stateStore) {
-        if (!(stateStore instanceof SagaStateStoreSkippedInputs)) {
+    private static SagaStateStoreSkippedInputs skippedInputsOrRefuse(String subscriptionId, SagaStateStore<?> stateStore) {
+        if (!(stateStore instanceof SagaStateStoreSkippedInputs skippedInputs)) {
             throw new IllegalStateException("Saga subscription '" + subscriptionId + "' has a state store " + stateStore.getClass().getName()
                                             + " that does not implement SagaStateStoreSkippedInputs, so an instance could neither hold an event that arrives before its start event, "
                                             + "nor record the inputs it skips while quarantined. Implement SagaStateStoreSkippedInputs on the store, as the in-memory and MongoDB stores do. "
-                                            + "A decorator around such a store has to implement it too and pass each call on.");
+                                            + "A decorator around such a store has to implement it too and pass each call on. "
+                                            + "Or run the saga with both off, with SagaRunnerConfig.disableQuarantine() and without withKeepEventsBeforeTheStart(true).");
         }
+        return skippedInputs;
     }
 
     /**
