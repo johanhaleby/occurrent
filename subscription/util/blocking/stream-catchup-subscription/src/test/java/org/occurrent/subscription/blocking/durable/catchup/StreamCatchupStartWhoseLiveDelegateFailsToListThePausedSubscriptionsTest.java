@@ -90,7 +90,7 @@ class StreamCatchupStartWhoseLiveDelegateFailsToListThePausedSubscriptionsTest {
         // And it started the live delegate in its turn
         assertThat(fixture.wrapped.starts.get()).as("the starts of the live delegate").isEqualTo(liveStartsBefore + 1);
         assertThat(fixture.inMemory.isRunning()).as("whether the live delegate runs").isTrue();
-        assertThat(listingFailures.get()).as("the listings that threw, the one before the turn and the one in it").isEqualTo(2);
+        assertThat(listingFailures.get()).as("the times the live delegate threw, for a and b in the listing before the turn and the one in it").isEqualTo(4);
         // And it relaunched the parked replay of a, which hands over to the live delegate, so a is delivered an event written after the start
         assertThat(fixture.model.hasParkedReplay(A)).as("whether a still has a parked replay").isFalse();
         await().atMost(BOUND_SECONDS, SECONDS).untilAsserted(() -> {
