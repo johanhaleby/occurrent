@@ -48,6 +48,7 @@ import org.slf4j.LoggerFactory;
 import reactor.core.Disposable;
 import reactor.core.Disposables;
 import reactor.core.Exceptions;
+import reactor.core.Scannable;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
@@ -57,13 +58,13 @@ import reactor.util.retry.Retry;
 
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.SequencedMap;
 import java.util.OptionalLong;
@@ -347,6 +348,10 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
     // thread that blocks inside synchronized keeps its carrier thread there. On boundedElastic the callbacks would take
     // the workers that release events held while paused and read the generation a save needs.
     private static final Scheduler HANDLE_OUTCOMES = threadPerTask("occurrent-reactor-durable-handle-outcome");
+    // A new thread for each subscriber told that a cancel has ended, so a callback that waits for waitUntilStarted() of
+    // the id doesn't hold the thread that still has to fail it, see completedApart. Virtual or platform for the reasons
+    // above. On boundedElastic a caller that blocks on the cancel could hold the worker its completion is queued on.
+    private static final Scheduler CANCEL_OUTCOMES = threadPerTask("occurrent-reactor-durable-cancel-outcome");
 
     private static Scheduler threadPerTask(String threadName) {
         Thread.Builder builder = Runtime.version().feature() >= 24 ? Thread.ofVirtual() : Thread.ofPlatform().daemon();
@@ -2578,29 +2583,35 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
                             retire(subscriptionId, internalSubscription);
                             if (dropped) {
                                 endPresentRead(internalSubscription);
+                                // A generation that a pause put aside first keeps what it took over, for the resume.
+                                // Given back before the waiter is told, so the cancel whose delete this is ends
+                                // whatever a callback of the waiter does
+                                if (!startedOrEnded(internalSubscription)) {
+                                    giveBackUnlessWritten(subscriptionId, internalSubscription);
+                                }
                             }
-                            // Told after the id is removed, as a start position that throws is, since a waiter told on
-                            // this thread can subscribe the id again before the failure returns
-                            boolean endedBeforeItStarted = endBeforeItStarted(internalSubscription, throwable);
-                            // A generation that a pause put aside first keeps what it took over, for the resume
-                            if (endedBeforeItStarted && dropped) {
-                                giveBackUnlessWritten(subscriptionId, internalSubscription);
-                            }
+                            // Told after the id is removed, as a start position that throws is, since a waiter can
+                            // subscribe the id again as soon as it is told
+                            endBeforeItStarted(internalSubscription, throwable);
                         });
         return handle;
     }
 
     // Fails the generation's own handle with throwable, and the handle of the call that began its run when that one
     // still waits, which is the only handle there is for a generation a start of this model began. A generation that
-    // had already started keeps that outcome, and so does the handle of its run. Answers whether the generation ended
-    // here, which only one that never subscribed to the feed and was not ended before does, since subscribing
-    // completes the signal.
-    private static boolean endBeforeItStarted(InternalSubscription generation, Throwable throwable) {
+    // had already started keeps that outcome, and so does the handle of its run.
+    private static void endBeforeItStarted(InternalSubscription generation, Throwable throwable) {
         boolean ended = generation.signal.tryEmitError(throwable).isSuccess();
         if (ended && generation.heldSignal != generation.signal) {
             generation.heldSignal.tryEmitError(throwable);
         }
-        return ended;
+    }
+
+    // Whether the generation subscribed to the feed or was ended already, since subscribing completes the signal. Only
+    // the call that took the generation out of runningSubscriptions ends it, and subscribing comes before the feed can
+    // fail, so nothing changes the answer for that call.
+    private static boolean startedOrEnded(InternalSubscription generation) {
+        return Boolean.TRUE.equals(generation.signal.scan(Scannable.Attr.TERMINATED));
     }
 
     // Gives back the deletes of the id that a generation which ended before it started took over, and those the
@@ -3848,8 +3859,11 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
      * cancel of the id runs only once the write back answers, so that cancel's {@code Mono} does not complete until
      * then or until the model is shut down.
      * <p>
-     * The returned {@code Mono} is cached. Each failed try of the delete is also logged as a warning, whether or not
-     * anything subscribes to the {@code Mono}.
+     * The returned {@code Mono} is cached, and each subscriber is told that it ended on a new thread whose name starts
+     * with {@code occurrent-reactor-durable-cancel-outcome-}, a virtual thread on Java 24 and later and a platform
+     * daemon thread on Java 21 to 23. So a callback of it can wait for {@link Subscription#waitUntilStarted()} of the
+     * same id to fail, and a caller that blocks on it from a Reactor {@code boundedElastic} thread gets its answer. Each
+     * failed try of the delete is also logged as a warning, whether or not anything subscribes to the {@code Mono}.
      * <p>
      * When a shutdown stopped the tries, the subscription stays cancelled and the checkpoint stays stored, so call this
      * again once a model runs. Do the same after a restart when the process ended before the {@code Mono} completed.
@@ -3902,10 +3916,10 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
             }
             // Waits for the calls to the wrapped model of the id in flight once the rest has ended, also when it failed,
             // so a subscribe of the id made after this completes is not refused for one of them
-            return Mono.when(wrappedModelCancelled, delete, Mono.when(handOversEnded))
+            return completedApart(Mono.when(wrappedModelCancelled, delete, Mono.when(handOversEnded))
                     .onErrorResume(failure -> noWrappedCallInFlight(subscriptionId).then(Mono.error(failure)))
                     .then(Mono.defer(() -> noWrappedCallInFlight(subscriptionId)))
-                    .cache();
+                    .cache());
         } else {
             final @Nullable InternalSubscription runningSubscription;
             final @Nullable InternalSubscription pausedSubscription;
@@ -3926,13 +3940,13 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
             // Outside the monitor, since disposing cancels the subscription to the wrapped model's feed and starting the
             // delete calls the storage. The writers are retired already, so nothing the subscription delivers until it
             // is disposed writes a position, and no step toward starting it begins.
+            List<InternalSubscription> cancelledGenerations = Stream.of(runningSubscription, pausedSubscription).filter(Objects::nonNull).toList();
             try {
-                for (InternalSubscription cancelled : Arrays.asList(runningSubscription, pausedSubscription)) {
-                    if (cancelled != null) {
+                try {
+                    for (InternalSubscription cancelled : cancelledGenerations) {
                         try {
                             startPositionCalls.remove(cancelled.writer.subscribe);
                             cancelled.disposable.dispose();
-                            endBeforeItStarted(cancelled, cancelledBeforeItStarted(subscriptionId));
                             // After the dispose, so the generation it cancelled does not hear of the read ending
                             cancelled.readsAbandoned.tryEmitError(cancelledBeforeItStarted(subscriptionId));
                             endPresentRead(cancelled);
@@ -3943,15 +3957,26 @@ public class ReactorDurableSubscriptionModel implements CheckpointAwareSubscript
                             giveBackTakeOvers(subscriptionId, cancelled);
                         }
                     }
+                } finally {
+                    // Also after a throw above, since an earlier cancel of the id can wait for this delete to end in
+                    // place of its own. The writers are retired already, so no position write starts meanwhile.
+                    startDelete(subscriptionId, delete);
                 }
             } finally {
-                // Also after a throw above, since an earlier cancel of the id can wait for this delete to end in place
-                // of its own. The writers are retired already, so no position write starts meanwhile.
-                startDelete(subscriptionId, delete);
+                // Told once the delete has started, so an earlier cancel of the id, which can end only with that
+                // delete, ends whatever a callback of the waiter does
+                cancelledGenerations.forEach(cancelled -> endBeforeItStarted(cancelled, cancelledBeforeItStarted(subscriptionId)));
             }
             wrappedModelCancelled = Mono.empty();
         }
-        return Mono.when(wrappedModelCancelled, delete).cache();
+        return completedApart(Mono.when(wrappedModelCancelled, delete).cache());
+    }
+
+    // A cancel can end on a thread that gives a delete back or runs one, and that thread may still owe a waiter of the
+    // id its start failure. Heard on a thread of its own, so a callback of the cancel that waits for that failure does
+    // not hold the thread that tells it
+    private static Mono<Void> completedApart(Mono<Void> cancelled) {
+        return cancelled.publishOn(CANCEL_OUTCOMES);
     }
 
     // Started by startDelete rather than by whoever subscribes to the result, so the delete runs even when nobody waits
