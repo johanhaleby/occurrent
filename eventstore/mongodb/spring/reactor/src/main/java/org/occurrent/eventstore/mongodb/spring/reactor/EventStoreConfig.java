@@ -83,8 +83,8 @@ public class EventStoreConfig {
     // When true, an append increments the type marker stripe its append id picks instead of stripe 0. See
     // Builder.spreadTypeMarkerWrites(boolean).
     public final boolean spreadTypeMarkerWrites;
-    // The bound on the read-only transaction that reports marker versions, and through a mongos on the one a conditional
-    // append queries the events in. See Builder.markerVersionsCommitTimeout(Duration).
+    // The bound on the commit of a read-only transaction the store starts itself, for a DCB read or, through a mongos,
+    // for the events query of a conditional append. See Builder.markerVersionsCommitTimeout(Duration).
     public final Duration markerVersionsCommitTimeout;
 
     /**
@@ -425,9 +425,24 @@ public class EventStoreConfig {
         }
 
         /**
-         * How long the read-only transaction that reports marker versions may run and take to commit. Defaults to
-         * 5 seconds. A read that doesn't commit within it reports no marker versions. The transaction never uses the
+         * How long a DCB read waits for a majority to acknowledge the commit of the read-only transaction that the store
+         * starts for it outside a transaction of yours. Defaults to 5 seconds. MongoDB enforces this limit, so when the
+         * server stops answering, only a socket timeout or a {@code timeoutMS} on the client ends the wait. The transaction
+         * never uses the
          * {@link Builder#transactionConfig(TransactionalOperator) transactional operator} configured for writes.
+         * <p>
+         * It doesn't limit the reading. The server does, because it aborts a transaction that is open for longer than its
+         * parameter {@code transactionLifetimeLimitSeconds}, 60 seconds by default. Raise that on the server when a
+         * boundary takes longer to read. A read with {@code upToPosition(..)} that doesn't ask for marker versions runs
+         * outside that transaction, so neither limit applies to it.
+         * <p>
+         * A read whose commit isn't acknowledged within it throws. On this store a read with {@code withVersions()} does
+         * too, and isn't tried again without marker versions as on the blocking stores. A read with
+         * {@code afterVersions(..)} fails with {@code DcbSnapshotInvalidException}.
+         * <p>
+         * On a client with a {@code timeoutMS} above 0, the driver uses that timeout instead of this one, once for all the
+         * reading of the transaction together and once for its commit. On a client with a {@code timeoutMS} of 0 the
+         * commit waits until a majority acknowledges it.
          * <p>
          * It also bounds how long an append waits for a majority to acknowledge its position reservation. An append
          * that isn't acknowledged within it throws and writes no event. On a client with a {@code timeoutMS} above
@@ -435,10 +450,10 @@ public class EventStoreConfig {
          * {@code timeoutMS} of 0 waits forever, so there this timeout bounds the whole reservation, the wait to select a
          * primary included.
          * <p>
-         * Through a mongos it also bounds the read-only transaction in which a conditional append queries the events
-         * (ADR 175). An append whose read-only transaction doesn't commit within it is refused with
-         * {@code DcbAppendConditionNotFulfilledException}. The append's own transaction keeps the options it was started
-         * with.
+         * Through a mongos it also bounds the commit of the read-only transaction in which a conditional append queries
+         * the events (ADR 175), and not that query. An append whose read-only transaction doesn't commit within it is
+         * refused with {@code DcbAppendConditionNotFulfilledException}. The append's own transaction keeps the options it
+         * was started with.
          *
          * @param markerVersionsCommitTimeout at least 1 millisecond
          * @return The same {@code Builder} instance.

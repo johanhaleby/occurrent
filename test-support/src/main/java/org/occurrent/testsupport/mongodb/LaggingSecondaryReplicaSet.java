@@ -199,9 +199,10 @@ public final class LaggingSecondaryReplicaSet implements AutoCloseable {
                 try {
                     Document status = direct.getDatabase("admin").runCommand(new Document("replSetGetStatus", 1));
                     List<Document> members = status.getList("members", Document.class);
-                    long primaries = members.stream().filter(member -> "PRIMARY".equals(member.getString("stateStr"))).count();
+                    // Another member can win the first election, and the initial primary has the priority to take over from it
+                    boolean initialPrimaryElected = members.stream().anyMatch(member -> member.getInteger("_id") == INITIAL_PRIMARY && "PRIMARY".equals(member.getString("stateStr")));
                     long secondaries = members.stream().filter(member -> "SECONDARY".equals(member.getString("stateStr"))).count();
-                    if (members.size() == 3 && primaries == 1 && secondaries == 2) {
+                    if (members.size() == 3 && initialPrimaryElected && secondaries == 2) {
                         return;
                     }
                 } catch (RuntimeException ignored) {
@@ -213,7 +214,7 @@ public final class LaggingSecondaryReplicaSet implements AutoCloseable {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("Interrupted while waiting for the replica set", e);
         }
-        throw new IllegalStateException("The three-node replica set had no primary and two secondaries after 90 seconds");
+        throw new IllegalStateException("The three-node replica set did not have its initial primary and two secondaries after 90 seconds");
     }
 
     public void stopApplyingWrites() {

@@ -493,8 +493,7 @@ public class MongoEventStore implements EventStore, EventStoreOperations, EventS
     }
 
     // A session bound without a transaction may have written at w:1. The store's snapshot starts after that session's
-    // operation time, so the read waits for the majority commit point to reach those writes, for at most the
-    // transaction timeout of markerVersionsCommitTimeout.
+    // operation time, so its commit waits for a majority to have those writes, for at most markerVersionsCommitTimeout.
     private ClientSession startDecisionReadSession() {
         ClientSession session = mongoClient.startSession(ClientSessionOptions.builder().causallyConsistent(true).build());
         ClientSession bound = ClientSessionHolder.get();

@@ -227,12 +227,10 @@ came back. `wtimeoutMS=2000` and `timeoutMS=2000` on the connection string faile
 by default, in place of any `wtimeout` on the client, the database or a Spring database factory. On a client with
 `timeoutMS` the driver sends no `wtimeout`. A `timeoutMS` above 0 then bounds the update instead, and the store
 doesn't shorten it to `markerVersionsCommitTimeout`, because the same timeout also bounds how long the driver waits to
-select a primary, which an election can need. The marker-versions read does shorten it, because a read that runs out
-only reports no versions, while an append that runs out throws. A `timeoutMS` of 0 waits forever, so there the store
+select a primary, which an election can need. A `timeoutMS` of 0 waits forever, so there the store
 gives the update `markerVersionsCommitTimeout` as its timeout. That also bounds the wait to select a primary, so an
 election that takes longer fails the append, which is better than an append that never returns. The timeout goes through the
-driver's `withTimeout`, which driver 5.8 marks `@Alpha`, as it does the `TransactionOptions.timeout` the marker-versions
-read already uses. A test on each store asserts the `wtimeout` the update
+driver's `withTimeout`, which driver 5.8 marks `@Alpha`. A test on each store asserts the `wtimeout` the update
 sends. On a client with `timeoutMS` it asserts that the update sends no `wtimeout`, and a `maxTimeMS` above
 `markerVersionsCommitTimeout` for a `timeoutMS` of 60 seconds and at most `markerVersionsCommitTimeout` for 0. No probe
 on such a set has run since. An append that fails this way writes

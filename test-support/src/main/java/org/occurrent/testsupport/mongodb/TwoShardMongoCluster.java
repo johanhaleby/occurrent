@@ -172,6 +172,18 @@ public final class TwoShardMongoCluster implements AutoCloseable {
     }
 
     /**
+     * Makes every {@code find} and {@code aggregate} on the given collection take at least the given time on the second
+     * shard, until the returned {@link Hold} is closed. It uses the same fail point as
+     * {@link #failNextCommitOnSecondShard()}, so only one of them can be active.
+     */
+    public Hold slowDownQueriesOnSecondShard(String database, String collection, Duration duration) {
+        mongosh(SECOND_SHARD_PORT, "ok(db.adminCommand({configureFailPoint: 'failCommand', mode: 'alwaysOn'"
+                + ", data: {failCommands: ['find', 'aggregate'], namespace: " + js(database + "." + collection) + ", blockConnection: true, blockTimeMS: NumberInt("
+                + duration.toMillis() + "), failInternalCommands: true}}));");
+        return () -> mongosh(SECOND_SHARD_PORT, "ok(db.adminCommand({configureFailPoint: 'failCommand', mode: 'off'}));");
+    }
+
+    /**
      * Runs a script in {@code mongosh} on the primary of the {@link #SECOND_SHARD second shard}, such as to read that
      * shard's oplog. The shell runs inside the container, so the mongos is at {@code localhost:27017} from it.
      * {@code ok(result)} is defined, and throws unless the result's {@code ok} is 1. Throws when the shell exits with an

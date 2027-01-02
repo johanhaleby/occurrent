@@ -68,6 +68,6 @@ public final class MarkerVersionsReadFailures {
     public static String appendCheckMessage(Throwable cause) {
         return "A conditional DCB append through a mongos could not query the events in a read-only snapshot transaction ("
                 + APPEND_CHECK + " failed with " + cause.getClass().getSimpleName() + "), so the append is refused with"
-                + " DcbAppendConditionNotFulfilledException. markerVersionsCommitTimeout limits how long that transaction may take.";
+                + " DcbAppendConditionNotFulfilledException. markerVersionsCommitTimeout limits how long its commit waits for a majority.";
     }
 }

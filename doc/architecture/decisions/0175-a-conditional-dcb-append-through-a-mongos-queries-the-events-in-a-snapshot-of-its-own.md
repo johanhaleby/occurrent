@@ -39,8 +39,10 @@ inside a transaction of their own, at whatever read concern and write concern th
 
 Through a mongos, when the markers can't settle a criteria item and the store has to query the events, it doesn't query
 them in the append's transaction. It starts a second session and a read-only transaction on it, at read concern
-`snapshot` and write concern `majority`, with `markerVersionsCommitTimeout` as the bound on its commit. A read with
-`withVersions()` uses the same options. In that transaction it reads the condition's markers again and compares them with what the append's
+`snapshot` and write concern `majority`, with `markerVersionsCommitTimeout` as the bound on its commit. That
+doesn't bound the query. A `timeoutMS` on the client does, and so does `transactionLifetimeLimitSeconds` on the server,
+60 seconds by default, as [ADR 148](0148-dcb-snapshots-resume-from-marker-versions-not-positions.md)
+says. A read with `withVersions()` uses the same options. In that transaction it reads the condition's markers again and compares them with what the append's
 transaction read.
 
 - When every marker key has the same epoch in both reads, and a version in the snapshot at least as high as in the
