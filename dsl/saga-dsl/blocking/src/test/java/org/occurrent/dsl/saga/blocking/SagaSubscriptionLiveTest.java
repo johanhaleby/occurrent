@@ -45,9 +45,11 @@ import org.occurrent.subscription.StartAt;
 import org.occurrent.subscription.StringBasedCheckpoint;
 import org.occurrent.subscription.SubscriptionFilter;
 import org.occurrent.subscription.api.blocking.CheckpointAwareSubscriptionModel;
+import org.occurrent.subscription.api.blocking.CompetingConsumerStrategy;
 import org.occurrent.subscription.api.blocking.ReplayAwareSubscriptions;
 import org.occurrent.subscription.api.blocking.Subscribable;
 import org.occurrent.subscription.api.blocking.Subscription;
+import org.occurrent.subscription.blocking.competingconsumers.CompetingConsumerSubscriptionModel;
 import org.occurrent.subscription.blocking.durable.catchup.CatchupSubscriptionModelConfig;
 import org.occurrent.subscription.blocking.durable.catchup.StreamCatchupSubscriptionModel;
 import org.occurrent.subscription.inmemory.InMemorySubscriptionModel;
@@ -59,6 +61,7 @@ import java.net.URI;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
@@ -241,6 +244,48 @@ class SagaSubscriptionLiveTest {
     }
 
     @Nested
+    @DisplayName("when the saga starts at now over a competing consumer model that wraps a stream catch-up model")
+    class When_the_saga_starts_at_now_over_a_competing_consumer_model_that_wraps_a_stream_catch_up_model {
+
+        @Test
+        void is_live_without_any_event_written_when_this_node_has_the_lease_at_once() throws InterruptedException {
+            // Given
+            SwitchableLease lease = new SwitchableLease();
+            lease.grant();
+            CompetingConsumerSubscriptionModel model = competingConsumersOverAStreamCatchupModel(lease);
+
+            // When
+            SagaSubscription subscription = start(model, store, StartAt.now(), CONFIG);
+
+            // Then
+            boolean liveWithinTheWait = subscription.awaitLive(WAIT);
+            assertAll(
+                    () -> assertThat(liveWithinTheWait).as("awaitLive(%s)", WAIT).isTrue(),
+                    () -> assertThat(subscription.isLive()).as("isLive()").isTrue()
+            );
+        }
+
+        @Test
+        void is_live_without_any_event_written_once_this_node_gets_the_lease_later() throws InterruptedException {
+            // Given
+            SwitchableLease lease = new SwitchableLease();
+            CompetingConsumerSubscriptionModel model = competingConsumersOverAStreamCatchupModel(lease);
+            SagaSubscription subscription = start(model, store, StartAt.now(), CONFIG);
+            boolean liveBeforeTheLease = subscription.isLive();
+
+            // When
+            lease.grant();
+
+            // Then
+            boolean liveWithinTheWait = subscription.awaitLive(WAIT);
+            assertAll(
+                    () -> assertThat(liveBeforeTheLease).as("isLive() before this node has the lease").isFalse(),
+                    () -> assertThat(liveWithinTheWait).as("awaitLive(%s)", WAIT).isTrue()
+            );
+        }
+    }
+
+    @Nested
     @DisplayName("when the state store cannot be asked whether it holds instances")
     class When_the_state_store_cannot_be_asked_whether_it_holds_instances {
 
@@ -289,6 +334,12 @@ class SagaSubscriptionLiveTest {
         }, startAt, config);
         subscriptionsToClose.add(subscription);
         return subscription;
+    }
+
+    private CompetingConsumerSubscriptionModel competingConsumersOverAStreamCatchupModel(CompetingConsumerStrategy lease) {
+        CompetingConsumerSubscriptionModel model = new CompetingConsumerSubscriptionModel(streamCatchupModel(), lease);
+        modelsToShutDown.addFirst(model::shutdown);
+        return model;
     }
 
     private StreamCatchupSubscriptionModel streamCatchupModel() {
@@ -368,6 +419,11 @@ class SagaSubscriptionLiveTest {
         }
 
         @Override
+        public Subscription subscribePaused(String subscriptionId, SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
+            return delegate.subscribePaused(subscriptionId, filter, startAt, action);
+        }
+
+        @Override
         public Checkpoint globalCheckpoint() {
             return new StringBasedCheckpoint("in-memory-global-position");
         }
@@ -415,6 +471,47 @@ class SagaSubscriptionLiveTest {
         @Override
         public void shutdown() {
             delegate.shutdown();
+        }
+    }
+
+    // Held by another node until grant() gives the lease to this one
+    private static final class SwitchableLease implements CompetingConsumerStrategy {
+        private final List<CompetingConsumerListener> listeners = new CopyOnWriteArrayList<>();
+        private volatile boolean granted;
+        private volatile String subscriberId;
+
+        void grant() {
+            granted = true;
+            listeners.forEach(listener -> listener.onConsumeGranted(SAGA_ID, subscriberId));
+        }
+
+        @Override
+        public boolean registerCompetingConsumer(String subscriptionId, String subscriberId) {
+            this.subscriberId = subscriberId;
+            return granted;
+        }
+
+        @Override
+        public void unregisterCompetingConsumer(String subscriptionId, String subscriberId) {
+        }
+
+        @Override
+        public void releaseCompetingConsumer(String subscriptionId, String subscriberId) {
+        }
+
+        @Override
+        public boolean hasLock(String subscriptionId, String subscriberId) {
+            return granted;
+        }
+
+        @Override
+        public void addListener(CompetingConsumerListener listener) {
+            listeners.add(listener);
+        }
+
+        @Override
+        public void removeListener(CompetingConsumerListener listener) {
+            listeners.remove(listener);
         }
     }
 

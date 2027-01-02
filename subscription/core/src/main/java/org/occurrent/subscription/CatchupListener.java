@@ -66,12 +66,15 @@ public interface CatchupListener {
     void historyRead(Object episode);
 
     /**
-     * A subscribe read no history and went straight to live, as a subscribe from {@code StartAt.now()} does, so
-     * none of the events the subscription delivers is history. It can come after the first delivery. No {@link #catchupStarted(Object)} or
-     * {@link #historyRead(Object)} is sent for that start.
+     * A subscription started without reading any history and runs live, as one from {@code StartAt.now()} does, so
+     * none of the events it delivers is history. It can come after the first delivery. No {@link #catchupStarted(Object)}
+     * or {@link #historyRead(Object)} is sent for that start.
      * <p>
-     * Sent by the blocking catch-up models, and not for a subscribe held paused. It must return promptly and must not
-     * throw, as {@code historyRead} must. The default does nothing.
+     * Sent once by the blocking catch-up models. A subscription registered paused, as a competing consumer model
+     * registers one, or subscribed while the model is stopped, gets it when it is first resumed, whether by
+     * {@code resumeSubscription(..)} or {@code start(true)}. A resume after a later pause doesn't send it again.
+     * <p>
+     * It must return promptly and must not throw, as {@code historyRead} must. The default does nothing.
      */
     default void startedLive() {
     }

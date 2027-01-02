@@ -74,7 +74,8 @@ public interface ReplayAwareSubscriptions extends SubscriptionModelCapability {
      * that sends them calls {@link CatchupListener#catchupStarted(Object)} before the catch-up delivers anything and
      * {@link CatchupListener#historyRead(Object)} once the history it set out to read has been read, both naming
      * that catch-up. A subscribe that reads no history, such as one from {@code StartAt.now()}, sends
-     * {@link CatchupListener#startedLive()} instead on the blocking catch-up models.
+     * {@link CatchupListener#startedLive()} instead on the blocking catch-up models. A subscription registered paused
+     * that reads no history sends it on its first resume.
      * <p>
      * Register before subscribing. A listener registered once a catch-up of the id has started hears nothing of that
      * catch-up, and a recording projection behind it would record the history of that catch-up as though it were live.
