@@ -440,17 +440,18 @@ class ReactorCatchupHandOverWokenByAStartTest {
         AtomicReference<@Nullable Throwable> handoverFailure = new AtomicReference<>();
         given.subscription.waitUntilStarted().subscribe(null, handoverFailure::set);
 
-        // And boundedElastic runs the woken handover only once the test lets it
+        // And boundedElastic starts the woken handover and runs it only once the test lets it. The shutdown disposes the
+        // task, and boundedElastic never runs a disposed task it hasn't started, so the test waits for it to start.
         AtomicBoolean delaysTheNextTask = new AtomicBoolean(true);
-        CountDownLatch taskScheduled = new CountDownLatch(1);
+        CountDownLatch taskStarted = new CountDownLatch(1);
         CountDownLatch releaseTask = new CountDownLatch(1);
         CountDownLatch taskRan = new CountDownLatch(1);
         Schedulers.onScheduleHook(HOOK, task -> {
             if (!delaysTheNextTask.compareAndSet(true, false)) {
                 return task;
             }
-            taskScheduled.countDown();
             return () -> {
+                taskStarted.countDown();
                 try {
                     awaitUninterruptibly(releaseTask);
                     task.run();
@@ -464,7 +465,7 @@ class ReactorCatchupHandOverWokenByAStartTest {
         int subscribesBeforeTheStart = given.wrapped.subscribeCalls.get();
         try {
             start.start();
-            awaitLatch(taskScheduled, "the start never woke the handover of " + HELD);
+            awaitLatch(taskStarted, "boundedElastic never started the handover of " + HELD + " the start woke");
             start.join(DEADLINE.toMillis());
 
             // When the model is shut down before the woken handover runs
