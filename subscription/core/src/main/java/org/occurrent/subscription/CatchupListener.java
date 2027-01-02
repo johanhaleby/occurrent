@@ -58,12 +58,31 @@ public interface CatchupListener {
      * nothing for it, so the next {@link #catchupStarted(Object)} of the subscription supersedes the episode, or sends
      * this once for it before the next catch-up of the subscription replays, as the reactor {@code
      * CatchupThenPushSubscriptionModel} does. Sent that way it means stop waiting for that history and record from
-     * here, and the next catch-up's {@code catchupStarted} can follow at once. A history a shutdown cuts short gets no
-     * {@code historyRead} either way.
+     * here, and the next catch-up's {@code catchupStarted} can follow at once. The blocking catch-up models also send it
+     * for such a history when the subscription then starts live without reading it, as one paused in the middle of its
+     * history and resumed at {@code StartAt.now()} does. It then comes before the first live delivery, and
+     * {@link #startedLive()} follows. A history a shutdown cuts short gets no {@code historyRead} either way.
      *
      * @param episode The catch-up whose history has been read, as given to {@link #catchupStarted(Object)}.
      */
     void historyRead(Object episode);
+
+    /**
+     * A subscription started without reading any history and runs live, as one from {@code StartAt.now()} does, so
+     * none of the events it delivers is history. It can come after the first delivery. No {@link #catchupStarted(Object)}
+     * is sent for that start, and a {@link #historyRead(Object)} only for an earlier catch-up whose history was cut
+     * short.
+     * <p>
+     * Sent once by the blocking catch-up models. A subscription registered paused, as a competing consumer model
+     * registers one, or subscribed while the model is stopped, gets it when it is first resumed, whether by
+     * {@code resumeSubscription(..)} or {@code start(true)}. A resume after a later pause doesn't send it again, unless
+     * it starts live in place of a history read that was cut short. It isn't sent when the subscription is cancelled
+     * first. A catch-up can have started by the time it arrives, and it says nothing about that catch-up's history.
+     * <p>
+     * It must return promptly and must not throw, as {@code historyRead} must. The default does nothing.
+     */
+    default void startedLive() {
+    }
 
     /**
      * A live copy arrived of an event this catch-up's history read already delivered, so the model did not deliver it

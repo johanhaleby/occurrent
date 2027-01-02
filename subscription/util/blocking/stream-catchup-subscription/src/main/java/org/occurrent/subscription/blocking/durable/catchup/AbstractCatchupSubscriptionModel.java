@@ -147,6 +147,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // Orders start(..), stop() and shutdown() of this model and of every other child of the same dispatcher
     private final ReentrantLock modelLock;
     private final List<Runnable> leftUntilTheModelLockIsFree;
+    private final ThreadLocal<@Nullable List<Runnable>> leftUntilThisThreadHoldsNoLock;
+    private final ConcurrentMap<String, CatchupAttempt> unendedHistoryReads;
+    private final ConcurrentMap<String, ReplacedHistoryRead> replacedHistoryReads;
     // Runs the calls that runInTurn and shutDownInTurn don't run on the calling thread, shared with every other child of
     // the same dispatcher
     private final Executor lifecycleThread;
@@ -474,6 +477,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         this.askedFirst = sharedState.askedFirst;
         this.modelLock = sharedState.modelLock;
         this.leftUntilTheModelLockIsFree = sharedState.leftUntilTheModelLockIsFree;
+        this.leftUntilThisThreadHoldsNoLock = sharedState.leftUntilThisThreadHoldsNoLock;
+        this.unendedHistoryReads = sharedState.unendedHistoryReads;
+        this.replacedHistoryReads = sharedState.replacedHistoryReads;
         this.lifecycleThread = sharedState.lifecycleThread;
         this.handedCallsNotReturned = sharedState.handedCallsNotReturned;
         this.actionsHoldingHandedCalls = sharedState.actionsHoldingHandedCalls;
@@ -524,6 +530,14 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         // The takeovers left until the thread holding modelLock has released it, see onceTheModelLockIsFree. Read and
         // written only under modelLock
         private final List<Runnable> leftUntilTheModelLockIsFree = new ArrayList<>();
+        // The startedLive() calls to listeners the calling thread makes once it has released the model lock, its claims
+        // and its handover locks, see startedLive. Null while it has none
+        private final ThreadLocal<@Nullable List<Runnable>> leftUntilThisThreadHoldsNoLock = new ThreadLocal<>();
+        // The last attempt at a history read of each id a listener was told started, until the listener is told that it
+        // ended. It outlives the attempt, so a start that reads no history finds the read it replaces
+        private final ConcurrentMap<String, CatchupAttempt> unendedHistoryReads = new ConcurrentHashMap<>();
+        // Of each id, the history read that a start under way replaces with live delivery, until that start returns
+        private final ConcurrentMap<String, ReplacedHistoryRead> replacedHistoryReads = new ConcurrentHashMap<>();
         // One thread at most, running what it is given in the order it came, and ending a second after the last of it.
         // A platform thread, since a virtual one gains nothing for a single mostly idle thread, and on JDK 21 a wait
         // inside synchronized in the live delegate would hold its carrier thread
@@ -697,6 +711,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      *                                so a later subscribe of the id waits for them once a cancel has forgotten it.
      * @param live                    The handle the last handover of the subscription returned, which stands for the
      *                                subscription the live delegate runs, and {@code null} before the first handover.
+     * @param owesStartedLive         Set while the live delegate holds the subscription paused after a start that read no
+     *                                history and hasn't run yet, so its first resume tells the {@link CatchupListener}
+     *                                {@code startedLive()}.
      * @param madePausedAt            The count of pauses on the owner as the {@code subscribePaused(..)} that made the
      *                                subscription ended, {@link #BEING_MADE_PAUSED} until then, and 0 once a resume was
      *                                asked for or when a {@code subscribe(..)} made it. A {@code start(true)} that read
@@ -705,13 +722,14 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      */
     record Subscribed(AbstractCatchupSubscriptionModel owner, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action,
                       CompletableFuture<Void> cancelledReplayReturned, AtomicReference<@Nullable Checkpoint> lostLiveStart,
-                      HistoryLost historyLost, AtomicBoolean didNotGoLive, LiveCalls liveCalls, AtomicReference<@Nullable Subscription> live, AtomicLong madePausedAt) {
+                      HistoryLost historyLost, AtomicBoolean didNotGoLive, LiveCalls liveCalls, AtomicReference<@Nullable Subscription> live,
+                      AtomicBoolean owesStartedLive, AtomicLong madePausedAt) {
 
         private static final long BEING_MADE_PAUSED = Long.MAX_VALUE;
 
         private Subscribed(AbstractCatchupSubscriptionModel owner, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action, AtomicLong madePausedAt) {
             this(owner, filter, startAt, action, CompletableFuture.completedFuture(null), new AtomicReference<>(), new HistoryLost(), new AtomicBoolean(), new LiveCalls(),
-                    new AtomicReference<>(), madePausedAt);
+                    new AtomicReference<>(), new AtomicBoolean(), madePausedAt);
         }
 
         // Put by the same subscribe as made, also as the copy a cancel that threw kept in its place, which takes over
@@ -972,6 +990,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             }
             askedFirst.remove(asked);
             asked.returned.complete(null);
+            runWhatWasLeftUntilUnlocked();
         }
     }
 
@@ -1063,10 +1082,167 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // subscribe on entry, so a handover on a replay thread puts the action behind the same check. Without a record the
     // live delegate gets the action uncounted, as in 0.34.0, and marked as a live call's action all the same
     final Subscription subscribeInTheWrappedModel(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action, boolean holdPaused, @Nullable Subscribed made) {
-        Consumer<CloudEvent> afterEndedReplays = made == null ? event -> acceptInAnAction(subscriptionId, action, event) : afterEndedReplaysReturned(subscriptionId, action, made);
-        return holdPaused
-                ? getWrappedSubscriptionModel().subscribePaused(subscriptionId, filter, startAt, afterEndedReplays)
-                : getWrappedSubscriptionModel().subscribe(subscriptionId, filter, startAt, afterEndedReplays);
+        Consumer<CloudEvent> afterEndedReplays = made == null ? event -> acceptLive(subscriptionId, action, event) : afterEndedReplaysReturned(subscriptionId, action, made);
+        // A replay hands over after its history read, which told the listener already
+        if (handsOverTheReplayOf(subscriptionId, made)) {
+            return holdPaused ? getWrappedSubscriptionModel().subscribePaused(subscriptionId, filter, startAt, afterEndedReplays)
+                    : getWrappedSubscriptionModel().subscribe(subscriptionId, filter, startAt, afterEndedReplays);
+        }
+        if (holdPaused) {
+            Subscription paused = getWrappedSubscriptionModel().subscribePaused(subscriptionId, filter, startAt, afterEndedReplays);
+            if (made != null) {
+                made.owesStartedLive().set(true);
+            }
+            return paused;
+        }
+        try (ReplacedHistoryRead replaced = replacedHistoryRead(subscriptionId, catchupListeners)) {
+            Subscription subscription = getWrappedSubscriptionModel().subscribe(subscriptionId, filter, startAt, afterEndedReplays);
+            // A stopped live delegate holds the subscription paused too
+            if (made != null && liveDelegateIsPaused(subscriptionId)) {
+                made.owesStartedLive().set(true);
+            } else {
+                replaced.end();
+                startedLive(subscriptionId, made);
+            }
+            return subscription;
+        }
+    }
+
+    // Whether this thread hands the subscription over to the live delegate at the end of its replay. The thread of a
+    // replay can also subscribe another id, or cancel this one and subscribe it again, from the subscriber's action or
+    // the CatchupListener. Without a record the caller can only be that handover
+    private boolean handsOverTheReplayOf(String subscriptionId, @Nullable Subscribed made) {
+        CatchupAttempt attempt = CURRENT_ATTEMPT.get();
+        return attempt != null && attempt.owner == this && attempt.subscriptionId.equals(subscriptionId)
+               && (made == null || attempt.replay.made != null && attempt.replay.made.isFromTheSameSubscribeAs(made));
+    }
+
+    // Call before the live delegate gets to run subscriptionId for a start that reads no history, and close once it has
+    // returned or thrown
+    private ReplacedHistoryRead replacedHistoryRead(String subscriptionId, CatchupListeners listeners) {
+        CatchupAttempt unended = unendedHistoryReads.get(subscriptionId);
+        ReplacedHistoryRead replaced = new ReplacedHistoryRead(subscriptionId, unended, unended == null ? null : listeners.get(subscriptionId));
+        if (unended != null) {
+            replacedHistoryReads.put(subscriptionId, replaced);
+        }
+        return replaced;
+    }
+
+    // Hands a live event to action. The event can come before the start that replaced a history read has returned, and
+    // the listener has to know by then that the event isn't part of that history
+    private void acceptLive(String subscriptionId, Consumer<CloudEvent> action, CloudEvent event) {
+        ReplacedHistoryRead replaced = replacedHistoryReads.get(subscriptionId);
+        if (replaced != null) {
+            replaced.end();
+        }
+        acceptInAnAction(subscriptionId, action, event);
+    }
+
+    // A history read that was cut short and that a start reading no history replaces with live delivery. Ending it tells
+    // the listener historyRead for it, which a listener ignores once a later catch-up has started. The live delegate's
+    // first delivery ends it, or the start once the live delegate has returned, whichever comes first. A start that
+    // throws before that leaves it as it was, so the replay it was to replace can still run again
+    private final class ReplacedHistoryRead implements AutoCloseable {
+        private final String subscriptionId;
+        private final @Nullable CatchupAttempt attempt;
+        private final @Nullable CatchupListener listener;
+        private boolean ended;
+
+        private ReplacedHistoryRead(String subscriptionId, @Nullable CatchupAttempt attempt, @Nullable CatchupListener listener) {
+            this.subscriptionId = subscriptionId;
+            this.attempt = attempt;
+            this.listener = listener;
+        }
+
+        // Synchronized, so a delivery that finds it being ended waits for the listener to know
+        private synchronized void end() {
+            if (ended || attempt == null) {
+                return;
+            }
+            ended = true;
+            unendedHistoryReads.remove(subscriptionId, attempt);
+            if (listener == null) {
+                return;
+            }
+            try {
+                runCallersCode(() -> listener.historyRead(attempt));
+            } catch (Throwable e) {
+                // Throwable, since a listener written in Kotlin can throw a checked exception. The subscription runs by now
+                log.error("The catch-up listener for subscription {} failed when it was told that live delivery replaced the history read. The subscription runs all the same.", subscriptionId, e);
+            }
+        }
+
+        @Override
+        public void close() {
+            replacedHistoryReads.remove(subscriptionId, this);
+        }
+    }
+
+    // Tells a listener that the subscription runs live after a start that read no history. The listener is the one
+    // told when this is called, and the call to it comes once this thread has released every lock of these children. It
+    // isn't told when the subscription started has been cancelled by then
+    private void startedLive(String subscriptionId, @Nullable Subscribed made) {
+        CatchupListener listener = catchupListeners.get(subscriptionId);
+        if (listener == null) {
+            return;
+        }
+        List<Runnable> untilUnlocked = leftUntilThisThreadHoldsNoLock.get();
+        if (untilUnlocked == null) {
+            untilUnlocked = new ArrayList<>();
+            leftUntilThisThreadHoldsNoLock.set(untilUnlocked);
+        }
+        untilUnlocked.add(() -> {
+            if (made != null && !isStillSubscribed(subscriptionId, made)) {
+                return;
+            }
+            try {
+                listener.startedLive();
+            } catch (Throwable e) {
+                // Throwable, since a listener written in Kotlin can throw a checked exception. The subscription runs by now
+                log.error("The catch-up listener for subscription {} failed when it was told that the subscription started live. The subscription runs all the same.", subscriptionId, e);
+            }
+        });
+        runWhatWasLeftUntilUnlocked();
+    }
+
+    // Resumes the subscription in the live delegate through resume, and tells the listener startedLive() when that is its
+    // first start and reads no history, or when it replaces a history read. Call with the claim of subscriptionId held
+    private Subscription resumedLive(String subscriptionId, Supplier<Subscription> resume) {
+        Subscribed made = subscribed.get(subscriptionId);
+        if (made == null) {
+            return resume.get();
+        }
+        boolean replacesAHistoryRead = unendedHistoryReads.containsKey(subscriptionId);
+        if (replacesAHistoryRead || made.owesStartedLive().get()) {
+            // A listener added while the subscription was held paused is told from this start, as it is when the start
+            // reads history
+            made.owner().catchupListeners.catchupStarting(subscriptionId);
+        }
+        try (ReplacedHistoryRead replaced = replacedHistoryRead(subscriptionId, made.owner().catchupListeners)) {
+            Subscription resumed = resume.get();
+            replaced.end();
+            if (made.owesStartedLive().getAndSet(false) || replacesAHistoryRead) {
+                made.owner().startedLive(subscriptionId, made);
+            }
+            return resumed;
+        }
+    }
+
+    // Called wherever a thread releases a lock of these children, and does nothing while the thread holds another one
+    private void runWhatWasLeftUntilUnlocked() {
+        List<Runnable> left = leftUntilThisThreadHoldsNoLock.get();
+        if (left == null || holdsALockOrASubscribeThatAsks()) {
+            return;
+        }
+        leftUntilThisThreadHoldsNoLock.remove();
+        left.forEach(Runnable::run);
+    }
+
+    // The calls that wait for a subscribe whose StartAt.dynamic(..) function is asked wait until askedFirst lets it go
+    private boolean holdsALockOrASubscribeThatAsks() {
+        Thread current = Thread.currentThread();
+        return modelLock.isHeldByCurrentThread() || askedFirst.stream().anyMatch(asked -> asked.asker == current)
+                || Stream.of(lifecycleClaims, handoverLocks).flatMap(locks -> locks.values().stream()).anyMatch(counted -> counted.lock.isHeldByCurrentThread());
     }
 
     // The action, called only while made, the record of the subscription the caller subscribes, is still the record for
@@ -1091,12 +1267,12 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     private void acceptIfLetIn(String subscriptionId, Subscribed made, Consumer<CloudEvent> action, CloudEvent event) {
         if (letIn(subscriptionId, made)) {
             try {
-                acceptInAnAction(subscriptionId, action, event);
+                acceptLive(subscriptionId, action, event);
             } finally {
                 made.liveCalls().exit();
             }
         } else if (made.liveCalls().forgottenByShutdown()) {
-            acceptInAnAction(subscriptionId, action, event);
+            acceptLive(subscriptionId, action, event);
         } else {
             throw liveEventWithdrawn(subscriptionId);
         }
@@ -2508,6 +2684,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         Objects.requireNonNull(subscriptionId, "subscriptionId cannot be null");
         Objects.requireNonNull(listener, "listener cannot be null");
         catchupListeners.remove(subscriptionId, listener);
+        unendedHistoryReads.computeIfPresent(subscriptionId, (id, unended) -> unended.owner == this && catchupListeners.get(id) == null ? null : unended);
     }
 
     // For a model that registers each listener on every catch-up model it holds and routes a subscribe to one of them
@@ -2524,6 +2701,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      */
     protected void historyRead(String subscriptionId) {
         CatchupAttempt attempt = CURRENT_ATTEMPT.get();
+        unendedHistoryReads.remove(subscriptionId, attempt);
         CatchupListener listener = catchupListeners.get(subscriptionId);
         if (listener != null) {
             runCallersCode(() -> listener.historyRead(attempt));
@@ -3066,7 +3244,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      * {@link ReadAgain} when the live delegate finds that what it prepared moved, and what preparing it threw. A live
      * delegate that can't split its resume is resumed here, with what it reads. Either way a {@code shutdown()} waiting
      * for the model lock meanwhile shuts the live delegate down at once, since the resume it calls can wait on the model
-     * the live delegate wraps.
+     * the live delegate wraps. The first resume of a subscription held paused since a start that read no history tells
+     * its {@link CatchupListener} {@code startedLive()} once the calling thread has released the locks it holds, and so
+     * does a resume in place of a history read that was cut short.
      */
     Subscription resumeTheLiveDelegateAsRead(ResumeRead read) {
         if (read.preparationFailed != null) {
@@ -3075,9 +3255,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         if (read.split != null && read.prepared != null) {
             PreparedResumeSubscriptions split = read.split;
             PreparedResumeSubscriptions.PreparedResume prepared = read.prepared;
-            return whileWaitingForOneSubscription(() -> split.resumeAsPrepared(read.subscriptionId, prepared)).orElseThrow(() -> ReadAgain.MOVED);
+            return resumedLive(read.subscriptionId, () -> whileWaitingForOneSubscription(() -> split.resumeAsPrepared(read.subscriptionId, prepared)).orElseThrow(() -> ReadAgain.MOVED));
         }
-        return whileWaitingForOneSubscription(() -> read.liveDelegate.resumeSubscription(read.subscriptionId));
+        return resumedLive(read.subscriptionId, () -> whileWaitingForOneSubscription(() -> read.liveDelegate.resumeSubscription(read.subscriptionId)));
     }
 
     // Runs wait with perIdWaitUnderTheLockSince set when this thread holds the model lock, so a shutdown() waiting for
@@ -3332,7 +3512,8 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                         if (liveStartAt != null) {
                             givenPosition = resumedAt(liveStartAt);
                         }
-                        resumed = repositionable.resumeSubscription(subscriptionId, liveStartAt == null ? startAt : goingLiveFrom(answered, liveStartAt));
+                        StartAt resumeAt = liveStartAt == null ? startAt : goingLiveFrom(answered, liveStartAt);
+                        resumed = resumedLive(subscriptionId, () -> repositionable.resumeSubscription(subscriptionId, resumeAt));
                     }
                 } catch (Throwable e) {
                     // Throwable, since a live delegate written in Kotlin can throw a checked exception
@@ -6064,6 +6245,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                 } finally {
                     releaseLock(handoverLocks, subscriptionId);
                 }
+                runWhatWasLeftUntilUnlocked();
             };
             lockUnlessHeldUpByCallersCode(subscriptionId, lock, whatChangedWithoutTheClaim);
             return held;
@@ -6242,6 +6424,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             held.whatChanged = before;
             claim.unlock();
             releaseClaimLock(subscriptionId);
+            runWhatWasLeftUntilUnlocked();
         };
     }
 
@@ -7002,7 +7185,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             if (made != null) {
                 // Before the cancel under way is removed, so one of them always has the replay. Kept in place, also when
                 // a cancel the live delegate's cancel made for the same id on this thread went through.
-                Subscribed kept = new Subscribed(made.owner(), made.filter(), made.startAt(), made.action(), current.replaysReturned, made.lostLiveStart(), made.historyLost(), made.didNotGoLive(), made.liveCalls(), made.live(), made.madePausedAt());
+                Subscribed kept = new Subscribed(made.owner(), made.filter(), made.startAt(), made.action(), current.replaysReturned, made.lostLiveStart(), made.historyLost(), made.didNotGoLive(), made.liveCalls(), made.live(), made.owesStartedLive(), made.madePausedAt());
                 Subscribed now;
                 synchronized (subscribed) {
                     now = subscribed.compute(subscriptionId, (id, was) -> was == null || was == made ? kept : was);
@@ -7479,6 +7662,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         flagShuttingDown();
         runningCatchupSubscriptions.clear();
         catchupListeners.clear();
+        unendedHistoryReads.clear();
         // Every attempt the clear removes, a sibling's included, since a composite shuts its children down together.
         // An action that waits on the stage returns instead of waiting for a lease no one releases. A delivery that
         // sets its stage after this read sees shuttingDown in deliverIfStillWanted and completes the stage there.
@@ -8261,6 +8445,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         }
         modelLock.unlock();
         left.forEach(Runnable::run);
+        runWhatWasLeftUntilUnlocked();
     }
 
     // Takes the model lock unless code a caller supplied holds it up as heldUpByCallersCode describes, and answers
@@ -9607,10 +9792,17 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
      */
     private boolean tellCatchupStarted(String subscriptionId, CatchupAttempt attempt) {
         catchupListeners.catchupStarting(subscriptionId);
+        // This start reads history, so the listener hears of that instead
+        Subscribed made = subscribed.get(subscriptionId);
+        if (made != null) {
+            made.owesStartedLive().set(false);
+        }
         CatchupListener listener = catchupListeners.get(subscriptionId);
         if (listener == null) {
+            unendedHistoryReads.remove(subscriptionId);
             return true;
         }
+        unendedHistoryReads.put(subscriptionId, attempt);
         try {
             runCallersCode(() -> listener.catchupStarted(attempt));
             return true;

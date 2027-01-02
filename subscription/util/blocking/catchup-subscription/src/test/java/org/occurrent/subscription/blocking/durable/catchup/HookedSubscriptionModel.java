@@ -87,6 +87,11 @@ class HookedSubscriptionModel implements CheckpointAwareSubscriptionModel {
     }
 
     @Override
+    public Subscription subscribePaused(String subscriptionId, @Nullable SubscriptionFilter filter, StartAt startAt, Consumer<CloudEvent> action) {
+        return delegate.subscribePaused(subscriptionId, filter, StartAt.now(), action);
+    }
+
+    @Override
     public @Nullable Checkpoint globalCheckpoint() {
         return new StringBasedCheckpoint("in-memory-global-position");
     }

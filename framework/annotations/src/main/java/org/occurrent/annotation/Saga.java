@@ -254,14 +254,23 @@ public @interface Saga {
      * catch-up models that say so are {@code CatchupThenPushSubscriptionModel}, {@code StreamCatchupSubscriptionModel},
      * {@code DcbCatchupSubscriptionModel} and {@code CatchupSubscriptionModel}.
      * <p>
-     * A rebuild under it needs every writer of the events the saga handles stopped from when the old id stops until
-     * the new id is live. An event written in between is read by the new id's replay, so it updates the state and gets
-     * no reaction from either id, and the commands it should have caused are never dispatched.
+     * A saga paused in the middle of that history and resumed at {@code StartAt.now()} is live from the resume, and every
+     * event it receives after that runs with its effects. The resume skips the rest of the
+     * history, and a start from the stored position doesn't read it either. A later start from the beginning reads it
+     * again, and then applies each event the saga hasn't applied yet with its effects.
      * <p>
-     * The state store records that the saga is live a moment after the history read ends, on the saga's timer thread.
-     * If the process crashes before then, or closing the saga gives up after 10 seconds on a store that refuses the
-     * write, the store still says the saga is replaying. After a restart, an event the saga hadn't applied yet then
-     * updates the state of its instance, and its commands are never dispatched.
+     * A rebuild under it needs every writer of the events the saga handles stopped from when the old id stops until
+     * {@code isLive()} on the new id's {@code SagaSubscription} bean returns {@code true}. An event written in between
+     * can be read by the new id's replay, so it updates the state and gets no reaction from either id, and the commands
+     * it should have caused are never dispatched.
+     * <p>
+     * The state store records that the saga is live a moment after the history read ends, on the saga's timer thread,
+     * and {@code isLive()} returns {@code true} once it has. On every other node that runs the saga it
+     * returns {@code true} at the next poll of the saga's timers there, since each node asks the state store on every
+     * poll until the saga is live. If the process crashes before the store has recorded it, or closing the saga
+     * gives up after 10 seconds on a store that refuses the write, the store still says the saga is replaying. The
+     * restarted saga then applies its catch-up without effects again and logs a WARN, so the writers stay stopped
+     * until the restarted saga's {@code isLive()} returns {@code true}.
      */
     boolean historyWithoutEffects() default false;
 

@@ -119,6 +119,20 @@
             <version>${project.version}</version>
             <scope>test</scope>
         </dependency>
+        <!-- SagaSubscriptionLiveTest starts a saga over a real stream catch-up wrapper -->
+        <dependency>
+            <groupId>org.occurrent</groupId>
+            <artifactId>occurrent-subscription-stream-catchup-blocking</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <!-- SagaSubscriptionLiveTest puts a competing consumer over that wrapper, which registers the saga paused -->
+        <dependency>
+            <groupId>org.occurrent</groupId>
+            <artifactId>occurrent-subscription-competing-consumer-blocking</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+        </dependency>
         <dependency>
             <groupId>org.occurrent</groupId>
             <artifactId>occurrent-application-service-blocking</artifactId>
