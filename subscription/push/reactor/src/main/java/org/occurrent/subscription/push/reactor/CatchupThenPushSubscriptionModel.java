@@ -226,13 +226,9 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     private final @Nullable CheckpointStorage catchupMarker;
     private final CatchupThenLiveOptions options;
 
-    // Set by stop(), cleared by start(...). Read by the replay so stopping the model interrupts a replay in flight,
-    // not just the live feed the replay has not handed over to yet.
+    // Set by stop(), cleared by start(...) and resumeSubscription(..). Read by the replay so stopping the model interrupts
+    // a replay in flight, not just the live feed the replay has not handed over to yet.
     private volatile boolean stopped = false;
-    // Whether the most recent start(..) asked for subscriptions to be resumed automatically. A replay that a stop
-    // interrupted relaunches itself only when that answer is yes, since start(false) means the operator wants to
-    // pick each subscription back up through resumeSubscription rather than have them all come back at once.
-    private boolean startResumesSubscriptionsAutomatically = false;
     private volatile boolean shuttingDown = false;
     // Subscriptions whose replay is running, each mapped to the signal that fires when it finishes, is stopped, or
     // fails. The live feed cannot answer for them: it knows the id (this model registers there first) but it is
@@ -530,8 +526,8 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
                             catchupOwners.remove(subscriptionId, replayDone);
                         }
                         // The lifecycle state is read where the replay is installed rather than here, because a
-                        // stop() or a start(false) taking the monitor in between would make an answer read here
-                        // stale by the time it was acted on.
+                        // stop() or a pause taking the monitor in between would make an answer read here stale by
+                        // the time it was acted on.
                         relaunchInterruptedReplay(subscriptionId, true);
                     }
                     replayDone.tryEmitValue(caughtUp);
@@ -579,13 +575,13 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         return relaunchInterruptedReplay(subscriptionId, false);
     }
 
-    // onlyWhenStartResumesSubscriptionsAutomatically is for a replay relaunching itself after a stop. It asks the
-    // lifecycle state here, where the replay is installed, so a stop() or a start(false) cannot slip in between
-    // the question and the answer being acted on. An explicit resumeSubscription passes false and is unaffected.
-    private synchronized Sinks.@Nullable One<Boolean> relaunchInterruptedReplay(String subscriptionId,
-                                                                                boolean onlyWhenStartResumesSubscriptionsAutomatically) {
-        if (onlyWhenStartResumesSubscriptionsAutomatically
-                && (stopped || shuttingDown || !startResumesSubscriptionsAutomatically)) {
+    // onlyWhenResumed is for a replay relaunching itself after a stop that a start(true) or a resumeSubscription(id)
+    // overtook. A stop pauses the subscription on the live feed and only those two resume it there, so after a
+    // start(false) alone it is still paused and waits for resumeSubscription(id). Asked here, where the replay is
+    // installed, so no lifecycle call can slip in between the question and the answer being acted on. An explicit
+    // resumeSubscription passes false and is unaffected.
+    private synchronized Sinks.@Nullable One<Boolean> relaunchInterruptedReplay(String subscriptionId, boolean onlyWhenResumed) {
+        if (onlyWhenResumed && (stopped || shuttingDown || !liveFeed.isRunning(subscriptionId))) {
             return null;
         }
         Supplier<Sinks.One<Boolean>> launch = interruptibleReplays.get(subscriptionId);
@@ -601,6 +597,10 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         if (liveFeed.isPaused(subscriptionId)) {
             liveFeed.resumeSubscription(subscriptionId);
         }
+        // Before the launch, since the replay starts on another thread at once and ends when it finds this model stopped.
+        // After the resume, so one the live feed refuses leaves this model stopped. Only a resumeSubscription(id) gets here
+        // with the model stopped, and the live feed takes one subscription, so no other one is let run by this.
+        stopped = false;
         return launch.get();
     }
 
@@ -712,7 +712,7 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
      * <p>
      * Live events fed while stopped are dropped rather than refused, the dropped-not-deferred contract every stopped
      * subscription model has (ADR 85). That is bounded here only because the stop is reversible: the window closes at
-     * {@code start(..)}.
+     * {@code start(..)} or {@code resumeSubscription(..)}.
      */
     @Override
     public synchronized void stop() {
@@ -731,7 +731,6 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
     @Override
     public synchronized void start(boolean resumeSubscriptionsAutomatically) {
         stopped = false;
-        startResumesSubscriptionsAutomatically = resumeSubscriptionsAutomatically;
         // Before the replays, so the registrations they hand over to are unpaused by the time one finishes.
         liveFeed.start(resumeSubscriptionsAutomatically);
         if (resumeSubscriptionsAutomatically) {
@@ -834,6 +833,15 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
         }
     }
 
+    /**
+     * Resumes {@code subscriptionId}. When {@link #stop()} interrupted its catch-up, or it was subscribed while this
+     * model was stopped, its catch-up runs again. ADR 179's "What a reactor catch-up start replays" says where it starts.
+     * <p>
+     * After a {@link #stop()} this also starts this model again, so no {@link #start(boolean)} is needed first.
+     * <p>
+     * A call made before a replay the stop reached has ended overtakes the stop, as {@code start(true)} does. Waiting on
+     * the handle returned then doesn't tell when that replay has ended. Ask {@link #isCatchingUp(String)}.
+     */
     @Override
     public synchronized Subscription resumeSubscription(String subscriptionId) {
         Objects.requireNonNull(subscriptionId, "subscriptionId cannot be null");
@@ -844,12 +852,25 @@ public class CatchupThenPushSubscriptionModel implements SubscriptionModel, Intr
             pauseRequestedDuringReplay.remove(subscriptionId);
             return new CatchingUpSubscription(subscriptionId, relaunched);
         }
+        Subscription resumed = resumeWithoutReplay(subscriptionId);
+        // The live feed runs again now, so this model does too, or a replay still in flight would end and never be
+        // launched again. After the resume, so one the live feed refuses leaves this model stopped.
+        stopped = false;
+        return resumed;
+    }
+
+    // Called only under this model's monitor, when there is no interrupted replay to launch again
+    private Subscription resumeWithoutReplay(String subscriptionId) {
         if (pauseRequestedDuringReplay.remove(subscriptionId) != null) {
             // Paused and resumed while its replay was still running, so the live feed was never told and has nothing
             // to resume. Dropping the request is the whole of it, but hand back a handle that still tracks the replay
             // rather than one that claims to be started.
             Sinks.One<Boolean> replay = replayingSubscriptions.get(subscriptionId);
             if (replay != null) {
+                // Only a stop() after the pause has paused it there, and the replay hands over to the live feed
+                if (liveFeed.isPaused(subscriptionId)) {
+                    liveFeed.resumeSubscription(subscriptionId);
+                }
                 return new CatchingUpSubscription(subscriptionId, replay);
             }
             // The replay finished between dropping the request and looking it up, so whether the handover managed to
