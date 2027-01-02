@@ -114,6 +114,8 @@ class SpringMongoSagaStateStoreReleaseTooLargeTest {
     private static final int HARD_LIMIT_PAD = 1_457_311;
     // The instanceId field the store adds to every instance, a type byte, the name with its terminator and an ObjectId
     private static final int INSTANCE_ID_FIELD_SIZE = 1 + "instanceId".length() + 1 + 12;
+    // The same for the startVersion field in the marks of the stream that started the instance
+    private static final int START_VERSION_FIELD_SIZE = 1 + "startVersion".length() + 1 + Long.BYTES;
     private static final String RELEASE_AGAIN = "so release the instance again to go on from that event";
     private static final String STOPS_AGAIN = "even with the stream versions the release applied trimmed. A further release stops on this event too.";
 
@@ -247,11 +249,11 @@ class SpringMongoSagaStateStoreReleaseTooLargeTest {
     }
 
     // One stream whose id sizes the stored document to the byte. The id is padSize characters long, less the room the
-    // store's instance id takes
+    // store's instance id and the version of the start event take
     private SagaEnvelope<String> withPadding(SagaEnvelope<String> base, int padSize) {
         Map<String, StreamMarks> marks = new HashMap<>(base.streamMarks());
         marks.keySet().removeIf(key -> key.startsWith("pad-"));
-        marks.put("pad-" + "x".repeat(padSize - INSTANCE_ID_FIELD_SIZE),new StreamMarks(base.streamMarks().get(STREAM).floor(), Map.of(), Map.of()));
+        marks.put("pad-" + "x".repeat(padSize - INSTANCE_ID_FIELD_SIZE - START_VERSION_FIELD_SIZE), new StreamMarks(base.streamMarks().get(STREAM).floor(), Map.of(), Map.of()));
         return new SagaEnvelope<>(base.sagaId(), base.state(), base.status(), base.version(), base.timers(),
                 base.streamWatermarks(), base.positionWatermark(), base.createdAt(), base.updatedAt(), base.completedAt(),
                 base.currentStep(), base.started(), base.failure(), marks, base.quarantineSkipCount());
@@ -267,7 +269,7 @@ class SpringMongoSagaStateStoreReleaseTooLargeTest {
         Map<String, TypeMark> byType = new HashMap<>(existing.byType());
         byType.put(SEEDED_TYPE, new TypeMark(1_000_000L + versions, applied, 0));
         Map<String, StreamMarks> marks = new HashMap<>(current.streamMarks());
-        marks.put(STREAM, new StreamMarks(existing.floor(), byType, existing.pending(), existing.legacyFailed(), existing.pendingSince()));
+        marks.put(STREAM, new StreamMarks(existing.floor(), byType, existing.pending(), existing.legacyFailed(), existing.pendingSince(), existing.startVersion()));
         return withMarks(marks);
     }
 

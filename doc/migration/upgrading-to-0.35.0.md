@@ -14,8 +14,7 @@ Each section says who it applies to.
 Before the deploy:
 
 - Run `UpgradeToOccurrent_0_35` while the project still depends on 0.34.0. See [The rewrite recipe](#the-rewrite-recipe).
-- Sagas on MongoDB: run a replica set, or turn off both quarantine and keeping the events that reach an instance
-  before its start event. See
+- Sagas on MongoDB: run a replica set, or turn off quarantine. See
   [Saga writes on MongoDB wait for a majority to journal them](#saga-writes-on-mongodb-wait-for-a-majority-to-journal-them).
 - Sagas on MongoDB: rename a collection that ends in `_skipped_inputs` or `_skipped_input_chunks`. See
   [Stored saga state for a release](#stored-saga-state-for-a-release).
@@ -162,9 +161,8 @@ Before a rollback to 0.34.0:
   reads an instance from a store directly.
 - [Saga writes on MongoDB wait for a majority to journal them](#saga-writes-on-mongodb-wait-for-a-majority-to-journal-them).
   `SpringMongoSagaStateStore` writes every saga instance at `majority` with `j: true` whatever your write concern, and
-  quarantine on MongoDB needs a replica set. On a standalone server a saga refuses to start unless you turn off both
-  quarantine and keeping the events that reach an instance before its start event, and with keeping off such an event
-  is lost. A replica set of one member is enough. On a replica set of a primary, a secondary and an arbiter, every saga
+  quarantine on MongoDB needs a replica set. On a standalone server a saga refuses to start unless you turn quarantine
+  off. A replica set of one member is enough. On a replica set of a primary, a secondary and an arbiter, every saga
   write fails while the secondary is down. Compiles unchanged, and a store built on a `MongoOperations` that isn't a
   `MongoTemplate` fails at construction.
 - [The shorter `SagaEnvelope` and `SagaFailure` constructors are removed](#the-shorter-sagaenvelope-and-sagafailure-constructors-are-removed).
@@ -1555,6 +1553,9 @@ The saga keeps the highest applied version per stream and event type. For an eve
 
 A reaction that ran for a late event runs once. A redelivery of that event is skipped.
 
+An event from the start event's stream with a lower version than the start event is skipped whatever its type, as in
+0.34.0, since it happened before the instance started. A start event that arrives late follows the table above.
+
 An event is pending when it was handed to the saga and failed. The instance records its stream version before the
 exception reaches the subscription, whether or not quarantine is on, so a broker that parks the event afterwards does
 not lose it. An operator who replays the parked event after the instance has applied more than a window of later
@@ -1583,6 +1584,41 @@ produced. A larger window keeps more numbers in every instance. Raising the wind
 instance has already forgotten, because the `horizon` keeps every version at or below it skipped. The larger window
 applies to the versions that arrive after the change.
 
+### A saga can keep an event that comes before its start event
+
+An event that reaches an instance before its start event is acknowledged and skipped for good, as in 0.34.0. To have
+the saga store the event and apply it right after the start event, turn keeping on:
+
+```java
+SagaRunnerConfig config = SagaRunnerConfig.defaults().withKeepEventsBeforeTheStart(true);
+```
+
+In Spring Boot set `occurrent.saga.keep-events-before-the-start=true`, which applies to every `@Saga`.
+
+Turn it on in these two cases:
+
+- The feed can deliver events out of order, such as a Kafka topic with several partitions, several RabbitMQ consumers
+  on a queue, or a source that parks a start event that keeps failing and goes on with the next event. Kept events
+  don't help when a later start event of the same stream then starts the instance, as the list below says.
+- An event of another stream can come before the start event and has to count, such as a payment in a stream of its own
+  that is written before the order that starts the instance.
+
+Leave it off when the saga handles events that often belong to no instance. With it on:
+
+- Every event of an instance that never starts is stored with an instance that hasn't started, and nothing removes them
+  until the start event comes or you call `SagaStateStore.delete(sagaId)`. `SagaInstances` lists such an instance as
+  `ACTIVE`.
+- An event of another stream is applied after the start event however old it is. An event from the start event's own
+  stream with a lower version is never applied. It's removed once the instance starts, and the saga logs a `WARN` that
+  names it. That includes the events kept between a start event the source parked and a later start event of the same
+  stream that started the instance.
+- The state store has to write atomically, so `SpringMongoSagaStateStore` needs a replica set, which can have one
+  member, or a sharded cluster, also with quarantine off.
+
+An instance that is quarantined on its start event records the events that reach it after that, with keeping on or off,
+and `SagaSubscription.release(sagaId)` applies them after the start event, in the order they arrived. When you turn keeping off again, an instance
+that holds events still applies them after its start event.
+
 ### Stored saga state
 
 A saga instance document gains a `streamMarks` field. It holds, per stream, a `floor` and a list of event types, and
@@ -1592,7 +1628,8 @@ stopped remembering, and a `pending` list of event types with the `versions` of 
 failures described above, and a document without it reads as an empty list. It also holds the version of a 0.35.0
 failure record that the store couldn't take in full, once another input's failure replaces it while `pending`
 doesn't list its version. The saga writes such a record without its message and lists its version as pending only
-when it is at or below `floor`, or when a later failure of the same event could write the listing. `pending` is a list rather than a map because
+when it is at or below `floor`, or when a later failure of the same event could write the listing. The stream of the
+event that started the instance also holds that event's version, in `startVersion`. `pending` is a list rather than a map because
 stream ids and event types can contain dots. An instance holds at most 256 `applied` versions per stream and event
 type, so a document grows by some kilobytes for an instance that listens to a few streams, and every save rewrites them.
 A release of a quarantined instance also keeps every version it applies, and the write that ends the release, which
@@ -1708,8 +1745,8 @@ The same applies to `SagaEnvelope`, which needs a `var streamMarks` after its `f
 `SagaEnvelope.StreamMarks` and `SagaEnvelope.TypeMark` with the rest of the instance, so a `SagaStateStore` needs
 nothing for them.
 
-The five-argument `SagaRunnerConfig` constructor stays. It fills in a window of 256, `true` for
-`keepEventsBeforeTheStart` and `false` for `historyWithoutEffects`. The 13-argument `SagaEnvelope`
+The five-argument `SagaRunnerConfig` constructor stays. It fills in a window of 256 and `false` for both
+`keepEventsBeforeTheStart` and `historyWithoutEffects`. The 13-argument `SagaEnvelope`
 constructor is removed, as
 [The shorter `SagaEnvelope` and `SagaFailure` constructors are removed](#the-shorter-sagaenvelope-and-sagafailure-constructors-are-removed)
 describes. `SagaExecutionSupport.EventMeta` gains an `eventType` component too, and it lives in an `internal` package.
@@ -1776,10 +1813,7 @@ and the issue is [#1259](https://github.com/johanhaleby/occurrent/issues/1259).
   `CatchupThenPushSubscriptionModel` in front of it. 0.34.0 never quarantined it, and now it quarantines like any other
   saga.
 - A saga on a standalone MongoDB server, with no replica set or sharded cluster. It refuses to start unless you turn
-  off both quarantine and keeping the events that reach an instance before its start event, with
-  `occurrent.saga.quarantine-enabled=false` and `occurrent.saga.keep-events-before-the-start=false`, or with
-  `SagaRunnerConfig.disableQuarantine().dropEventsBeforeTheStart()`. With keeping off such an event is lost, as in
-  0.34.0.
+  quarantine off, with `occurrent.saga.quarantine-enabled=false` or `SagaRunnerConfig.disableQuarantine()`.
 - An application that erases or redacts events with the `deleteEventStream`, `deleteEvent`, `delete` or `updateEvent`
   methods of `EventStoreOperations`, such as for a GDPR request. A quarantined instance now keeps a copy of every event
   it skips, in `<collection>_skipped_inputs` and `<collection>_skipped_input_chunks`, and erasing the event from the
@@ -1948,12 +1982,13 @@ db.getCollection("saga-order-fulfilment")
   .find({ status: { $in: ["QUARANTINED", "QUARANTINED_RECORDING"] } }, { state: 0 })
 ```
 
-Every saga needs a store that implements the new interface `SagaStateStoreSkippedInputs` next to `SagaStateStore`,
-since an instance that hasn't started keeps there an event that reaches it before its start event, and a quarantined
-instance records there the inputs it skips. The in-memory store and `SpringMongoSagaStateStore` implement it.
-`SagaRunner.run` throws an `IllegalStateException` when the saga's store doesn't implement it, with quarantine on or
-off, whatever subscription model feeds the saga. The message names the interface. On the annotation path, a `@Saga`
-whose `SagaStateStore` bean doesn't implement it fails at startup, with quarantine on or off.
+A saga with quarantine on needs a store that implements the new interface `SagaStateStoreSkippedInputs` next to
+`SagaStateStore`, since a quarantined instance records there the inputs it skips. So does a saga that
+[keeps the events that come before its start event](#a-saga-can-keep-an-event-that-comes-before-its-start-event). The
+in-memory store and `SpringMongoSagaStateStore` implement it. `SagaRunner.run` throws an `IllegalStateException` when
+the store of such a saga doesn't implement it, whatever subscription model feeds the saga. The message names the
+interface. On the annotation path, such a `@Saga` fails at startup. With both off, a store without the interface runs
+the saga as it did on 0.34.0.
 
 A store that implements it keeps the skipped inputs, each with its event, and returns the event from
 `findSkippedInputs` and `findWithFirstSkippedInput`. A release converts the event again, so a store returns the event as it was delivered, with the
@@ -2035,15 +2070,12 @@ If you don't want quarantine, turn it off with `SagaRunnerConfig.defaults().disa
 application with at least one `@Saga` fails at startup on one while quarantine is enabled.
 
 When your sagas run on a standalone MongoDB server, run MongoDB as a replica set, which can have a single member. Or
-set both `occurrent.saga.quarantine-enabled=false` and `occurrent.saga.keep-events-before-the-start=false` in Spring
-Boot, or call `SagaRunnerConfig.disableQuarantine().dropEventsBeforeTheStart()` on a `SagaRunner` you build yourself.
-A saga that has either one on refuses to start on a standalone server, as
+turn quarantine off, as above. A saga with quarantine on refuses to start on a standalone server, as
 [Saga writes on MongoDB wait for a majority to journal them](#saga-writes-on-mongodb-wait-for-a-majority-to-journal-them)
-describes. With keeping off, an event that reaches an instance before its start event is acknowledged and never
-applied, so it is lost, as in 0.34.0.
+describes.
 
 When you have a `SagaStateStore` of your own, implement `SagaStateStoreSkippedInputs` on it, as [Stored saga state for a release](#stored-saga-state-for-a-release) describes,
-and on every decorator around it. Otherwise the application refuses to start, with quarantine on or off.
+and on every decorator around it. Otherwise the application refuses to start while quarantine is on.
 
 An instance that 0.34.0 quarantined can't be released. Delete it as
 [the quarantined saga runbook](../runbooks/quarantined-saga-instance.md#6-you-delete-the-instance-once-you-have-decided-not-to-recover-it)
@@ -2498,9 +2530,10 @@ template's concerns. A saga acknowledges its input as soon as the write returns,
 loses the input.
 
 A quarantined instance and the inputs it skips now change together, in one MongoDB transaction, so quarantine on
-MongoDB needs a replica set or a sharded cluster. So does an event that reaches an instance before its start event,
-which the instance keeps in the same transactional writes. A saga runs on a standalone server that journals its
-writes only when it turns off both quarantine and keeping such events, and it then loses every such event.
+MongoDB needs a replica set or a sharded cluster. So does a saga that
+[keeps the events that come before its start event](#a-saga-can-keep-an-event-that-comes-before-its-start-event), since
+it keeps them with the same transactional writes. A saga runs on a standalone server that journals its writes only with
+both off. Quarantine is on by default, and keeping is off.
 
 ### Who is affected
 
@@ -2508,9 +2541,9 @@ writes only when it turns off both quarantine and keeping such events, and it th
   as `w: 1`. Saga writes no longer use it.
 - A replica set of a primary, a secondary and an arbiter. With the secondary down, a majority can't journal a write, so
   every saga write fails, where `w: 1` succeeded.
-- An application that runs sagas against a standalone MongoDB server with quarantine or keeping on, and 0.35.0 turns
-  both on by default. The saga refuses to start, before it gets its first input, since the server refuses the
-  transactions that quarantine and keeping write.
+- An application that runs sagas against a standalone MongoDB server and doesn't turn quarantine off, which 0.35.0
+  turns on by default. The saga refuses to start, before it gets its first input, since the server refuses the
+  transactions that quarantine writes.
 - A MongoDB server that runs without journaling. Every saga write asks for `j: true`, and MongoDB answers such a write
   with an error on a server without journaling, so every saga write fails there, with quarantine off too.
 - Code that builds a `SpringMongoSagaStateStore` with a `MongoOperations` that isn't a `MongoTemplate`, such as a
@@ -2564,11 +2597,10 @@ second read of an instance it doesn't find, which right after an election can ma
 On a standalone server, `SagaRunner.run` throws an `IllegalStateException` when quarantine or keeping is on, before
 the saga gets its first input, and such a `@Saga` fails the same way while the application context starts, a push saga under
 `occurrent.subscription.mode=manual` included. The message says to run MongoDB as a replica set, which can
-have a single member, or as a sharded cluster, or to turn both off, with `occurrent.saga.quarantine-enabled=false` and
-`occurrent.saga.keep-events-before-the-start=false` on Spring Boot or
-`SagaRunnerConfig.disableQuarantine().dropEventsBeforeTheStart()` on a `SagaRunner`. With both off a saga runs on a
-standalone server that journals its writes, since the runner then makes none of the three transactional writes. An
-event that reaches an instance before its start event is then acknowledged and never applied, so it is lost.
+have a single member, or as a sharded cluster, or to run the saga with both off. Quarantine is off with
+`occurrent.saga.quarantine-enabled=false` on Spring Boot or `SagaRunnerConfig.disableQuarantine()` on a `SagaRunner`,
+and keeping is off unless you turned it on. With both off a saga runs on a standalone server that journals its writes,
+since the runner then makes none of the three transactional writes.
 
 An instance 0.35.0 quarantined while the data was on a replica set, such as data restored from one onto the standalone
 server, can't record the inputs it skips there. The delivery of an input it has to record as skipped fails, so
@@ -2646,10 +2678,8 @@ bean.
 
 - On a replica set of a primary, a secondary and an arbiter, replace the arbiter with a data-bearing member, or expect
   saga writes to fail while the secondary is down.
-- On a standalone server, run MongoDB as a replica set, which can have a single member, or turn off both quarantine
-  and keeping with `SagaRunnerConfig.disableQuarantine().dropEventsBeforeTheStart()`, or with
-  `occurrent.saga.quarantine-enabled=false` and `occurrent.saga.keep-events-before-the-start=false`, which loses an
-  event that reaches an instance before its start event. Before you move data from a
+- On a standalone server, run MongoDB as a replica set, which can have a single member, or turn quarantine off with
+  `SagaRunnerConfig.disableQuarantine()` or `occurrent.saga.quarantine-enabled=false`. Before you move data from a
   replica set onto a standalone server, release or delete every quarantined instance in it. On a MongoDB subscription,
   an input that one left quarantined has to record as skipped holds up every later event of its saga subscription
   there, for every instance of the saga. Check too that no record with `quarantineId: "held"` is left in

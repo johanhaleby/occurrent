@@ -152,12 +152,24 @@ class SagaQuarantineWarningTest {
     }
 
     @Test
-    void refuses_to_start_when_quarantine_is_switched_off_and_the_store_cannot_record_skipped_inputs() {
+    void starts_on_a_store_that_cannot_record_skipped_inputs_when_quarantine_is_off_and_early_events_are_not_kept() {
+        RecordingModel model = new RecordingModel();
+
+        SagaRunner.<OrderEvent, ShipOrder>agnostic(model, converter)
+                .run("orders", saga(), new StoreWithoutSkippedInputs<>(), c -> {
+                }, null, SagaRunnerConfig.defaults().disableQuarantine())
+                .close();
+
+        assertThat(model.subscribed).isEqualTo(1);
+    }
+
+    @Test
+    void refuses_to_start_when_quarantine_is_switched_off_but_early_events_are_kept_and_the_store_cannot_record_skipped_inputs() {
         RecordingModel model = new RecordingModel();
 
         Throwable thrown = catchThrowable(() -> SagaRunner.<OrderEvent, ShipOrder>agnostic(model, converter)
                 .run("orders", saga(), new StoreWithoutSkippedInputs<>(), c -> {
-                }, null, SagaRunnerConfig.defaults().disableQuarantine()));
+                }, null, SagaRunnerConfig.defaults().disableQuarantine().withKeepEventsBeforeTheStart(true)));
 
         assertAll(
                 () -> assertThat(thrown).isInstanceOf(IllegalStateException.class),
@@ -187,7 +199,7 @@ class SagaQuarantineWarningTest {
 
         SagaRunner.<OrderEvent, ShipOrder>agnostic(model, converter)
                 .run("orders", saga(), new StoreWithoutAtomicTransitions<>(), c -> {
-                }, null, SagaRunnerConfig.defaults().disableQuarantine().dropEventsBeforeTheStart())
+                }, null, SagaRunnerConfig.defaults().disableQuarantine())
                 .close();
 
         assertThat(model.subscribed).isEqualTo(1);
@@ -199,7 +211,7 @@ class SagaQuarantineWarningTest {
 
         Throwable thrown = catchThrowable(() -> SagaRunner.<OrderEvent, ShipOrder>agnostic(model, converter)
                 .run("orders", saga(), new StoreWithoutAtomicTransitions<>(), c -> {
-                }, null, SagaRunnerConfig.defaults().disableQuarantine()));
+                }, null, SagaRunnerConfig.defaults().disableQuarantine().withKeepEventsBeforeTheStart(true)));
 
         assertAll(
                 () -> assertThat(thrown).isInstanceOf(IllegalStateException.class).hasMessage("no atomic transitions here"),

@@ -103,6 +103,7 @@ public final class SagaCodec<S extends @Nullable Object> {
     private static final String MARKS_PENDING_SINCE = "pendingSince";
     private static final String MARKS_VERSION = "version";
     private static final String MARKS_SINCE = "since";
+    private static final String MARKS_START_VERSION = "startVersion";
 
     private static final String FLOW_CURRENT_STEP = "currentStep";
     private static final String FLOW_WINDOW_START = "windowStart";
@@ -444,6 +445,9 @@ public final class SagaCodec<S extends @Nullable Object> {
             stream.put(MARKS_PENDING, pending);
             stream.put(MARKS_LEGACY_FAILED, new ArrayList<>(marks.legacyFailed()));
             stream.put(MARKS_PENDING_SINCE, pendingSince);
+            if (marks.startVersion() != null) {
+                stream.put(MARKS_START_VERSION, marks.startVersion());
+            }
             streams.add(stream);
         });
         return streams;
@@ -477,7 +481,8 @@ public final class SagaCodec<S extends @Nullable Object> {
                 Map<String, Object> entry = map(entryValue);
                 pendingSince.put(longOf(entry.get(MARKS_VERSION)), (Instant) entry.get(MARKS_SINCE));
             }
-            streamMarks.put((String) stream.get(MARKS_STREAM_ID), new StreamMarks(longOf(stream.get(MARKS_FLOOR)), byType, pending, legacyFailed, pendingSince));
+            streamMarks.put((String) stream.get(MARKS_STREAM_ID), new StreamMarks(longOf(stream.get(MARKS_FLOOR)), byType, pending, legacyFailed, pendingSince,
+                    nullableLong(stream.get(MARKS_START_VERSION))));
         }
         return streamMarks;
     }

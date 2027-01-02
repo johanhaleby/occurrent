@@ -42,6 +42,8 @@ import static java.util.Objects.requireNonNull;
  * <ul>
  *   <li>An event with a {@code null} {@link #sagaId(Object)} belongs to no instance and is skipped.</li>
  *   <li>A correlated event whose type is not in {@link #startEventTypes()} and for which no instance exists is skipped.</li>
+ *   <li>An event of the start event's own stream with a lower stream version than the start event is skipped after the
+ *       start too, unless it is a start event itself.</li>
  *   <li>For each input the executor computes {@code s' = evolve(state, input)}, then {@code react(s', input)}: react sees
  *       the state <em>after</em> the fold.</li>
  *   <li>A replay calls {@code onStart} and {@code react} for every event it applies, so a saga under a new id

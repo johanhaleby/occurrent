@@ -134,7 +134,7 @@ class SagaCodecTest {
                     Map.of("t1", new TypeMark(12, List.of(9L, 10L), 8), "t2", new TypeMark(3, List.of(), Long.MIN_VALUE)),
                     Map.of("t1", List.of(11L, 13L)),
                     List.of(14L, 15L),
-                    Map.of(11L, Instant.ofEpochMilli(1_700_000_005_000L), 13L, Instant.ofEpochMilli(1_700_000_006_000L))));
+                    Map.of(11L, Instant.ofEpochMilli(1_700_000_005_000L), 13L, Instant.ofEpochMilli(1_700_000_006_000L)), 8L));
             SagaEnvelope<String> envelope = withMarks(bare("s1", "state"), marks);
 
             assertThat(codec.decode(codec.encode(envelope)).streamMarks()).isEqualTo(marks);

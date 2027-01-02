@@ -330,7 +330,8 @@ class SagaReleaseTest {
         }
 
         @Test
-        void an_instance_quarantined_on_its_start_event_records_it_holds_what_arrives_after_it_and_applies_both_when_it_is_released() {
+        void an_instance_quarantined_on_its_start_event_records_it_and_what_arrives_after_it_and_applies_both_when_it_is_released() {
+            execution = execution(CONFIG.withKeepEventsBeforeTheStart(true));
             failing.add("placed");
             CloudEvent start = placed();
             quarantineOn(start);
@@ -338,8 +339,8 @@ class SagaReleaseTest {
             CloudEvent a = added("a");
             deliver(a);
             assertAll(
-                    () -> assertThat(recordedKeys()).containsExactly(streamKey(start)),
-                    () -> assertThat(recordedKeysOf(SagaStateStoreSkippedInputs.HOLD_ID)).containsExactly(streamKey(a))
+                    () -> assertThat(recordedKeys()).containsExactly(streamKey(start), streamKey(a)),
+                    () -> assertThat(recordedKeysOf(SagaStateStoreSkippedInputs.HOLD_ID)).isEmpty()
             );
             failing.clear();
 

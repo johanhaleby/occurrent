@@ -224,20 +224,20 @@ class SagaRunnerConfigTest {
     }
 
     @Nested
-    @DisplayName("when events before the start are dropped")
-    class When_events_before_the_start_are_dropped {
+    @DisplayName("when events before the start are kept")
+    class When_events_before_the_start_are_kept {
 
         @Test
-        void defaults_keep_events_before_the_start() {
+        void defaults_do_not_keep_events_before_the_start() {
             // When
             SagaRunnerConfig config = SagaRunnerConfig.defaults();
 
             // Then
-            assertThat(config.keepEventsBeforeTheStart()).isTrue();
+            assertThat(config.keepEventsBeforeTheStart()).isFalse();
         }
 
         @Test
-        void the_shorter_constructors_keep_events_before_the_start() {
+        void the_shorter_constructors_do_not_keep_events_before_the_start() {
             // When
             List<SagaRunnerConfig> configs = List.of(
                     new SagaRunnerConfig(Duration.ofSeconds(7), 13, 9),
@@ -246,22 +246,22 @@ class SagaRunnerConfigTest {
                     new SagaRunnerConfig(Duration.ofSeconds(7), 13, 9, RedeliveryDetection.BEST_EFFORT, Optional.empty(), 17));
 
             // Then
-            assertThat(configs).extracting(SagaRunnerConfig::keepEventsBeforeTheStart).containsOnly(true);
+            assertThat(configs).extracting(SagaRunnerConfig::keepEventsBeforeTheStart).containsOnly(false);
         }
 
         @Test
-        void dropEventsBeforeTheStart_stops_keeping_them() {
+        void withKeepEventsBeforeTheStart_keeps_them() {
             // When
-            SagaRunnerConfig config = SagaRunnerConfig.defaults().dropEventsBeforeTheStart();
+            SagaRunnerConfig config = SagaRunnerConfig.defaults().withKeepEventsBeforeTheStart(true);
 
             // Then
-            assertThat(config.keepEventsBeforeTheStart()).isFalse();
+            assertThat(config.keepEventsBeforeTheStart()).isTrue();
         }
 
         @Test
-        void dropEventsBeforeTheStart_keeps_every_other_component_unchanged() {
+        void withKeepEventsBeforeTheStart_keeps_every_other_component_unchanged() {
             // When
-            SagaRunnerConfig config = NON_DEFAULT.withReorderWindow(17).dropEventsBeforeTheStart();
+            SagaRunnerConfig config = NON_DEFAULT.withReorderWindow(17).withKeepEventsBeforeTheStart(true);
 
             // Then
             assertAll(
@@ -275,20 +275,20 @@ class SagaRunnerConfigTest {
         }
 
         @Test
-        void every_other_copy_method_keeps_dropping_them() {
+        void every_other_copy_method_goes_on_keeping_them() {
             // Given
-            SagaRunnerConfig dropping = NON_DEFAULT.dropEventsBeforeTheStart();
+            SagaRunnerConfig keeping = NON_DEFAULT.withKeepEventsBeforeTheStart(true);
 
             // When
             List<SagaRunnerConfig> copies = List.of(
-                    dropping.withTimerPollInterval(Duration.ofSeconds(1)),
-                    dropping.withRedeliveryDetection(RedeliveryDetection.REQUIRED),
-                    dropping.withQuarantineAfter(Duration.ofMinutes(1)),
-                    dropping.disableQuarantine(),
-                    dropping.withReorderWindow(17));
+                    keeping.withTimerPollInterval(Duration.ofSeconds(1)),
+                    keeping.withRedeliveryDetection(RedeliveryDetection.REQUIRED),
+                    keeping.withQuarantineAfter(Duration.ofMinutes(1)),
+                    keeping.disableQuarantine(),
+                    keeping.withReorderWindow(17));
 
             // Then
-            assertThat(copies).extracting(SagaRunnerConfig::keepEventsBeforeTheStart).containsOnly(false);
+            assertThat(copies).extracting(SagaRunnerConfig::keepEventsBeforeTheStart).containsOnly(true);
         }
     }
 

@@ -26,9 +26,10 @@ and point 3 says what the store does on a standalone server.
 
 Amended in place for [#2031](https://github.com/johanhaleby/occurrent/issues/2031), before 0.35.0 shipped. A saga keeps
 an event that reaches an instance before its start event in a transaction, so on a standalone server every delivery of
-such an event failed with quarantine off. `SagaRunnerConfig.dropEventsBeforeTheStart()` and
-`occurrent.saga.keep-events-before-the-start=false` drop such an event instead, and `SagaRunner.run` now refuses a store
-that can't write atomically unless both quarantine and keeping are off.
+such an event failed with quarantine off. Keeping such an event is therefore a setting of its own,
+`SagaRunnerConfig.withKeepEventsBeforeTheStart(boolean)` and `occurrent.saga.keep-events-before-the-start`, and
+`SagaRunner.run` refuses a store that can't write atomically unless both quarantine and keeping are off. Keeping is off
+by default since [#2183](https://github.com/johanhaleby/occurrent/issues/2183).
 
 ## Context
 
@@ -183,10 +184,9 @@ keep their `MongoOperations` parameter, which 0.34.0 shipped, and refuse anythin
 
 `SagaStateStoreSkippedInputs.requireAtomicTransitions()` throws when a store can't write the three transitions
 atomically, and `SagaRunner.run` calls it at startup when quarantine is on or when the saga keeps the events that reach
-an instance before its start event, which it does by default. On a standalone server `SpringMongoSagaStateStore`
-throws there, with a message that names `occurrent.saga.quarantine-enabled=false`,
-`occurrent.saga.keep-events-before-the-start=false`, `SagaRunnerConfig.disableQuarantine()` and
-`SagaRunnerConfig.dropEventsBeforeTheStart()`, so a saga fails at startup instead of at its first quarantine or the
+an instance before its start event, which is off by default. On a standalone server `SpringMongoSagaStateStore`
+throws there, with a message that names `occurrent.saga.quarantine-enabled=false`, `SagaRunnerConfig.disableQuarantine()`
+and the two settings that turn keeping on, so a saga fails at startup instead of at its first quarantine or the
 first event it has to keep. With both off a saga runs on a standalone server that journals its writes, since the
 runner then makes none of the three transitions, and an event that reaches an instance before its start event is
 acknowledged and never applied, as in 0.34.0. Every saga write asks for `j: true`, which MongoDB answers with an error on a server without journaling.
@@ -314,8 +314,7 @@ the caller's transaction before the refusal reached it. A store of your own that
 - Quarantine on MongoDB needs a replica set or a sharded cluster, because a quarantine and a skip run in a
   transaction. Occurrent's MongoDB subscription models need one already for change streams, but a push saga doesn't,
   so the store refuses quarantine at startup on a standalone server. Keeping an event that reaches an instance before
-  its start event writes in a transaction too, so a saga there runs only with quarantine and keeping both off, and
-  loses such an event.
+  its start event writes in a transaction too, so a saga there runs only with quarantine and keeping both off.
 - A `find` or `findWithoutState` that finds no instance reads a second time on a replica set or through a mongos, and
   that read waits for a majority as a write does. The first input of a new instance waits for it, and a found
   instance costs one read as before. A standalone server gets one read.

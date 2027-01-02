@@ -219,7 +219,7 @@ public final class SagaExecutionSupport {
                                                                            EventMeta meta,
                                                                            Instant now,
                                                                            int reorderWindow) {
-        return process(saga, sagaId, current, input, meta, now, reorderWindow, true);
+        return process(saga, sagaId, current, input, meta, now, reorderWindow, false);
     }
 
     /**
@@ -227,7 +227,9 @@ public final class SagaExecutionSupport {
      * event that reaches an instance that has not started.
      *
      * @param keepEventsBeforeTheStart true to hold such an event, which comes back {@link Outcome#held()}, and false to
-     *                                 skip it, so the event is acknowledged and never applied, as in 0.34.0
+     *                                 skip it, so the event is acknowledged and never applied, as in 0.34.0. A
+     *                                 quarantined instance that {@link #recordsSkips} records it either way, and
+     *                                 the release replays it after the start
      */
     public static <E, S extends @Nullable Object, C> Outcome<S, C> process(Saga<E, S, C> saga,
                                                                            String sagaId,
@@ -244,14 +246,30 @@ public final class SagaExecutionSupport {
         boolean hasStarted = current != null && current.started();
         @Nullable E startEvent = startEventOrNull(saga, hasStarted, input);
         if (!hasStarted && startEvent == null) {
-            // A timeout never starts an instance, and an instance that has not started arms none. A non-start event is
-            // held until the start applies, quarantined or not, whatever its key and whatever the marks say, since an
-            // instance that has not started has applied nothing it could be a redelivery of. With keeping off it is
-            // skipped and lost, as in 0.34.0, so a store that cannot write atomically can run the saga
-            return input instanceof SagaInput.Event<E> && keepEventsBeforeTheStart ? Outcome.hold() : Outcome.skip();
+            // A timeout never starts an instance, and an instance that has not started arms none
+            if (!(input instanceof SagaInput.Event<E>)) {
+                return Outcome.skip();
+            }
+            // A quarantined instance records it like every input it skips, with keeping on or off. Were it held with
+            // keeping on, it would fold ahead of an earlier event recorded while keeping was off
+            if (current != null && recordsSkips(current)) {
+                return recordingSkip(current, meta, reorderWindow);
+            }
+            // Held until the start applies, whatever its key and whatever the marks say, since an instance that has not
+            // started has applied nothing it could be a redelivery of. With keeping off it is skipped for good, as in
+            // 0.34.0
+            return keepEventsBeforeTheStart ? Outcome.hold() : Outcome.skip();
         }
         if (current != null && current.isCompleted()) {
             return Outcome.skip();
+        }
+        if (hasStarted && isOlderThanTheStart(saga, current, input, meta)) {
+            // It happened before the start, and a saga reacts to what happens from its start event on. It reaches a
+            // started instance when the subscription resumes from an older position, or from a feed that reorders. A
+            // failure of it recorded before the start applied is settled here, since no save that applies it ever will.
+            return isRecordedAsNotApplied(current, meta)
+                    ? Outcome.processed(withoutNotApplied(current, meta.streamId(), meta.streamVersion()), List.of(), current.version())
+                    : Outcome.skip();
         }
         if (current != null && current.isQuarantined()) {
             // A quarantined instance is inert. It skips every input addressed to it and its watermarks stay where they are.
@@ -317,7 +335,9 @@ public final class SagaExecutionSupport {
         Map<String, Long> streamWatermarks = isNew ? new LinkedHashMap<>() : new LinkedHashMap<>(current.streamWatermarks());
         Map<String, StreamMarks> streamMarks = isNew ? new LinkedHashMap<>() : new LinkedHashMap<>(current.streamMarks());
         if (meta.streamId() != null && meta.streamVersion() != null) {
-            streamMarks.put(meta.streamId(), recorded(streamMarks.get(meta.streamId()), streamWatermarks.get(meta.streamId()), meta, reorderWindow));
+            StreamMarks recorded = recorded(streamMarks.get(meta.streamId()), streamWatermarks.get(meta.streamId()), meta, reorderWindow);
+            // Saved with the start, so a fold that comes after a crash still knows it once later events moved the other marks
+            streamMarks.put(meta.streamId(), starting ? startedAt(recorded, meta.streamVersion()) : recorded);
             streamWatermarks.merge(meta.streamId(), meta.streamVersion(), Math::max);
         }
 
@@ -390,6 +410,58 @@ public final class SagaExecutionSupport {
                 withPending(up.streamMarks(), up.streamWatermarks(), meta, Integer.MAX_VALUE, null), up.quarantineSkipCount());
     }
 
+    /**
+     * Whether {@code input} is an event that happened before the event that started the instance {@code current}, told by
+     * the two being of the same stream with {@code input} at the lower version. Such an event is not applied. A start
+     * event that arrives late is not counted as one, and neither is an event of another stream, whose order against the
+     * start is not known.
+     */
+    public static <E, S extends @Nullable Object, C> boolean isOlderThanTheStart(Saga<E, S, C> saga, SagaEnvelope<S> current, SagaInput<E> input, EventMeta meta) {
+        return isBelowTheStart(current, meta) && !isStartEvent(saga, input);
+    }
+
+    /**
+     * Whether {@code meta} describes an event of the stream of the event that started the instance {@code current}, at
+     * a lower version than that event.
+     */
+    public static <S extends @Nullable Object> boolean isBelowTheStart(SagaEnvelope<S> current, EventMeta meta) {
+        StreamMarks marks = meta.streamId() == null ? null : current.streamMarks().get(meta.streamId());
+        return marks != null && marks.startVersion() != null && meta.streamVersion() != null && meta.streamVersion() < marks.startVersion();
+    }
+
+    // The marks of the stream of the event that started the instance, which is at version
+    private static StreamMarks startedAt(StreamMarks marks, long version) {
+        return new StreamMarks(marks.floor(), marks.byType(), marks.pending(), marks.legacyFailed(), marks.pendingSince(), version);
+    }
+
+    // Whether the active instance lists the input meta describes as one that did not apply
+    private static <S extends @Nullable Object> boolean isRecordedAsNotApplied(SagaEnvelope<S> current, EventMeta meta) {
+        return current.status() == SagaStatus.ACTIVE && (isOutstanding(current.streamMarks().get(meta.streamId()), meta) || namesFailureOf(current, meta));
+    }
+
+    // The instance one version up with nothing left that says the version failed or is held. A quarantined instance keeps
+    // its failure record, which holds its quarantine id
+    private static <S extends @Nullable Object> SagaEnvelope<S> withoutNotApplied(SagaEnvelope<S> current, String streamId, long version) {
+        Map<String, StreamMarks> streamMarks = new LinkedHashMap<>(current.streamMarks());
+        StreamMarks marks = streamMarks.get(streamId);
+        if (marks != null) {
+            Map<String, List<Long>> pending = new LinkedHashMap<>();
+            marks.pending().forEach((type, versions) -> {
+                List<Long> remaining = versions.stream().filter(v -> v != version).toList();
+                if (!remaining.isEmpty()) {
+                    pending.put(type, remaining);
+                }
+            });
+            Map<Long, Instant> pendingSince = new LinkedHashMap<>(marks.pendingSince());
+            pendingSince.remove(version);
+            streamMarks.put(streamId, new StreamMarks(marks.floor(), marks.byType(), pending,
+                    marks.legacyFailed().stream().filter(v -> v != version).toList(), pendingSince, marks.startVersion()));
+        }
+        SagaFailure failure = current.failure();
+        boolean clears = failure != null && current.status() == SagaStatus.ACTIVE && failure.input().equals(streamId + "@" + version);
+        return withBookkeeping(current, current.status(), current.updatedAt(), clears ? null : failure, streamMarks, current.quarantineSkipCount());
+    }
+
     /** Whether {@code input} is an event that starts an instance of {@code saga} that has not started. */
     public static <E, S extends @Nullable Object, C> boolean isStartEvent(Saga<E, S, C> saga, SagaInput<E> input) {
         return startEventOrNull(saga, false, input) != null;
@@ -428,11 +500,12 @@ public final class SagaExecutionSupport {
     /**
      * Fold {@code record}, an input the active instance {@code current} held before it started, into it. The start has
      * applied, so the record is applied whatever the watermarks say, since a watermark the start raised says nothing
-     * about an event that arrived before it. The one exception is a record the instance applied already, see
-     * {@link #heldApplied}, which an earlier fold of the same record applied when its delete was lost, or a live delivery
-     * of its event after the start applied. That record, and every record of a completed instance, which skips every
+     * about an event that arrived before it. There are two exceptions, see {@link #heldApplied}. One is a record the
+     * instance applied already, which an earlier fold of the same record applied when its delete was lost, or a live
+     * delivery of its event after the start applied. The other is a record of an event that happened before the start,
+     * told by a lower version of the start event's stream. That record, and every record of a completed instance, which skips every
      * input, comes back as an outcome that is not {@link Outcome#processed()}, and the executor deletes it in a write of
-     * {@link #oneVersionUp}. Save a processed outcome with
+     * {@link #withoutRecord}. Save a processed outcome with
      * {@code SagaStateStoreSkippedInputs.compareAndSaveReplayed(..., HOLD_ID, record)}.
      * <p>
      * A releasing instance folds its held records through {@link #replayHeldInRelease} instead, under the same rule.
@@ -452,7 +525,10 @@ public final class SagaExecutionSupport {
     }
 
     /**
-     * Whether the instance {@code current} applied the held input {@code meta} describes. {@link #holding} lists the
+     * Whether the instance {@code current} is done with the held input {@code meta} describes, because it applied it or
+     * because it never will. The latter is an event of the start event's stream with a lower version than the start
+     * event, which happened before the start. Another stream's events have no order to compare with the start, so they
+     * are applied. {@link #holding} lists the
      * stream version of a held event as pending, and only the save that applies that version takes it off, so a stream
      * version that is no longer pending was applied, by a fold or by a live delivery, however far the reorder window
      * has moved past it since. An event without a stream id and version leaves no mark, so it counts as not applied.
@@ -462,6 +538,9 @@ public final class SagaExecutionSupport {
     public static <S extends @Nullable Object> boolean heldApplied(SagaEnvelope<S> current, EventMeta meta) {
         if (meta.redeliveryKey() == null) {
             return false;
+        }
+        if (isBelowTheStart(current, meta)) {
+            return true;
         }
         StreamMarks marks = current.streamMarks().get(meta.streamId());
         if (marks == null) {
@@ -492,6 +571,14 @@ public final class SagaExecutionSupport {
     }
 
     /**
+     * Whether {@code current} is quarantined and records the inputs it skips. An instance 0.34.0 quarantined has no
+     * quarantine id to record them under.
+     */
+    public static <S extends @Nullable Object> boolean recordsSkips(SagaEnvelope<S> current) {
+        return current.isQuarantined() && current.quarantineId() != null && current.quarantineSkipCount() != null;
+    }
+
+    /**
      * The record the quarantined instance {@code current} writes for the input {@code meta} describes, which it skips,
      * or {@code null} when it records nothing. Its {@code seq} is {@link SagaEnvelope#quarantineSkipCount()}.
      * <p>
@@ -509,12 +596,12 @@ public final class SagaExecutionSupport {
     public static <S extends @Nullable Object> @Nullable SkipToRecord skipToRecord(SagaEnvelope<S> current, EventMeta meta, int reorderWindow) {
         String key = meta.skipKey();
         Long count = current.quarantineSkipCount();
-        if (current.quarantineId() == null || count == null || key == null) {
+        if (!recordsSkips(current) || count == null || key == null) {
             return null;
         }
         // An input the instance applied before it was quarantined is skipped as a redelivery anyway, so there is nothing
-        // to replay
-        if (classify(current, meta, reorderWindow) != Delivery.NEW) {
+        // to replay. An instance that has not started has applied nothing
+        if (current.started() && classify(current, meta, reorderWindow) != Delivery.NEW) {
             return null;
         }
         return new SkipToRecord(count, key);
@@ -553,10 +640,24 @@ public final class SagaExecutionSupport {
     }
 
     /**
-     * The releasing instance {@code current} one version up and nothing else changed, which a release saves when it drops
-     * a record that {@link #replay} would not apply, so the record goes in a write that expects the version the release
-     * read.
+     * The instance {@code current} one version up, to save when the record {@code key} is deleted without being applied,
+     * so the delete expects the version that was read. A record of an event older than the start also goes from the
+     * versions {@link #holding} or a failure listed as not applied, since no save that applies it ever takes it off.
      */
+    public static <S extends @Nullable Object> SagaEnvelope<S> withoutRecord(SagaEnvelope<S> current, String key) {
+        SkippedInputKey parsed;
+        try {
+            parsed = SkippedInputKey.parse(key);
+        } catch (IllegalArgumentException notAKeyTheSagaWrote) {
+            return oneVersionUp(current);
+        }
+        return parsed instanceof SkippedInputKey.StreamKey(String streamId, long streamVersion)
+               && isBelowTheStart(current, new EventMeta(streamId, streamVersion, null, null))
+                ? withoutNotApplied(current, streamId, streamVersion)
+                : oneVersionUp(current);
+    }
+
+    /** The instance {@code current} one version up and nothing else changed. */
     public static <S extends @Nullable Object> SagaEnvelope<S> oneVersionUp(SagaEnvelope<S> current) {
         return withBookkeeping(current, current.status(), current.updatedAt(), current.failure(), current.streamMarks(), current.quarantineSkipCount());
     }
@@ -593,7 +694,7 @@ public final class SagaExecutionSupport {
             if (marks != null && marks.pendingSince().containsKey(streamVersion)) {
                 Map<Long, Instant> pendingSince = new LinkedHashMap<>(marks.pendingSince());
                 pendingSince.put(streamVersion, now);
-                streamMarks.put(streamId, new StreamMarks(marks.floor(), marks.byType(), marks.pending(), marks.legacyFailed(), pendingSince));
+                streamMarks.put(streamId, new StreamMarks(marks.floor(), marks.byType(), marks.pending(), marks.legacyFailed(), pendingSince, marks.startVersion()));
             }
         }
         return withBookkeeping(current, SagaStatus.QUARANTINED, now, releasing, streamMarks, current.quarantineSkipCount());
@@ -651,7 +752,8 @@ public final class SagaExecutionSupport {
      * release ends.
      * <p>
      * A record whose input the marks show as applied comes back as an outcome that is not {@link Outcome#processed()}
-     * and has no envelope, and the executor deletes the record in a write of {@link #oneVersionUp}. A record that is not
+     * and has no envelope, and the executor deletes the record in a write of {@link #withoutRecord}. So
+     * does a record of an event older than the start, see {@link #isOlderThanTheStart}. A record that is not
      * a start event of an instance that never started comes back {@link Outcome#held()}, and the executor holds it under
      * {@code SagaStateStoreSkippedInputs.HOLD_ID} before it deletes the record, so the input folds once the start
      * applies. A releasing instance that has started folds the records it held the same way, with
@@ -670,7 +772,7 @@ public final class SagaExecutionSupport {
         if (!hasStarted && startEvent == null) {
             return Outcome.hold();
         }
-        if (classify(current, meta, NO_REORDER_WINDOW) == Delivery.REDELIVERY) {
+        if (classify(current, meta, NO_REORDER_WINDOW) == Delivery.REDELIVERY || hasStarted && isOlderThanTheStart(saga, current, input, meta)) {
             return Outcome.skip();
         }
         Outcome<S, C> applied = apply(saga, sagaId, current, input, meta, now, NO_REORDER_WINDOW, hasStarted, startEvent);
@@ -735,7 +837,7 @@ public final class SagaExecutionSupport {
                 long horizon = horizon(typeMark.horizon(), typeMark.mark(), OptionalInt.of(reorderWindow));
                 byType.put(type, new TypeMark(typeMark.mark(), typeMark.applied().stream().filter(version -> version > horizon).toList(), horizon));
             });
-            trimmed.put(streamId, new StreamMarks(marks.floor(), byType, marks.pending(), marks.legacyFailed(), marks.pendingSince()));
+            trimmed.put(streamId, new StreamMarks(marks.floor(), byType, marks.pending(), marks.legacyFailed(), marks.pendingSince(), marks.startVersion()));
         });
         return trimmed;
     }
@@ -1234,7 +1336,8 @@ public final class SagaExecutionSupport {
         // A version that failed again under its own type is pending now, so it stops being a failure of unknown type.
         long failedVersion = meta.streamVersion();
         List<Long> legacy = marks == null ? List.of() : marks.legacyFailed().stream().filter(v -> v != failedVersion).toList();
-        updated.put(streamId, new StreamMarks(floorOf(marks, streamWatermarks.get(streamId)), marks == null ? Map.of() : marks.byType(), pending, legacy, pendingSince));
+        updated.put(streamId, new StreamMarks(floorOf(marks, streamWatermarks.get(streamId)), marks == null ? Map.of() : marks.byType(), pending, legacy, pendingSince,
+                marks == null ? null : marks.startVersion()));
         return updated;
     }
 
@@ -1271,13 +1374,13 @@ public final class SagaExecutionSupport {
             if (marks.pendingSince().containsKey(version)) {
                 return streamMarks;
             }
-            updated.put(streamId, new StreamMarks(marks.floor(), marks.byType(), marks.pending(), marks.legacyFailed(), pendingSince));
+            updated.put(streamId, new StreamMarks(marks.floor(), marks.byType(), marks.pending(), marks.legacyFailed(), pendingSince, marks.startVersion()));
             return updated;
         }
         TreeSet<Long> legacy = new TreeSet<>(marks == null ? List.of() : marks.legacyFailed());
         legacy.add(version);
         updated.put(streamId, new StreamMarks(floorOf(marks, streamWatermarks.get(streamId)), marks == null ? Map.of() : marks.byType(),
-                marks == null ? Map.of() : marks.pending(), List.copyOf(legacy), pendingSince));
+                marks == null ? Map.of() : marks.pending(), List.copyOf(legacy), pendingSince, marks == null ? null : marks.startVersion()));
         return updated;
     }
 
@@ -1552,7 +1655,7 @@ public final class SagaExecutionSupport {
         List<Long> legacy = marks == null ? List.of() : marks.legacyFailed().stream().filter(v -> v != version).toList();
         Map<Long, Instant> pendingSince = marks == null ? new LinkedHashMap<>() : new LinkedHashMap<>(marks.pendingSince());
         pendingSince.remove(version);
-        return new StreamMarks(floor, byType, pending, legacy, pendingSince);
+        return new StreamMarks(floor, byType, pending, legacy, pendingSince, marks == null ? null : marks.startVersion());
     }
 
     private static <C> void applyEffects(List<SagaEffect<C>> effects, List<C> commands, Map<String, TimerEntry> timers, Instant now) {

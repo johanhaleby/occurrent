@@ -189,7 +189,7 @@ class SpringMongoSagaStateStoreStandaloneRunnerTest {
 
     private SagaSubscription runWithQuarantineAndKeepingOff(SagaStateStore<String> store) {
         subscription = SagaRunner.<OrderEvent, OrderCommand>agnostic(subscriptionModel, converter)
-                .run(STREAM, saga(), store, dispatched::add, null, SagaRunnerConfig.defaults().disableQuarantine().dropEventsBeforeTheStart().withTimerPollInterval(Duration.ofMillis(50)));
+                .run(STREAM, saga(), store, dispatched::add, null, SagaRunnerConfig.defaults().disableQuarantine().withTimerPollInterval(Duration.ofMillis(50)));
         return subscription;
     }
 
@@ -256,8 +256,8 @@ class SpringMongoSagaStateStoreStandaloneRunnerTest {
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("occurrent.saga.quarantine-enabled=false")
                 .hasMessageContaining("SagaRunnerConfig.disableQuarantine()")
-                .hasMessageContaining("dropEventsBeforeTheStart()")
-                .hasMessageContaining("occurrent.saga.keep-events-before-the-start=false");
+                .hasMessageContaining("withKeepEventsBeforeTheStart(true)")
+                .hasMessageContaining("occurrent.saga.keep-events-before-the-start=true");
 
         write(new OrderPlaced(ORDER));
 
@@ -284,12 +284,12 @@ class SpringMongoSagaStateStoreStandaloneRunnerTest {
     }
 
     @Test
-    void an_event_before_the_start_is_acknowledged_and_dropped_on_a_standalone_server_when_keeping_is_off() {
+    void an_event_before_the_start_is_acknowledged_and_skipped_on_a_standalone_server_when_keeping_is_off() {
         List<Throwable> failures = new CopyOnWriteArrayList<>();
         InMemorySubscriptionModel model = new InMemorySubscriptionModel(RetryStrategy.fixed(Duration.ofMillis(100)).onError((Consumer<Throwable>) failures::add));
         InMemoryEventStore store = new InMemoryEventStore(model);
         subscription = SagaRunner.<OrderEvent, OrderCommand>agnostic(model, converter)
-                .run(STREAM, saga(), stateStore, dispatched::add, null, SagaRunnerConfig.defaults().disableQuarantine().dropEventsBeforeTheStart().withTimerPollInterval(Duration.ofMillis(50)));
+                .run(STREAM, saga(), stateStore, dispatched::add, null, SagaRunnerConfig.defaults().disableQuarantine().withTimerPollInterval(Duration.ofMillis(50)));
         subscription.waitUntilStarted();
         try {
             store.write(ORDER, converter.toCloudEvents(List.of(new ItemAdded(ORDER, "book"))));
@@ -312,8 +312,8 @@ class SpringMongoSagaStateStoreStandaloneRunnerTest {
                     .as("the first order starts on its own start event and arms its timer")
                     .contains(new Remind(ORDER)));
             assertAll(
-                    () -> assertThat(envelopes().find(ORDER).map(SagaEnvelope::state)).as("the dropped item never reached its state").contains("placed"),
-                    () -> assertThat(dispatched).as("the dropped item is never packed").doesNotContain(new Pack("book"))
+                    () -> assertThat(envelopes().find(ORDER).map(SagaEnvelope::state)).as("the skipped item never reached its state").contains("placed"),
+                    () -> assertThat(dispatched).as("the skipped item is never packed").doesNotContain(new Pack("book"))
             );
         } finally {
             subscription.close();
@@ -323,7 +323,7 @@ class SpringMongoSagaStateStoreStandaloneRunnerTest {
 
     @Test
     void a_saga_with_quarantine_off_and_keeping_on_refuses_to_run_on_a_standalone_server_before_it_handles_an_input() {
-        SagaRunnerConfig keepingOn = SagaRunnerConfig.defaults().disableQuarantine().withTimerPollInterval(Duration.ofMillis(50));
+        SagaRunnerConfig keepingOn = SagaRunnerConfig.defaults().disableQuarantine().withKeepEventsBeforeTheStart(true).withTimerPollInterval(Duration.ofMillis(50));
 
         assertThatThrownBy(() -> subscription = SagaRunner.<OrderEvent, OrderCommand>agnostic(subscriptionModel, converter)
                 .run(STREAM, saga(), stateStore, dispatched::add, null, keepingOn))

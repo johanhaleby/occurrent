@@ -87,18 +87,8 @@ class SagaQuarantineBudgetPropertyTest {
     }
 
     @Test
-    void keeps_events_before_the_start_when_the_property_is_not_set() {
+    void does_not_keep_events_before_the_start_when_the_property_is_not_set() {
         OccurrentProperties.SagaProperties properties = new OccurrentProperties.SagaProperties();
-
-        SagaRunnerConfig config = SagaAnnotationRegistrar.withEventsBeforeTheStart(SagaRunnerConfig.defaults(), properties);
-
-        assertThat(config.keepEventsBeforeTheStart()).isTrue();
-    }
-
-    @Test
-    void drops_events_before_the_start_when_keeping_them_is_turned_off() {
-        OccurrentProperties.SagaProperties properties = new OccurrentProperties.SagaProperties();
-        properties.setKeepEventsBeforeTheStart(false);
 
         SagaRunnerConfig config = SagaAnnotationRegistrar.withEventsBeforeTheStart(SagaRunnerConfig.defaults(), properties);
 
@@ -106,16 +96,26 @@ class SagaQuarantineBudgetPropertyTest {
     }
 
     @Test
-    void keeps_the_configured_quarantine_budget_when_events_before_the_start_are_dropped() {
+    void keeps_events_before_the_start_when_the_property_is_true() {
+        OccurrentProperties.SagaProperties properties = new OccurrentProperties.SagaProperties();
+        properties.setKeepEventsBeforeTheStart(true);
+
+        SagaRunnerConfig config = SagaAnnotationRegistrar.withEventsBeforeTheStart(SagaRunnerConfig.defaults(), properties);
+
+        assertThat(config.keepEventsBeforeTheStart()).isTrue();
+    }
+
+    @Test
+    void keeps_the_configured_quarantine_budget_when_events_before_the_start_are_kept() {
         OccurrentProperties.SagaProperties properties = new OccurrentProperties.SagaProperties();
         properties.setQuarantineAfter(Duration.ofSeconds(30));
-        properties.setKeepEventsBeforeTheStart(false);
+        properties.setKeepEventsBeforeTheStart(true);
 
         SagaRunnerConfig config = SagaAnnotationRegistrar.withEventsBeforeTheStart(
                 SagaAnnotationRegistrar.withQuarantine(SagaRunnerConfig.defaults(), properties), properties);
 
         assertAll(
-                () -> assertThat(config.keepEventsBeforeTheStart()).isFalse(),
+                () -> assertThat(config.keepEventsBeforeTheStart()).isTrue(),
                 () -> assertThat(config.quarantineAfter()).contains(Duration.ofSeconds(30))
         );
     }

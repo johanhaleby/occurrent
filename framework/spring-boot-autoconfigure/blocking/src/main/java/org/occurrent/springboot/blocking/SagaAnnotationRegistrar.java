@@ -660,12 +660,13 @@ class SagaAnnotationRegistrar {
     // Also checked by the runner, but a push saga under manual mode reaches the runner only when the application starts
     // it, long after the context has started
     private static void rejectStoreThatCannotRunSaga(String id, SagaRunnerConfig config, SagaStateStore<?> stateStore) {
+        if (config.quarantineAfter().isEmpty() && !config.keepEventsBeforeTheStart()) {
+            return;
+        }
         if (!(stateStore instanceof SagaStateStoreSkippedInputs skippedInputs)) {
-            throw new IllegalStateException("@Saga '%s' has a state store %s that does not implement SagaStateStoreSkippedInputs, so an instance could neither hold an event that arrives before its start event, nor record the inputs it skips while quarantined. Implement SagaStateStoreSkippedInputs on the store, as the in-memory and MongoDB stores do. A decorator around such a store has to implement it too and pass each call on.".formatted(id, stateStore.getClass().getName()));
+            throw new IllegalStateException("@Saga '%s' has a state store %s that does not implement SagaStateStoreSkippedInputs, so an instance could neither hold an event that arrives before its start event, nor record the inputs it skips while quarantined. Implement SagaStateStoreSkippedInputs on the store, as the in-memory and MongoDB stores do. A decorator around such a store has to implement it too and pass each call on. Or run the saga with both off, with occurrent.saga.quarantine-enabled=false and without occurrent.saga.keep-events-before-the-start=true.".formatted(id, stateStore.getClass().getName()));
         }
-        if (config.quarantineAfter().isPresent() || config.keepEventsBeforeTheStart()) {
-            skippedInputs.requireAtomicTransitions();
-        }
+        skippedInputs.requireAtomicTransitions();
     }
 
     private Duration sagaTimerPollInterval() {
@@ -690,7 +691,7 @@ class SagaAnnotationRegistrar {
     }
 
     static SagaRunnerConfig withEventsBeforeTheStart(SagaRunnerConfig config, OccurrentProperties.SagaProperties properties) {
-        return properties.isKeepEventsBeforeTheStart() ? config : config.dropEventsBeforeTheStart();
+        return config.withKeepEventsBeforeTheStart(properties.isKeepEventsBeforeTheStart());
     }
 
     // Zero is refused because a reader can take it to mean "never" or "immediately"

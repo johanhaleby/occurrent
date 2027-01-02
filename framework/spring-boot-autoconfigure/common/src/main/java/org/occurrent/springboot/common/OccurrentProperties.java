@@ -815,7 +815,7 @@ public class OccurrentProperties {
          * Every saga quarantines, whichever subscription model feeds it and whether or not an event store is around,
          * because a quarantined instance holds the events it skips itself. Deleting a quarantined instance deletes the
          * only copy the saga keeps of them. A saga whose state store does not implement
-         * {@code SagaStateStoreSkippedInputs} stops the application from starting, with quarantine on or off.
+         * {@code SagaStateStoreSkippedInputs} stops the application from starting while quarantine is enabled.
          */
         private @Nullable Duration quarantineAfter;
 
@@ -827,15 +827,18 @@ public class OccurrentProperties {
 
         /**
          * Whether an event that reaches a saga instance before its start event is kept and applied once the instance
-         * starts. Enabled by default. Set it to {@code false} to drop such an event, as 0.34.0 did, which is
-         * {@code SagaRunnerConfig.dropEventsBeforeTheStart()}. A dropped event is acknowledged and never applied, so it
-         * is lost.
+         * starts, which is {@code SagaRunnerConfig.withKeepEventsBeforeTheStart(true)}. Disabled by default, and such
+         * an event is then acknowledged and skipped for good, as in 0.34.0.
          * <p>
-         * Keeping such an event needs a state store that writes atomically, so a saga on a standalone MongoDB server
-         * stops the application from starting unless both this and {@code occurrent.saga.quarantine-enabled} are
-         * {@code false}. A replica set of one member writes atomically.
+         * Enable it when the feed can deliver events out of order, such as a Kafka topic with several partitions or
+         * several RabbitMQ consumers on a queue, or when an event of another stream can come before the start event.
+         * While it is enabled, every event of an instance that never starts is stored and never removed, and an event of
+         * another stream is applied after the start however old it is.
+         * <p>
+         * Keeping such an event needs a state store that writes atomically, so on a standalone MongoDB server it stops
+         * the application from starting. A replica set of one member writes atomically.
          */
-        private boolean keepEventsBeforeTheStart = true;
+        private boolean keepEventsBeforeTheStart = false;
 
         /**
          * Competing-consumer (leader-election) configuration for the saga timer poller.

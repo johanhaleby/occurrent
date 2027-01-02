@@ -110,8 +110,9 @@ public record SagaEnvelope<S extends @Nullable Object>(String sagaId,
      * @param byType the versions applied per cloud event type
      * @param pending the versions per cloud event type that were handed to the executor and failed, ascending, so still
      *                outstanding. A version in here is applied when it arrives again however far behind the highest
-     *                one applied it is, because it is known not to have been applied. Applying it removes it, and
-     *                nothing else does
+     *                one applied it is, because it is known not to have been applied. Applying it removes it. The
+     *                one other way out is for a version below {@code startVersion}, which is removed unapplied once
+     *                its event is delivered again or its held record is deleted
      * @param legacyFailed the versions of the stream whose failure record didn't list them as pending, ascending, kept
      *                without their event type. That is a failure recorded before the executor listed failed versions as
      *                pending, and a failure record written without its message because the store couldn't take the
@@ -125,9 +126,13 @@ public record SagaEnvelope<S extends @Nullable Object>(String sagaId,
      *                runs from here, so a failure of one input never moves the clock of another. A pending version
      *                missing from it falls back to the failure record's {@code firstFailedAt} when the record names it,
      *                and otherwise to the moment it fails again
+     * @param startVersion the version of the event that started the instance, when that event is of this stream, and
+     *                otherwise {@code null}. An event of this stream below it happened before the start and is not
+     *                applied, unless it is a start event itself. Also {@code null} for an instance started before 0.35.0,
+     *                whose {@code floor} covers those events
      */
     public record StreamMarks(long floor, Map<String, TypeMark> byType, Map<String, List<Long>> pending, List<Long> legacyFailed,
-                              Map<Long, Instant> pendingSince) {
+                              Map<Long, Instant> pendingSince, @Nullable Long startVersion) {
         public StreamMarks {
             legacyFailed = List.copyOf(legacyFailed);
             byType = Map.copyOf(byType);
@@ -135,6 +140,12 @@ public record SagaEnvelope<S extends @Nullable Object>(String sagaId,
             pending.forEach((type, versions) -> copied.put(type, List.copyOf(versions)));
             pending = Map.copyOf(copied);
             pendingSince = Map.copyOf(pendingSince);
+        }
+
+        /** Marks of a stream whose events did not start the instance. */
+        public StreamMarks(long floor, Map<String, TypeMark> byType, Map<String, List<Long>> pending, List<Long> legacyFailed,
+                           Map<Long, Instant> pendingSince) {
+            this(floor, byType, pending, legacyFailed, pendingSince, null);
         }
 
         /**

@@ -102,30 +102,37 @@ class SagaQuarantineBudgetStartupTest {
         contextRunnerOn(StoreThatDoesNotRecordSkippedInputs.class)
                 .run(context -> assertThat(context).getFailure()
                         .satisfies(failure -> assertThat(Throwables.getStackTrace(failure))
-                                .contains("@Saga 'saga-quarantine-budget'", "Implement SagaStateStoreSkippedInputs on the store")
-                                .doesNotContain("occurrent.saga.quarantine-enabled")));
+                                .contains("@Saga 'saga-quarantine-budget'", "Implement SagaStateStoreSkippedInputs on the store",
+                                        "occurrent.saga.quarantine-enabled=false")));
     }
 
     @Test
-    void refuses_to_start_a_saga_whose_state_store_cannot_hold_early_events_even_when_quarantine_is_off() {
+    void starts_on_a_state_store_that_cannot_record_skipped_inputs_when_quarantine_is_off() {
         contextRunnerOn(StoreThatDoesNotRecordSkippedInputs.class).withPropertyValues("occurrent.saga.quarantine-enabled=false")
+                .run(context -> assertThat(context).hasNotFailed());
+    }
+
+    @Test
+    void refuses_to_start_a_saga_that_keeps_early_events_when_its_state_store_cannot_hold_them_even_when_quarantine_is_off() {
+        contextRunnerOn(StoreThatDoesNotRecordSkippedInputs.class)
+                .withPropertyValues("occurrent.saga.quarantine-enabled=false", "occurrent.saga.keep-events-before-the-start=true")
                 .run(context -> assertThat(context).getFailure()
                         .satisfies(failure -> assertThat(Throwables.getStackTrace(failure))
-                                .contains("@Saga 'saga-quarantine-budget'", "SagaStateStoreSkippedInputs", "hold an event that arrives before its start event")
-                                .doesNotContain("occurrent.saga.quarantine-enabled")));
+                                .contains("@Saga 'saga-quarantine-budget'", "SagaStateStoreSkippedInputs", "hold an event that arrives before its start event",
+                                        "occurrent.saga.keep-events-before-the-start=true")));
     }
 
     @Test
     void refuses_to_start_a_saga_that_keeps_early_events_when_its_state_store_cannot_write_atomically_even_with_quarantine_off() {
-        contextRunnerOn(StoreThatCannotWriteAtomically.class).withPropertyValues("occurrent.saga.quarantine-enabled=false")
+        contextRunnerOn(StoreThatCannotWriteAtomically.class)
+                .withPropertyValues("occurrent.saga.quarantine-enabled=false", "occurrent.saga.keep-events-before-the-start=true")
                 .run(context -> assertThat(context).getFailure()
                         .hasStackTraceContaining("this store cannot write atomically"));
     }
 
     @Test
-    void starts_on_a_state_store_that_cannot_write_atomically_when_quarantine_and_keeping_early_events_are_both_off() {
-        contextRunnerOn(StoreThatCannotWriteAtomically.class)
-                .withPropertyValues("occurrent.saga.quarantine-enabled=false", "occurrent.saga.keep-events-before-the-start=false")
+    void starts_on_a_state_store_that_cannot_write_atomically_when_quarantine_is_off() {
+        contextRunnerOn(StoreThatCannotWriteAtomically.class).withPropertyValues("occurrent.saga.quarantine-enabled=false")
                 .run(context -> assertThat(context).hasNotFailed());
     }
 

@@ -83,7 +83,7 @@ class SpringMongoSagaStateStoreStreamMarksTest {
     private static final Map<String, StreamMarks> MARKS = Map.of(
             STREAM_ID, new StreamMarks(3, Map.of(
                     PLACED_TYPE, new TypeMark(12, List.of(9L, 10L, 11L), 8),
-                    PAID_TYPE, new TypeMark(5, List.of(), 1))),
+                    PAID_TYPE, new TypeMark(5, List.of(), 1)), Map.of(), List.of(), Map.of(), 4L),
             "other", new StreamMarks(Long.MIN_VALUE, Map.of(PLACED_TYPE, new TypeMark(1, List.of(), Long.MIN_VALUE))));
     // Stream "other" is what the failure of a first event inserts, a stream with a floor of nothing seen, no type marks and a pending version.
     private static final Map<String, StreamMarks> PENDING_MARKS = Map.of(

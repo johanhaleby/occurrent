@@ -22,6 +22,7 @@ import org.junit.jupiter.api.DisplayNameGenerator.ReplaceUnderscores;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.occurrent.dsl.saga.*;
 import org.occurrent.dsl.saga.SagaEnvelope.StreamMarks;
 import org.occurrent.dsl.saga.SagaEnvelope.TimerEntry;
@@ -150,17 +151,19 @@ class SagaReleaseSupportTest {
             assertThat(outcome.skipToRecord()).isEqualTo(new SkipToRecord(0, SkippedInputKey.cloudEventKey("e:1", "urn:orders")));
         }
 
-        @Test
-        void holds_it_instead_when_it_was_quarantined_on_its_start_event_and_never_started() {
+        @ParameterizedTest(name = "events before the start are kept: {0}")
+        @ValueSource(booleans = {true, false})
+        void asks_to_record_it_when_it_was_quarantined_on_its_start_event_and_never_started(boolean keepEventsBeforeTheStart) {
             SagaEnvelope<OrderState> current = instance(SagaStatus.QUARANTINED, false, failedOn(1), 2L);
 
-            Outcome<OrderState, OrderCommand> outcome = deliver(current, at(11));
+            Outcome<OrderState, OrderCommand> outcome = SagaExecutionSupport.process(saga(), "o1", current, SagaInput.event(new PaymentReserved("o1")), at(11), NOW,
+                    SagaExecutionSupport.DEFAULT_REORDER_WINDOW, keepEventsBeforeTheStart);
 
             assertAll(
                     () -> assertThat(outcome.processed()).isFalse(),
-                    () -> assertThat(outcome.held()).isTrue(),
+                    () -> assertThat(outcome.held()).isFalse(),
                     () -> assertThat(outcome.envelope()).isNull(),
-                    () -> assertThat(outcome.skipToRecord()).isNull()
+                    () -> assertThat(outcome.skipToRecord()).isEqualTo(new SkipToRecord(2, "o1@11"))
             );
         }
 

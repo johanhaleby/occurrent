@@ -684,20 +684,22 @@ on it. `SagaRunnerConfig.defaults()` sets it to 5 minutes from 0.35.0, and in 0.
 On the annotation path it is `occurrent.saga.quarantine-after` instead, which is 5 minutes when it is left out. A
 blank value stops an application with at least one `@Saga` from starting while quarantine is enabled.
 
-Quarantine applies whichever subscription model feeds the saga, a push feed included. A saga refuses to start when its
-state store doesn't implement `SagaStateStoreSkippedInputs`, with quarantine on or off, since the store records there
-what a quarantined instance skips and keeps an event that reaches an instance before its start event. `SagaRunner.run`
-throws. On the annotation path the application fails at startup, with quarantine on or off. The in-memory store and `SpringMongoSagaStateStore` implement it, so
+Quarantine applies whichever subscription model feeds the saga, a push feed included. A saga with quarantine on refuses
+to start when its state store doesn't implement `SagaStateStoreSkippedInputs`, since the store records there what a
+quarantined instance skips. So does a saga that keeps the events that reach an instance before its start event, with
+`SagaRunnerConfig.withKeepEventsBeforeTheStart(true)` or `occurrent.saga.keep-events-before-the-start=true`, since the
+store keeps them there too. `SagaRunner.run`
+throws. On the annotation path the application fails at startup. The in-memory store and `SpringMongoSagaStateStore` implement it, so
 only a store of your own can hit this. A decorator around one of them, for metrics or caching, hides the interface
 unless it implements `SagaStateStoreSkippedInputs` too and passes each call on, so make every decorator around such a
 store do that.
 
 On a standalone MongoDB server, `SpringMongoSagaStateStore` makes a saga refuse to start too, since the server refuses
 the transactions that a quarantine writes and that keeping an event that reaches an instance before its start event
-writes. Run MongoDB as a replica set, which can have a single member, or turn both off. On the annotation path set
-`occurrent.saga.quarantine-enabled=false` and `occurrent.saga.keep-events-before-the-start=false`, and on a
-`SagaRunner` call `SagaRunnerConfig.disableQuarantine().dropEventsBeforeTheStart()`. With keeping off such an event is
-acknowledged and never applied, so it is lost. Restart the application after you
+writes. Run MongoDB as a replica set, which can have a single member, or run the saga with both off. Quarantine is on by
+default. Turn it off with `occurrent.saga.quarantine-enabled=false` on the annotation path and with
+`SagaRunnerConfig.disableQuarantine()` on a `SagaRunner`. Keeping is off by default, and an event that reaches an
+instance before its start event is then acknowledged and skipped for good. Restart the application after you
 convert a standalone server to a replica set. The store asks the server what it is once, when it's created, so until
 the restart it still refuses quarantine, and it skips the read that makes sure an instance it doesn't find right after
 an election really is missing.

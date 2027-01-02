@@ -18,6 +18,10 @@ Amended in place again on 2026-11-16, before 0.35.0 shipped, by
 [ADR 180](0180-occurrent-owns-the-stored-form-of-a-saga-instance.md). The defaulting `SagaEnvelope` constructors are
 removed, so a call to one of them stops compiling.
 
+Amended in place again on 2027-01-02, before 0.35.0 shipped, for
+[#2183](https://github.com/johanhaleby/occurrent/issues/2183). An event older than the start event of its own stream is
+not applied, see below.
+
 Note added on 2027-01-02, before 0.35.0 shipped. This ADR names the RabbitMQ `prefetchCount` as a cause of reordering. Since
 [ADR 195](0195-rabbitmq-sources-retry-failed-deliveries-locally.md) the RabbitMQ sources keep the order of a queue at any
 `prefetchCount`, so it no longer is one.
@@ -52,6 +56,22 @@ these cases and skips it in the others:
 
 The shipped Kafka topology keeps one stream's events of one type in order, so with a mark per type it loses nothing. A
 mark per stream with a window would not be enough, because two types of one stream can be more than any window apart.
+
+**An event older than the start event of its own stream is not applied.** A mark per type says nothing about an event of
+another type than the start event's, so without this rule version 2 of type B would be applied to an instance that
+started on version 4 of type A, and its commands sent. 0.34.0 skipped version 2, because its one number per stream stood
+at 4. No reordering is needed for it. A subscription that resumes from an older position after a crash delivers
+version 2 again after the start. The write that starts the instance therefore stores the start event's version in the
+marks of its stream, as `startVersion`. Later events move the other marks and leave it alone, so it answers the
+question however late it's asked, such as when a crash stopped the saga between the start and the events it had kept
+from before it. A kept event below it is deleted unapplied, by a delivery or by a release, and a WARN names it, since the
+source acknowledged it when it was kept.
+
+Two kinds of event are not covered. An event of another stream has no order to compare with the start event, so it is
+applied. A start event that arrives late is applied like any late version, and it doesn't move `startVersion`. So
+when a later start event overtakes the first one, an event between the two is skipped, as in 0.34.0. A kept event is no
+exception, so keeping doesn't save the events between a parked start event and a later one that starts the instance. An instance that
+0.34.0 started has no `startVersion`, and its floor covers the events before the start.
 
 **The reorder window is a `SagaRunnerConfig` field, 256 by default.** An instance records at most that many applied
 versions below the highest one, per stream and event type. A release that replays the inputs a quarantine recorded is
@@ -90,7 +110,8 @@ record starts the clock quarantine measures from and nothing would clear that cl
 A failing event that is offered again and again writes once. Each further attempt reads the instance and finds the
 version already pending, which is what the quarantine path costs too.
 
-Every pending version stays pending until a save applies it. Dropping one would acknowledge an event whose reaction
+Every pending version stays pending until a save applies it, except one older than the start event, which is never
+applied and goes when its event is delivered again or its kept record is deleted. Dropping one would acknowledge an event whose reaction
 never ran, once the instance moved the window past it. When a failure takes the pending versions of one type past the
 window, the saga logs a warning naming the stream, the type and the window, because the instance then grows with every
 further failure. An instance that was already past a window that has been lowered since gets no warning.
@@ -119,7 +140,8 @@ version at or below the larger of the horizon and `mark - window` is skipped. Lo
 
 **The stored instance gains one field, and the old one keeps its meaning.** `streamMarks` holds, per stream, a floor
 and per type the highest applied version, the applied versions below it and a horizon, and it holds the pending
-versions per type, and the legacy failed versions of the stream. A document stored without the pending field or
+versions per type, the legacy failed versions of the stream and the version of the start event when it is of that
+stream. A document stored without the pending field or
 without `legacyFailed` reads as nothing pending and nothing legacy. The floor is the stream's watermark at the moment
 the stream first got marks, and every version at or below it stays skipped whatever its type, which is what the instance did before. An instance stored
 by 0.34.0 or by the 0.35.0 build of ADR 150 has no `streamMarks`, and it reads as a floor equal to each stream's
@@ -150,7 +172,7 @@ failed in the saga.** That is the precondition, and these are the cases that fal
 |---|---|---|
 | The write that records a failed version itself fails (store down, compare-and-set lost every attempt) | The version is not pending. A replay is applied only while the instance is less than a window ahead of it | Error in the log, naming the event |
 | An event the saga cannot route to an instance is parked | There is no instance to write on | Error, already logged |
-| An event arrives before the event that starts its instance | The saga skips it and the source acknowledges it. This is how it behaved before 0.35.0 | No |
+| An event arrives before the event that starts its instance | The saga skips it and the source acknowledges it, as before 0.35.0. `SagaRunnerConfig.withKeepEventsBeforeTheStart(true)` keeps it and applies it after the start event instead | No |
 | The instance is completed or quarantined | Inert by design | Quarantine logs |
 | A version that did not fail arrives more than the window behind, without a restart replaying it | Skipped as a redelivery | One warning per stream |
 | An event without `streamid` and `streamversion`, which only `RedeliveryDetection.BEST_EFFORT` takes (ADR 109) | A redelivery runs the reactions again. So does a release that replays such an event the instance applied before it was quarantined (ADR 178) | The warning `BEST_EFFORT` logs the first time |
