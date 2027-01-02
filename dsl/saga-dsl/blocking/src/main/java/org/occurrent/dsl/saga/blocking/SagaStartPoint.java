@@ -130,9 +130,11 @@ final class SagaStartPoint implements CatchupListener {
         if (!(stateStore instanceof SagaStateStoreQueries<?> queries)) {
             return false;
         }
-        Instant now = Instant.now();
+        // The store answers only for instances updated before the instant it gets, and one can have been updated in this
+        // millisecond, or by a node whose clock is ahead
+        Instant afterEveryUpdate = Instant.now().plus(Duration.ofDays(1));
         try {
-            return Stream.of(SagaStatus.values()).anyMatch(status -> !queries.findByStatus(status, now, 1).isEmpty());
+            return Stream.of(SagaStatus.values()).anyMatch(status -> !queries.findByStatus(status, afterEveryUpdate, 1).isEmpty());
         } catch (RuntimeException e) {
             log.warn("Saga '{}' could not check whether its state store holds instances, and starts anyway. Its state store hasn't recorded it live, so if it applied events before, "
                      + "keep every writer of the saga's events stopped until SagaSubscription.isLive() returns true.", subscriptionId, e);
