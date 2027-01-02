@@ -1753,8 +1753,6 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         private final ResumeAlone alone;
         private Map<String, CompletableFuture<@Nullable ResumeRead>> reading = Map.of();
         private Map<String, ResumeRead> reads = Map.of();
-        // The registration under each id as the start read it for the resume, null for one made on the live delegate
-        private Map<String, @Nullable Subscribed> registrationsRead = Map.of();
         private final Map<String, AbstractCatchupSubscriptionModel> parkedForStart = new ConcurrentHashMap<>();
         private final Map<String, DeferredResume> afterTheTurn = new LinkedHashMap<>();
         private final List<Runnable> resumesAfterUnlock = new ArrayList<>();
@@ -1770,7 +1768,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
         private @Nullable Long readsBegan;
         // Per model, the pauses that had taken effect as the start began, set in the turn before any resume is left
         private Map<AbstractCatchupSubscriptionModel, Long> pausesAsTheStartBegan = Map.of();
-        // Every registration as the start read them, before the read adds those the live delegate holds paused
+        // Every registration as the start read them, see madePausedSinceTheRead
         private Map<String, @Nullable Subscribed> registrationsAsTheStartBegan = Map.of();
 
         StartResumes(Object model, List<AbstractCatchupSubscriptionModel> models, ResumeAlone alone) {
@@ -1788,10 +1786,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
 
         // A nested start records parked replays too. It starts ordinary reads once it registers their resumes.
         void readBeforeTheTurn() {
-            // Every registration as the start began, so a parked replay registered under the id since then is not run again
-            Map<String, @Nullable Subscribed> registrations = new HashMap<>(subscribed);
-            registrationsAsTheStartBegan = new HashMap<>(registrations);
-            registrationsRead = registrations;
+            registrationsAsTheStartBegan = new HashMap<>(subscribed);
             for (AbstractCatchupSubscriptionModel child : models) {
                 child.parkedReplays.keySet().forEach(id -> parkedForStart.put(id, child));
             }
@@ -1810,7 +1805,6 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             }
             Map<String, CompletableFuture<@Nullable ResumeRead>> reading = new LinkedHashMap<>();
             for (String id : ids) {
-                registrations.putIfAbsent(id, subscribed.get(id));
                 if (!parkedForStart.containsKey(id)) {
                     reading.put(id, new CompletableFuture<>());
                 }
@@ -1887,8 +1881,9 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
                     return;
                 }
             }
-            // The registration as the start read the id, so one made under the id since then is not resumed
-            Subscribed made = registrationRead(subscriptionId);
+            // Read in the turn. The id can have been cancelled and subscribed again, and the model stopped, since the start
+            // read what it resumes, and the start then resumes the new subscription
+            Subscribed made = subscribed.get(subscriptionId);
             ResumeRead read = reads.get(subscriptionId);
             if (parkedOn != null || read == null) {
                 defer(subscriptionId, made, parkedOn);
@@ -1906,10 +1901,6 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
             } catch (IllegalStateException e) {
                 throw startTookEffect(e);
             }
-        }
-
-        private @Nullable Subscribed registrationRead(String subscriptionId) {
-            return registrationsRead.containsKey(subscriptionId) ? registrationsRead.get(subscriptionId) : subscribed.get(subscriptionId);
         }
 
         // Asked under the claim, which a cancel holds
@@ -5957,7 +5948,7 @@ abstract class AbstractCatchupSubscriptionModel implements SubscriptionModel, Su
     // true for the id under its claim
     private void relaunchEach(List<String> subscriptionIds, Predicate<String> runs, @Nullable StartResumes startResumes) {
         runEach(subscriptionIds, subscriptionId -> {
-            Subscribed registered = startResumes == null ? subscribed.get(subscriptionId) : startResumes.registrationRead(subscriptionId);
+            Subscribed registered = subscribed.get(subscriptionId);
             try (Claim ignored = startResumes == null ? claim(subscriptionId, STARTED_BUT_NOT_RUN_AGAIN)
                     : claimForStartResume(subscriptionId, STARTED_BUT_NOT_RUN_AGAIN)) {
                 if (!runs.test(subscriptionId) || startResumes != null && !startResumes.registrationKept(subscriptionId, registered)) {
