@@ -408,6 +408,39 @@ class UpgradeToOccurrent_0_35Test implements RewriteTest {
         );
     }
 
+    @Test
+    void movesThePositionOrderedEventStoresImportToTheInternalPackage() {
+        rewriteRun(
+                spec -> spec.recipe(activate("org.occurrent.UpgradeToOccurrent_0_35"))
+                        .parser(JavaParser.fromJavaVersion().dependsOn("""
+                                package org.occurrent.springboot.reactor;
+
+                                public class PositionOrderedEventStores {
+                                }
+                                """)),
+                java(
+                        """
+                        package com.example;
+
+                        import org.occurrent.springboot.reactor.PositionOrderedEventStores;
+
+                        class Foo {
+                            PositionOrderedEventStores stores;
+                        }
+                        """,
+                        """
+                        package com.example;
+
+                        import org.occurrent.springboot.reactor.internal.PositionOrderedEventStores;
+
+                        class Foo {
+                            PositionOrderedEventStores stores;
+                        }
+                        """
+                )
+        );
+    }
+
     /**
      * A caller who skipped 0.31.0 runs the 0.31 and 0.35 umbrellas in one invocation. The class sat in
      * {@code org.occurrent.springboot.mongo.common} before 0.31.0 and in {@code org.occurrent.springboot.common}

@@ -7,11 +7,63 @@ The sections that can break the build are listed under "Changes that can break t
 The compiler finds those breaks for you, but a section in that list can also describe a change that still compiles. The
 other sections compile fine and behave differently, so read them first.
 
+### Steps before the deploy, during a rolling upgrade and before a rollback
+
+Each section says who it applies to.
+
+Before the deploy:
+
+- Run `UpgradeToOccurrent_0_35` while the project still depends on 0.34.0. See [The rewrite recipe](#the-rewrite-recipe).
+- Sagas on MongoDB: run a replica set, or turn off both quarantine and keeping the events that reach an instance
+  before its start event. See
+  [Saga writes on MongoDB wait for a majority to journal them](#saga-writes-on-mongodb-wait-for-a-majority-to-journal-them).
+- Sagas on MongoDB: rename a collection that ends in `_skipped_inputs` or `_skipped_input_chunks`. See
+  [Stored saga state for a release](#stored-saga-state-for-a-release).
+- Spring Boot: remove a blank `occurrent.saga.quarantine-after`. See
+  [A quarantined saga instance can be released, and quarantine is on by default](#a-quarantined-saga-instance-can-be-released-and-quarantine-is-on-by-default).
+- Spring Boot: look for annotated handler methods your beans inherit. See
+  [A handler method the bean inherits is registered](#a-handler-method-the-bean-inherits-is-registered).
+- MongoDB event stores: repair the position counter if you copied or renamed the event collection without it. See
+  [A MongoDB event store that writes positions checks its counter at startup](#a-mongodb-event-store-that-writes-positions-checks-its-counter-at-startup).
+- DCB on MongoDB: run the position backfill if the event collection holds an event with no `position`. See
+  [the position backfill runbook](../runbooks/position-backfill.md).
+- DCB: remove whitespace around a type in a criterion. See
+  [A DCB criterion matches a type as written](#a-dcb-criterion-matches-a-type-as-written).
+
+During the upgrade:
+
+- Sagas: stop every 0.34.0 node that runs them before any 0.35.0 node starts. See
+  [Upgrading from 0.34.0 and rolling back to it](#upgrading-from-0340-and-rolling-back-to-it).
+- Push subscriptions and feeds that save an unconfirmed marker: stop every such 0.34.0 node before any 0.35.0 node
+  starts. See [Unconfirmed catch-up markers and 0.34.0 nodes](#unconfirmed-catch-up-markers-and-0340-nodes).
+- Catch-up subscriptions: a 0.34.0 node can't start from a `position:` checkpoint that a 0.35.0 node stored with
+  `;v:2;` in it. See
+  [Rolling upgrades and rolling back](#rolling-upgrades-and-rolling-back).
+- DCB on MongoDB: don't replace an event document, which the `updateEvent` of a 0.34.0 node does. See
+  [DCB reads can resume from marker versions](#dcb-reads-can-resume-from-marker-versions).
+- DCB on MongoDB: leave `spreadTypeMarkerWrites` off while a 0.34.0 node uses the store. See
+  [Appends of one type can spread over eight marker documents](#appends-of-one-type-can-spread-over-eight-marker-documents).
+- DCB: follow the rollout order if you change the type a class is written under. See
+  [A DCB append whose converter writes another type than `getCloudEventType` returns is refused](#a-dcb-append-whose-converter-writes-another-type-than-getcloudeventtype-returns-is-refused).
+
+Before a rollback to 0.34.0:
+
+- Sagas: follow the steps in [Upgrading from 0.34.0 and rolling back to it](#upgrading-from-0340-and-rolling-back-to-it)
+  and [the stored saga state for late versions](#stored-saga-state-1).
+- Push subscriptions and feeds that save an unconfirmed marker: follow the steps in
+  [Unconfirmed catch-up markers and 0.34.0 nodes](#unconfirmed-catch-up-markers-and-0340-nodes).
+- Catch-up subscriptions: look for `position:` checkpoints with `;v:2;` in them. See
+  [Rolling upgrades and rolling back](#rolling-upgrades-and-rolling-back).
+- DCB on MongoDB: turn `spreadTypeMarkerWrites` off and restart every process that appends. See
+  [Appends of one type can spread over eight marker documents](#appends-of-one-type-can-spread-over-eight-marker-documents).
+- Named reactor catch-ups: check the stored position and the handler. See
+  [A named reactor catch-up over MongoDB stores the events its reconciliation delivered](#a-named-reactor-catch-up-over-mongodb-stores-the-events-its-reconciliation-delivered).
+
 ### Changes that can break the build
 
 - [A saga applies a stream version that arrives after a higher one](#a-saga-applies-a-stream-version-that-arrives-after-a-higher-one).
-  `SagaEnvelope` gains a 14th record component and `SagaRunnerConfig` a 6th. **Breaks the build** if you use a record
-  pattern over either.
+  `SagaEnvelope` gains a 14th record component, and `SagaRunnerConfig` a 6th, a 7th and an 8th. **Breaks the build** if
+  you use a record pattern over either.
 - [A quarantined saga instance can be released, and quarantine is on by default](#a-quarantined-saga-instance-can-be-released-and-quarantine-is-on-by-default).
   `SagaFailure` gains a 6th and a 7th record component, and `SagaEnvelope` a 15th. **Breaks the build** if you use a
   record pattern over either.
@@ -35,6 +87,8 @@ other sections compile fine and behave differently, so read them first.
   and an implementation compiled against 0.34.0 throws `AbstractMethodError`.
 - [A record pattern over `NativeMongoSubscription` stops compiling](#a-record-pattern-over-nativemongosubscription-stops-compiling).
   `NativeMongoSubscription` gains a third record component. **Breaks the build** if you use a record pattern over it.
+- [A record pattern over `PositionBackfillResult` stops compiling](#a-record-pattern-over-positionbackfillresult-stops-compiling).
+  `PositionBackfillResult` gains a 4th record component. **Breaks the build** if you use a record pattern over it.
 - [A consistency token holds the criteria it was read with](#a-consistency-token-holds-the-criteria-it-was-read-with).
   `DcbConsistencyToken` becomes a class, and `DcbEventStream(List, long)` and `DcbDomainEventStream(List, long)` are
   removed. **Breaks the build** if you create a token, call one of those constructors or call `value()`, which a
@@ -44,11 +98,19 @@ other sections compile fine and behave differently, so read them first.
 - [`ComposedDefaultStartPosition` and its bean are removed](#composeddefaultstartposition-and-its-bean-are-removed).
   **Breaks the build** if you inject the `occurrentComposedDefaultStartPosition` bean, name the type, or call or
   override `occurrentCompetingDurableSubscriptionModel(..)`.
+- [Criteria with tags conflict on their tags](#criteria-with-tags-conflict-on-their-tags). The TCK enum
+  `DcbAppendConditionModel` gains `MARKERS_THEN_EVENTS`. **Breaks the build** if you `switch` exhaustively over it
+  without a `default`.
 - [`HistoryRetainingSubscriptions` is removed](#historyretainingsubscriptions-is-removed). **Breaks the build** if you
   implement it, name the type, or call `retains(..)`, `retainsEveryEvent()` or `HistoryRetainingSubscriptions.findIn(..)`.
 - [Five types the Spring Boot starters share move to an internal package](#five-types-the-spring-boot-starters-share-move-to-an-internal-package).
   **Breaks the build** if you refer to `SubscriptionAnnotations`, `PushCatchupStatusImpl`, `AsynchronousSubscribables`,
   `AppliedAppendRecordingRegistry` or `PolledCatchupSignals`, and `UpgradeToOccurrent_0_35` rewrites the references.
+- [Two RabbitMQ helpers that only the sources use move to an internal package](#two-rabbitmq-helpers-that-only-the-sources-use-move-to-an-internal-package).
+  **Breaks the build** if you import `RabbitMqDeliveryWorker` or `RabbitMqDeliveryFailureAction`, and
+  `UpgradeToOccurrent_0_35` rewrites the references.
+- [`PositionOrderedEventStores` moves to an internal package](#positionorderedeventstores-moves-to-an-internal-package).
+  **Breaks the build** if you import it, and `UpgradeToOccurrent_0_35` rewrites the references.
 - [A held event is withdrawn instead of delivered without the lease](#a-held-event-is-withdrawn-instead-of-delivered-without-the-lease).
   `AttemptNotMade` moves from the nested `org.occurrent.retry.internal.RetryExecution.AttemptNotMade` to
   `org.occurrent.retry.AttemptNotMade`. **Breaks the build** if you name the nested class.
@@ -96,7 +158,7 @@ other sections compile fine and behave differently, so read them first.
   over `TimerEntry`.
 - [A `SagaStateStore` stores an encoded saga](#a-sagastatestore-stores-an-encoded-saga). Occurrent encodes and decodes
   a saga instance with `SagaCodec`, and a store persists the `StoredSaga` it's given. `SpringMongoSagaStateStore` keeps
-  its document layout, so nothing needs migrating. Breaks the build for a `SagaStateStore` of your own and for code that
+  the fields 0.34.0 wrote as they were, so nothing needs migrating. Breaks the build for a `SagaStateStore` of your own and for code that
   reads an instance from a store directly.
 - [Saga writes on MongoDB wait for a majority to journal them](#saga-writes-on-mongodb-wait-for-a-majority-to-journal-them).
   `SpringMongoSagaStateStore` writes every saga instance at `majority` with `j: true` whatever your write concern, and
@@ -142,36 +204,10 @@ other sections compile fine and behave differently, so read them first.
   Compiles unchanged.
 - [A DCB subscription on a wrapped `CatchupThenPushSubscriptionModel` fails the startup](#a-dcb-subscription-on-a-wrapped-catchupthenpushsubscriptionmodel-fails-the-startup).
   The blocking Spring Boot starter refuses it with `UnsupportedSubscriptionFilterException`. Compiles unchanged.
-- `MongoEventStore`, `SpringMongoEventStore` and `ReactorMongoEventStore` check the counter at startup for DCB
-  stores and stream stores with positions on. They read the highest stored position and then the counter on the
-  primary, once at majority read concern and once at local read concern. They count positions stored as strings
-  by their numeric value, so `"10"` is above `"9"`.
-
-  At each read concern the stores refuse an unreadable counter or one below the highest position, including a
-  missing counter when there are positioned events. This applies even when `requireRepairedEvents` is off.
-  The local counter must also cover the value read at majority, even if all positioned events have been deleted.
-
-  A store with a valid counter at `Long.MAX_VALUE` can start, read and replay its events. If a batch needs more
-  positions than remain, the store throws `IllegalStateException` before it changes the counter or writes an event.
-
-  If you copied or renamed an event collection without its `<events>_position` collection, repair the counter offline.
-  Stop every writer and consumer of the affected store before the first repair write, including the automated run.
-  Wait for in-flight work to finish and checkpoints to be saved. Keep writers and consumers stopped through position
-  verification and consumer recovery.
-
-  Use trusted records to establish a minimum before changing the counter. It must cover the highest stored position,
-  every position a consumer recorded and every value the counter ever held. Use an event position for that minimum
-  only if your records explain it.
-
-  Confirm the counter write with a majority read-back. Verify the position of every event an update or hand edit
-  may have touched against trusted records and complete
-  [the restart checks](../runbooks/update-event-repair.md#the-restart-rule).
-
-  For each correction, record the CloudEvent ID and source and both positions. Check whether the move changes the
-  order in which the consumer applied events, even if the restored position is above its checkpoint. If state
-  depends on that order, rebuild from before the earlier position or reconcile against the corrected order without
-  repeating effects that already happened.
-  [Consumer recovery steps](../runbooks/update-event-repair.md#7-you-consumer-recovery-after-a-position-repair).
+- [A MongoDB event store that writes positions checks its counter at startup](#a-mongodb-event-store-that-writes-positions-checks-its-counter-at-startup).
+  `MongoEventStore`, `SpringMongoEventStore` and `ReactorMongoEventStore` refuse to start on an unreadable counter or
+  one below the highest stored position. If you copied or renamed an event collection without its
+  `<events>_position` collection, repair the counter before the upgrade. Compiles unchanged.
 
 ### Subscriptions and catch-up
 
@@ -208,7 +244,7 @@ other sections compile fine and behave differently, so read them first.
   before it, and the change of a register, release or unregister after that call returned. Compiles unchanged.
 - [`start(true)`, `stop()` and `shutdown()` of a blocking MongoDB model no longer call your overrides](#starttrue-stop-and-shutdown-of-a-blocking-mongodb-model-no-longer-call-your-overrides).
   An override of `resumeSubscription(String)`, `pauseSubscription(String)` or `cancelSubscription(String)` on
-  `NativeMongoSubscriptionModel` or `SpringMongoSubscriptionModel` is called only by your own code, and a stream that
+  `NativeMongoSubscriptionModel` or `SpringMongoSubscriptionModel` is no longer called by these three methods, and a stream that
   `start(true)` resumes on a `CallerRunsPolicy` executor runs on a thread of its own. Compiles unchanged.
 - [A held event is withdrawn instead of delivered without the lease](#a-held-event-is-withdrawn-instead-of-delivered-without-the-lease).
   A competing consumer over a MongoDB subscription model makes the action throw `AttemptNotMade` for an event that
@@ -221,6 +257,10 @@ other sections compile fine and behave differently, so read them first.
   `InMemorySubscriptionModel` subscription whose retries give up keeps the event until you recover it, `isRunning(id)`
   answers `false` meanwhile, and `waitUntilAllEventsProcessed` throws. **Breaks the build** if you pass an
   `ExecutorService` to the constructor.
+- [A catch-up subscription on an in-memory event store reads the store itself](#a-catch-up-subscription-on-an-in-memory-event-store-reads-the-store-itself).
+  A blocking `CatchupThenPushSubscriptionModel` built on the `InMemoryEventStore` that feeds it runs the handler on a
+  thread of its own, and `deleteAll`, `updateEvent` and the other deletes on the store throw while it has a
+  subscription. Compiles unchanged.
 - [An `InMemoryEventStore` listener gets the commits in the order they were stored](#an-inmemoryeventstore-listener-gets-the-commits-in-the-order-they-were-stored).
   A write made while another thread runs the listener, or made by the listener, returns before the listener gets its
   events, and the store logs an exception the listener throws for them. Compiles unchanged.
@@ -254,6 +294,10 @@ other sections compile fine and behave differently, so read them first.
 - [A subscription whose resume token is gone stops instead of restarting from now](#a-subscription-whose-resume-token-is-gone-stops-instead-of-restarting-from-now).
   Every subscription a catch-up subscription runs on MongoDB, which in Spring Boot is every subscription by default.
   Compiles unchanged.
+- [A resume token that MongoDB can't find reopens at its time](#a-resume-token-that-mongodb-cant-find-reopens-at-its-time).
+  When MongoDB can't find the event of a resume token, for example after the filter changed, the three MongoDB
+  subscription models open the change stream at the token's time. In 0.34.0 they retried the same token and delivered
+  nothing. Compiles unchanged.
 - [A blocking cancel doesn't wait for a subscribe whose `StartAt.dynamic` function runs](#a-blocking-cancel-doesnt-wait-for-a-subscribe-whose-startatdynamic-function-runs).
   A cancel made while the function runs returns first, and that subscribe subscribes nothing. Compiles unchanged.
 - [A blocking cancel no longer promises a rebuild](#a-blocking-cancel-no-longer-promises-a-rebuild).
@@ -287,6 +331,10 @@ other sections compile fine and behave differently, so read them first.
   On a server that sends no operation time, a `NativeMongoSubscriptionModel` or `SpringMongoSubscriptionModel`
   subscription at the present reads the change stream once to record its position, and `waitUntilStarted(..)` and
   `start(true)` throw `UnsupportedStartAtException` when that read gives none. Compiles unchanged.
+- [A subscription on a stopped MongoDB model asks for the present before subscribe returns](#a-subscription-on-a-stopped-mongodb-model-asks-for-the-present-before-subscribe-returns).
+  A `subscribe(..)` at the present on a stopped `NativeMongoSubscriptionModel` or `SpringMongoSubscriptionModel` asks
+  MongoDB for its position on the calling thread, and blocks until that attempt fails while MongoDB can't be reached.
+  Compiles unchanged.
 - [The Spring Boot starters stop restarting a subscription whose history is lost](#the-spring-boot-starters-stop-restarting-a-subscription-whose-history-is-lost).
   `occurrent.subscription.mongodb.restart-on-change-stream-history-lost` now defaults to `false`, so a subscription
   whose history MongoDB no longer has fails instead of restarting from the current time. Set it to `true` for the
@@ -311,6 +359,9 @@ other sections compile fine and behave differently, so read them first.
   A handle from `NativeMongoSubscriptionModel` or `SpringMongoSubscriptionModel` that answered `true` throws from
   `waitUntilStarted(..)` once the model refuses the subscription after a loss of history, or holds it paused after a
   restart that gets no position. In 0.34.0 it kept answering `true`. Compiles unchanged.
+- [A catch-up listener registered while its id runs joins the listeners already told](#a-catch-up-listener-registered-while-its-id-runs-joins-the-listeners-already-told).
+  A listener you pass to `listenForCatchup(id, listener)` while `id` runs is told from the next catch-up of `id`, next
+  to the listeners already told. In 0.34.0 it replaced them at once. Compiles unchanged.
 - [A blocking catch-up resume at a dynamic start uses the catch-up's answer](#a-blocking-catch-up-resume-at-a-dynamic-start-uses-the-catch-ups-answer).
   The live model resumes at the start a `StartAt.dynamic(..)` function answered the catch-up, where 0.34.0 let the live
   model ask the function for itself. Compiles unchanged.
@@ -329,12 +380,18 @@ other sections compile fine and behave differently, so read them first.
   before that, and a write to the in-memory event store and a `goLive()` wait meanwhile. An `acceptAndWait(..)` from
   the handler or event ID extractor of another blocking catch-up throws while the feed isn't live. Compiles
   unchanged.
+- [Activation calls from another blocking catch-up's callback can run after it returns](#activation-calls-from-another-blocking-catch-ups-callback-can-run-after-it-returns).
+  A `catchUp()` or `goLive()` that one blocking feed's callback makes on another feed is queued, and can run after the
+  call has returned. Compiles unchanged.
 - [A blocking feed can call its event ID extractor from several threads at once](#a-blocking-feed-can-call-its-event-id-extractor-from-several-threads-at-once).
   The `eventId` function of a `CatchupProjectionFeed` or `DomainEventFeed` must be thread-safe if several threads
   deliver to the feed, where 0.34.0 called it for one live event at a time. Compiles unchanged.
 - [A full live buffer fails a blocking catch-up push subscription](#a-full-live-buffer-fails-a-blocking-catch-up-push-subscription).
   An event written once the buffer is full fails the catch-up, where 0.34.0 refused the event and went live without
   it. Compiles unchanged.
+- [A write to a stopped blocking catch-up subscription throws](#a-write-to-a-stopped-blocking-catch-up-subscription-throws).
+  A write to the in-memory event store that reaches a subscription stopped before it went live throws after the store
+  has committed the event, unless the model reads from that same store. Compiles unchanged.
 - [A blocking catch-up stopped while it delivers what it held ends there](#a-blocking-catch-up-stopped-while-it-delivers-what-it-held-ends-there).
   A stop that comes after the last replayed event writes no marker, where 0.34.0 still wrote it or still went live.
   Compiles unchanged.
@@ -354,6 +411,9 @@ other sections compile fine and behave differently, so read them first.
   **Breaks the build** if you implement the interface yourself.
 - [A failure after the write doesn't run the command again](#a-failure-after-the-write-doesnt-run-the-command-again). A
   handler of a synchronous subscription that fails now makes `execute` throw, where a retry could run the command again.
+- [A handler failure in a joined transaction doesn't stop the other handlers](#a-handler-failure-in-a-joined-transaction-doesnt-stop-the-other-handlers).
+  When `execute` joins a transaction of yours, every synchronous handler gets the events also after one of them threw.
+  In 0.34.0 the handlers behind the failing one never got them. Compiles unchanged.
 - [A blocking `PushObserver` is told `DELIVERED` when a handler throws a checked exception](#a-blocking-pushobserver-is-told-delivered-when-a-handler-throws-a-checked-exception).
   A `PushObserver` that 0.34.0 told nothing for a handler's undeclared checked exception is told `DELIVERED`.
   Compiles unchanged.
@@ -439,6 +499,9 @@ other sections compile fine and behave differently, so read them first.
 - [Two RabbitMQ helpers that only the sources use move to an internal package](#two-rabbitmq-helpers-that-only-the-sources-use-move-to-an-internal-package).
   `RabbitMqDeliveryWorker` and `RabbitMqDeliveryFailureAction` move to `org.occurrent.broker.rabbitmq.blocking.internal`,
   and `UpgradeToOccurrent_0_35` rewrites the references. **Breaks the build** if you import either.
+- [`PositionOrderedEventStores` moves to an internal package](#positionorderedeventstores-moves-to-an-internal-package).
+  It moves to `org.occurrent.springboot.reactor.internal`, and `UpgradeToOccurrent_0_35` rewrites the references.
+  **Breaks the build** if you import it.
 - [A quarantined saga instance can be released, and quarantine is on by default](#a-quarantined-saga-instance-can-be-released-and-quarantine-is-on-by-default).
   `occurrent.saga.quarantine-after` defaults to 5 minutes, so a `@Saga` quarantines unless you set
   `occurrent.saga.quarantine-enabled=false`. A blank value fails startup and names `quarantine-enabled=false`. The
@@ -469,6 +532,10 @@ other sections compile fine and behave differently, so read them first.
 
 #### RabbitMQ
 
+- [A RabbitMQ source keeps the order of a queue and retries failed deliveries locally](#a-rabbitmq-source-keeps-the-order-of-a-queue-and-retries-failed-deliveries-locally).
+  At a `prefetchCount` above 1, the events behind a failed one wait until it's acknowledged, where 0.34.0 applied them
+  first. Keep `localRetryWindow` below the broker's `consumer_timeout`, and `stopAtDeliveryCount` below the queue's
+  delivery limit. Compiles unchanged.
 - [Wrapped RabbitMQ connections with automatic recovery](#wrapped-rabbitmq-connections-with-automatic-recovery).
   For automatic recovery, pass the Java client's own `AutorecoveringConnection` directly to either source builder.
   Both builders throw `IllegalArgumentException` if a wrapped connection or its channel implements `Recoverable`.
@@ -507,6 +574,10 @@ other sections compile fine and behave differently, so read them first.
   `SpringMongoSnapshotStore`, `ReactiveSpringMongoSnapshotStore` and `PositionBackfill` retry a transient failure by
   default, where 0.34.0 failed on the first one. Compiles unchanged.
 
+- [A record pattern over `PositionBackfillResult` stops compiling](#a-record-pattern-over-positionbackfillresult-stops-compiling).
+  `PositionBackfillResult` gains the component `streamsReordered`. **Breaks the build** if you use a record pattern
+  over it.
+
 ### CloudEvent type mapping
 
 - [A simple `ReflectionCloudEventTypeMapper` refuses a class it can't map back](#a-simple-reflectioncloudeventtypemapper-refuses-a-class-it-cant-map-back).
@@ -541,11 +612,17 @@ the dependency is 0.35.0 no type has that name, so they change nothing.
 - `org.occurrent.MoveRabbitMqInternalTypes_0_35` changes each reference to `RabbitMqDeliveryWorker` and
   `RabbitMqDeliveryFailureAction` to the package `org.occurrent.broker.rabbitmq.blocking.internal`. See
   [Two RabbitMQ helpers that only the sources use move to an internal package](#two-rabbitmq-helpers-that-only-the-sources-use-move-to-an-internal-package).
+- `UpgradeToOccurrent_0_35` itself changes each reference to `PositionOrderedEventStores` to the package
+  `org.occurrent.springboot.reactor.internal`. See
+  [`PositionOrderedEventStores` moves to an internal package](#positionorderedeventstores-moves-to-an-internal-package).
 - No recipe rewrites a `DcbConsistencyToken` or the streams that create one. See
   [A consistency token holds the criteria it was read with](#a-consistency-token-holds-the-criteria-it-was-read-with).
-- No recipe rewrites a record pattern over `SagaFailure` or `SagaEnvelope`, and none changes
-  how quarantine is configured. See
+- No recipe rewrites a record pattern over `SagaEnvelope`, `SagaEnvelope.TimerEntry`, `SagaFailure` or
+  `SagaRunnerConfig`, for the reason in [this section](#why-there-is-no-recipe-1), and none changes how quarantine is
+  configured. See
   [A quarantined saga instance can be released, and quarantine is on by default](#a-quarantined-saga-instance-can-be-released-and-quarantine-is-on-by-default).
+- No recipe rewrites a record pattern over `PositionBackfillResult`. See
+  [A record pattern over `PositionBackfillResult` stops compiling](#a-record-pattern-over-positionbackfillresult-stops-compiling).
 - No recipe ports a `SagaStateStore` of your own, or adds the components the removed `SagaEnvelope` and `SagaFailure`
   constructors filled in. See [A `SagaStateStore` stores an encoded saga](#a-sagastatestore-stores-an-encoded-saga)
   and
@@ -795,7 +872,8 @@ When two nodes record a first position at the same moment, what happens depends 
 | A newer version than this node's | The call writes nothing, and `subscribe` throws `CheckpointWriteConditionNotFulfilledException`, since the node that stored that version holds a newer lease. Under `CompetingConsumerSubscriptionModel`, `subscribe` returns instead, and the subscription waits until this node gets the lease, unless the wrapped model still holds the subscription because cancelling it there failed. `subscribe` then throws the refusal, with the failed cancel added to it. 0.34.0 handled this like any other lost race, without looking at the version. |
 | The position this node read, with the same version, an older one or none | This node's version is stored with it, and the subscription starts from it. |
 | Another operation time on the MongoDB storages, with the same version, an older one or none | The earlier of the two positions is stored with this node's version, and the subscription starts from it. |
-| Any other checkpoint, with the same version, an older one or none | The call writes nothing, and `subscribe` throws `StartPositionAlreadyPinnedException`, as in 0.34.0. On the Redis and in-memory storages this is every other stored checkpoint. On the MongoDB storages it is one stored for a delivered event, a generic checkpoint, and a legacy one stored under `subscriptionPosition`. |
+| A resume token or generic checkpoint on the MongoDB storages whose delivery started later than this node's position, with the same version, an older one or none | This node's position is stored over it with this node's version, and the subscription starts from it. See [the section on where a delivery started](#a-first-position-race-compares-a-resume-token-by-where-its-delivery-started). |
+| Any other checkpoint, with the same version, an older one or none | The call writes nothing, and `subscribe` throws `StartPositionAlreadyPinnedException`, as in 0.34.0. On the Redis and in-memory storages this is every other stored checkpoint. On the MongoDB storages it is a resume token or generic checkpoint whose delivery started no later than this node's position or that is stored without a `lineageOrigin`, and a legacy one stored under `subscriptionPosition`. |
 
 When the MongoDB subscription models decide the start position after `subscribe` has returned,
 `CheckpointWriteConditionNotFulfilledException` is logged at `ERROR` there and not retried. Under
@@ -1049,7 +1127,9 @@ handed the subscription to the executor, so a slow filter stage, a slow `asStrin
 `CallerRunsPolicy` had the same effect.
 
 From 0.35.0 the model resumes, pauses and cancels these subscriptions itself, so your override is called only when your
-own code calls it. `subscribe`, `resumeSubscription(..)` and `start(true)` hand the subscription to the executor after
+own code or a model that wraps the MongoDB model calls it. A blocking catch-up's `start(true)`, for example, calls
+`resumeSubscription(String)` on the model it wraps, as
+[its section](#a-blocking-catch-ups-starttrue-starts-the-wrapped-model-with-startfalse) describes. `subscribe`, `resumeSubscription(..)` and `start(true)` hand the subscription to the executor after
 the model releases its monitor, and `subscribe` applies the filter and checks the start position before it takes the
 monitor. `resumeSubscription(String)` and `resumeSubscription(String, StartAt)` are no longer `synchronized`, and take
 the monitor themselves while they resume. `start(true)` hands each resumed subscription to the executor from a thread of
@@ -1252,8 +1332,10 @@ Delivery stays at-least-once in these cases:
   also when its lease expired meanwhile.
 * A MongoDB clock that runs ahead of the node's can make `hasLock` answer `true` after another node took the lease, as
   the `CompetingConsumerStrategy.hasLock` javadoc describes.
-* An action still running when the lease is given up runs on, since the pause of a MongoDB subscription waits at most a
-  second for it. See [#1513](https://github.com/johanhaleby/occurrent/issues/1513).
+* An action still running when the node loses its lease runs on. A pause or a stop keeps the lease until the action has
+  ended, as
+  [A competing consumer keeps its lease until its delivery has ended](#a-competing-consumer-keeps-its-lease-until-its-delivery-has-ended)
+  describes, with the cases where it doesn't.
 * A catch-up replay that loses the lease while it reads history is held by the pause at once, and runs again once the
   node gets the lease back. It delivers again the events that the checkpoint it starts from doesn't cover, up to 999
   with the Spring Boot starter, which stores a position every 1,000 events. As after a restart, it can deliver more
@@ -1387,10 +1469,9 @@ queueing events nobody handled, and `waitUntilAllEventsProcessed` returned norma
   handler's or matcher's failure as the cause. It also throws when such a subscription is cancelled before its events
   are handled. A timeout message names the busy subscriptions, followed by `(retrying after ...)` and the latest failure
   when a retry is under way.
-* The filter's matcher still runs inside `accept(..)`, and a subscription keeps only the events it matches. When the
-  matcher throws there, the exception no longer comes out of `accept(..)` as in 0.34.0. The subscription keeps the
-  event, its own thread calls the matcher again under the retry strategy, and a matcher that keeps throwing holds the
-  event at `MATCHING`.
+* Each subscription calls its filter's matcher on its own thread, and `accept(..)` calls no matcher. When the matcher
+  throws, the exception no longer comes out of `accept(..)` as in 0.34.0. The subscription calls the matcher again under
+  the retry strategy, and a matcher that keeps throwing holds the event at `MATCHING`.
 * Each subscription runs on a platform thread of its own, which isn't a daemon thread, the same as the cached pool in
   0.34.0. `shutdown()` waits up to 5 seconds for those threads and then interrupts the ones still running.
 * A held subscription keeps every event admitted behind it in memory until it's recovered or cancelled. An event its
@@ -1497,8 +1578,8 @@ A saga declared with `@Saga` always uses the default, since there is no annotati
 An event further behind than the window that did not fail in the saga is lost in the way it was lost before 0.35.0, and
 the warning says which stream it came from. That is the precondition for exactly-once. The feed keeps a stream's order to
 within the window per event type, or the event failed in the saga. Feeds that can reorder deeper than 256 versions are a
-listener that delivers from several threads, a Kafka topic whose partition count was raised after events were produced,
-and a RabbitMQ `prefetchCount` larger than the window. A larger window keeps more numbers in every instance. Raising the window later does not bring back what an
+listener that delivers from several threads, and a Kafka topic whose partition count was raised after events were
+produced. A larger window keeps more numbers in every instance. Raising the window later does not bring back what an
 instance has already forgotten, because the `horizon` keeps every version at or below it skipped. The larger window
 applies to the versions that arrive after the change.
 
@@ -1610,14 +1691,16 @@ dropped as an old document.
 ### A record pattern over `SagaEnvelope` or `SagaRunnerConfig` stops compiling
 
 A record pattern has to name every component of the canonical constructor. `SagaEnvelope` gains `streamMarks` as its
-14th component and `SagaRunnerConfig` gains `reorderWindow` as its 6th:
+14th component, and `SagaRunnerConfig` gains `reorderWindow`, `keepEventsBeforeTheStart` and `historyWithoutEffects` as
+its 6th, 7th and 8th:
 
 ```java
 // Before, stops compiling
 case SagaRunnerConfig(var pollInterval, var batchLimit, var maxCas, var detection, var quarantineAfter) -> ...
 
 // After
-case SagaRunnerConfig(var pollInterval, var batchLimit, var maxCas, var detection, var quarantineAfter, var reorderWindow) -> ...
+case SagaRunnerConfig(var pollInterval, var batchLimit, var maxCas, var detection, var quarantineAfter,
+                      var reorderWindow, var keepEventsBeforeTheStart, var historyWithoutEffects) -> ...
 ```
 
 The same applies to `SagaEnvelope`, which needs a `var streamMarks` after its `failure` binding and a
@@ -1625,7 +1708,8 @@ The same applies to `SagaEnvelope`, which needs a `var streamMarks` after its `f
 `SagaEnvelope.StreamMarks` and `SagaEnvelope.TypeMark` with the rest of the instance, so a `SagaStateStore` needs
 nothing for them.
 
-The five-argument `SagaRunnerConfig` constructor stays and fills in a window of 256. The 13-argument `SagaEnvelope`
+The five-argument `SagaRunnerConfig` constructor stays. It fills in a window of 256, `true` for
+`keepEventsBeforeTheStart` and `false` for `historyWithoutEffects`. The 13-argument `SagaEnvelope`
 constructor is removed, as
 [The shorter `SagaEnvelope` and `SagaFailure` constructors are removed](#the-shorter-sagaenvelope-and-sagafailure-constructors-are-removed)
 describes. `SagaExecutionSupport.EventMeta` gains an `eventType` component too, and it lives in an `internal` package.
@@ -1646,8 +1730,9 @@ is in [ADR 157](../architecture/decisions/0157-a-sagas-quarantine-budget-runs-pe
 
 ### Who is affected
 
-A saga with quarantine turned on through `SagaRunnerConfig.withQuarantineAfter(Duration)`, and a saga you turn it on for
-while some of its events are failing. An event that failed while quarantine was off keeps the instant it first failed.
+Every saga that quarantines, which
+[0.35.0 does by default](#a-quarantined-saga-instance-can-be-released-and-quarantine-is-on-by-default), and a saga you
+turn quarantine on for while some of its events are failing. An event that failed while quarantine was off keeps the instant it first failed.
 
 ### What changes
 
@@ -1937,7 +2022,7 @@ fields `compareAndSaveWithoutState` sets taken from `saga`, and `true` when no i
 stored at another version than `expectedVersion`. It may read the database for that, and it doesn't decode the stored
 state, since a release calls it after a read of the instance failed to decode, and a throw there would leave the
 instance releasing with nothing counted. A store with no size limit returns `true` from both, as the in-memory store
-does. None of the methods has a default.
+does. Only `findSkippedInputKeys` and `findSkippedInput` have a default.
 
 A store that keeps the `StoredSaga` it's given as it is keeps the quarantine id and the skip count with it. A store
 that maps each field to a column of its own has to persist both, or reading an instance it quarantined throws an
@@ -2394,8 +2479,10 @@ For a flow saga, pass the application's `CloudEventConverter` instead of `null`.
 
 ### Stored saga state
 
-`SpringMongoSagaStateStore` writes the same document as before, with the same field names, value types and field
-order, so there's nothing to migrate. A store of your own that holds data in a layout of its own has to read that data
+`SpringMongoSagaStateStore` writes the fields 0.34.0 wrote with the same names, value types and order, so there's
+nothing to migrate. The fields and statuses 0.35.0 adds are in
+[the stored saga state for late versions](#stored-saga-state-1) and
+[the stored saga state for a release](#stored-saga-state-for-a-release). A store of your own that holds data in a layout of its own has to read that data
 into the fields `SagaCodec` expects, or migrate it.
 
 ### Why there is no recipe
@@ -2699,8 +2786,8 @@ Two log lines of the delivery failure policy have new text, and a search or an a
 
 | Before | From 0.35.0 |
 |---|---|
-| `Parked delivery tag {} to exchange "{}" routing key "{}" and acknowledged the original; nothing consumed it.` | `Parked a copy of delivery tag {} to exchange "{}" routing key "{}" and sent the acknowledgement for the original.` |
-| `Redelivered delivery tag {} with requeue; nothing consumed it.` | `Sent a negative acknowledgement with requeue for delivery tag {} after it failed.` |
+| `Parked delivery tag {} to exchange "{}" routing key "{}" and acknowledged the original; nothing consumed it.` | `Parked a copy of delivery tag {} to exchange "{}" routing key "{}" and handed the acknowledgement for the original to the client, which drops it if a connection recovery replaced the delivery's channel.` |
+| `Redelivered delivery tag {} with requeue; nothing consumed it.` | `Handed a negative acknowledgement with requeue for delivery tag {} to the client after it failed. The client drops it if a connection recovery replaced the delivery's channel.` |
 
 Both are still logged at `warn`. After a recovery the client ignores an acknowledgement for a tag from before it, so the
 old text said more than the source knew.
@@ -2768,13 +2855,13 @@ describes.
 
 What is new:
 
-- `read(criteria, DcbReadOptions.withVersions())` reports `DcbEventStream.markerVersions()`, the epoch and version of
+- `read(criteria, DcbReadOptions.fromBeginning().withVersions())` reports `DcbEventStream.markerVersions()`, the epoch and version of
   each marker of the criteria, read at the same point in time as the events. It reports them only for a full forward
   read, with no limit, skip or position bound, and criteria other than `MatchAll`.
 - A conditional append with a consistency token reports the same in `DcbAppendResult.markerVersions()`.
 - `read(criteria, DcbReadOptions.afterVersions(saved))` returns the matching events appended after `saved`, including
-  one that committed late below a position an earlier read saw. A failover can make it miss an event, as [What else a
-  token holds on MongoDB](#what-else-a-token-holds-on-mongodb) says. When the store can't compare `saved` with its own
+  one that committed late below a position an earlier read saw. A failover can make it miss an event.
+  When the store can't compare `saved` with its own
   markers, for example after they were pruned, it throws `DcbSnapshotInvalidException`, and you read the boundary in
   full. The versions hold the criteria they were read with, and a read on other criteria throws the same exception.
   Criteria are the same when they hold the same alternatives in any order, the rule a consistency token uses, so
@@ -3045,8 +3132,8 @@ describes it.
 
 - A conditional append on criteria with tags is still refused when an event that matches them committed after the
   read. On a replica set and through a mongos the check reads the events as they are when the append runs, so an event deleted by then, or
-  changed so that it no longer matches, may not fail it. A read can also miss such an event and let the append through,
-  as [What else a token holds on MongoDB](#what-else-a-token-holds-on-mongodb) says.
+  changed so that it no longer matches, may not fail it. After a failover a read can also miss such an
+  event and let the append through.
 - Every append still increments a marker for each type and each tag of its events, so by default two appends of one
   type still can't commit at the same time on MongoDB, whatever their tags.
   [Appends of one type can spread over eight marker documents](#appends-of-one-type-can-spread-over-eight-marker-documents)
@@ -3144,6 +3231,39 @@ beyond the first of each type stay in the store, and 0.34.0 doesn't use them.
 - **A `DcbEventStore` of your own that reports marker versions.** The TCK expects the keys
   `DcbMarkerVersionsSupport.queryMarkerKeys` gives, which are eight per type for a criteria item without tags, with an
   absent entry for each document that doesn't exist.
+
+## A MongoDB event store that writes positions checks its counter at startup
+
+`MongoEventStore`, `SpringMongoEventStore` and `ReactorMongoEventStore` check the counter at startup for DCB
+stores and stream stores with positions on. They read the highest stored position and then the counter on the
+primary, once at majority read concern and once at local read concern. They count positions stored as strings
+by their numeric value, so `"10"` is above `"9"`.
+
+At each read concern the stores refuse an unreadable counter or one below the highest position, including a
+missing counter when there are positioned events. This applies even when `requireRepairedEvents` is off.
+The local counter must also cover the value read at majority, even if all positioned events have been deleted.
+
+A store with a valid counter at `Long.MAX_VALUE` can start, read and replay its events. If a batch needs more
+positions than remain, the store throws `IllegalStateException` before it changes the counter or writes an event.
+
+If you copied or renamed an event collection without its `<events>_position` collection, repair the counter offline.
+Stop every writer and consumer of the affected store before the first repair write, including the automated run.
+Wait for in-flight work to finish and checkpoints to be saved. Keep writers and consumers stopped through position
+verification and consumer recovery.
+
+Use trusted records to establish a minimum before changing the counter. It must cover the highest stored position,
+every position a consumer recorded and every value the counter ever held. Use an event position for that minimum
+only if your records explain it.
+
+Confirm the counter write with a majority read-back. Verify the position of every event an update or hand edit
+may have touched against trusted records and complete
+[the restart checks](../runbooks/update-event-repair.md#the-restart-rule).
+
+For each correction, record the CloudEvent ID and source and both positions. Check whether the move changes the
+order in which the consumer applied events, even if the restored position is above its checkpoint. If state
+depends on that order, rebuild from before the earlier position or reconcile against the corrected order without
+repeating effects that already happened.
+[Consumer recovery steps](../runbooks/update-event-repair.md#7-you-consumer-recovery-after-a-position-repair).
 
 ## The default transaction executors retry on a MongoDB error label
 
@@ -4958,7 +5078,7 @@ code stops compiling.
 
 ### What to do
 
-Remove the reference. Nothing replaces it. Code that asked `isDefaultKnownLiveOnlyFor(..)` whether a projection never
+Remove the reference. Nothing replaces it, so there is no OpenRewrite recipe for this. Code that asked `isDefaultKnownLiveOnlyFor(..)` whether a projection never
 replays should treat a projection with no `startAt` as one that can replay.
 
 ## `HistoryRetainingSubscriptions` is removed
@@ -5215,9 +5335,12 @@ handled.
 
 In 0.34.0 `listenForCatchup(id, listener)` on a replay-aware subscription model replaced any listener already
 registered for `id`, at once. Now a listener registered while `id` runs waits until the next catch-up of `id` starts,
-and from then on it's told as well as the listeners already told. That keeps a saga run refused with
-`DuplicateSubscriptionIdException` from taking the catch-ups of the saga already running, which would then dispatch no
-commands for live events, or dispatch them for its history. See [#2124](https://github.com/johanhaleby/occurrent/issues/2124).
+and from then on it's told as well as the listeners already told.
+
+In 0.34.0 the listener of a second subscribe that was refused with `DuplicateSubscriptionIdException` had already
+replaced the one of the subscription that runs. When the running subscription belonged to a projection that records its
+applied appends and was still replaying, the projection never heard that its history had been read. It then recorded no
+append, so `waitUntilApplied` timed out for each of them. See [#2124](https://github.com/johanhaleby/occurrent/issues/2124).
 
 ### Who is affected
 
@@ -6224,7 +6347,9 @@ replay. A write to the in-memory event store that reaches a `CatchupThenPushSubs
 writing thread until the catch-up has gone live, stopped or failed, so the catch-up goes live however fast events are
 written. Don't write to the event store while holding a lock that the handler takes, since the write and the handler
 then wait for each other. A handler that waits for another thread's write to the event store, such as a write it
-submits to an executor and then waits on, waits forever the same way.
+submits to an executor and then waits on, waits forever the same way. A write never waits like this when the model reads
+from that same in-memory event store, since
+[the subscription then reads the store itself](#a-catch-up-subscription-on-an-in-memory-event-store-reads-the-store-itself).
 `isReadyForLiveDelivery(..)` on the model or the feed answers `false` for that time too, so a RabbitMQ or Kafka source
 wired with `readinessSource(..)` stays paused until the catch-up holds nothing.
 A projection that calls `acceptAndWait(..)` on its own feed while it applies an event gets an `IllegalStateException`
@@ -6255,7 +6380,9 @@ event store, holds up to `maxBufferedEvents` live events until its catch-up has 
 In 0.34.0 an event written once that buffer was full was refused to the writer, the catch-up went on and wrote its
 marker, and the subscription never got the event. The catch-up now fails instead, writes no marker, and the
 subscription refuses every later event. A `PushObserver` is told `REFUSED` for the event that found the buffer full,
-where 0.34.0 told it `NOT_DELIVERABLE`.
+where 0.34.0 told it `NOT_DELIVERABLE`. None of this applies when the model reads from that same in-memory event store,
+since [the subscription then reads the store itself](#a-catch-up-subscription-on-an-in-memory-event-store-reads-the-store-itself)
+and holds no live events.
 
 The write that found the buffer full, and every later write to the in-memory event store of an event the subscription
 would receive, throws once the store has committed the event. Don't retry those writes. The live events the
@@ -6400,6 +6527,23 @@ Answer `hasLock` from memory without waiting, as the MongoDB lease strategies do
 and the health response wait as long as `hasLock` does.
 
 The code compiles unchanged, there is no OpenRewrite recipe, and nothing stored changes.
+
+## A record pattern over `PositionBackfillResult` stops compiling
+
+`PositionBackfillResult`, which `PositionBackfill.run()` returns, gains `streamsReordered` as its 4th component. It is
+the number of streams whose positions the backfill has put back in stream version order, as
+[the runbook](../runbooks/position-backfill.md) describes.
+
+```java
+// Before, stops compiling
+case PositionBackfillResult(var eventsPositioned, var seededCounterTo, var completed) -> ...
+
+// After
+case PositionBackfillResult(var eventsPositioned, var seededCounterTo, var completed, var streamsReordered) -> ...
+```
+
+Add the 4th binding by hand, in an `instanceof` pattern too. There is no OpenRewrite recipe for this. The three-argument
+constructor still compiles and sets `streamsReordered` to 0.
 
 ## The snapshot stores and PositionBackfill retry a failing MongoDB call
 
@@ -6816,8 +6960,9 @@ With `declareTopology(false)` on a RabbitMQ source, the source doesn't create th
 them before the source is built. `build()` checks that the queue exists with a passive declare, which creates nothing,
 and throws a `RabbitMqSourceException` when it doesn't. In 0.34.0 `build()` returned. The default retry strategy
 doesn't retry that failure, so create the queue first, or pass a `retryStrategy(..)` that retries it. The user the
-`Connection` was opened with needs whatever permission RabbitMQ asks for a passive declare of the queue. I haven't
-checked which permission RabbitMQ 4.3.1 asks for.
+`Connection` was opened with needs no permission for the passive declare on RabbitMQ 4.2.5 and earlier. RabbitMQ 4.2.6
+and 4.3.0 ask for the configure permission on the queue. RabbitMQ 4.2.7 and 4.3.1, and the versions after them, accept
+any of configure, write and read, and the source needs read anyway to consume.
 
 The code compiles unchanged, and there is no OpenRewrite recipe, since the call goes in your feeder. See
 [ADR 189](../architecture/decisions/0189-a-blocking-catch-up-replays-only-once-its-live-feed-is-in-place.md).
@@ -7182,7 +7327,7 @@ Java and moves explicit type arguments to the `from` call. It doesn't change a r
 call that already compiles against the 0.35.0 constructor is left as it is. See
 [ADR 188](../architecture/decisions/0188-a-deciders-read-boundary-names-event-classes-and-the-application-service-resolves-them.md).
 
-### A RabbitMQ source keeps the order of a queue and retries failed deliveries locally
+## A RabbitMQ source keeps the order of a queue and retries failed deliveries locally
 
 Both RabbitMQ sources hand no later delivery from a queue to the model or the feed while an earlier one is held unacknowledged, at any `prefetchCount`. In 0.34.0 a source with a `prefetchCount` above 1 applied the later events while a failed one went back to the queue, so they could be applied before it. In 0.35.0 they wait, unmapped, until the held delivery is acknowledged, and are then handled in the order the broker sent them. At the default `prefetchCount` of 1 the order was already kept.
 
@@ -7216,7 +7361,7 @@ With the client's automatic connection recovery, which is on by default, the sou
 
 Use `DeliveryFailurePolicy.PARK` if you want to send a failed delivery to a separate destination and keep consuming. When the parking exchange routes to several queues, a park that RabbitMQ refuses with a nack can still put a copy in some of them, and each new attempt can add one more.
 
-### `PositionOrderedEventStores` moves to an internal package
+## `PositionOrderedEventStores` moves to an internal package
 
 `PositionOrderedEventStores` moves to `org.occurrent.springboot.reactor.internal`. Applications using the reactor Spring Boot starter need no changes.
 

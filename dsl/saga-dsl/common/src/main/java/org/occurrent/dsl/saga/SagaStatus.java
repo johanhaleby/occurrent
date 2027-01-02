@@ -44,8 +44,8 @@ public enum SagaStatus {
      * it, so what waits for a live event that fails is up to the listener that pushed it, and a broker source is such a
      * listener. For a record the saga fails on with a {@link RuntimeException} or an {@link AssertionError}, the Kafka
      * source holds back at most that record's partition, and none once the record is parked. The RabbitMQ source holds
-     * nothing back itself once it has requeued or parked the message, so what the broker sends it next is the broker's
-     * choice. Anything else the saga rethrows stops either source, which is any other {@link Error} and a checked
+     * back every later message of its queue until the record is handled or parked, or until it gives the message and
+     * those behind it back to the queue. Anything else the saga rethrows stops either source, which is any other {@link Error} and a checked
      * exception, since a saga written in Kotlin can throw one.
      * <p>
      * A failure during a catch-up can stop a source too. When the saga runs on a

@@ -194,10 +194,10 @@ import static java.util.Objects.requireNonNull;
  * 10 seconds while it runs. {@link #shutdown()} waits at most 5 seconds for those deliveries, with a MongoDB lease
  * strategy still refreshing the leases, and the lease of a subscription still delivering after that is not given up, so it expires after the lease
  * time. This needs a wrapped model that can tell when its deliveries have ended. The MongoDB subscription models can,
- * also wrapped in a durable model or in a catch-up model that has handed over to them. With any other wrapped model, and
- * while a catch-up model replays, hands over, repositions or holds a parked replay for the subscription, a pause or stop
- * gives the lease up once the pause or stop of the wrapped model has returned, and a {@code shutdown()} once the
- * wrapped model's {@code shutdown()} has returned, as before, so a slow action there can still run on two nodes at once.
+ * also wrapped in a durable model or in a catch-up model. A catch-up model can also tell for the events it replays, the
+ * save of its checkpoint included. With any other wrapped model a pause or stop gives the lease up once the pause or
+ * stop of the wrapped model has returned, and a {@code shutdown()} once the wrapped model's {@code shutdown()} has
+ * returned, so a slow action there can still run on two nodes at once.
  * <br>
  * <br>
  * While this model is started, a competing subscription that is neither cancelled nor paused by the user is registered
