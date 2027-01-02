@@ -54,6 +54,9 @@ final class ControllableLiveModel implements CheckpointAwareSubscriptionModel, R
     // Runs at the start of pauseSubscription(id), before the model's monitor is taken, so a test can see the pause reach the live model
     volatile Consumer<String> beforePause = id -> {
     };
+    // Runs at the start of cancelSubscription(id), before the model's monitor is taken, so a test can hold a cancel in the live model
+    volatile Consumer<String> beforeCancel = id -> {
+    };
     // Runs at the start of subscribe(id, ..), before the model's monitor is taken, so a test can hold a handover in the live model
     volatile Consumer<String> beforeSubscribe = id -> {
     };
@@ -204,7 +207,12 @@ final class ControllableLiveModel implements CheckpointAwareSubscriptionModel, R
     }
 
     @Override
-    public synchronized void cancelSubscription(String subscriptionId) {
+    public void cancelSubscription(String subscriptionId) {
+        beforeCancel.accept(subscriptionId);
+        cancelHoldingTheMonitor(subscriptionId);
+    }
+
+    private synchronized void cancelHoldingTheMonitor(String subscriptionId) {
         subscriptions.remove(subscriptionId);
     }
 
