@@ -35,11 +35,14 @@ import org.occurrent.subscription.internal.CatchupCheckpoints;
 import org.occurrent.subscription.internal.CheckpointCandidate;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
 import reactor.test.StepVerifier;
 
 import java.net.URI;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 import java.util.TreeMap;
@@ -52,6 +55,7 @@ import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.LongStream;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -659,6 +663,140 @@ class PositionCatchupPipelineTest {
         assertThat(live.opensAt).as("one open after each replay, each at a token read for that replay").hasSize(4).doesNotHaveDuplicates();
     }
 
+    // 20,000 nested window reads don't fit on the stack of a scheduler thread. Reactor signals no StackOverflowError, so
+    // a replay that nests them stops without an error, and only the timeout ends this test.
+    @Test
+    @Timeout(120)
+    void a_replay_of_more_windows_than_a_stack_could_nest_delivers_every_event_and_goes_live() {
+        FakeReader reader = FakeReader.withEventsInRange(1, 20_000).head(20_000).windowsPublishedOn(Schedulers.parallel());
+        FakeLiveSource live = new FakeLiveSource(events("live-1"));
+        PositionCatchupPipeline pipeline = new PositionCatchupPipeline(reader, 1, 1000);
+
+        StepVerifier.create(pipeline.catchup(live, LIVE_FILTER, DELIVER_EVERYTHING, GlobalCheckpoint.of(0)).map(CloudEvent::getId))
+                .expectNextSequence(idsInRangeList(1, 20_000))
+                .expectNext("live-1")
+                .expectComplete()
+                .verify(Duration.ofSeconds(60));
+    }
+
+    // The reconciliation reads its windows after a history read of none
+    @Test
+    @Timeout(120)
+    void a_reconciliation_of_more_windows_than_a_stack_could_nest_delivers_every_event_and_goes_live() {
+        FakeReader reader = FakeReader.withEventsInRange(1, 20_000).headSupplier(headsOf(0, 20_000)).windowsPublishedOn(Schedulers.parallel());
+        FakeLiveSource live = new FakeLiveSource(events("live-1"));
+        PositionCatchupPipeline pipeline = new PositionCatchupPipeline(reader, 1, 1000);
+
+        StepVerifier.create(pipeline.catchup(live, LIVE_FILTER, DELIVER_EVERYTHING, GlobalCheckpoint.of(0)).map(CloudEvent::getId))
+                .expectNextSequence(idsInRangeList(1, 20_000))
+                .expectNext("live-1")
+                .expectComplete()
+                .verify(Duration.ofSeconds(60));
+    }
+
+    // Counts stack frames instead of measuring time, so a slow machine can't fail it
+    @Test
+    void an_event_of_a_late_window_passes_through_no_more_subscribers_than_an_event_of_an_early_one() {
+        FakeReader reader = FakeReader.withEventsInRange(1, 2000).head(2000).windowsPublishedOn(Schedulers.parallel());
+        PositionCatchupPipeline pipeline = new PositionCatchupPipeline(reader, 1, 1000);
+
+        List<Long> stackDepths = pipeline.catchup(new FakeLiveSource(List.of()), LIVE_FILTER, DELIVER_EVERYTHING, GlobalCheckpoint.of(0))
+                .map(__ -> StackWalker.getInstance().walk(Stream::count))
+                .collectList()
+                .block(Duration.ofSeconds(60));
+
+        assertThat(stackDepths).hasSize(2000);
+        assertThat(stackDepths.get(1999)).isEqualTo(stackDepths.get(9));
+    }
+
+    @Test
+    void a_window_is_read_only_once_every_event_of_the_window_before_it_has_been_taken() {
+        FakeReader reader = FakeReader.withEventsInRange(1, 6).head(6);
+        PositionCatchupPipeline pipeline = new PositionCatchupPipeline(reader, 2, 1000);
+
+        StepVerifier.create(pipeline.catchup(new RecordingLiveSource(), LIVE_FILTER, DELIVER_EVERYTHING, GlobalCheckpoint.of(0)).map(CloudEvent::getId), 0)
+                .thenRequest(1)
+                .expectNext("e1")
+                .then(() -> assertThat(reader.windowsRead).containsExactly("(0, 2]"))
+                .thenRequest(2)
+                .expectNext("e2", "e3")
+                .then(() -> assertThat(reader.windowsRead).containsExactly("(0, 2]", "(2, 4]"))
+                .thenRequest(1)
+                .expectNext("e4")
+                .then(() -> assertThat(reader.windowsRead).containsExactly("(0, 2]", "(2, 4]", "(4, 6]"))
+                .thenRequest(Long.MAX_VALUE)
+                .expectNext("e5", "e6")
+                .verifyComplete();
+    }
+
+    @Test
+    void no_window_is_read_after_the_replay_is_cancelled() {
+        FakeReader reader = FakeReader.withEventsInRange(1, 6).head(6);
+        PositionCatchupPipeline pipeline = new PositionCatchupPipeline(reader, 2, 1000);
+
+        StepVerifier.create(pipeline.catchup(new RecordingLiveSource(), LIVE_FILTER, DELIVER_EVERYTHING, GlobalCheckpoint.of(0)).map(CloudEvent::getId), 3)
+                .expectNext("e1", "e2", "e3")
+                .thenCancel()
+                .verify();
+
+        assertThat(reader.windowsRead).containsExactly("(0, 2]", "(2, 4]");
+    }
+
+    @Test
+    void no_window_is_read_after_one_that_failed() {
+        IllegalStateException failure = new IllegalStateException("The window read failed");
+        FakeReader reader = FakeReader.withEventsInRange(1, 6).head(6).failsToReadTheWindowAfter(2, failure);
+        PositionCatchupPipeline pipeline = new PositionCatchupPipeline(reader, 2, 1000);
+
+        StepVerifier.create(pipeline.catchup(new RecordingLiveSource(), LIVE_FILTER, DELIVER_EVERYTHING, GlobalCheckpoint.of(0)).map(CloudEvent::getId))
+                .expectNext("e1", "e2")
+                .verifyErrorMatches(error -> error == failure);
+
+        assertThat(reader.windowsRead).containsExactly("(0, 2]", "(2, 4]");
+    }
+
+    // An operator that honours onErrorContinue for the windows it reads would skip the failed one and lose its events
+    @Test
+    void a_window_that_failed_is_not_skipped_when_the_subscriber_continues_on_errors() {
+        IllegalStateException failure = new IllegalStateException("The window read failed");
+        FakeReader reader = FakeReader.withEventsInRange(1, 6).head(6).failsToReadTheWindowAfter(2, failure);
+        PositionCatchupPipeline pipeline = new PositionCatchupPipeline(reader, 2, 1000);
+
+        StepVerifier.create(pipeline.catchup(new RecordingLiveSource(), LIVE_FILTER, DELIVER_EVERYTHING, GlobalCheckpoint.of(0)).map(CloudEvent::getId)
+                        .onErrorContinue((error, value) -> {
+                        }))
+                .expectNext("e1", "e2")
+                .verifyErrorMatches(error -> error == failure);
+
+        assertThat(reader.windowsRead).containsExactly("(0, 2]", "(2, 4]");
+    }
+
+    // Windows that complete on the thread that asks for their events, asked for one event at a time and mostly empty
+    @Test
+    void many_windows_read_on_the_thread_of_the_subscriber_are_all_delivered() {
+        FakeReader reader = FakeReader.withEventsAt(LongStream.rangeClosed(1, 2000).map(it -> it * 10).toArray()).head(20_000);
+        PositionCatchupPipeline pipeline = new PositionCatchupPipeline(reader, 1, 1000);
+
+        StepVerifier.create(pipeline.catchup(new RecordingLiveSource(), LIVE_FILTER, DELIVER_EVERYTHING, GlobalCheckpoint.of(0)).limitRate(1))
+                .expectNextCount(2000)
+                .expectComplete()
+                .verify(Duration.ofSeconds(60));
+
+        assertThat(reader.windowsRead).hasSize(20_000);
+    }
+
+    @Test
+    void a_window_without_events_is_followed_by_the_next_window_and_the_last_window_ends_at_the_head() {
+        FakeReader reader = FakeReader.withEventsAt(1, 7).head(7);
+        PositionCatchupPipeline pipeline = new PositionCatchupPipeline(reader, 2, 1000);
+
+        StepVerifier.create(pipeline.catchup(new RecordingLiveSource(), LIVE_FILTER, DELIVER_EVERYTHING, GlobalCheckpoint.of(0)).map(CloudEvent::getId))
+                .expectNext("e1", "e7")
+                .verifyComplete();
+
+        assertThat(reader.windowsRead).containsExactly("(0, 2]", "(2, 4]", "(4, 6]", "(6, 7]");
+    }
+
     // The form a replay from an origin above zero stamps, which a version before it refuses
     private static Checkpoint marked(long position, long replayOrigin, long replayTo, Checkpoint liveFrom) {
         return new StringBasedCheckpoint(CatchupCheckpoints.format(position, replayOrigin, replayTo, liveFrom));
@@ -674,6 +812,10 @@ class PositionCatchupPipelineTest {
         private boolean taggedWithTheirPosition;
         private @Nullable String liveStart;
         private boolean windowReadsNeverComplete;
+        private @Nullable Scheduler windowScheduler;
+        private long failsAfterPosition = -1;
+        private @Nullable Throwable windowFailure;
+        private final List<String> windowsRead = Collections.synchronizedList(new ArrayList<>());
         private final List<@Nullable String> openedNotBefore = new CopyOnWriteArrayList<>();
         private final AtomicInteger closed = new AtomicInteger();
 
@@ -712,6 +854,18 @@ class PositionCatchupPipelineTest {
             return this;
         }
 
+        // Publishes each window on another thread the way a database driver does
+        FakeReader windowsPublishedOn(Scheduler scheduler) {
+            this.windowScheduler = scheduler;
+            return this;
+        }
+
+        FakeReader failsToReadTheWindowAfter(long fromExclusive, Throwable failure) {
+            this.failsAfterPosition = fromExclusive;
+            this.windowFailure = failure;
+            return this;
+        }
+
         // Wraps each event with its position the way the Mongo readers do
         FakeReader taggedWithTheirPosition() {
             this.taggedWithTheirPosition = true;
@@ -740,8 +894,13 @@ class PositionCatchupPipelineTest {
             if (windowReadsNeverComplete) {
                 return Flux.never();
             }
-            return Flux.fromIterable(byPosition.subMap(fromExclusive, false, toInclusive, true).entrySet())
+            windowsRead.add("(" + fromExclusive + ", " + toInclusive + "]");
+            if (windowFailure != null && fromExclusive == failsAfterPosition) {
+                return Flux.error(windowFailure);
+            }
+            Flux<CloudEvent> window = Flux.fromIterable(byPosition.subMap(fromExclusive, false, toInclusive, true).entrySet())
                     .map(entry -> taggedWithTheirPosition ? new CheckpointAwareCloudEvent(entry.getValue(), GlobalCheckpoint.of(entry.getKey())) : entry.getValue());
+            return windowScheduler == null ? window : window.publishOn(windowScheduler);
         }
 
         @Override

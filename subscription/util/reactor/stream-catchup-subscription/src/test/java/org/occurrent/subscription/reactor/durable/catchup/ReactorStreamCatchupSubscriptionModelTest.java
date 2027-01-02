@@ -40,6 +40,7 @@ import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
+import reactor.core.scheduler.Schedulers;
 import reactor.test.StepVerifier;
 
 import java.time.Duration;
@@ -988,6 +989,35 @@ class ReactorStreamCatchupSubscriptionModelTest {
         } finally {
             catchup.shutdown();
         }
+    }
+
+    // A replay that nests its window reads overflows the stack of the scheduler thread without an error, and only the
+    // timeout ends this test
+    @Test
+    @Timeout(120)
+    void a_named_replay_of_more_windows_than_a_stack_could_nest_delivers_every_event_and_goes_live() {
+        NamedRecordingSubscriptionModel wrapped = new NamedRecordingSubscriptionModel();
+        ThreeEventReader reader = new ThreeEventReader() {
+            @Override
+            public Flux<CloudEvent> readInPositionOrder(Filter filter, PositionRange range) {
+                return super.readInPositionOrder(filter, range).publishOn(Schedulers.parallel());
+            }
+
+            @Override
+            public Mono<Long> currentPosition() {
+                return Mono.just(20_000L);
+            }
+        };
+        ReactorStreamCatchupSubscriptionModel catchup = new ReactorStreamCatchupSubscriptionModel(wrapped, reader, 1, 1000);
+        AtomicInteger delivered = new AtomicInteger();
+
+        Subscription subscription = catchup.subscribe("sub", StreamSubscriptionFilter.filter(Filter.all()),
+                StartAt.checkpoint(GlobalCheckpoint.of(0)), cloudEvent -> Mono.fromRunnable(delivered::incrementAndGet));
+        StepVerifier.create(subscription.waitUntilStarted()).expectComplete().verify(Duration.ofSeconds(60));
+
+        assertThat(delivered).hasValue(20_000);
+        assertThat(wrapped.subscribeCalls).containsExactly("sub");
+        assertThat(catchup.isCatchingUp("sub")).isFalse();
     }
 
     // Three events at positions 1 to 3, and a head that stays at 3

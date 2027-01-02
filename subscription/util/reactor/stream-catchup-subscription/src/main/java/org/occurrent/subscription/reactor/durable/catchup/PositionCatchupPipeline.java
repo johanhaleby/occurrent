@@ -45,6 +45,7 @@ import reactor.core.publisher.Mono;
 
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
@@ -546,16 +547,25 @@ final class PositionCatchupPipeline {
     // Emits events in (fromExclusive, toInclusive], paging in position windows. A null cache records nothing, which is
     // what the history windows pass, so the live stream can deliver a history event again. Used by both the bulk and
     // the reconciliation phases.
+    //
+    // The windows are read in a loop. Appending each window to the one before it would pass every event through one
+    // more subscriber per window, until the stack overflows, which Reactor never signals. repeat reads the next window
+    // once the one before it has completed and prefetches nothing. concatMap would skip a window that failed when the
+    // subscriber uses onErrorContinue.
     private Flux<CloudEvent> windows(CatchupReader reader, long fromExclusive, long toInclusive, @Nullable BoundedIdCache<CatchupEventKey> cache) {
         if (fromExclusive >= toInclusive) {
             return Flux.empty();
         }
-        long upTo = Math.min(fromExclusive + windowSize, toInclusive);
-        Flux<CloudEvent> window = reader.readWindow(fromExclusive, upTo);
-        if (cache != null) {
-            window = window.doOnNext(event -> cache.add(CatchupEventKey.of(event)));
-        }
-        return window.concatWith(Flux.defer(() -> windows(reader, upTo, toInclusive, cache)));
+        Flux<CloudEvent> events = Flux.defer(() -> {
+            AtomicLong readUpTo = new AtomicLong(fromExclusive);
+            return Flux.defer(() -> {
+                long windowStart = readUpTo.get();
+                long windowEnd = Math.min(windowStart + windowSize, toInclusive);
+                readUpTo.set(windowEnd);
+                return reader.readWindow(windowStart, windowEnd);
+            }).repeat(() -> readUpTo.get() < toInclusive);
+        });
+        return cache == null ? events : events.doOnNext(event -> cache.add(CatchupEventKey.of(event)));
     }
 
     // Snapshot the head once and drain events up to it in position order. Re-reading a moving head would advance
