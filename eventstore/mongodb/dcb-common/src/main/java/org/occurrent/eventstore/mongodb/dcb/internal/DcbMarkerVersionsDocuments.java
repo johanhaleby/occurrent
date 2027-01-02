@@ -51,7 +51,7 @@ import static org.occurrent.eventstore.mongodb.dcb.internal.DcbMarkerModel.*;
 public final class DcbMarkerVersionsDocuments {
 
     private static final String ID = "_id";
-
+    private static final long MAX_COMMIT_TIME_MARGIN_MILLIS = 1_000;
 
     /**
      * How long the read-only transaction that reports marker versions may take to commit, unless configured otherwise.
@@ -186,11 +186,24 @@ public final class DcbMarkerVersionsDocuments {
     }
 
     /**
-     * The options of the read-only transaction that reports marker versions. They never come from the options a user
-     * configured for writes. Read concern snapshot gives one point-in-time view, and the majority commit makes sure
-     * that view is majority-committed. A transaction reads from the primary whatever the collection's read preference.
-     * {@code timeout} keeps a client-wide {@code timeoutMS} from replacing the bound. The driver then sends the bound as
-     * the commit's {@code maxTimeMS} and drops the write concern's {@code wtimeout}.
+     * The options of every read-only transaction a store starts itself, for a DCB read or for the snapshot check of a
+     * conditional append. They never come from the options a user configured for writes. Read concern snapshot gives one
+     * point-in-time view, and the majority commit makes sure that view is majority-committed. A transaction reads from
+     * the primary whatever the collection's read preference.
+     * <p>
+     * {@code commitTimeout} limits how long the commit waits for majority. The server enforces it, so when the server stops
+     * answering, only a socket timeout or a {@code timeoutMS} on the client ends the wait. The store sets no limit on the
+     * reads, but the server aborts a transaction that is open for longer than its parameter
+     * {@code transactionLifetimeLimitSeconds}, 60 seconds by default.
+     * <p>
+     * {@link TransactionOptions.Builder#timeout} isn't set, because the driver applies it to every command of the
+     * transaction and not only to the commit. A client with a {@code timeoutMS} has chosen a limit of its own, which the
+     * driver then uses for the reads and for the commit, in place of both limits set here. A {@code timeoutMS} of 0
+     * leaves the commit without a limit, and the reads with the server's only.
+     * <p>
+     * The max commit time is longer than the {@code wtimeout}, so that the {@code wtimeout} runs out first. When the max
+     * commit time does, driver 5.8.0 marks the primary as unknown, and every operation on the client then waits up to 10
+     * seconds for the next heartbeat.
      */
     public static TransactionOptions readOnlySnapshotTransactionOptions(Duration commitTimeout) {
         long millis = commitTimeout.toMillis();
@@ -198,8 +211,7 @@ public final class DcbMarkerVersionsDocuments {
                 .readPreference(ReadPreference.primary())
                 .readConcern(ReadConcern.SNAPSHOT)
                 .writeConcern(WriteConcern.MAJORITY.withWTimeout(millis, TimeUnit.MILLISECONDS))
-                .maxCommitTime(millis, TimeUnit.MILLISECONDS)
-                .timeout(millis, TimeUnit.MILLISECONDS)
+                .maxCommitTime(Math.min(millis + MAX_COMMIT_TIME_MARGIN_MILLIS, Integer.MAX_VALUE), TimeUnit.MILLISECONDS)
                 .build();
     }
 

@@ -97,8 +97,7 @@ class MongoEventStoreDcbReadAfterSessionWriteTest {
 
         assertThat(operationTimeAfterAppend).as("the operation time of the bound session after its append").isNotNull();
         BsonDocument snapshotStart = commandsOfRead.stream().filter(command -> command.containsKey("startTransaction")).findFirst().orElseThrow();
-        assertThat(snapshotStart.containsKey("maxTimeMS")).as("the snapshot transaction of the read is bounded by the store's transaction timeout").isTrue();
-        assertThat(snapshotStart.get("maxTimeMS").asNumber().longValue()).as("the maxTimeMS of the first command of the snapshot transaction of the read").isPositive();
+        assertThat(snapshotStart.containsKey("maxTimeMS")).as("the reads of the snapshot transaction have a time limit").isFalse();
         BsonDocument readConcern = snapshotStart.getDocument("readConcern");
         assertThat(readConcern.getString("level").getValue()).as("the read concern level of the first command of the snapshot transaction of the read").isEqualTo("snapshot");
         assertThat(readConcern.containsKey("afterClusterTime")).as("the snapshot transaction of the read is causally after a point in time").isTrue();

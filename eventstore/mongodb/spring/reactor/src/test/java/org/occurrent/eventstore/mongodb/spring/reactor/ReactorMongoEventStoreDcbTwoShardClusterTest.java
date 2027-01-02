@@ -474,6 +474,24 @@ class ReactorMongoEventStoreDcbTwoShardClusterTest {
     }
 
     @Test
+    void accepts_an_append_when_the_snapshot_transaction_takes_longer_to_query_the_events_than_its_commit_may_take() {
+        Duration commitTimeout = Duration.ofSeconds(2);
+        ReactorMongoEventStore store = new ReactorMongoEventStore(template, configuration().transactionConfig(transactionManager)
+                .markerVersionsCommitTimeout(commitTimeout)
+                .build());
+        DcbConsistencyToken token = read(TICKETS_OF_K1).consistencyToken();
+        append(taggedEventWithId("renamed", CONCERT_RENAMED, CONCERT_K1));
+
+        Throwable thrown;
+        try (Hold ignored = cluster.slowDownQueriesOnSecondShard(database, "events", commitTimeout.plusSeconds(1))) {
+            thrown = catchThrowable(() -> store.append(List.of(taggedEventWithId("sold", TICKET_SOLD, CONCERT_K1)), failIfEventsMatch(token)).block());
+        }
+
+        assertThat(thrown).as("Nothing matching was appended, and the time limit is for the commit").isNull();
+        assertThat(read(TICKETS_OF_K1).events()).extracting(CloudEvent::getId).containsExactly("sold");
+    }
+
+    @Test
     void refuses_the_second_of_two_conditional_appends_in_a_callers_transaction_when_the_first_one_moved_their_shared_marker() {
         append(taggedEventWithId("seed", TICKET_SOLD, CONCERT_K1));
         DcbConsistencyToken token = read(TICKETS_OF_K1).consistencyToken();
@@ -579,9 +597,10 @@ class ReactorMongoEventStoreDcbTwoShardClusterTest {
             softly.assertThat(snapshot).filteredOn(command -> asksForTheEventsOfAMovedMarker(command)).as("the events query of the moved marker in that transaction").hasSize(1);
             softly.assertThat(commit.getFirstKey()).as("that transaction ends with a commit, since it only reads").isEqualTo("commitTransaction");
             softly.assertThat(commit.getNumber("maxTimeMS", new BsonInt32(0)).longValue())
-                    .as("the max time of that commit, bounded by the configured marker versions commit timeout. Under a client timeout the driver sends what remains of it")
-                    .isBetween(1L, MARKER_VERSIONS_COMMIT_TIMEOUT_MS);
+                    .as("the max time of that commit, which must not run out before its wtimeout")
+                    .isEqualTo(MARKER_VERSIONS_COMMIT_TIMEOUT_MS + 1_000);
             softly.assertThat(commit.getDocument("writeConcern", new BsonDocument()).get("w")).as("the write concern of that commit").isEqualTo(new BsonString("majority"));
+            softly.assertThat(commit.getDocument("writeConcern", new BsonDocument()).getNumber("wtimeout", new BsonInt32(0)).longValue()).as("how long that commit waits for majority").isEqualTo(MARKER_VERSIONS_COMMIT_TIMEOUT_MS);
             softly.assertThat(append).filteredOn(command -> asksForTheEventsOfAMovedMarker(command)).as("the events query of the moved marker in the append's own transaction").isEmpty();
         });
     }

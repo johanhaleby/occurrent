@@ -490,14 +490,14 @@ The read path:
 3. A read that asks for versions takes the marker documents, the consistency token, the position counter and the events
    from one point-in-time read. In default mode the store runs a short read-only transaction with read concern
    `snapshot`, in a session it opens itself, and commits it with write concern majority, so that the snapshot it read is
-   majority-committed. That a read-only commit waits for majority is unverified, as the paragraphs after this list say.
-   The token is the sum of the versions it read over `keys(C)`, which is the key set the token already sums today
+   majority-committed. The token is the sum of the versions it read over `keys(C)`, which is the key set the token already sums today
    (`MongoEventStore.java:580-605`). The counter that bounds the events and gives `lastSequencePosition` is read inside
    the same snapshot. The commit has a time bound, which the paragraphs after this list explain. Any failure before the
    commit succeeds, a read error or a commit error, voids the versions and the token, and neither is returned. A read
    that only asked for versions falls back to a read without versions, the decider or view skips the save, and the store logs one
-   warning per instance and kind of cause. A read after saved versions is refused with `DcbSnapshotInvalid` instead.
-   Handing back a full read in its place would look like an incremental read to the caller, which would then apply the
+   warning per instance and kind of cause. `ReactorMongoEventStore` doesn't fall back, so there such a read fails. On all
+   three stores a read after saved versions is refused with `DcbSnapshotInvalid` instead. Handing back a full read in its
+   place would look like an incremental read to the caller, which would then apply the
    boundary's events a second time on top of its saved state. The caller reads in full, as it does after a prune.
 4. Inside a session or transaction the caller owns, the read reports no versions, and a read after saved versions is
    refused. That transaction's own increments may still abort. A view that saved a map over them would then hold a
@@ -526,12 +526,28 @@ The read path:
    event that commits late below it is covered by the versions and the read never returned it.
 
 The read-only transaction commits with `TransactionOptions` of its own, with read concern `snapshot`, write concern
-`WriteConcern.MAJORITY.withWTimeout(bound)`, `maxCommitTime(bound)` and `timeout(bound)`. The last one stops a
-client-wide `timeoutMS`, including 0, from replacing the bound. All three methods exist in the 5.8.0 driver, and the
-driver version the project resolves is checked when it's built. It never reuses the options a user configured for
+`WriteConcern.MAJORITY.withWTimeout(bound)` and a `maxCommitTime` one second longer. It never reuses the options a user configured for
 writes, which are `EventStoreConfig.transactionOptions` (`EventStoreConfig.java:113`), the Spring store's
 `transactionTemplate` (`SpringMongoEventStore.java:117`) and the reactor store's `transactionalOperator`
 (`ReactorMongoEventStore.java:361`). The bound is a store setting, `markerVersionsCommitTimeout`, 5 seconds by default.
+
+The bound is for the commit only. The first version also set `TransactionOptions.timeout(bound)`, to stop a client-wide
+`timeoutMS` from replacing the bound. The driver applies that timeout to every find and getMore of the transaction too,
+so a boundary that took more than 5 seconds to read couldn't be read at all
+([#2184](https://github.com/johanhaleby/occurrent/issues/2184)). The 5.8.0 driver has no way to give the commit a
+timeout of its own on a client with a `timeoutMS`, which replaces both the `wtimeout` and the `maxCommitTime`. So on
+such a client the user's `timeoutMS` limits the reads together, and then the commit from the start again. With a
+`timeoutMS` of 0 the commit has no limit, and the read waits until a majority can acknowledge it.
+
+The server still limits the whole transaction. It aborts one that is open for longer than
+`transactionLifetimeLimitSeconds`, 60 seconds by default, so a boundary that takes longer to read needs a higher value
+there. The server also enforces the bound on the commit, so when it stops answering, only a socket timeout or a
+`timeoutMS` on the client ends the wait.
+
+`maxCommitTime` is longer than the `wtimeout` because of what the driver does when it runs out first. The server then
+reports `MaxTimeMSExpired` as the write concern error, and the 5.8.0 driver marks the primary as unknown. In a test
+with replication stopped, the next operation on the client then waited 7 to 9 seconds for a heartbeat. A `wtimeout` that
+runs out leaves the primary known.
 
 The native store starts and commits the read-only transaction by hand. `ClientSession.withTransaction` would retry a
 commit that timed out on its write concern for up to 120 seconds in the 5.8.0 driver (`ClientSessionImpl`), and
@@ -551,8 +567,8 @@ and discards the base state. That takes up to the bound longer. A command that t
 reservation, and only a timeout the user set ends that wait (ADR 149). Correctness doesn't depend on the bound, because a
 read whose commit failed returns no versions.
 
-Two claims in this section are unverified until a test with a `failCommand` fail point runs. One is that a read-only
-transaction's commit waits for majority at all. The other is that the bound stops that wait.
+A test on each store stops replication to both secondaries of a three-member set and writes to the primary. The commit
+of the read-only transaction then waits for a majority, and the bound stops that wait.
 
 A snapshot read outside a transaction isn't an alternative. It has no commit to wait on, but when the majority point
 stalls, its token trails the primary's markers, so a conditional append fails its check, reads the same token again, and

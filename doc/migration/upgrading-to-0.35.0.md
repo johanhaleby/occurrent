@@ -2905,10 +2905,10 @@ What changes on MongoDB without you doing anything:
 - Every DCB append counts its marker increments in a new field `s`, gives each marker document an `epoch`, and writes an
   `mv` field into each event with the epoch and version of each of its markers. A read never returns `mv` as part of a
   CloudEvent. The store creates an index on `mv` at start, together with the other DCB indexes.
-- A read that asks for versions outside your transaction opens a read-only transaction on the primary. Its commit
-  waits at most `markerVersionsCommitTimeout`, 5 seconds by default. If that read fails, `afterVersions(..)` throws
+- A read that asks for versions outside your transaction opens a read-only transaction on the primary, and
+  [its commit waits for a majority](#mongodb-transaction-and-read-settings). If that read fails, `afterVersions(..)` throws
   `DcbSnapshotInvalidException`. A `withVersions()` read can return events without versions if the store can still
-  read them with a token from the same point in time.
+  read them with a token from the same point in time. `ReactorMongoEventStore` doesn't try that, so there the read fails.
 - `resumeFromMarkerVersions(false)` turns resuming off. No read or append reports versions, `afterVersions(..)` throws,
   and the store logs a warning at start. `s`, `epoch` and `mv` are still written, so turning it back on is safe.
 - Inside your transaction a read reports no versions and `afterVersions(..)` throws `DcbSnapshotInvalidException`,
@@ -3050,12 +3050,15 @@ written.
 The check works the same in the store's own transaction, in one that `SpringTransactionExecutor` or
 `SpringReactiveTransactionExecutor` opened and in a transaction of your own. The store doesn't change the read concern
 or the write concern of any of them. The commit of its own read-only transaction waits for majority for at most
-`markerVersionsCommitTimeout`, 5 seconds by default.
+`markerVersionsCommitTimeout`, 5 seconds by default. That doesn't limit the query, but
+`transactionLifetimeLimitSeconds` on the server does, as
+[the next section](#mongodb-transaction-and-read-settings) says.
 
 The read-only transaction takes a second connection from the client's pool while the append's transaction is open. With
 `loadBalanced=true` the driver keeps every transaction on one connection until it ends, so when as many conditional appends
 as `maxPoolSize` reach the query at once, each one waits for a connection that none of the others gives back. Each check
-then fails after about `markerVersionsCommitTimeout`, and its append is refused. On a load-balanced deployment, set
+then fails when the pool's `maxWaitTimeMS` runs out, 2 minutes by default, and its append is refused. On a client with a
+`timeoutMS` above 0, that timeout ends the wait instead. On a load-balanced deployment, set
 `maxPoolSize` above the number of conditional appends you run at the same time.
 
 ### MongoDB transaction and read settings
@@ -3064,6 +3067,20 @@ A decision read uses one MongoDB snapshot to see the markers, counter and events
 a read-only transaction on the primary. Inside your MongoDB transaction the read sees its own appends and uses the
 counter as of its snapshot. The store rejects a token from that transaction before reserving a position if you try
 to use it after the transaction ends or in another transaction. Run the read, decision and append again together.
+
+The server aborts a transaction that has been open for longer than `transactionLifetimeLimitSeconds`, 60 seconds by
+default, so a read that takes longer than that fails. In 0.34.0 a read ran without a transaction and had no such limit.
+If one of your boundaries needs longer, raise that parameter on every member of the replica set, or of every shard's.
+It applies to every transaction there. A read with `upToPosition(..)` that doesn't ask for marker versions runs
+outside a transaction when you call it outside one, so it isn't affected, but you can't append on its token.
+
+The store sets no limit on the reading itself. The commit of its read-only transaction waits for a majority, for at
+most `markerVersionsCommitTimeout`, 5 seconds by default. The server enforces that limit, so if the server stops
+answering, only a socket timeout or a `timeoutMS` on your client ends the wait. On a set of a primary, a secondary and
+an arbiter with the secondary down, a majority can't acknowledge it while the primary has a write the secondary lacks,
+and the read then throws. On a client with a `timeoutMS` above 0, your `timeoutMS` limits the reading and then the
+commit, and `markerVersionsCommitTimeout` limits neither. With a `timeoutMS` of 0 the commit waits until a majority
+acknowledges it, so the read can wait without limit.
 
 - Start caller-owned transactions with primary read preference and snapshot read concern. Through mongos, use
   majority write concern as well. The native transaction executor and both Spring Boot starters supply these
