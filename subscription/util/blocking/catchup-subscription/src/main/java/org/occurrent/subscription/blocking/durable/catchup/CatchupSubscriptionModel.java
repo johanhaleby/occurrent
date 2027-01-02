@@ -575,7 +575,7 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
         if (resumeSubscriptionsAutomatically) {
             resumes.add(() -> AbstractCatchupSubscriptionModel.runEach(presentCatchupModels().toList(),
                     model -> model.relaunchParkedReplays(subscriptionId -> startStillResumes(attempts, subscriptionId), startResumes)));
-            resumes.add(() -> AbstractCatchupSubscriptionModel.resumeEach(anyCatchupModel().subscriptionsTheLiveDelegateHoldsPaused(), id -> {
+            resumes.add(() -> anyCatchupModel().resumeEachTheLiveDelegateHoldsPaused(id -> {
                 if (!anyCatchupModel().shutDownSince(this, shutdownsBegunBefore) && !anyCatchupModel().lastCallSince(call).liveDelegateStopped()
                         && startStillResumes(attempts, id)) {
                     startResumes.resumeAsReadOrAfterTheTurn(id);
@@ -814,7 +814,7 @@ public class CatchupSubscriptionModel implements SubscriptionModel, Subscription
                         || pausesAsTheStartBegan != null && AbstractCatchupSubscriptionModel.pausedSinceTheStartBegan(pausesAsTheStartBegan, subscriptionId)) {
                     return null;
                 }
-                presentCatchupModels().forEach(model -> model.forgetThePause(subscriptionId));
+                presentCatchupModels().forEach(model -> model.forgetThePauseForAResume(subscriptionId));
                 // A child a stopReplay() came after leaves a replay parked or owing its park as it is, as that stopReplay()
                 // would have left the replay the resume started
                 Predicate<AbstractCatchupSubscriptionModel> parks = model -> owed != null && owed.parksOn(model);

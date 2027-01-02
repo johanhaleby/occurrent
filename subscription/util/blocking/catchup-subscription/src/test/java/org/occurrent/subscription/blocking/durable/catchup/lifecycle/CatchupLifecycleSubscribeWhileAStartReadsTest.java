@@ -10,6 +10,7 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.occurrent.subscription.Checkpoint;
 import org.occurrent.subscription.StartAt;
+import org.occurrent.subscription.api.blocking.RepositionableSubscriptions;
 import org.occurrent.subscription.api.blocking.SubscriptionModel;
 import org.occurrent.subscription.blocking.durable.catchup.CatchupSubscriptionModel;
 import org.occurrent.subscription.blocking.durable.catchup.CatchupSubscriptionModelConfig;
@@ -28,6 +29,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.occurrent.subscription.blocking.durable.catchup.CheckpointStorageConfig.useCheckpointStorage;
@@ -44,6 +46,7 @@ class CatchupLifecycleSubscribeWhileAStartReadsTest {
 
     private static final String B = "b";
     private static final String READ_HELD = "z";
+    private static final String CANCEL_FAILED = "The cancel failed on purpose";
     private static final Duration BOUND = Duration.ofSeconds(5);
 
     /** What the start finds under the id b as it reads */
@@ -60,6 +63,13 @@ class CatchupLifecycleSubscribeWhileAStartReadsTest {
         PAUSED_IN_THE_LIVE_MODEL
     }
 
+    /** How a caller resumes the subscription that was made paused under the id b while the start reads */
+    enum Resumed {
+        BY_ID,
+        AT_A_POSITION,
+        BY_ID_AFTER_A_CANCEL_THAT_THREW
+    }
+
     private final StorageThatHoldsARead storage = new StorageThatHoldsARead();
     private final ControllableLiveModel live = new ControllableLiveModel();
     private final GatedHistory history = new GatedHistory(cloudEvent("1"));
@@ -70,6 +80,12 @@ class CatchupLifecycleSubscribeWhileAStartReadsTest {
     static Stream<Arguments> reads() {
         return Stream.of(true, false).flatMap(composite -> Arrays.stream(Read.values())
                 .flatMap(read -> Arrays.stream(Stopped.values()).map(stopped -> Arguments.of(composite, read, stopped))));
+    }
+
+    static Stream<Arguments> resumes() {
+        // A replay that never went live isn't resumed at a position, and a cancel that throws drops it
+        return Stream.of(true, false).flatMap(composite -> Stream.concat(Stream.of(Arguments.of(composite, true, Resumed.BY_ID)),
+                Arrays.stream(Resumed.values()).map(resumed -> Arguments.of(composite, false, resumed))));
     }
 
     @AfterEach
@@ -125,6 +141,51 @@ class CatchupLifecycleSubscribeWhileAStartReadsTest {
                 () -> await().atMost(BOUND).untilAsserted(() -> assertThat(model.isRunning(B)).as("whether b runs once the start returned").isTrue()));
         live.publish(cloudEvent("live"));
         assertThat(delivered).as("what b was delivered").containsExactlyElementsOf(stopped == Stopped.WITH_A_PARKED_REPLAY ? List.of("1", "live") : List.of("live"));
+    }
+
+    @ParameterizedTest(name = "composite={0}, b needs a catch-up={1}, and b is resumed {2}")
+    @MethodSource("resumes")
+    void a_subscription_made_paused_and_resumed_and_stopped_while_a_start_reads_runs_once_the_start_returned(boolean composite, boolean needsACatchup, Resumed resumed) throws Exception {
+        // Given a start that has read the registrations and not had its turn
+        CatchupSubscriptionModelConfig config = new CatchupSubscriptionModelConfig(100, useCheckpointStorage(storage));
+        SubscriptionModel model = composite ? new CatchupSubscriptionModel(live, history, config) : new StreamCatchupSubscriptionModel(live, history, config);
+        this.model = model;
+        model.subscribe(READ_HELD, StartAt.now(), event -> {
+        });
+        model.pauseSubscription(READ_HELD);
+        CompletableFuture<Void> start = async("start-of-the-model", () -> model.start(true));
+        assertThat(storage.entered.await(BOUND.toSeconds(), TimeUnit.SECONDS)).as("whether the start read the checkpoint of " + READ_HELD).isTrue();
+
+        // When b is made paused and resumed, and the model is stopped, before the start gets its turn
+        List<String> delivered = new CopyOnWriteArrayList<>();
+        model.subscribePaused(B, null, needsACatchup ? StartAtTime.beginningOfTime() : StartAt.now(), event -> delivered.add(event.getId()));
+        switch (resumed) {
+            case BY_ID -> model.resumeSubscription(B);
+            case AT_A_POSITION -> ((RepositionableSubscriptions) model).resumeSubscription(B, StartAt.now());
+            case BY_ID_AFTER_A_CANCEL_THAT_THREW -> {
+                live.beforeCancel = id -> {
+                    throw new IllegalStateException(CANCEL_FAILED);
+                };
+                assertThatThrownBy(() -> model.cancelSubscription(B)).as("what the cancel of b threw").hasMessage(CANCEL_FAILED);
+                live.beforeCancel = id -> {
+                };
+                model.resumeSubscription(B);
+            }
+        }
+        await().atMost(BOUND).untilAsserted(() -> assertThat(live.isRunning(B)).as("whether the live model runs b once it was resumed").isTrue());
+        model.stop();
+        assertThat(model.isPaused(B)).as("whether b is paused before the start gets its turn").isTrue();
+        assertThat(start.isDone()).as("whether the start returned before its read answered").isFalse();
+        storage.released.countDown();
+        start.get(BOUND.toSeconds(), TimeUnit.SECONDS);
+
+        // Then
+        assertAll(
+                () -> assertThat(model.isRunning()).as("whether the model runs once the start returned").isTrue(),
+                () -> assertThat(model.isPaused(B)).as("whether b is paused once the start returned").isFalse(),
+                () -> await().atMost(BOUND).untilAsserted(() -> assertThat(model.isRunning(B)).as("whether b runs once the start returned").isTrue()));
+        live.publish(cloudEvent("live"));
+        assertThat(delivered).as("what b was delivered").endsWith("live").doesNotHaveDuplicates();
     }
 
     // Returns the cancel still under way, or null when none is
