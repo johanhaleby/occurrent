@@ -1078,6 +1078,313 @@ class ReactorDurableSubscriptionModelDeleteTakenOverTest {
         }
     }
 
+    // The thread that fails the subscribe also has to give the delete back, and the callback must not hold it
+    @Test
+    void a_cancel_completes_while_the_error_callback_of_the_subscribe_that_took_its_delete_over_and_failed_to_read_waits_for_it() throws Exception {
+        // Given
+        GatedStorage storage = new GatedStorage(false);
+        Feed feed = new Feed();
+        ReactorDurableSubscriptionModel model = new ReactorDurableSubscriptionModel(feed, storage);
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch releaseRead = new CountDownLatch(1);
+        try {
+            CompletableFuture<Void> cancelled = cancelWithCheckpointStored(model, storage, feed, release).toFuture();
+            // Held apart from the calling thread, so the subscribe returns its handle before the read fails
+            storage.readGate = releaseRead;
+            Subscription failing = model.subscribe(SUBSCRIPTION_ID, null, StartAt.subscriptionModelDefault(), action(new CopyOnWriteArrayList<>()));
+            assertThat(storage.readEntered.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)).as("read of the subscribe held").isTrue();
+            storage.heldReadFails = true;
+            release.countDown();
+            CompletableFuture<Boolean> completedInCallback = whetherCompletedInTheErrorCallback(failing, cancelled);
+            assertThat(cancelled).as("cancel while the subscribe has not failed").isNotDone();
+
+            // When
+            releaseRead.countDown();
+
+            // Then
+            assertThat(completedInCallback.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)).as("cancel completed while the error callback waited for it").isTrue();
+        } finally {
+            release.countDown();
+            releaseRead.countDown();
+            model.shutdown();
+        }
+    }
+
+    @Test
+    void a_cancel_completes_while_the_error_callback_of_the_subscribe_that_took_its_delete_over_and_whose_start_position_threw_waits_for_it() throws Exception {
+        // Given
+        GatedStorage storage = new GatedStorage(false);
+        Feed feed = new Feed();
+        ReactorDurableSubscriptionModel model = new ReactorDurableSubscriptionModel(feed, storage);
+        ExecutorService caller = Executors.newSingleThreadExecutor();
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch beforeRetired = new CountDownLatch(1);
+        CountDownLatch retire = new CountDownLatch(1);
+        CountDownLatch asked = new CountDownLatch(1);
+        CountDownLatch answer = new CountDownLatch(1);
+        AtomicInteger heldAt = new AtomicInteger();
+        // A dynamic start position is not asked while the try of the delete runs, so the delete is held after it
+        model.runBeforeADeleteIsRetired(() -> {
+            if (heldAt.getAndIncrement() == 0) {
+                beforeRetired.countDown();
+                awaitLatch(retire);
+            }
+        });
+        StartAt throwsOnceReleased = StartAt.dynamic(() -> {
+            asked.countDown();
+            awaitLatch(answer);
+            throw new IllegalStateException(START_POSITION_FAILED);
+        });
+        try {
+            CompletableFuture<Void> cancelled = cancelWithCheckpointStored(model, storage, feed, release).toFuture();
+            release.countDown();
+            assertThat(beforeRetired.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)).as("delete of the cancel held before it is retired").isTrue();
+            CompletableFuture<Subscription> subscribed = CompletableFuture.supplyAsync(() -> model.subscribe(SUBSCRIPTION_ID, null, throwsOnceReleased, action(new CopyOnWriteArrayList<>())), caller);
+            assertThat(asked.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)).as("start position of the subscribe asked").isTrue();
+            Subscription failing = subscribed.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            CompletableFuture<Boolean> completedInCallback = whetherCompletedInTheErrorCallback(failing, cancelled);
+            retire.countDown();
+            assertThat(cancelled).as("cancel while the subscribe has not failed").isNotDone();
+
+            // When
+            answer.countDown();
+
+            // Then
+            assertThat(completedInCallback.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)).as("cancel completed while the error callback waited for it").isTrue();
+        } finally {
+            release.countDown();
+            retire.countDown();
+            answer.countDown();
+            caller.shutdownNow();
+            model.shutdown();
+        }
+    }
+
+    @Test
+    void the_subscribe_that_took_the_delete_over_fails_to_start_while_the_completion_callback_of_the_cancel_waits_for_it() throws Exception {
+        // Given
+        GatedStorage storage = new GatedStorage(false);
+        Feed feed = new Feed();
+        ReactorDurableSubscriptionModel model = new ReactorDurableSubscriptionModel(feed, storage);
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch releaseRead = new CountDownLatch(1);
+        try {
+            Mono<Void> cancelled = cancelWithCheckpointStored(model, storage, feed, release);
+            storage.readGate = releaseRead;
+            Subscription failing = model.subscribe(SUBSCRIPTION_ID, null, StartAt.subscriptionModelDefault(), action(new CopyOnWriteArrayList<>()));
+            assertThat(storage.readEntered.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)).as("read of the subscribe held").isTrue();
+            CompletableFuture<Throwable> startFailed = new CompletableFuture<>();
+            failing.waitUntilStarted().subscribe(unused -> {
+            }, startFailed::complete);
+            CompletableFuture<Boolean> failedInCallback = whetherFailedInTheCompletionCallback(cancelled, startFailed);
+            storage.heldReadFails = true;
+            // The held delete of the cancel has passed the gate, so the delete that goes ahead in its place answers on the calling thread
+            storage.deleteGate = null;
+            release.countDown();
+            assertThat(failedInCallback).as("cancel while the subscribe has not failed").isNotDone();
+
+            // When
+            releaseRead.countDown();
+
+            // Then
+            assertThat(failedInCallback.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)).as("subscribe failed to start while the completion callback of the cancel waited for it").isTrue();
+        } finally {
+            release.countDown();
+            releaseRead.countDown();
+            model.shutdown();
+        }
+    }
+
+    @Test
+    void the_subscribe_that_took_the_delete_over_fails_to_start_once_its_start_position_throws_while_the_completion_callback_of_the_cancel_waits_for_it() throws Exception {
+        // Given
+        GatedStorage storage = new GatedStorage(false);
+        Feed feed = new Feed();
+        ReactorDurableSubscriptionModel model = new ReactorDurableSubscriptionModel(feed, storage);
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch beforeRetired = new CountDownLatch(1);
+        CountDownLatch retire = new CountDownLatch(1);
+        CountDownLatch asked = new CountDownLatch(1);
+        CountDownLatch answer = new CountDownLatch(1);
+        AtomicInteger heldAt = new AtomicInteger();
+        // A dynamic start position is not asked while the try of the delete runs, so the delete is held after it
+        model.runBeforeADeleteIsRetired(() -> {
+            if (heldAt.getAndIncrement() == 0) {
+                beforeRetired.countDown();
+                awaitLatch(retire);
+            }
+        });
+        StartAt throwsOnceReleased = StartAt.dynamic(() -> {
+            asked.countDown();
+            awaitLatch(answer);
+            throw new IllegalStateException(START_POSITION_FAILED);
+        });
+        try {
+            Mono<Void> cancelled = cancelWithCheckpointStored(model, storage, feed, release);
+            CompletableFuture<Void> cancelEnded = cancelled.toFuture();
+            // The held delete of the cancel has passed the gate, so the delete that goes ahead in its place answers on the calling thread
+            storage.deleteGate = null;
+            release.countDown();
+            assertThat(beforeRetired.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)).as("delete of the cancel held before it is retired").isTrue();
+            Subscription failing = model.subscribe(SUBSCRIPTION_ID, null, throwsOnceReleased, action(new CopyOnWriteArrayList<>()));
+            assertThat(asked.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)).as("start position of the subscribe asked").isTrue();
+            CompletableFuture<Throwable> startFailed = new CompletableFuture<>();
+            failing.waitUntilStarted().subscribe(unused -> {
+            }, startFailed::complete);
+            CompletableFuture<Boolean> failedInCallback = whetherFailedInTheCompletionCallback(cancelled, startFailed);
+            retire.countDown();
+            assertThat(storage.heldDeleteEnded.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)).as("held delete of the cancel ended").isTrue();
+            assertThat(cancelEnded).as("cancel while the subscribe has not failed").isNotDone();
+
+            // When
+            answer.countDown();
+
+            // Then
+            assertThat(failedInCallback.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)).as("subscribe failed to start while the completion callback of the cancel waited for it").isTrue();
+        } finally {
+            release.countDown();
+            retire.countDown();
+            answer.countDown();
+            model.shutdown();
+        }
+    }
+
+    @Test
+    void the_subscribe_that_took_the_delete_over_fails_to_start_at_shutdown_while_the_error_callback_of_the_cancel_waits_for_it() throws Exception {
+        // Given
+        GatedStorage storage = new GatedStorage(false);
+        Feed feed = new Feed();
+        ReactorDurableSubscriptionModel model = new ReactorDurableSubscriptionModel(feed, storage);
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch releaseRead = new CountDownLatch(1);
+        try {
+            Mono<Void> cancelled = cancelWithCheckpointStored(model, storage, feed, release);
+            storage.readGate = releaseRead;
+            Subscription takenOver = model.subscribe(SUBSCRIPTION_ID, null, StartAt.subscriptionModelDefault(), action(new CopyOnWriteArrayList<>()));
+            assertThat(storage.readEntered.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)).as("read of the subscribe held").isTrue();
+            CompletableFuture<Throwable> startFailed = new CompletableFuture<>();
+            CompletableFuture<Boolean> failedInCallback = whetherFailedInTheCompletionCallback(cancelled, startFailed);
+            release.countDown();
+            assertThat(storage.heldDeleteEnded.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)).as("held delete of the cancel ended").isTrue();
+            // After the held delete ended, so the shutdown reaches the wait of the cancel for the subscribe before this handle
+            takenOver.waitUntilStarted().subscribe(unused -> {
+            }, startFailed::complete);
+            assertThat(failedInCallback).as("error callback of the cancel before the shutdown").isNotDone();
+
+            // When
+            model.shutdown();
+
+            // Then
+            assertThat(failedInCallback.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)).as("subscribe failed to start while the error callback of the cancel waited for it").isTrue();
+        } finally {
+            release.countDown();
+            releaseRead.countDown();
+            model.shutdown();
+        }
+    }
+
+    @Test
+    void a_cancel_completes_while_the_error_callback_of_the_subscribe_that_took_its_delete_over_and_was_cancelled_waits_for_it() throws Exception {
+        // Given
+        GatedStorage storage = new GatedStorage(false);
+        Feed feed = new Feed();
+        ReactorDurableSubscriptionModel model = new ReactorDurableSubscriptionModel(feed, storage);
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch releaseRead = new CountDownLatch(1);
+        try {
+            CompletableFuture<Void> firstCancel = cancelWithCheckpointStored(model, storage, feed, release).toFuture();
+            storage.readGate = releaseRead;
+            Subscription cancelledBeforeItStarted = model.subscribe(SUBSCRIPTION_ID, null, StartAt.subscriptionModelDefault(), action(new CopyOnWriteArrayList<>()));
+            assertThat(storage.readEntered.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)).as("read of the subscribe held").isTrue();
+            release.countDown();
+            CompletableFuture<Boolean> completedInCallback = whetherCompletedInTheErrorCallback(cancelledBeforeItStarted, firstCancel);
+            assertThat(firstCancel).as("first cancel while the subscribe waits").isNotDone();
+
+            // When
+            model.cancelSubscription(SUBSCRIPTION_ID).subscribe(unused -> {
+            }, failure -> {
+            });
+
+            // Then
+            assertThat(completedInCallback.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)).as("first cancel completed while the error callback waited for it").isTrue();
+        } finally {
+            release.countDown();
+            releaseRead.countDown();
+            model.shutdown();
+        }
+    }
+
+    @Test
+    void a_cancel_completes_at_shutdown_while_the_error_callback_of_the_subscribe_that_took_its_delete_over_waits_for_it() throws Exception {
+        // Given
+        GatedStorage storage = new GatedStorage(false);
+        Feed feed = new Feed();
+        ReactorDurableSubscriptionModel model = new ReactorDurableSubscriptionModel(feed, storage);
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch releaseRead = new CountDownLatch(1);
+        try {
+            CompletableFuture<Void> firstCancel = cancelWithCheckpointStored(model, storage, feed, release).toFuture();
+            CompletableFuture<Void> firstCancelEnded = firstCancel.handle((unused, failure) -> null);
+            storage.readGate = releaseRead;
+            Subscription takenOver = model.subscribe(SUBSCRIPTION_ID, null, StartAt.subscriptionModelDefault(), action(new CopyOnWriteArrayList<>()));
+            assertThat(storage.readEntered.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)).as("read of the subscribe held").isTrue();
+            // Before the held delete goes on, so the shutdown reaches this callback before the wait of the cancel for the subscribe
+            CompletableFuture<Boolean> completedInCallback = whetherCompletedInTheErrorCallback(takenOver, firstCancelEnded);
+            release.countDown();
+            assertThat(storage.heldDeleteEnded.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)).as("held delete of the cancel ended").isTrue();
+            assertThat(firstCancel).as("first cancel while the subscribe has not decided the delete").isNotDone();
+            assertThat(completedInCallback).as("error callback before the shutdown").isNotDone();
+
+            // When
+            model.shutdown();
+
+            // Then
+            assertThat(completedInCallback.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)).as("first cancel completed while the error callback waited for it").isTrue();
+        } finally {
+            release.countDown();
+            releaseRead.countDown();
+            model.shutdown();
+        }
+    }
+
+    // Registers a callback on the end of the cancel, also one that fails, that blocks its thread, for a bounded time, until
+    // the subscribe fails to start. Answers whether it failed in that time
+    private static CompletableFuture<Boolean> whetherFailedInTheCompletionCallback(Mono<Void> cancelled, CompletableFuture<Throwable> startFailed) {
+        CompletableFuture<Boolean> failedInCallback = new CompletableFuture<>();
+        cancelled.doOnTerminate(() -> {
+            try {
+                startFailed.get(5, TimeUnit.SECONDS);
+                failedInCallback.complete(true);
+            } catch (TimeoutException e) {
+                failedInCallback.complete(false);
+            } catch (Exception e) {
+                failedInCallback.completeExceptionally(e);
+            }
+        }).subscribe(unused -> {
+        }, failedInCallback::completeExceptionally);
+        return failedInCallback;
+    }
+
+    // Registers an error callback on the handle that blocks its thread, for a bounded time, until the cancel completes.
+    // Answers whether it completed in that time
+    private static CompletableFuture<Boolean> whetherCompletedInTheErrorCallback(Subscription failing, CompletableFuture<Void> cancelled) {
+        CompletableFuture<Boolean> completedInCallback = new CompletableFuture<>();
+        failing.waitUntilStarted().doOnError(__ -> {
+            // Not block(), which throws at once on a Reactor thread that may not block
+            try {
+                cancelled.get(5, TimeUnit.SECONDS);
+                completedInCallback.complete(true);
+            } catch (TimeoutException e) {
+                completedInCallback.complete(false);
+            } catch (Exception e) {
+                completedInCallback.completeExceptionally(e);
+            }
+        }).subscribe(unused -> {
+        }, failure -> {
+        });
+        return completedInCallback;
+    }
+
     /**
      * A subscribe takes over the delete a cancel of the id started and a second cancel ends it while it waits, so no
      * subscription needs the checkpoint. The first cancel completes once the subscribe has given the delete back, and
@@ -1188,16 +1495,21 @@ class ReactorDurableSubscriptionModelDeleteTakenOverTest {
         PausableFeed feed = new PausableFeed(false);
         ReactorDurableSubscriptionModel model = new ReactorDurableSubscriptionModel(feed, storage);
         CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch releaseRead = new CountDownLatch(1);
         Throwable pauseFailed = ThrownAtTheCall.of("checked exception", PAUSE_FAILED);
         try {
             Mono<Void> cancelled = cancelWithCheckpointStored(model, storage, feed, release);
+            // Held until the wrapped model has the id and the pause is made, since the subscribe is handed over once the read answers
+            storage.readGate = releaseRead;
             Subscription takingOver = model.subscribe(SUBSCRIPTION_ID, null, StartAt.subscriptionModelDefault(), action(new CopyOnWriteArrayList<>()));
+            assertThat(storage.readEntered.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)).as("read of the subscribe held").isTrue();
             feed.subscribe(SUBSCRIPTION_ID, null, StartAt.now(), action(new CopyOnWriteArrayList<>()));
             model.pauseSubscription(SUBSCRIPTION_ID);
             feed.pauseFails = pauseFailed;
 
             // When
             release.countDown();
+            releaseRead.countDown();
             Throwable notStarted = catchThrowable(() -> takingOver.waitUntilStarted(TIMEOUT).block());
             Throwable cancelEnded = catchThrowable(() -> cancelled.block(TIMEOUT));
 
@@ -1210,6 +1522,7 @@ class ReactorDurableSubscriptionModelDeleteTakenOverTest {
             });
         } finally {
             release.countDown();
+            releaseRead.countDown();
             model.shutdown();
         }
     }
@@ -2946,6 +3259,8 @@ class ReactorDurableSubscriptionModelDeleteTakenOverTest {
         private final CountDownLatch deleteEntered = new CountDownLatch(1);
         // How many deletes were held, counting each that found deleteGate set
         private final AtomicInteger deletesHeld = new AtomicInteger();
+        // Opens once a held delete has ended and what it signalled to has run
+        private final CountDownLatch heldDeleteEnded = new CountDownLatch(1);
         private final CountDownLatch ifAbsentEntered = new CountDownLatch(1);
         private final CountDownLatch saveEntered = new CountDownLatch(1);
         private final CountDownLatch readEntered = new CountDownLatch(1);
@@ -2956,6 +3271,8 @@ class ReactorDurableSubscriptionModelDeleteTakenOverTest {
         private volatile boolean heldSaveFails = true;
         private volatile @Nullable CountDownLatch readGate;
         private volatile boolean readsFail;
+        // Fails only the read held by readGate, so the other reads of the storage still answer
+        private volatile boolean heldReadFails;
         private volatile @Nullable RuntimeException evaluationFails;
         private volatile @Nullable CountDownLatch notOlderThanGate;
         private volatile @Nullable Checkpoint storedElsewhereBeforeIfAbsent;
@@ -2995,7 +3312,9 @@ class ReactorDurableSubscriptionModelDeleteTakenOverTest {
                 if (gate != null) {
                     readGate = null;
                     readEntered.countDown();
-                    return held(gate).then(Mono.defer(() -> storage.read(subscriptionId)));
+                    return held(gate).then(Mono.defer(() -> heldReadFails
+                            ? Mono.error(new IllegalStateException(READ_FAILED))
+                            : storage.read(subscriptionId)));
                 }
                 return storage.read(subscriptionId);
             });
@@ -3092,7 +3411,7 @@ class ReactorDurableSubscriptionModelDeleteTakenOverTest {
                 }
                 deleteEntered.countDown();
                 deletesHeld.incrementAndGet();
-                return held(gate).then(Mono.defer(delete));
+                return held(gate).then(Mono.defer(delete)).doAfterTerminate(heldDeleteEnded::countDown);
             });
         }
 
